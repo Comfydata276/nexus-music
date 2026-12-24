@@ -610,11 +610,16 @@ impl Data {
 
     /// Makes new data in `folder` for `backend`: made whole under a name of its own, made
     /// lasting, then renamed into place, so that a cut leaves no data file or a whole one.
-    pub fn create(folder: &Path, backend: &BackendId, now: u64) -> Result<Data, String> {
-        Self::create_with(folder, backend, now, MIGRATIONS)
+    /// It begins at the restore number `restore`.
+    pub fn create(folder: &Path, backend: &BackendId, restore: u64, now: u64) -> Result<Data, String> {
+        Self::create_at(folder, backend, restore, now, MIGRATIONS)
     }
 
     pub fn create_with(folder: &Path, backend: &BackendId, now: u64, known: &[Migration]) -> Result<Data, String> {
+        Self::create_at(folder, backend, 0, now, known)
+    }
+
+    fn create_at(folder: &Path, backend: &BackendId, restore: u64, now: u64, known: &[Migration]) -> Result<Data, String> {
         let making = folder.join(format!("{MAKING}{}", std::process::id()));
         let failed = |error: String| format!("The data couldn't be made in {}: {error}.", folder.display());
         let _ = fs::remove_file(&making);
@@ -629,8 +634,8 @@ impl Data {
                 step.execute_batch(migration.sql)?;
             }
             step.execute(
-                "INSERT INTO meta (one, backend, restore, changes, made_at, written_at) VALUES (1, ?1, 0, 0, ?2, ?2)",
-                params![backend.as_bytes().as_slice(), number(now)?],
+                "INSERT INTO meta (one, backend, restore, changes, made_at, written_at) VALUES (1, ?1, ?3, 0, ?2, ?2)",
+                params![backend.as_bytes().as_slice(), number(now)?, number(restore)?],
             )?;
             step.execute_batch(&format!(
                 "PRAGMA application_id = {APPLICATION_ID}; PRAGMA user_version = {};",

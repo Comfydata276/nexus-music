@@ -1099,7 +1099,7 @@ fn the_data_lost_while_the_store_is_kept_is_recovery_never_a_first_start() {
     assert!(why.0.contains("There is no data") && why.0.contains("put-back"), "{why}");
     unlocked(|| keeper::take_as_is(&root.state(), &root.data(), T0 + 7 * MINUTE)).unwrap();
     let (mut keeper, _) = settled(&root, T0 + 8 * MINUTE);
-    assert_eq!(keeper.restore(), 1);
+    assert_eq!(keeper.restore(), (T0 + 7 * MINUTE) / 1000, "one new number, counted from the time");
     assert!(keeper.set_up(), "still set up: the first admin's code is not offered again");
     // Each account is made again by the admin, under a new number.
     assert!(keeper.make_account(email(ALICE), "Alice", false, None, T0 + 9 * MINUTE).unwrap() > BOB);
@@ -1546,6 +1546,15 @@ fn with_the_store_lost_an_older_copy_taken_gives_no_number_a_second_time() {
             sessions.push(keeper.fresh_session().unwrap().get());
         }
         keeper.close();
+        if round == 0 {
+            // Put back twice before the store is lost: the apps hold a restore number of 2.
+            let puttable = copies::nightly(&root.data(), now).unwrap().path;
+            for _ in 0..2 {
+                unlocked(|| keeper::put_back(&root.state(), &root.data(), &puttable, now)).unwrap();
+            }
+            restores.push(store_of(&root).restore);
+            assert_eq!(restores, [0, 2]);
+        }
         // Started again, it counts on from there.
         let (mut keeper, _) = settled(&root, now + MINUTE);
         accounts.push(keeper.make_account(&format!("{person}@example.org"), "A made-up name", false, None, now + MINUTE).unwrap());
@@ -1555,6 +1564,91 @@ fn with_the_store_lost_an_older_copy_taken_gives_no_number_a_second_time() {
     let twice = [("account", accounts), ("device", devices), ("session", sessions), ("restore", restores)];
     let twice: Vec<_> = twice.into_iter().filter(|(_, given)| given.iter().collect::<std::collections::BTreeSet<_>>().len() < given.len()).collect();
     assert!(twice.is_empty(), "numbers given twice: {twice:?}");
+}
+
+/// The same with a store that can be read but is behind: the state folder put back from a
+/// backup, beside a copy of the data that does not agree with it.
+#[test]
+fn a_readable_store_that_is_behind_gives_no_number_a_second_time_when_the_data_is_taken() {
+    let root = Root::new("numbers-behind");
+    world(&root);
+    let behind = fs::read(apart::place(&root.state())).unwrap();
+    let make = |now: u64, person: &str| {
+        let (mut keeper, _) = settled(&root, now);
+        let numbers = [
+            keeper.make_account(&format!("{person}@example.org"), "A made-up name", false, None, now).unwrap(),
+            keeper.vacant_device(),
+            keeper.fresh_session().unwrap().get(),
+            keeper.restore(),
+        ];
+        keeper.close();
+        numbers
+    };
+    make(T0 + 10 * MINUTE, "carol");
+    let copy = snapshot(&root, &["nexus.db"]);
+    // After that copy: a put-back (restore number 1), and somebody new.
+    let puttable = copies::nightly(&root.data(), T0 + 11 * MINUTE).unwrap().path;
+    unlocked(|| keeper::put_back(&root.state(), &root.data(), &puttable, T0 + 11 * MINUTE)).unwrap();
+    let dave = make(T0 + 12 * MINUTE, "dave");
+    fs::write(apart::place(&root.state()), &behind).unwrap();
+    put_by_hand(&root, &copy);
+    unlocked(|| keeper::take_as_is(&root.state(), &root.data(), T0 + 20 * MINUTE)).unwrap();
+    let erin = make(T0 + 21 * MINUTE, "erin");
+    assert!(erin.iter().zip(&dave).all(|(new, given)| new > given), "account, device, session, restore given: {dave:?}, then {erin:?}");
+}
+
+/// The store and the data both lost and the id left: it is still that backend to its apps, so
+/// no number it gave is given again, nor when an old copy is then found and taken.
+#[test]
+fn an_id_left_alone_gives_no_number_a_second_time() {
+    let root = Root::new("numbers-id-left");
+    world(&root);
+    let copy = snapshot(&root, &["nexus.db"]);
+    let id = identity::read(&root.state()).unwrap();
+    let mut before = [BOB, 0, 0, 0];
+    let mut now = T0;
+    for round in 0..3 {
+        now += 10 * MINUTE;
+        match round {
+            0 => {}
+            1 => {
+                fs::remove_file(apart::place(&root.state())).unwrap();
+                for file in [data::FILE, "nexus.db-wal", "nexus.db-shm"] {
+                    let _ = fs::remove_file(root.data().join(file));
+                }
+            }
+            _ => {
+                put_by_hand(&root, &copy);
+                unlocked(|| keeper::take_as_is(&root.state(), &root.data(), now)).unwrap();
+            }
+        }
+        let (mut keeper, _) = settled(&root, now);
+        assert_eq!(Some(keeper.backend()), id);
+        let first = [keeper.make_account("carol@example.org", "Carol", false, None, now).unwrap(), keeper.vacant_device(), keeper.fresh_session().unwrap().get(), keeper.restore()];
+        assert!(first.iter().zip(&before).all(|(new, given)| new > given || (round == 0 && *new == 0)), "round {round}: account, device, session, restore {before:?}, then {first:?}");
+        before = [keeper.make_account("dave@example.org", "Dave", false, None, now).unwrap(), keeper.vacant_device(), keeper.fresh_session().unwrap().get(), keeper.restore()];
+        keeper.close();
+    }
+}
+
+/// A clock earlier than the data's last write is said, with both times, and the taking goes
+/// on: numbers count from the later of the two.
+#[test]
+fn taking_with_a_clock_that_is_behind_says_so_and_goes_on() {
+    for (now, behind) in [(T0 - 24 * 60 * MINUTE, true), (T0 + 5 * MINUTE, false)] {
+        let root = Root::new(&format!("clock-behind-{behind}"));
+        world(&root);
+        fs::remove_file(apart::place(&root.state())).unwrap();
+        let said = unlocked(|| keeper::take_as_is(&root.state(), &root.data(), now)).unwrap();
+        let line = said.iter().find(|line| line.contains("clock may be wrong"));
+        assert_eq!(line.is_some(), behind, "{said:?}");
+        if let Some(line) = line {
+            assert!(line.contains("says 2027-01-14 08:00:00 UTC") && line.contains("last write, 2027-01-15 08:00:00 UTC"), "{line}");
+        }
+        let (mut keeper, _) = settled(&root, now);
+        assert!(keeper.make_account("carol@example.org", "Carol", false, None, now).unwrap() >= T0 / 1000);
+        keeper.close();
+    }
 }
 
 /// Finding 1: when a readable store of this backend remains, what it says was taken away is

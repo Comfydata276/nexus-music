@@ -370,11 +370,15 @@ impl Keeper {
                     )));
                 }
                 prepare(state, folder)?;
-                let id = match id {
-                    Some(id) => id,
-                    None => identity::read_or_make(state, random_bytes::<16>).map_err(Refused)?.0,
+                let (backend, past) = match id {
+                    // An id with neither store nor data: both were lost (or a first start was
+                    // cut short). What was given under this id is known to nobody: see `past`.
+                    Some(id) => (id, past(now)),
+                    None => (identity::read_or_make(state, random_bytes::<16>).map_err(Refused)?.0, 0),
                 };
-                let store = Store::new(id, random_bytes::<{ SECRET_BYTES }>().map_err(Refused)?, random_bytes::<{ SECRET_BYTES }>().map_err(Refused)?, now);
+                let mut store = Store::new(backend, random_bytes::<{ SECRET_BYTES }>().map_err(Refused)?, random_bytes::<{ SECRET_BYTES }>().map_err(Refused)?, now);
+                store.restore = past;
+                store.count_from(past);
                 apart::write(state, &store).map_err(|error| Refused(store_failed(state, &error)))?;
                 return Self::first_data(state, folder, held, store, now);
             }
@@ -423,7 +427,7 @@ impl Keeper {
     }
 
     fn first_data(state: &Path, folder: &Path, held: lock::Held, mut store: Store, now: u64) -> Result<(Keeper, Started), Refused> {
-        let data = Data::create(folder, &store.backend, now).map_err(Refused)?;
+        let data = Data::create(folder, &store.backend, store.restore, now).map_err(Refused)?;
         store.data_made = true;
         apart::write(state, &store).map_err(|error| Refused(store_failed(state, &error)))?;
         Ok((Self::with(state, folder, held, store, data)?, Started::Made))
@@ -1396,6 +1400,14 @@ pub fn put_back(state: &Path, folder: &Path, copy: &Path, now: u64) -> Result<Sa
     Ok(said)
 }
 
+/// Where every number counts on from (accounts, devices, sessions, the restore number) when
+/// what says which were given is lost or in doubt: the time in seconds. None may be given
+/// again (8.1); this is past all that could have been given, and past what was given after an
+/// earlier taking of the same copy.
+fn past(time_ms: u64) -> u64 {
+    time_ms / 1000
+}
+
 /// `take-as-is`: takes the data as it is when the store kept apart is lost, cannot be read,
 /// or does not belong with the data (12.4): a new restore number, every session ended. With
 /// no store of this backend that can be read, nothing says which passwords changed or which
@@ -1436,9 +1448,11 @@ pub fn take_as_is(state: &Path, folder: &Path, now: u64) -> Result<Said, Refused
                     Err(held) => held,
                 };
                 let mut store = store;
-                let data = Data::create(folder, &store.backend, now).map_err(Refused)?;
+                let data = Data::create(folder, &store.backend, 0, now).map_err(Refused)?;
                 store.data_made = true;
-                let restore = store.restore.checked_add(1).ok_or_else(|| Refused("The restore number can go no higher.".into()))?;
+                let past = past(now.max(store.high_water));
+                let restore = store.restore.checked_add(1).ok_or_else(|| Refused("The restore number can go no higher.".into()))?.max(past);
+                store.count_from(past);
                 store.pending = Some(Pending::Restore { restore });
                 apart::write(state, &store).map_err(|error| Refused(store_failed(state, &error)))?;
                 let mut keeper = Keeper::with(state, folder, held, store, data)?;
@@ -1480,19 +1494,17 @@ pub fn take_as_is(state: &Path, folder: &Path, now: u64) -> Result<Said, Refused
     let key = random_bytes::<SECRET_BYTES>().map_err(Refused)?;
     let high_water = now.max(meta.written_at).max(old.map_or(0, |old| old.high_water));
     let mut store = Store::new(meta.backend, key, seal, high_water);
-    // With the store lost, nothing says which numbers were given after this data was written
-    // (it may be an older copy), and none may be given again (8.1). So the restore number,
-    // accounts, devices and sessions count on from the time in seconds: past all that could
-    // have been given, and past what a first taking of the same copy went on to give.
-    let past = if old.is_none() { high_water / 1000 } else { 0 };
+    // Whether a store can be read or not: one may be behind too (put back from a backup, or
+    // made afresh when both were lost), and only a doubted one comes this far.
+    let past = past(high_water);
     let new = meta.restore.max(old.map_or(0, |old| old.restore)).checked_add(1).ok_or_else(|| Refused("The restore number can go no higher. Nothing was changed.".into()))?.max(past);
     store.restore = meta.restore;
     store.data_made = true;
     store.set_up = old.is_some_and(|old| old.set_up) || view.accounts.values().any(|rows| rows.account.admin);
     store.mark = meta.changes;
-    store.next_account = view.accounts.keys().max().map_or(1, |n| n.saturating_add(1)).max(old.map_or(1, |old| old.next_account)).max(past);
+    store.next_account = view.accounts.keys().max().map_or(1, |n| n.saturating_add(1)).max(old.map_or(1, |old| old.next_account));
     let highest_device = view.accounts.values().flat_map(|rows| rows.devices.keys()).chain(old.into_iter().flat_map(|old| old.accounts.values().flat_map(|account| account.apart.devices.keys()))).max().copied();
-    store.next_device = highest_device.map_or(1, |n| n.get().saturating_add(1)).max(old.map_or(1, |old| old.next_device)).max(past);
+    store.next_device = highest_device.map_or(1, |n| n.get().saturating_add(1)).max(old.map_or(1, |old| old.next_device));
     let highest_session = view
         .accounts
         .values()
@@ -1501,7 +1513,8 @@ pub fn take_as_is(state: &Path, folder: &Path, now: u64) -> Result<Said, Refused
         .map(|session| session.id.get())
         .chain(old.into_iter().flat_map(|old| old.accounts.values().flat_map(|account| account.apart.devices.values().map(|device| device.last_session))))
         .max();
-    store.next_session = highest_session.map_or(1, |n| n.saturating_add(1)).max(old.map_or(1, |old| old.next_session)).max(past);
+    store.next_session = highest_session.map_or(1, |n| n.saturating_add(1)).max(old.map_or(1, |old| old.next_session));
+    store.count_from(past);
     if let Some(old) = old {
         // What only this store knows of requests: each account's switch.
         store.requests = old.requests.clone();
@@ -1537,6 +1550,10 @@ pub fn take_as_is(state: &Path, folder: &Path, now: u64) -> Result<Said, Refused
     store.pending = Some(Pending::TakeAsIs { restore: new });
     let plan = store;
     let mut said = vec!["Took the data as it is.".to_string()];
+    if now < meta.written_at {
+        let time = |ms: u64| data.connection().query_row("SELECT strftime('%Y-%m-%d %H:%M:%S UTC', ?1, 'unixepoch')", [(ms / 1000) as i64], |row| row.get::<_, String>(0)).unwrap_or_else(|_| format!("{ms} ms"));
+        said.push(format!("This machine's clock says {}, which is earlier than the data's last write, {}: the clock may be wrong. Check it before the backend is started again.", time(now), time(meta.written_at)));
+    }
     if old.is_none() {
         said.push("Nothing says which passwords changed or which one-time codes were used since the store kept apart was lost: every account waits for a new one-time code (the admin's first, by the recovery command).".into());
     }

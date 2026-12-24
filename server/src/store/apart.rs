@@ -142,6 +142,13 @@ impl Store {
         }
     }
 
+    /// No account, device or session number is given below `from` (never lowers one).
+    pub fn count_from(&mut self, from: u64) {
+        self.next_account = self.next_account.max(from);
+        self.next_device = self.next_device.max(from);
+        self.next_session = self.next_session.max(from);
+    }
+
     /// How much it gives, counted for the room kept for revocations (the re-review's 10): its
     /// accounts (tombstones included), their devices, the sessions it permits and the grants
     /// on them. A write that takes leave away lowers none of these but the last two, and
