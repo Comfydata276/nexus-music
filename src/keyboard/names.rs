@@ -177,6 +177,23 @@ fn repeats_name_fits_its_box_after_every_press() {
     }
 }
 
+/// A list of songs with the first one's title given.
+fn a_list(shown: &Shown, first: &str) {
+    let app = shown.ctl.ui.global::<ui::App>();
+    app.set_queue_open(false);
+    app.set_page(ui::Page::Tracklist);
+    let view = shown.ctl.ui.global::<ui::View>();
+    shown.ctl.apply_page(crate::pages::PageData { title: "Glasswork".into(), ..Default::default() }, 0.0);
+    view.set_loading(false);
+    view.set_show_number(true);
+    let songs = (0..5).map(|nth| {
+        let title = if nth == 0 { first.to_string() } else { format!("Song {nth}") };
+        ui::Track { id: format!("{nth}").into(), title: title.into(), progress: -1.0, ..Default::default() }
+    });
+    view.set_tracks(slint::ModelRc::new(slint::VecModel::from_iter(songs)));
+    shown.settle();
+}
+
 /// The heart of a song in a list stands near the window's right edge, and what it says gets much
 /// longer: the box goes to the left, not out of the window.
 #[test]
@@ -185,15 +202,8 @@ fn a_name_that_gets_longer_at_the_windows_edge_stays_in_the_window() {
     const LIKED: &str = "Remove from Liked songs (not saved yet)";
     for (width, height) in SIZES {
         let shown = Shown::new("nexus-name-edge", width, height);
-        let app = shown.ctl.ui.global::<ui::App>();
-        app.set_queue_open(false);
-        app.set_page(ui::Page::Tracklist);
+        a_list(&shown, "Song 0");
         let view = shown.ctl.ui.global::<ui::View>();
-        shown.ctl.apply_page(crate::pages::PageData { title: "Glasswork".into(), ..Default::default() }, 0.0);
-        view.set_loading(false);
-        let songs = (0..5).map(|nth| ui::Track { id: format!("{nth}").into(), title: format!("Song {nth}").into(), progress: -1.0, ..Default::default() });
-        view.set_tracks(slint::ModelRc::new(slint::VecModel::from_iter(songs)));
-        shown.picture(&format!("name-list-{width}"));
         let tracks = view.get_tracks();
         let like = |liked: bool| {
             let mut track = tracks.row_data(0).expect("the list is there");
@@ -220,5 +230,26 @@ fn a_name_that_gets_longer_at_the_windows_edge_stays_in_the_window() {
         assert!(at.0 + long > width, "{width}: not at the edge, so this shows nothing");
         let seen = columns_that_differ(&bare, &shown.ctl.ui.window().take_snapshot().unwrap());
         assert!(seen as f32 >= long - 1.0, "{width}: {seen} of its {long} are in the window");
+    }
+}
+
+/// A name wider than the whole window begins at the window's left edge and loses its end, not its
+/// beginning, as it always did.
+#[test]
+fn a_name_wider_than_the_window_shows_its_beginning() {
+    let _loop = crate::controller::test_loop::take();
+    for (width, height) in SIZES {
+        let shown = Shown::new("nexus-name-endless", width, height);
+        let title = "Glass Lantern on a very long winter night ".repeat(8);
+        a_list(&shown, &title);
+        point_at(&shown, button(&shown, "Add to Liked songs"));
+        let play = button(&shown, &format!("Play {title}"));
+        point_at(&shown, play);
+        rest(&shown, 700);
+        shown.picture(&format!("name-endless-{width}"));
+        let (words, text, around) = name_up(&shown).expect("no name is up, so this shows nothing");
+        assert_eq!(words, format!("Play {title}"));
+        assert!(around.size.width > width, "{width}: not that wide, so this shows nothing");
+        assert!(around.min_x() == 0.0 && text.min_x() >= 9.0, "{width}: its beginning is out of the window, {text:?} in {around:?}");
     }
 }
