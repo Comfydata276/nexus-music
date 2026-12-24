@@ -145,7 +145,7 @@ fn answer(world: &Mutex<World>, method: Method, uri: Uri, headers: HeaderMap, by
     }
     if world.away { return (StatusCode::BAD_GATEWAY, "<html>down</html>").into_response(); }
     if who == "ana" && world.refuse_ana { return say(401, json!({"error": "Unauthorized"})); }
-    if let Some(at) = world.refuse.iter().position(|(start, _, _)| path.starts_with(start)) {
+    if let Some(at) = world.refuse.iter().position(|(start, _, _)| path.starts_with(start) || format!("{method} {path}").starts_with(start)) {
         let (_, status, text) = world.refuse.remove(at);
         return (StatusCode::from_u16(status).unwrap(), [("retry-after", "7")], text).into_response();
     }
@@ -1029,8 +1029,12 @@ fn what_aurral_took_up_once_is_still_looked_for_when_asking_again_goes_wrong() {
     rig.look();
     rig.call(1, Call::Again { row: row.row });
     for wait in [MINUTE, 5 * MINUTE, 30 * MINUTE, 0] {
-        rig.world().refuse.push(("/api/playlists/jobs/", 500, "{\"error\":\"Failed\"}"));
+        // The old job, and the asking afresh that follows when that does not go.
+        for path in ["POST /api/playlists/jobs/", "POST /api/library/downloads/track"] {
+            rig.world().refuse.push((path, 500, "{\"error\":\"Failed\"}"));
+        }
         rig.told();
+        assert!(rig.world().refuse.is_empty(), "both were tried");
         rig.bench.advance(wait);
     }
     assert_eq!(rig.state(1), (State::Failed, Some(Why::NotFound)));
