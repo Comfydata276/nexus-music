@@ -533,7 +533,7 @@ impl Downloads {
         ((self.batch_done + self.batch_failed) as f32 + partial) / self.batch_total.max(1) as f32
     }
 
-    fn add(&mut self, entry: Entry) {
+    pub(crate) fn add(&mut self, entry: Entry) {
         // Only a song downloaded a second time has an earlier entry to take out.
         if self.files.insert(entry.song.id.clone(), entry.file.clone()).is_some() {
             self.entries.retain(|e| e.song.id != entry.song.id);

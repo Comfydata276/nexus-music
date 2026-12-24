@@ -35,9 +35,24 @@ impl Window {
     /// This one is on the player bar, and the engine has it under this token.
     fn plays(&self, song: Song, token: u64) {
         let mut pb = self.ctl.playback.borrow_mut();
+        let form = self.ctl.form(&pb, &song);
         (pb.queue, pb.order, pb.cursor, pb.current_token) = (vec![song], vec![0], 0, token);
+        pb.opening(token, form);
         drop(pb);
         self.ctl.show_format();
+    }
+
+    /// The song is downloaded, as a file of this ending and size.
+    fn saved(&self, suffix: &str, bytes: u64) {
+        let entry = crate::downloads::Entry { song: song("", 0), file: format!("saved.{suffix}"), bytes, at: 0 };
+        self.ctl.downloads.borrow_mut().add(entry);
+    }
+
+    /// The server's list has this of the file of [`song`].
+    fn listed(&self, kind: Quality) {
+        self.ctl.sounds.borrow_mut().file = Some("here".into());
+        let (number, _) = self.ctl.next_sounds(crate::asks::scene::who(), 0).unwrap();
+        self.ctl.sounds_answered(Path::new("here"), number, Some(answer(1, false, kind)), 1);
     }
 
     fn hears(&self, token: u64, codec: Codec, hz: u32, bits: u8, bitrate: u32) {
@@ -94,9 +109,7 @@ fn a_copy_on_this_pc_is_not_said_to_be_the_servers_newer_file() {
     let _events = test_loop::take();
     let window = Window::new("nexus-sounds-copy");
     let ctl = &window.ctl;
-    ctl.sounds.borrow_mut().file = Some("here".into());
-    let (number, _) = ctl.next_sounds(crate::asks::scene::who(), 0).unwrap();
-    ctl.sounds_answered(Path::new("here"), number, Some(answer(1, false, kind("FLAC", 44_100, 24))), 1);
+    window.listed(kind("FLAC", 44_100, 24));
     window.plays(song("flac", 0), 7);
     // (A player that doesn't know the depth leaves the list to say it.)
     let heard = |size| ctl.on_engine_event(Event::Heard { token: 7, heard: Heard { codec: Codec::Flac, hz: 44_100, bits: 0, bitrate: 0 }, size });
@@ -104,6 +117,53 @@ fn a_copy_on_this_pc_is_not_said_to_be_the_servers_newer_file() {
     assert_eq!(window.line().0, "FLAC · 44.1 kHz · 24-bit");
     heard(Some(6_000));
     assert_eq!(window.line(), ("FLAC · 44.1 kHz".into(), true), "of that file the list says nothing");
+    let (_, _, said) = window.says();
+    assert_eq!(said, "“Marsh Bell” is FLAC, 44.1 kHz, 24-bit. The copy kept on this PC is FLAC, 44.1 kHz, and that is what's playing.");
+}
+
+/// A downloaded copy is the server's file only if it has its ending and its size (A2's M1, S1).
+#[test]
+fn a_downloaded_copy_speaks_for_itself() {
+    let _events = test_loop::take();
+    let window = Window::new("nexus-sounds-saved");
+    for (token, (name, ours, copy, line, said)) in (7..).zip([
+        // An MP3 made of an MP3, for the limit on downloads.
+        ("made", song("mp3", 320), ("mp3", 4_812_000), "MP3 · 192 kbps", "MP3, 320 kbps. The copy downloaded to this PC is a 192 kbps MP3, and that is what's playing."),
+        ("odd", song("mp3", 320), ("mp3", 5_990_000), "MP3", "MP3, 320 kbps. The copy downloaded to this PC is an MP3, and that is what's playing."),
+        // The server's was replaced since.
+        ("before", song("flac", 2890), ("m4a", 6_000), "M4A", "FLAC, 2890 kbps. The copy downloaded to this PC is M4A, and that is what's playing."),
+        ("worse", song("flac", 2890), ("flac", 6_000), "FLAC", "FLAC, 2890 kbps. The copy downloaded to this PC is FLAC, and that is what's playing."),
+        // And this is it.
+        ("same", song("flac", 2890), ("flac", 9_000), "FLAC", "playing as stored: FLAC, 2890 kbps."),
+    ]) {
+        window.saved(copy.0, copy.1);
+        window.plays(ours, token);
+        assert_eq!((window.line().0.as_str(), window.says().2.ends_with(said)), (line, true), "{name}: {}", window.says().2);
+    }
+}
+
+/// What plays is what was opened, whatever comes or goes meanwhile (A2's S2); Song details stay
+/// with the server's file.
+#[test]
+fn a_download_that_ends_does_not_change_what_plays() {
+    let _events = test_loop::take();
+    let window = Window::new("nexus-sounds-meanwhile");
+    let ctl = &window.ctl;
+    window.listed(kind("FLAC", 96_000, 24));
+    let there = Some(kind("FLAC", 96_000, 24));
+    ctl.settings.borrow_mut().bitrate = 192;
+    window.plays(song("flac", 2890), 7);
+    window.hears(7, Codec::Mp3, 44_100, 0, 192_000);
+    window.saved("flac", 9_000);
+    ctl.show_format();
+    assert_eq!((window.line().0.as_str(), ctl.file_quality(&song("flac", 2890))), ("MP3 · 192 kbps", there.clone()));
+    // Played again it is the download, and that stays so when it is removed.
+    window.plays(song("flac", 2890), 8);
+    window.hears(8, Codec::Flac, 96_000, 24, 0);
+    let downloads = std::mem::replace(&mut *ctl.downloads.borrow_mut(), crate::downloads::Downloads::load(window.dir.join("none"), "someone"));
+    drop(downloads);
+    ctl.show_format();
+    assert_eq!((window.line(), ctl.file_quality(&song("flac", 2890))), (("FLAC · 96 kHz · 24-bit".into(), true), there));
 }
 
 /// A conversion is said to have the rate it came at, and its file what the server's list says.
@@ -112,9 +172,7 @@ fn a_conversion_says_the_rate_it_came_at() {
     let _events = test_loop::take();
     let window = Window::new("nexus-sounds-converted");
     let ctl = &window.ctl;
-    ctl.sounds.borrow_mut().file = Some("here".into());
-    let (number, _) = ctl.next_sounds(crate::asks::scene::who(), 0).unwrap();
-    ctl.sounds_answered(Path::new("here"), number, Some(answer(1, false, kind("FLAC", 96_000, 24))), 1);
+    window.listed(kind("FLAC", 96_000, 24));
     ctl.settings.borrow_mut().bitrate = 192;
     window.plays(song("flac", 2890), 7);
     assert_eq!(window.says(), (

@@ -39,6 +39,8 @@ impl Controller {
     /// The song plays, or its details open. If nothing is known of it, it may be new.
     pub(crate) fn quality_wanted(&self, song: &Song) {
         let mut sounds = self.sounds.borrow_mut();
+        // (Not read yet: whether it is known can't be told.)
+        if !sounds.read { return; }
         let Sounds { book, looks, .. } = &mut *sounds;
         looks.shown(book, &song.id, song.size, clock());
     }

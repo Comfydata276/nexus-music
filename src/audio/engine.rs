@@ -1460,13 +1460,20 @@ fn heard(params: &AudioCodecParameters) -> Option<Heard> {
         _ => return None,
     };
     let bits = match (codec, &params.extra_data) {
-        // Only Apple Lossless's own header has it: four bytes of the frame's length, one of
-        // its version, and this.
-        (Codec::Alac, Some(header)) => header.get(5).copied().unwrap_or_default(),
+        (Codec::Alac, Some(header)) => alac_bits(header),
         _ => params.bits_per_sample.and_then(|bits| u8::try_from(bits).ok()).unwrap_or_default(),
     };
     // (The rate of an MP3 is in its frames.)
     Some(Heard { codec, hz: params.sample_rate.unwrap_or_default(), bits, bitrate: 0 })
+}
+
+/// The bit depth in Apple Lossless's own header, the only place that has it: four bytes of the
+/// frame's length, one of its version, and this. In a CAF it can be wrapped, once or twice.
+fn alac_bits(mut header: &[u8]) -> u8 {
+    for wrap in [b"frma", b"alac"] {
+        if header.get(4..8) == Some(&wrap[..]) { header = header.get(12..).unwrap_or_default(); }
+    }
+    if matches!(header.len(), 24 | 48) { header[5] } else { 0 }
 }
 
 fn open_deck(client: Client, request: TrackRequest, dir: &std::path::Path, interrupt: Arc<Interrupt>) -> Result<Deck, OpenError> {
@@ -1949,6 +1956,46 @@ mod tests {
             duration_secs: 0.5,
             continues: false,
             after_silence: false,
+        }
+    }
+
+    #[test]
+    fn apple_losslesss_depth_is_in_its_header_wrapped_or_not() {
+        let mut plain = [0u8; 24];
+        plain[5] = 24;
+        let wrapped = [&[0, 0, 0, 12][..], b"frma", b"alac", &[0, 0, 0, 36], b"alac", &[0; 4], &plain].concat();
+        assert_eq!([&plain[..], &wrapped[..], &wrapped[12..], &plain[..20], &[]].map(alac_bits), [24, 24, 24, 0, 0]);
+    }
+
+    /// Once for each track, before it is announced: an MP3 with the rate of its music's frames.
+    #[test]
+    fn what_a_track_holds_is_told_once_before_it_starts() {
+        let dir = std::env::temp_dir().join(format!("nexus-engine-test-{}-heard", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (events, told) = mpsc::channel();
+        let engine = Engine::recording_to(dir.clone(), Some(dir.join("out.raw")), move |event| { let _ = events.send(event); });
+        let client = || Client::new("http://127.0.0.1:9", "someone", "secret");
+        engine.load(client(), track(1, "heard.mp3", MP3));
+        engine.set_next(Some((client(), track(2, "heard.ogg", OGG))));
+        engine.set_playing(true);
+        let mut seen = Vec::new();
+        loop {
+            match told.recv_timeout(Duration::from_secs(20)).expect("the engine finishes") {
+                Event::Heard { token, heard, size } => seen.push((token, Some((heard, size)))),
+                Event::Started(token) => seen.push((token, None)),
+                Event::Finished => break,
+                Event::Failed { message, .. } => panic!("the engine gave up: {message}"),
+                _ => {}
+            }
+        }
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+        let mp3 = Heard { codec: Codec::Mp3, hz: 44_100, bits: 0, bitrate: 32_000 };
+        let ogg = Heard { codec: Codec::Vorbis, hz: 44_100, bits: 0, bitrate: 0 };
+        let of = |bytes: &[u8]| Some(bytes.len() as u64);
+        for (token, heard) in [(1, (mp3, of(MP3))), (2, (ogg, of(OGG)))] {
+            let mine: Vec<_> = seen.iter().filter(|(of, _)| *of == token).map(|(_, what)| *what).collect();
+            assert_eq!(mine, [Some(heard), None], "track {token}");
         }
     }
 

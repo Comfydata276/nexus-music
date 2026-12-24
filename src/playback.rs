@@ -50,16 +50,50 @@ pub(crate) fn song_numbers<'a>(ids: impl Iterator<Item = &'a str>) -> Vec<u64> {
 pub const NATIVE_SUFFIXES: [&str; 12] =
     ["mp3", "flac", "m4a", "aac", "ogg", "oga", "wav", "aiff", "aif", "mka", "caf", "mp4"];
 
-/// How a song's sound comes to be heard here: as the file holds it, or as an MP3 made of it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Form {
+/// What was opened for a track, for the words about its sound.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Form {
+    /// The server's file as it is, streamed or kept from an earlier stream.
     AsStored,
-    /// The copy downloaded to this PC is one.
-    Saved,
-    /// The limit on streaming.
+    /// The copy downloaded to this PC: the ending of its name, and its bytes.
+    Saved { suffix: String, bytes: u64 },
+    /// An MP3 the server makes of it, for the limit on streaming.
     Limited,
-    /// This app can't decode the file.
+    /// The same, as this app can't decode the file.
     Undecodable,
+}
+
+/// The sound of the current track, or of the next.
+#[derive(Debug, Clone)]
+pub(crate) struct Sounding {
+    token: u64,
+    form: Form,
+    /// What the engine found in it, and the size of its file if that is on this PC.
+    heard: Option<(Heard, Option<u64>)>,
+}
+
+impl Sounding {
+    /// Whether the file that plays is, as far as its ending and its size say, the very one the
+    /// server has. A copy on this PC may be an MP3 made of an MP3, or from before the server's
+    /// was replaced.
+    fn is_the_servers(&self, song: &Song) -> bool {
+        let same = |bytes: u64| bytes == 0 || song.size == 0 || bytes == song.size;
+        match &self.form {
+            Form::AsStored => self.size().is_none_or(same),
+            Form::Saved { suffix, .. } => suffix.eq_ignore_ascii_case(&song.suffix) && self.size().is_none_or(same),
+            Form::Limited | Form::Undecodable => false,
+        }
+    }
+
+    /// Of a file on this PC, its size.
+    fn size(&self) -> Option<u64> {
+        let saved = if let Form::Saved { bytes, .. } = &self.form { Some(*bytes) } else { None };
+        self.heard.and_then(|(_, size)| size).or(saved).filter(|bytes| *bytes > 0)
+    }
+
+    fn heard(&self) -> Option<&Heard> {
+        self.heard.as_ref().map(|(heard, _)| heard)
+    }
 }
 
 pub struct Playback {
@@ -110,8 +144,8 @@ pub struct Playback {
     /// Engine token of the current track; 0 when the engine has nothing loaded.
     pub(crate) current_token: u64,
     next_token: u64,
-    /// What sound the engine found in the current track and in the next, by its token.
-    pub(crate) heard: Vec<(u64, Heard, Option<u64>)>,
+    /// Of the current track and of the next.
+    pub(crate) sounding: Vec<Sounding>,
     next_cursor: usize,
     /// Where to start when the current track is first loaded (a restored session).
     resume_at: f64,
@@ -210,7 +244,7 @@ impl Playback {
             token_counter: 0,
             current_token: 0,
             next_token: 0,
-            heard: Vec::new(),
+            sounding: Vec::new(),
             next_cursor: 0,
             resume_at: 0.0,
             left: Vec::new(),
@@ -326,6 +360,13 @@ impl Playback {
         } else {
             None
         }
+    }
+
+    /// This is asked for, under this token. Of others only the current and the next still count.
+    pub(crate) fn opening(&mut self, token: u64, form: Form) {
+        let (current, next) = (self.current_token, self.next_token);
+        self.sounding.retain(|of| of.token != token && (of.token == current || of.token == next));
+        self.sounding.push(Sounding { token, form, heard: None });
     }
 
     fn new_token(&mut self) -> u64 {
@@ -875,6 +916,8 @@ impl Controller {
     }
 
     fn request_for(&self, pb: &mut Playback, song: &Song, token: u64, at: f64) -> TrackRequest {
+        let form = self.form(pb, song);
+        pb.opening(token, form);
         let client = self.client().expect("signed in");
         let settings = self.settings.borrow();
         let suffix = song.suffix.to_lowercase();
@@ -1775,11 +1818,9 @@ impl Controller {
             Event::Heard { token, heard, size } => {
                 let now = {
                     let mut pb = self.playback.borrow_mut();
-                    let (current, next) = (pb.current_token, pb.next_token);
-                    if token == 0 || (token != current && token != next) { return; }
-                    pb.heard.retain(|(of, ..)| *of != token && (*of == current || *of == next));
-                    pb.heard.push((token, heard, size));
-                    token == current
+                    let Some(sounding) = pb.sounding.iter_mut().find(|sounding| sounding.token == token) else { return };
+                    sounding.heard = Some((heard, size));
+                    token == pb.current_token
                 };
                 if now { self.sound_changed(); }
             }
@@ -2394,70 +2435,67 @@ impl Controller {
         self.show_format();
     }
 
-    /// How `song` is heard on this PC; and for a downloaded copy that is an MP3 made of it, the
-    /// copy's size and the song's length.
-    fn form(&self, song: &Song) -> (Form, Option<(u64, u32)>) {
-        // A downloaded copy plays as it was saved, which is the original only if it was
-        // downloaded at full quality: one saved at a lower quality is an MP3.
-        let suffix = song.suffix.to_lowercase();
-        let (bad, refused) = {
-            let pb = self.playback.borrow();
-            (pb.bad_downloads.contains(&song.id), pb.needs_transcode.contains(&song.id))
-        };
+    /// What is opened for `song` as things are now: as `request_for` asks for it.
+    pub(crate) fn form(&self, pb: &Playback, song: &Song) -> Form {
         let downloads = self.downloads.borrow();
-        let saved = downloads.saved_as(song).filter(|_| !bad);
-        if saved.as_ref().is_some_and(|(kind, _)| *kind != suffix) {
-            return (Form::Saved, Some((downloads.saved_size(song), song.duration)));
+        if let Some(path) = downloads.path_of(&song.id).filter(|_| !pb.bad_downloads.contains(&song.id)) {
+            let suffix = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            return Form::Saved { suffix, bytes: downloads.saved_size(song) };
         }
-        let cap = if saved.is_some() { 0 } else { self.settings.borrow().max_bitrate() };
-        let native = NATIVE_SUFFIXES.contains(&suffix.as_str()) && (saved.is_some() || !refused);
-        let form = if as_stored(native, cap, song.bit_rate) {
-            Form::AsStored
-        } else if cap > 0 {
-            Form::Limited
-        } else {
-            Form::Undecodable
-        };
-        (form, None)
+        let suffix = song.suffix.to_lowercase();
+        let native = NATIVE_SUFFIXES.contains(&suffix.as_str()) && !pb.needs_transcode.contains(&song.id);
+        let cap = self.settings.borrow().max_bitrate();
+        match (stream_form(native, cap, song).0, cap) {
+            (0, _) => Form::AsStored,
+            (_, 0) => Form::Undecodable,
+            _ => Form::Limited,
+        }
     }
 
-    /// What the engine found in the current track, and the size of its file if that is on this PC.
-    fn heard_now(&self) -> Option<(Heard, Option<u64>)> {
+    /// The sound of `song`, which is the current one. It goes by what was opened, whatever was
+    /// set, downloaded or removed since; with nothing open, by what would be.
+    fn sounding(&self, song: &Song) -> Sounding {
         let pb = self.playback.borrow();
-        pb.heard.iter().find(|(token, ..)| *token == pb.current_token).map(|(_, heard, size)| (*heard, *size))
+        let open = pb.sounding.iter().find(|of| pb.current_token != 0 && of.token == pb.current_token);
+        open.cloned().unwrap_or_else(|| Sounding { token: 0, form: self.form(&pb, song), heard: None })
     }
 
-    /// What is known of the song's file. If that is what plays now, as it is, then of the very
-    /// file that plays: a copy on this PC may be from before the server's was replaced, and the
-    /// player's own word goes beside the list.
+    /// What is known of the server's file of a song. If that very file plays now, the player's
+    /// own word goes beside the list.
     pub(crate) fn file_quality(&self, song: &Song) -> Option<Quality> {
+        let listed = self.listed_quality(song, song.size);
         let plays = self.playback.borrow().current().is_some_and(|current| current.id == song.id);
-        if !plays || self.form(song).0 != Form::AsStored {
-            return self.listed_quality(song, song.size);
-        }
-        let heard = self.heard_now();
-        let copy = heard.and_then(|(_, size)| size).or_else(|| {
-            let bad = self.playback.borrow().bad_downloads.contains(&song.id);
-            Some(self.downloads.borrow().saved_size(song)).filter(|size| *size > 0 && !bad)
-        });
-        let listed = self.listed_quality(song, copy.unwrap_or(song.size));
-        quality::facts(listed.as_ref(), heard.as_ref().map(|(heard, _)| heard), &song.suffix)
+        let sounding = plays.then(|| self.sounding(song)).filter(|sounding| sounding.is_the_servers(song));
+        quality::facts(listed.as_ref(), sounding.as_ref().and_then(Sounding::heard), &song.suffix)
     }
 
     /// The line under the song, and the sentence in Settings.
     fn format_words(&self, song: &Song) -> (words::Line, String) {
-        let (form, copy) = self.form(song);
+        let sounding = self.sounding(song);
         let quality = self.file_quality(song);
         let file = File { suffix: &song.suffix, kbps: song.bit_rate, quality: quality.as_ref() };
         let (title, source) = (&song.title, file.details());
-        if form == Form::AsStored {
+        if sounding.is_the_servers(song) {
             return (file.line(), format!("“{title}” is playing as stored: {source}."));
         }
-        let heard = self.heard_now().map(|(heard, _)| heard);
-        let kbps = quality::arriving(heard.as_ref(), copy);
+        let size = sounding.size();
+        // Another file than the server's now, and no MP3 made of it: of that one's own.
+        let own = match &sounding.form {
+            Form::Saved { suffix, .. } if suffix != "mp3" => Some(suffix.as_str()),
+            Form::AsStored => Some(song.suffix.as_str()),
+            _ => None,
+        };
+        if let Some(suffix) = own {
+            let listed = self.listed_quality(song, size.unwrap_or_default());
+            let quality = quality::facts(listed.as_ref(), sounding.heard(), suffix);
+            let copy = File { suffix, kbps: 0, quality: quality.as_ref() };
+            let held = if sounding.form == Form::AsStored { "kept on" } else { "downloaded to" };
+            return (copy.line(), format!("“{title}” is {source}. The copy {held} this PC is {}, and that is what's playing.", copy.details()));
+        }
+        let kbps = quality::arriving(sounding.heard(), size.map(|bytes| (bytes, song.duration)));
         let mp3 = words::mp3(kbps);
-        let said = match form {
-            Form::Saved => {
+        let said = match sounding.form {
+            Form::Saved { .. } => {
                 let one = if kbps > 0 { "a" } else { "an" };
                 format!("“{title}” is {source}. The copy downloaded to this PC is {one} {mp3}, and that is what's playing.")
             }
