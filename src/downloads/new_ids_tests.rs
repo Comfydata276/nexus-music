@@ -147,17 +147,9 @@ impl Rig {
         }
     }
 
-    /// Until nothing has happened for a while.
+    /// Until all that was begun is done.
     fn settle(&self, ctl: &Rc<Controller>) {
-        let mut quiet = Instant::now();
-        let end = quiet + Duration::from_secs(10);
-        while quiet.elapsed() < Duration::from_millis(250) || !ctl.downloads.borrow().jobs.is_empty() {
-            assert!(Instant::now() < end, "it never came to rest");
-            if let Ok(job) = self.events.jobs.recv_timeout(Duration::from_millis(10)) {
-                job();
-                quiet = Instant::now();
-            }
-        }
+        self.events.rest(ctl);
     }
 
     /// The hourly look at the library: this PC's copy is made anew.
@@ -380,8 +372,6 @@ fn a_fetch_under_an_id_that_a_download_gets_is_stopped() {
     rig.until("the download has its id", || plays(&ctl, PLAIN).is_some());
     assert!(!ctl.downloads.borrow().to_come(PLAIN));
     rig.hold(false);
-    rig.settle(&ctl);
-    std::thread::sleep(Duration::from_millis(100));
     rig.settle(&ctl);
     assert_eq!(here(&ctl), is(&[(PLAIN, 5)]));
     assert!(ctl.downloads.borrow().failed.is_empty());

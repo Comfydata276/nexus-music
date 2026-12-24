@@ -220,6 +220,22 @@ pub(crate) mod test_loop {
             *CURRENT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         }
 
+        /// Runs what comes until nothing is left to come: no worker has a job of this window's, and
+        /// what they posted has been run. However slow the machine is.
+        pub(crate) fn rest(&self, ctl: &super::Controller) {
+            let until = Instant::now() + Duration::from_secs(20);
+            loop {
+                assert!(Instant::now() < until, "it never came to rest");
+                // (Looked at first: a job posts before it has ended.)
+                let idle = [&ctl.api_pool, &ctl.playlist_pool, &ctl.art_pool, &ctl.download_pool].iter().all(|pool| pool.idle());
+                match self.jobs.try_recv() {
+                    Ok(job) => job(),
+                    Err(_) if idle => return,
+                    Err(_) => if let Ok(job) = self.jobs.recv_timeout(Duration::from_millis(10)) { job() },
+                }
+            }
+        }
+
         /// After the last assertion, keep the window and its fixtures alive until all
         /// queued workers have finished posting. Leave the UI frozen as the test did.
         pub(super) fn finish(&self) {

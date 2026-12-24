@@ -350,15 +350,7 @@ mod tests {
         }
 
         fn settle(&self, ctl: &Rc<Controller>) {
-            let mut quiet = Instant::now();
-            let end = quiet + Duration::from_secs(10);
-            while quiet.elapsed() < Duration::from_millis(250) || !ctl.downloads.borrow().jobs.is_empty() {
-                assert!(Instant::now() < end, "the downloads never ended");
-                if let Ok(job) = self.events.jobs.recv_timeout(Duration::from_millis(10)) {
-                    job();
-                    quiet = Instant::now();
-                }
-            }
+            self.events.rest(ctl);
         }
 
         /// The flow's page is opened, and Download pressed on it.
