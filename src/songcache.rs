@@ -142,18 +142,31 @@ impl SongCache {
     }
 }
 
-/// Whether `name` is as [`SongCache::file`] makes them: whose it is (12 digits of a hash), the
-/// song's id, the form and the kind of file. Before 0.41.6 there was no telling whose; such a name
-/// (`song.320.mp3`) could be anybody's, so it counts only in the app's own folder. (A download
-/// has no form: `id.mp3`.)
+/// Whether `name` is as [`SongCache::file`] makes them: whose it is (12 digits of a hash;
+/// not before 0.41.6), the song's id, the form and the kind of file.
+///
+/// In a folder the person chose, only what the app really writes there: an id as Navidrome gives
+/// them (22 letters and digits, or 32 digits of a hash), the file as the server has it in a kind
+/// the app plays, or an MP3 at one of its bit rates. `song.320.mp3` or `202412241530-take.1.wav`
+/// could be anybody's. (A download has no form: `id.mp3`.)
 fn is_own_name(name: &str, chosen: bool) -> bool {
     let mut parts = name.splitn(3, '.');
     let (Some(stem), Some(form), Some(kind)) = (parts.next(), parts.next(), parts.next()) else { return false };
-    let id = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte));
-    let whose = |text: &str| text.len() == 12 && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
-    !kind.is_empty()
-        && (form == "raw" || (!form.is_empty() && form.bytes().all(|byte| byte.is_ascii_digit())))
-        && (stem.split_once('-').is_some_and(|(before, song)| whose(before) && id(song)) || (!chosen && id(stem)))
+    if !chosen {
+        let number = !form.is_empty() && form.bytes().all(|byte| byte.is_ascii_digit());
+        return !stem.is_empty()
+            && stem.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
+            && (form == "raw" || number)
+            && !kind.is_empty();
+    }
+    let hash = |text: &str, long: usize| text.len() == long && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    let id = stem.split_once('-').filter(|(whose, _)| hash(whose, 12)).map_or(stem, |(_, id)| id);
+    let song = hash(id, 32) || (id.len() == 22 && id.bytes().all(|byte| byte.is_ascii_alphanumeric()));
+    let converted = || crate::config::QUALITIES.iter().any(|quality| quality.2 > 0 && quality.2.to_string() == form);
+    song && match form {
+        "raw" => crate::playback::NATIVE_SUFFIXES.contains(&kind) || ARRIVING.contains(&kind),
+        _ => (kind == "mp3" || ARRIVING.contains(&kind)) && converted(),
+    }
 }
 
 fn is_arriving(path: &Path) -> bool {
@@ -503,25 +516,39 @@ mod tests {
         cache: SongCache,
     }
 
+    /// The person's files, older than anything kept.
+    fn lay(dir: &Path, theirs: &[String]) {
+        let long_ago = std::time::SystemTime::now() - Duration::from_secs(1_000_000);
+        for name in theirs {
+            fs::write(dir.join(name), [0u8; 1000]).unwrap();
+            fs::File::options().write(true).open(dir.join(name)).unwrap().set_modified(long_ago).unwrap();
+        }
+    }
+
     impl Chosen {
         fn new(name: &str) -> Chosen {
             let dir = std::env::temp_dir().join(crate::config::temp_for(Path::new(name)));
             fs::create_dir_all(dir.join("Album")).unwrap();
             fs::write(dir.join("Album").join("deep.flac"), [0u8; 1000]).unwrap();
             let theirs: Vec<String> = [
-                "My song.flac", "01 - Track.320.mp3", "holiday.raw.jpg", "notes.fetch", "take.2.adopt", "song.128.mp3", "live-set.raw.wav",
+                "My song.flac", "01 - Track.320.mp3",
+                "202412241530-interview.raw.wav", "202412241530-take.1.wav", "202412241530-IMG.1080.mp4",
+                "holiday.raw.jpg", "notes.fetch", "take.2.adopt", "song.128.mp3", "live-set.raw.wav",
                 // Downloads, by the names `downloads::fetch` gives them.
                 "0a1b2c3d4e5f60718293a4b5c6d7e8f9.flac", "2Fq7JxkP0aZs9LmWc4Tn8b.recovered.mp3", "2Fq7JxkP0aZs9LmWc4Tn8b.mp3.7.part",
                 "index-nexus-7-ab.json",
             ].map(String::from).into();
-            let long_ago = std::time::SystemTime::now() - Duration::from_secs(1_000_000);
-            for name in &theirs {
-                fs::write(dir.join(name), [0u8; 1000]).unwrap();
-                fs::File::options().write(true).open(dir.join(name)).unwrap().set_modified(long_ago).unwrap();
-            }
+            lay(&dir, &theirs);
             let cache = SongCache::chosen(dir.clone());
             cache.scope("nexus-7-ab\nhttps://music.example.org\nada");
             Chosen { dir, theirs, cache }
+        }
+
+        /// What a start took is there again: that is a question of its own.
+        fn after_the_start(name: &str) -> Chosen {
+            let folder = Chosen::new(name);
+            lay(&folder.dir, &folder.theirs);
+            folder
         }
 
         /// Keeps a song, `age` seconds old.
@@ -537,6 +564,10 @@ mod tests {
         }
     }
 
+    /// Ids as Navidrome gives them: of today, and of older versions.
+    const SONG: &str = "2Fq7JxkP0aZs9LmWc4Tn8b";
+    const OLDER: &str = "0a1b2c3d4e5f60718293a4b5c6d7e8f9";
+
     impl Drop for Chosen {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.dir);
@@ -544,10 +575,20 @@ mod tests {
     }
 
     #[test]
+    fn a_start_in_a_chosen_folder_takes_only_what_the_app_was_fetching() {
+        let folder = Chosen::new("nexus-chosen-start");
+        assert_eq!(folder.gone(), [""; 0]);
+        let arriving = folder.cache.file(SONG, 0, "fetch");
+        fs::write(&arriving, [0u8; 50]).unwrap();
+        SongCache::chosen(folder.dir.clone());
+        assert!(!arriving.exists());
+        assert_eq!(folder.gone(), [""; 0]);
+    }
+
+    #[test]
     fn making_room_in_a_chosen_folder_takes_only_kept_songs() {
-        let folder = Chosen::new("nexus-chosen-room");
-        assert_eq!(folder.gone(), [""; 0], "removed at the start");
-        let (old, new) = (folder.keep("song-a", 600, 900), folder.keep("song-b", 600, 10));
+        let folder = Chosen::after_the_start("nexus-chosen-room");
+        let (old, new) = (folder.keep(OLDER, 600, 900), folder.keep(SONG, 600, 10));
         folder.cache.trim(1000, &HashSet::new());
         assert_eq!(folder.gone(), [""; 0]);
         assert!(!old.exists() && new.exists(), "the kept song played longest ago makes room, and it alone");
@@ -558,8 +599,8 @@ mod tests {
 
     #[test]
     fn a_strangers_file_does_not_count_towards_the_limit() {
-        let folder = Chosen::new("nexus-chosen-count");
-        let kept = folder.keep("song-a", 600, 900);
+        let folder = Chosen::after_the_start("nexus-chosen-count");
+        let kept = folder.keep(SONG, 600, 900);
         fs::write(kept.with_extension("fetch"), [0u8; 50]).unwrap();
         assert_eq!((folder.cache.size(), folder.cache.completed_size()), (650, 600));
         folder.cache.trim(700, &HashSet::new());
@@ -568,14 +609,34 @@ mod tests {
 
     #[test]
     fn clearing_a_chosen_folder_takes_only_kept_songs() {
-        let folder = Chosen::new("nexus-chosen-clear");
-        let kept = folder.keep("song-a", 600, 900);
+        let folder = Chosen::after_the_start("nexus-chosen-clear");
+        let kept = folder.keep(SONG, 600, 900);
         fs::write(kept.with_extension("fetch"), [0u8; 50]).unwrap();
         fs::write(kept.with_extension("adopt"), [0u8; 50]).unwrap();
         folder.cache.clear();
         assert_eq!(folder.gone(), [""; 0]);
         assert_eq!(folder.cache.size(), 0);
         assert!(!kept.exists() && !kept.with_extension("fetch").exists() && !kept.with_extension("adopt").exists());
+    }
+
+    /// What versions before 0.41.6 kept in a chosen folder (no account in its name) makes room too,
+    /// by the kinds of name the app gives; nothing near them does.
+    #[test]
+    fn a_chosen_folder_gives_up_what_older_versions_kept_there() {
+        let folder = Chosen::after_the_start("nexus-chosen-older");
+        let older = [format!("{SONG}.raw.flac"), format!("{OLDER}.320.mp3"), format!("{SONG}.96.mp3"), format!("{OLDER}.160.fetch")];
+        let near = [
+            format!("{SONG}.raw.jpg"), format!("{SONG}.1080.mp4"), format!("{SONG}.128.mp3"), format!("{SONG}.320.flac"),
+            format!("{SONG}a.raw.flac"), format!("My-{SONG}.raw.flac"), format!("{SONG}.raw"),
+        ];
+        for name in older.iter().chain(&near) {
+            fs::write(folder.dir.join(name), [0u8; 100]).unwrap();
+        }
+        assert_eq!((folder.cache.size(), folder.cache.completed_size()), (400, 300));
+        folder.cache.clear();
+        let there = |names: &[String]| names.iter().filter(|name| folder.dir.join(name.as_str()).exists()).count();
+        assert_eq!((there(&older), there(&near)), (0, near.len()));
+        assert_eq!(folder.gone(), [""; 0]);
     }
 
     /// In the app's own folder what versions before 0.41.6 kept (no account in its name) still makes room.

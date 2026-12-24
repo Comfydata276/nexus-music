@@ -6468,51 +6468,94 @@ mod tests {
         assert!(super::chips_differ(&model(&["All", "Songs", "Artists", "Albums", "Lists"]), &crate::pages::SEARCH_FILTERS));
     }
 
-    /// "Kept songs folder" set to a folder with a person's own files: a start, "Clear the cache"
-    /// and the limit set to none leave every one of them, and a limit is not asked about for them.
-    #[test]
-    fn a_chosen_folder_for_kept_songs_keeps_the_files_that_were_in_it() {
-        let _event_loop = super::test_loop::take();
-        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-chosen-songs")));
-        let (paths, chosen) = (crate::config::Paths::in_dir(&dir), dir.join("Music"));
-        std::fs::create_dir_all(&chosen).unwrap();
-        std::fs::create_dir_all(&paths.songs).unwrap();
-        // What was kept in the app's own folder is of no more use.
-        let before = paths.songs.join("0123456789ab-song-a.raw.flac");
-        std::fs::write(&before, b"kept before").unwrap();
-        let theirs = [chosen.join("My song.flac"), chosen.join("01 - Track.320.mp3"), chosen.join("notes.fetch")];
-        for file in &theirs {
-            std::fs::write(file, b"mine").unwrap();
+    /// "Kept songs folder" set to a folder with a person's own files, the app started with it.
+    struct ChosenSongs {
+        dir: std::path::PathBuf,
+        theirs: Vec<std::path::PathBuf>,
+        ctl: std::rc::Rc<super::Controller>,
+        kept: std::path::PathBuf,
+    }
+
+    impl ChosenSongs {
+        fn started(name: &str) -> ChosenSongs {
+            let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new(name)));
+            let (paths, chosen) = (crate::config::Paths::in_dir(&dir), dir.join("Music"));
+            std::fs::create_dir_all(&chosen).unwrap();
+            std::fs::create_dir_all(&paths.songs).unwrap();
+            // What was kept in the app's own folder is of no more use.
+            let before = paths.songs.join("0123456789ab-song-a.raw.flac");
+            std::fs::write(&before, b"kept before").unwrap();
+            let theirs: Vec<_> = ["My song.flac", "01 - Track.320.mp3", "202412241530-take.1.wav", "notes.fetch"].map(|name| chosen.join(name)).into();
+            crate::config::Settings { songs_dir: chosen.display().to_string(), cache_limit_mb: 2048, ..Default::default() }.save(&paths.settings);
+            let lay = || theirs.iter().for_each(|file| std::fs::write(file, b"mine").unwrap());
+            lay();
+            let ctl = super::Controller::test_window(paths);
+            assert!(!before.exists());
+            ctl.song_cache.scope("nexus-7-ab");
+            let kept = ctl.song_cache.file("2Fq7JxkP0aZs9LmWc4Tn8b", 0, "flac");
+            ChosenSongs { dir, theirs, ctl, kept }
         }
-        crate::config::Settings { songs_dir: chosen.display().to_string(), cache_limit_mb: 2048, ..Default::default() }.save(&paths.settings);
-        let ctl = super::Controller::test_window(paths);
-        let gone = || theirs.iter().filter(|file| !file.exists()).collect::<Vec<_>>();
-        assert!(gone().is_empty(), "at the start: {:?}", gone());
-        assert!(!before.exists());
-        ctl.song_cache.scope("nexus-7-ab");
-        let kept = ctl.song_cache.file("song-a", 0, "flac");
-        let keep = || std::fs::write(&kept, b"kept").unwrap();
 
-        keep();
-        ctl.confirm_clear_cache();
-        ctl.prompt_confirmed("");
-        assert!(gone().is_empty(), "cleared: {:?}", gone());
-        assert!(!kept.exists());
+        /// What the start took is there again (that is a question of its own), and a song is kept.
+        fn with_a_song(name: &str) -> ChosenSongs {
+            let songs = ChosenSongs::started(name);
+            songs.theirs.iter().for_each(|file| std::fs::write(file, b"mine").unwrap());
+            std::fs::write(&songs.kept, b"kept").unwrap();
+            songs
+        }
 
-        keep();
-        ctl.select_cache_limit(0);
-        ctl.prompt_confirmed("");
-        assert!(gone().is_empty(), "limit set to none: {:?}", gone());
-        assert!(!kept.exists());
-        assert_eq!(ctl.settings.borrow().cache_limit_mb, 0);
+        fn gone(&self) -> Vec<&std::path::PathBuf> {
+            self.theirs.iter().filter(|file| !file.exists()).collect()
+        }
 
-        // Nothing kept: nothing is asked, whatever else is in the folder.
-        ctl.select_cache_limit(2048);
-        ctl.select_cache_limit(0);
-        assert!(ctl.prompt.borrow().is_none(), "asked about files that aren't kept songs");
-        ctl.release_test_window();
-        drop(ctl);
-        let _ = std::fs::remove_dir_all(&dir);
+        fn end(self) {
+            self.ctl.release_test_window();
+            drop(self.ctl);
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn a_start_with_a_chosen_folder_for_kept_songs_keeps_the_files_in_it() {
+        let _event_loop = super::test_loop::take();
+        let songs = ChosenSongs::started("nexus-chosen-start-window");
+        assert!(songs.gone().is_empty(), "{:?}", songs.gone());
+        songs.end();
+    }
+
+    #[test]
+    fn clearing_the_cache_keeps_the_persons_files_in_a_chosen_folder() {
+        let _event_loop = super::test_loop::take();
+        let songs = ChosenSongs::with_a_song("nexus-chosen-clear-window");
+        songs.ctl.confirm_clear_cache();
+        songs.ctl.prompt_confirmed("");
+        assert!(songs.gone().is_empty(), "{:?}", songs.gone());
+        assert!(!songs.kept.exists());
+        songs.end();
+    }
+
+    #[test]
+    fn keeping_no_songs_any_more_keeps_the_persons_files_in_a_chosen_folder() {
+        let _event_loop = super::test_loop::take();
+        let songs = ChosenSongs::with_a_song("nexus-chosen-off-window");
+        songs.ctl.select_cache_limit(0);
+        songs.ctl.prompt_confirmed("");
+        assert!(songs.gone().is_empty(), "{:?}", songs.gone());
+        assert!(!songs.kept.exists());
+        assert_eq!(songs.ctl.settings.borrow().cache_limit_mb, 0);
+        songs.end();
+    }
+
+    /// Nothing kept: nothing is asked, whatever else is in the folder.
+    #[test]
+    fn a_smaller_limit_asks_nothing_about_the_persons_files() {
+        let _event_loop = super::test_loop::take();
+        let songs = ChosenSongs::with_a_song("nexus-chosen-ask-window");
+        std::fs::remove_file(&songs.kept).unwrap();
+        songs.ctl.select_cache_limit(0);
+        assert!(songs.ctl.prompt.borrow().is_none(), "asked about files that aren't kept songs");
+        assert_eq!(songs.ctl.settings.borrow().cache_limit_mb, 0);
+        songs.end();
     }
 
     #[test]
