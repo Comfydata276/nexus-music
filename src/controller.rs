@@ -6289,10 +6289,9 @@ pub(crate) fn read_page(path: &std::path::Path) -> Option<(Duration, PageData)> 
 }
 
 fn file_name(key: &str) -> String {
-    use md5::{Digest, Md5};
-    let digest = Md5::digest(key.as_bytes());
-    let hash: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
-    format!("{}.{hash}.json", file_stem(key))
+    // What tells two pages apart is the hash of the whole key: the ids of one artist's albums can
+    // share all that is readable of them.
+    format!("{}.{}.json", file_stem(key), crate::ids::file_key(key))
 }
 
 /// Only append or change a row in its existing slot. Replacing a model

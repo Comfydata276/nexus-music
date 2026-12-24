@@ -1993,7 +1993,7 @@ mod tests {
         let info_calls: Vec<&String> = requests.iter().filter(|p| p.starts_with("/rest/getArtistInfo2?")).collect();
         assert_eq!(info_calls.len(), 1);
         assert!(info_calls[0].contains("count=0"), "artist info must ask for 0 similar artists: {}", info_calls[0]);
-        assert!(!requests.iter().any(|p| p.contains("includeNotPresent=true") || p.starts_with("/rest/getSimilarSongs2")));
+        assert!(!requests.iter().any(|p| p.contains("includeNotPresent=true") || p.starts_with("/rest/getSimilarSongs")));
     }
 
     #[test]

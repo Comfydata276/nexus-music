@@ -135,7 +135,7 @@ impl Library {
                 let liked = self.liked.iter().any(|liked| liked == id);
                 Reply::Ok(format!(r#""song":{}"#, entries(&[id.to_string()], liked)))
             }
-            "/rest/getSimilarSongs2" => Reply::Ok(r#""similarSongs2":{"song":[]}"#.into()),
+            "/rest/getSimilarSongs" => Reply::Ok(r#""similarSongs":{"song":[]}"#.into()),
             "/rest/ping" => Reply::Ok(String::new()),
             _ => return None,
         })
@@ -906,17 +906,17 @@ fn c59_closing_a_deleted_playlist_is_not_kept_again_by_a_late_reading() {
 fn c59_closing_a_reading_ahead_of_a_click_never_overwrites_a_newer_copy() {
     let rig = Rig::new(&[], &["alder", "birch"]);
     let ctl = &rig.ctl;
-    rig.hold("/rest/getSimilarSongs2", usize::MAX);
+    rig.hold("/rest/getSimilarSongs", usize::MAX);
     ctl.prefetch(Route::Playlist("p".into()));
-    rig.held("/rest/getSimilarSongs2");
+    rig.held("/rest/getSimilarSongs");
     rig.open(Route::Playlist("p".into()));
     rig.until("the playlist drawn", |_| rig.shown() == ids(&["alder", "birch"]));
     ctl.open_track_menu(rig.row_of("birch"), 0., 0.);
     ctl.menu_activated("remove-playlist");
     rig.until("removed on the server", |_| rig.lib().playlist == ids(&["alder"]));
     rig.until("the newer list kept", |_| rig.kept(PLAYLIST) == Some(ids(&["alder"])));
-    rig.stop("/rest/getSimilarSongs2");
-    rig.release_all("/rest/getSimilarSongs2", Release::Answer);
+    rig.stop("/rest/getSimilarSongs");
+    rig.release_all("/rest/getSimilarSongs", Release::Answer);
     rig.settle();
     rig.settle();
     assert_eq!(rig.kept(PLAYLIST), Some(ids(&["alder"])), "memory: the old list written over the newer");
@@ -1392,7 +1392,7 @@ fn c59_a2_ctrl_r_during_a_reading_reloads_the_suggestions_once_it_ends() {
     let rig = Rig::new(&[], &["alder"]);
     let ctl = &rig.ctl;
     rig.open_read(Route::Playlist("p".into()), &["alder"]);
-    let similar = rig.asked("/rest/getSimilarSongs2");
+    let similar = rig.asked("/rest/getSimilarSongs");
     assert!(similar > 0, "the first opening asked for suggestions");
     rig.hold("/rest/getPlaylist", 1);
     rig.later(31_000);
@@ -1402,7 +1402,7 @@ fn c59_a2_ctrl_r_during_a_reading_reloads_the_suggestions_once_it_ends() {
     ctl.refresh();
     rig.release(look, Release::Answer);
     rig.until("Ctrl+R made whole once the look ended", |_| {
-        rig.asked("/rest/getSimilarSongs2") > similar && rig.shown() == ids(&["alder", "cedar"])
+        rig.asked("/rest/getSimilarSongs") > similar && rig.shown() == ids(&["alder", "cedar"])
     });
 }
 

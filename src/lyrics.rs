@@ -19,8 +19,7 @@ pub struct Kept {
 }
 
 fn file(dir: &Path, song: &str) -> PathBuf {
-    let safe: String = song.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
-    dir.join(format!("{safe}.json"))
+    dir.join(format!("{}.json", crate::ids::file_key(song)))
 }
 
 pub fn kept(dir: &Path, song: &str) -> Option<Kept> {
@@ -60,12 +59,12 @@ mod tests {
         assert!(one.age < Duration::from_secs(60));
         // That a song has none is kept too, which is different from never having asked.
         assert_eq!(kept(&dir, "b").map(|kept| kept.lyrics), Some(None));
-        assert!(dir.join("a_1.json").exists());
+        assert!(file(&dir, "a/1").exists());
         // A file a power cut emptied or cut short (it is renamed in place without being
         // flushed) is nothing kept, not "the song has none": the server is asked again.
-        let whole = std::fs::read(dir.join("a_1.json")).unwrap();
+        let whole = std::fs::read(file(&dir, "a/1")).unwrap();
         for cut in [&whole[..0], &whole[..whole.len() / 2], &b"nul"[..]] {
-            std::fs::write(dir.join("a_1.json"), cut).unwrap();
+            std::fs::write(file(&dir, "a/1"), cut).unwrap();
             assert!(kept(&dir, "a/1").is_none(), "{}", String::from_utf8_lossy(cut));
         }
         let _ = std::fs::remove_dir_all(&dir);

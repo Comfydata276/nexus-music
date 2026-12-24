@@ -17,7 +17,7 @@ use nexus_core::cover::{CoverSize, FALLBACK_BUCKETS, MEDIUM};
 use slint::{Color, ComponentHandle, Image, Rgba8Pixel, SharedPixelBuffer};
 
 use crate::controller::{Controller, post};
-use crate::subsonic::Client;
+use crate::subsonic::{ApiError, Client};
 use crate::ui;
 
 /// Retention uses the old resolution mix so shrinking art doesn't change how much is ready.
@@ -39,8 +39,9 @@ pub struct Covers {
     trace_usage: bool,
     clock: Cell<u64>,
     pending: RefCell<HashSet<Key>>,
-    /// Pictures that couldn't be fetched, and when: each is left alone for `RETRY_AFTER`.
-    failed: RefCell<HashMap<Key, Instant>>,
+    /// Pictures that couldn't be fetched, when, and why not: each is left alone for a while
+    /// (`Miss::rest`).
+    failed: RefCell<HashMap<Key, (Instant, Miss)>>,
     tints: RefCell<HashMap<String, Color>>,
     bump: slint::Timer,
     bump_queued: Cell<bool>,
@@ -49,6 +50,29 @@ pub struct Covers {
 /// How long a picture that couldn't be fetched is left before it's asked for again. The
 /// reason is usually the connection, and that comes back.
 const RETRY_AFTER: Duration = Duration::from_secs(60);
+
+/// How long the usual stand-in is shown for what the music server has no picture of. (It may
+/// find one later. Every question counts towards what one person may ask in a quarter of an
+/// hour, songs included.)
+const NONE_FOR: Duration = Duration::from_secs(60 * 60);
+
+/// Why there is no picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Miss {
+    /// The server has none for this.
+    NoPicture,
+    /// It couldn't be had now.
+    Later,
+}
+
+impl Miss {
+    fn rest(self) -> Duration {
+        match self {
+            Miss::NoPicture => NONE_FOR,
+            Miss::Later => RETRY_AFTER,
+        }
+    }
+}
 
 /// Files being downloaded right now, so two requests for one picture share a single fetch.
 static IN_FLIGHT: (Mutex<Option<HashSet<PathBuf>>>, Condvar) = (Mutex::new(None), Condvar::new());
@@ -85,7 +109,7 @@ impl Covers {
         if ready {
             return picture;
         }
-        let resting = self.failed.borrow().get(&key).is_some_and(|at| at.elapsed() < RETRY_AFTER);
+        let resting = self.failed.borrow().get(&key).is_some_and(|(at, why)| at.elapsed() < why.rest());
         if !resting && let Some(client) = ctl.client()
             && self.pending.borrow_mut().insert(key.clone())
         {
@@ -126,10 +150,10 @@ impl Covers {
         self.tints.borrow().get(id).copied().unwrap_or(Color::from_rgb_u8(0x3a, 0x30, 0x52))
     }
 
-    fn finish(&self, ctl: &Controller, key: Key, loaded: Option<Loaded>) {
+    fn finish(&self, ctl: &Controller, key: Key, loaded: Result<Loaded, Miss>) {
         self.pending.borrow_mut().remove(&key);
         match loaded {
-            Some(loaded) => {
+            Ok(loaded) => {
                 let [r, g, b] = loaded.tint;
                 self.tints.borrow_mut().insert(key.0.clone(), Color::from_rgb_u8(r, g, b));
                 let entry = Entry {
@@ -139,7 +163,7 @@ impl Covers {
                     used: self.clock.get(),
                 };
                 if loaded.upgrade_pending {
-                    self.failed.borrow_mut().insert(key.clone(), Instant::now());
+                    self.failed.borrow_mut().insert(key.clone(), (Instant::now(), Miss::Later));
                     slint::Timer::single_shot(RETRY_AFTER, || {
                         crate::controller::with(|ctl| ctl.covers.redraw(ctl));
                     });
@@ -159,8 +183,8 @@ impl Covers {
                     eprintln!("[covers] {} entries {} bytes", self.cache.borrow().len(), self.usage.get().bytes);
                 }
             }
-            None => {
-                self.failed.borrow_mut().insert(key, Instant::now());
+            Err(why) => {
+                self.failed.borrow_mut().insert(key, (Instant::now(), why));
             }
         }
         self.redraw(ctl);
@@ -248,25 +272,21 @@ struct Loaded {
     upgrade_pending: bool,
 }
 
+/// The most bytes a picture may have.
+pub const MOST_BYTES: u64 = 16 * 1024 * 1024;
+
 fn file_name(id: &str, bucket: u32) -> String {
-    let safe: String = id
-        .chars()
-        .take(120)
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-        .collect();
-    format!("{safe}.{bucket}")
+    format!("{}.{bucket}", crate::ids::file_key(id))
 }
 
 /// The cache file for a picture that's named by its web address, not by the server.
 fn remote_file_name(address: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(address.as_bytes());
-    format!("web-{}", digest.iter().take(12).map(|byte| format!("{byte:02x}")).collect::<String>())
+    format!("web-{}", crate::ids::file_key(address))
 }
 
 /// Reads a cover file from the disk cache, downloading it first if needed. An `id` that's a
 /// web address (the cover of an album that isn't in the library) is fetched from there.
-fn cover_file(client: &Client, dir: &Path, id: &str, size: u32) -> Option<(Vec<u8>, PathBuf)> {
+fn cover_file(client: &Client, dir: &Path, id: &str, size: u32) -> Result<(Vec<u8>, PathBuf), Miss> {
     let remote = id.starts_with("https://") || id.starts_with("http://");
     let path = dir.join(if remote { remote_file_name(id) } else { file_name(id, size) });
     let (lock, done) = &IN_FLIGHT;
@@ -274,7 +294,7 @@ fn cover_file(client: &Client, dir: &Path, id: &str, size: u32) -> Option<(Vec<u
         let mut busy = lock.lock().unwrap();
         loop {
             if let Ok(bytes) = fs::read(&path) {
-                return Some((bytes, path));
+                return Ok((bytes, path));
             }
             let set = busy.get_or_insert_with(HashSet::new);
             if set.insert(path.clone()) {
@@ -284,35 +304,43 @@ fn cover_file(client: &Client, dir: &Path, id: &str, size: u32) -> Option<(Vec<u
             busy = done.wait(busy).unwrap();
         }
     }
-    let address = if remote { id.to_string() } else { client.cover_url(id, size) };
-    let fetched = client.fetch_bytes(&address, 16 * 1024 * 1024).ok();
-    if let Some(bytes) = &fetched {
+    let fetched = if id.starts_with("https://") {
+        client.outside_picture(id)
+    } else if remote {
+        client.fetch_bytes(id, MOST_BYTES)
+    } else {
+        client.cover(id, size)
+    };
+    if let Ok(bytes) = &fetched {
         let _ = crate::config::write_in_passing(&path, bytes);
     }
     if let Some(set) = lock.lock().unwrap().as_mut() {
         set.remove(&path);
     }
     done.notify_all();
-    fetched.map(|bytes| (bytes, path))
-}
-
-fn decode(client: &Client, dir: &Path, id: &str, source: u32) -> Option<image::DynamicImage> {
-    let (bytes, path) = cover_file(client, dir, id, source)?;
-    let decoded = image::load_from_memory(&bytes).ok();
-    if decoded.is_none() {
-        let _ = fs::remove_file(&path);
+    match fetched {
+        Ok(bytes) => Ok((bytes, path)),
+        Err(ApiError::Server { code: 70, .. }) => Err(Miss::NoPicture),
+        Err(_) => Err(Miss::Later),
     }
-    decoded
 }
 
-fn load(client: &Client, dir: &Path, id: &str, size: CoverSize) -> Option<Loaded> {
+fn decode(client: &Client, dir: &Path, id: &str, source: u32) -> Result<image::DynamicImage, Miss> {
+    let (bytes, path) = cover_file(client, dir, id, source)?;
+    image::load_from_memory(&bytes).map_err(|_| {
+        let _ = fs::remove_file(&path);
+        Miss::Later
+    })
+}
+
+fn load(client: &Client, dir: &Path, id: &str, size: CoverSize) -> Result<Loaded, Miss> {
     let source = size.source();
     let old_source = size.old_source();
     let (decoded, fallback) = match decode(client, dir, id, source) {
-        Some(decoded) => (decoded, false),
-        None if source != old_source && !id.starts_with("https://") && !id.starts_with("http://") =>
+        Ok(decoded) => (decoded, false),
+        Err(Miss::Later) if source != old_source && !id.starts_with("https://") && !id.starts_with("http://") =>
             (decode(client, dir, id, old_source)?, true),
-        None => return None,
+        Err(why) => return Err(why),
     };
     let tint = dominant_colour(&decoded);
     let previous_bytes = size.previous_bytes(decoded.width(), decoded.height());
@@ -337,12 +365,12 @@ fn load(client: &Client, dir: &Path, id: &str, size: CoverSize) -> Option<Loaded
     let footprint = Footprint { bytes: pixels.as_bytes().len(), previous_bytes };
     let upgrade_pending = fallback && width.min(height) < size.edge();
     let edge = if upgrade_pending { width.min(height) } else { size.edge() };
-    Some(Loaded { pixels, tint, footprint, edge, upgrade_pending })
+    Ok(Loaded { pixels, tint, footprint, edge, upgrade_pending })
 }
 
 /// A cover as 64 by 64 plain colours, for a Jam's page: its middle, if it is not square.
 pub fn small(client: &Client, dir: &Path, id: &str) -> Option<[u8; 64 * 64 * 3]> {
-    let decoded = decode(client, dir, id, CoverSize::new(64, 64).source())?;
+    let decoded = decode(client, dir, id, CoverSize::new(64, 64).source()).ok()?;
     let small = decoded.resize_to_fill(64, 64, image::imageops::FilterType::Triangle).to_rgb8();
     small.into_raw().try_into().ok()
 }
@@ -350,7 +378,7 @@ pub fn small(client: &Client, dir: &Path, id: &str) -> Option<[u8; 64 * 64 * 3]>
 /// Makes sure a cover is in the disk cache and returns where. Used for the Windows media
 /// overlay, and to keep artwork for downloaded songs.
 pub fn ensure_file(client: &Client, dir: &Path, id: &str) -> Option<PathBuf> {
-    cover_file(client, dir, id, MEDIUM).map(|(_, path)| path)
+    cover_file(client, dir, id, MEDIUM).ok().map(|(_, path)| path)
 }
 
 /// A representative colour for the artwork, weighted towards its vivid pixels and adjusted so
@@ -518,6 +546,31 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// What has no picture is asked about once, in one size, and rests longer than a picture that
+    /// couldn't be had.
+    #[test]
+    fn no_picture_is_one_question() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let asked = Arc::new(AtomicUsize::new(0));
+        let seen = asked.clone();
+        let address = crate::subsonic::fake::server(move |target, _, stream| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            crate::subsonic::fake::failed(stream, if target.contains("id=none") { 70 } else { 0 });
+        });
+        let dir = std::env::temp_dir().join(format!("nexus-covers-none-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let client = Client::from_pair(&address, "someone", "salt", "token");
+        let size = CoverSize::new(420, 440);
+        assert_ne!(size.source(), size.old_source(), "a size with a second one to fall back on");
+        assert_eq!(load(&client, &dir, "none", size).err(), Some(Miss::NoPicture));
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert_eq!(load(&client, &dir, "trouble", size).err(), Some(Miss::Later));
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+        assert!(Miss::NoPicture.rest() > Miss::Later.rest());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_cover_cut_short_is_not_shown_and_is_fetched_again() {
         let dir = std::env::temp_dir().join(format!("nexus-covers-{}", std::process::id()));
@@ -531,7 +584,7 @@ mod tests {
         for cut in [&b""[..], &b"\xff\xd8\xff\xe0\x00\x10JFIF"[..]] {
             let path = dir.join(file_name("al-1", MEDIUM));
             fs::write(&path, cut).unwrap();
-            assert!(load(&client, &dir, "al-1", CoverSize::new(192, 200)).is_none());
+            assert_eq!(load(&client, &dir, "al-1", CoverSize::new(192, 200)).err(), Some(Miss::Later));
             assert!(!path.exists());
         }
         let _ = fs::remove_dir_all(&dir);

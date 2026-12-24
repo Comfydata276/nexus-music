@@ -29,9 +29,41 @@ pub struct Public {
     inner: Box<dyn Http>,
 }
 
+/// A picture on the web: over HTTPS at every step, by the same rule and the same agent as a public
+/// service's answer, and only a picture. With no more than `limit` bytes. If there is none, the
+/// status that said so, where it got as far as one.
+pub fn picture(address: &str, limit: u64) -> Result<Vec<u8>, Option<u16>> {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    if !address.starts_with("https://") {
+        return Err(None);
+    }
+    let agent = AGENT.get_or_init(|| crate::subsonic::make_public_agent(std::time::Duration::from_secs(50)));
+    picture_by(address, limit, |address| agent.get(address).config().timeout_global(Some(std::time::Duration::from_secs(45))).build().call())
+}
+
+/// `picture`, each address asked for by `ask` (a test's stand-in).
+fn picture_by(address: &str, limit: u64, ask: impl Fn(&str) -> Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<Vec<u8>, Option<u16>> {
+    let mut address = address.to_string();
+    let mut answer = ask(&address).map_err(|_| None)?;
+    for _ in 0..HOPS {
+        if !matches!(answer.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+            break;
+        }
+        let place = answer.headers().get("location").and_then(|place| place.to_str().ok()).and_then(|place| Public::next(&address, place));
+        address = place.ok_or(None)?;
+        answer = ask(&address).map_err(|_| None)?;
+    }
+    let status = answer.status().as_u16();
+    let kind = answer.headers().get("content-type").and_then(|kind| kind.to_str().ok()).unwrap_or_default().to_ascii_lowercase();
+    if status != 200 || !kind.starts_with("image/") {
+        return Err(Some(status));
+    }
+    answer.body_mut().with_config().limit(limit).read_to_vec().map_err(|_| None)
+}
+
 impl Public {
     /// Where a redirect from `from` to `location` leads, if it's to be followed.
-    fn next(&self, from: &str, location: &str) -> Option<String> {
+    fn next(from: &str, location: &str) -> Option<String> {
         let from: ureq::http::Uri = from.parse().ok()?;
         if from.scheme_str()? != "https" {
             return None;
@@ -104,7 +136,7 @@ impl Http for Public {
             if !matches!(answer.status, 301 | 302 | 303 | 307 | 308) {
                 break;
             }
-            let Some(next) = answer.header("location").and_then(|to| self.next(&url, to)) else { break };
+            let Some(next) = answer.header("location").and_then(|to| Public::next(&url, to)) else { break };
             // The redirect's own body is let go of unread.
             answer = self.inner.send(&Request { url: &next, ..request.clone() })?;
             url = next;
@@ -184,6 +216,46 @@ mod tests {
 
     use super::*;
     use crate::subsonic::fake;
+
+    /// A picture on the web: redirects are followed over HTTPS on the open internet only, and
+    /// nothing but a whole picture within the limit is taken.
+    #[test]
+    fn a_picture_on_the_web_is_fetched_safely() {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let seen = asked.clone();
+        let server = fake::server(move |target, _, stream| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            let (status, more, body) = match target {
+                "/a.jpg" => ("200 OK", "Content-Type: image/jpeg\r\n", "picture"),
+                "/page" => ("200 OK", "Content-Type: text/html\r\n", "<html>"),
+                "/moved" => ("307 Temporary Redirect", "Location: https://other.example/a.jpg\r\n", ""),
+                "/clear" => ("302 Found", "Location: http://other.example/a.jpg\r\n", ""),
+                "/inside" => ("302 Found", "Location: https://192.168.0.10/a.jpg\r\n", ""),
+                "/round" => ("302 Found", "Location: /round\r\n", ""),
+                _ => ("404 Not Found", "Content-Type: text/html\r\n", "no"),
+            };
+            let _ = write!(stream, "HTTP/1.1 {status}\r\n{more}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        });
+        let agent = crate::subsonic::make_agent();
+        let get = |path: &str, limit: u64| {
+            let before = asked.load(Ordering::SeqCst);
+            let got = picture_by(&format!("https://pictures.example{path}"), limit, |address| {
+                let path = address.splitn(4, '/').nth(3).unwrap_or_default();
+                agent.get(&format!("{server}/{path}")).config().max_redirects(0).build().call()
+            });
+            (got, asked.load(Ordering::SeqCst) - before)
+        };
+        assert_eq!(get("/a.jpg", 100), (Ok(b"picture".to_vec()), 1));
+        assert_eq!(get("/moved", 100), (Ok(b"picture".to_vec()), 2));
+        assert_eq!(get("/a.jpg", 3), (Err(None), 1), "too large");
+        assert_eq!(get("/page", 100), (Err(Some(200)), 1), "not a picture");
+        assert_eq!(get("/gone", 100), (Err(Some(404)), 1));
+        assert_eq!(get("/clear", 100), (Err(None), 1), "not in the clear");
+        assert_eq!(get("/inside", 100), (Err(None), 1), "not at home");
+        let (round, times) = get("/round", 100);
+        assert!(round.is_err() && times <= HOPS as usize + 1, "{times} requests");
+        assert_eq!(picture("http://pictures.example/a.jpg", 100), Err(None));
+    }
 
     /// The app's own agent, as the library is given it, with MusicBrainz's address swapped
     /// for a stand-in server's and no waiting between requests.

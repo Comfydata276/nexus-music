@@ -70,11 +70,10 @@ impl SongCache {
     /// Where a song is (or would be) kept. `bitrate` is 0 for the file as the server has it,
     /// otherwise the rate it was converted to: the two are different files.
     pub fn file(&self, song: &str, bitrate: u32, suffix: &str) -> PathBuf {
-        let safe: String = song.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
         let form = if bitrate == 0 { "raw".to_string() } else { bitrate.to_string() };
         let scope = self.scope.lock().unwrap_or_else(|stuck| stuck.into_inner()).clone();
         let scope = if scope.is_empty() { String::new() } else { format!("{scope}-") };
-        self.dir.join(format!("{scope}{safe}.{form}.{}", if suffix.is_empty() { "bin" } else { suffix }))
+        self.dir.join(format!("{scope}{}.{form}.{}", crate::ids::file_key(song), if suffix.is_empty() { "bin" } else { suffix }))
     }
 
     /// Bytes kept.
@@ -416,9 +415,10 @@ mod tests {
         assert!(!dir.join("half.fetch").exists());
 
         let (a, b, c) = (cache.file("song/a", 0, "flac"), cache.file("song-b", 320, "mp3"), cache.file("c", 0, ""));
-        assert_eq!(a.file_name().unwrap(), "song_a.raw.flac");
-        assert_eq!(b.file_name().unwrap(), "song-b.320.mp3");
-        assert_eq!(c.file_name().unwrap(), "c.raw.bin");
+        let name = |song: &str, form: &str| format!("{}.{form}", crate::ids::file_key(song));
+        assert_eq!(a.file_name().unwrap().to_str().unwrap(), name("song/a", "raw.flac"));
+        assert_eq!(b.file_name().unwrap().to_str().unwrap(), name("song-b", "320.mp3"));
+        assert_eq!(c.file_name().unwrap().to_str().unwrap(), name("c", "raw.bin"));
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
         for (path, age) in [(&a, 3), (&b, 2), (&c, 1)] {
             fs::write(path, vec![0u8; 1000]).unwrap();

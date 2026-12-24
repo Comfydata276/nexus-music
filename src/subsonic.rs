@@ -1,4 +1,4 @@
-//! A small client for the Subsonic / OpenSubsonic REST API that Navidrome exposes at `/rest`.
+//! A small client for the Subsonic / OpenSubsonic REST API as Aurral speaks it at `/rest`.
 //!
 //! Every call is blocking; callers run them on the worker pool, never on the UI thread.
 
@@ -32,12 +32,12 @@ impl ApiError {
     /// Whether the server turned the sign-in itself away (a wrong or unusable password or
     /// key), as against refusing one request or failing in some other way.
     pub fn sign_in_refused(&self) -> bool {
-        matches!(self, ApiError::Server { code: 40..=44, .. })
+        matches!(self, ApiError::Server { code, .. } if refuses_sign_in(*code))
     }
 
     /// C86: the music server didn't accept the sign-in: its answer, or a request not sent since.
     pub fn not_accepted(&self) -> bool {
-        matches!(self, ApiError::Server { code: WRONG_SIGN_IN, .. }) || matches!(self, ApiError::Network(m) if m.contains(REFUSED))
+        self.sign_in_refused() || matches!(self, ApiError::Network(m) if m.contains(REFUSED))
     }
 }
 
@@ -48,7 +48,7 @@ impl fmt::Display for ApiError {
             ApiError::Network(m) => write!(f, "Can't reach the server. {m}"),
             ApiError::Gateway(status) => write!(f, "Your music server isn't answering (HTTP status {status})."),
             ApiError::NotSubsonic(m) => {
-                write!(f, "That address didn't answer like a Navidrome server. {m}")
+                write!(f, "That address didn't answer like a music server. {m}")
             }
             ApiError::Server { code: 50, .. } => {
                 write!(f, "This account isn't allowed to do that.")
@@ -465,8 +465,16 @@ mod dns {
     }
 }
 
-/// The Subsonic error for a sign-in the music server refuses: "wrong username or password".
-const WRONG_SIGN_IN: i64 = 40;
+/// Whether an error's code is the music server refusing the sign-in itself: core's rule
+/// (Aurral answers a wrong salt and token with 41).
+fn refuses_sign_in(code: i64) -> bool {
+    u64::try_from(code).is_ok_and(nexus_core::nexus::music::sign_in_refused)
+}
+
+/// The code of a whole Subsonic answer that says "failed".
+fn error_code(root: &serde_json::Value) -> Option<i64> {
+    root.get("subsonic-response")?.get("error")?.get("code")?.as_i64()
+}
 
 /// What a request with a refused sign-in fails with, unsent, and what is said of it: the phone's
 /// words. Core checks the sign-in again by itself (C78).
@@ -475,7 +483,7 @@ pub const REFUSED: &str = "The music server didn't accept the sign-in. Checking 
 /// Whether a stream's JSON answer is the music server refusing the sign-in.
 fn stream_refused_sign_in(text: &str) -> bool {
     let Ok(root) = serde_json::from_str::<serde_json::Value>(text) else { return false };
-    root.get("subsonic-response").and_then(|body| body.get("error")).and_then(|error| error.get("code")).and_then(|code| code.as_i64()) == Some(WRONG_SIGN_IN)
+    error_code(&root).is_some_and(refuses_sign_in)
 }
 
 #[cfg(test)]
@@ -485,15 +493,15 @@ fn random_salt() -> String {
 
 /// C78: what core's check of a set-aside login found: accepted (`Some(true)`), refused
 /// (`Some(false)`) or no answer (`None`). Only a whole Subsonic answer counts: "ok" is
-/// accepted, error 40 refused; anything else (another error, a status that is not 2xx, a
+/// accepted, a sign-in's own errors (40, 41, 44) refused; anything else (another error, a status that is not 2xx, a
 /// proxy's page, a body cut short or with more after it) is no answer.
 pub(crate) fn check_answer(status: u16, body: &[u8]) -> Option<bool> {
     let root: Option<serde_json::Value> = serde_json::from_slice(body).ok().filter(|_| (200..300).contains(&status));
     let answer = root.as_ref().and_then(|root| root.get("subsonic-response"));
-    let code = answer.and_then(|answer| answer.get("error")).and_then(|error| error.get("code")).and_then(|code| code.as_i64());
+    let refused = root.as_ref().and_then(error_code).is_some_and(refuses_sign_in);
     match answer.and_then(|answer| answer.get("status")).and_then(|status| status.as_str()) {
         Some("ok") => Some(true),
-        Some("failed") if code == Some(WRONG_SIGN_IN) => Some(false),
+        Some("failed") if refused => Some(false),
         _ => None,
     }
 }
@@ -793,6 +801,105 @@ impl Client {
         self.url("getCoverArt", &[("id", id), ("size", &size.to_string())])
     }
 
+    /// A cover's bytes, about `size` pixels a side. For an album it has no picture of, Aurral
+    /// says where one is on the web (302): that is asked for with nothing of the sign-in, and
+    /// not in Offline mode. **None at all is error 70**; any other is one that can't be had now.
+    pub fn cover(&self, id: &str, size: u32) -> ApiResult<Vec<u8>> {
+        self.begin()?;
+        let url = self.cover_url(id, size);
+        let mut response = self
+            .inner
+            .agent
+            .get(&url)
+            .config()
+            .timeout_global(Some(API_TIMEOUT))
+            .max_redirects(0)
+            .build()
+            .call()
+            .map_err(|e| ApiError::Network(network_hint(&e)))?;
+        let status = response.status().as_u16();
+        if (300..400).contains(&status) {
+            let places: Vec<&[u8]> = response.headers().get_all("location").iter().map(|place| place.as_bytes()).collect();
+            let Some(place) = self.picture_at(&url, status, &places, size) else {
+                return Err(ApiError::Network("The picture is somewhere the app doesn't go.".into()));
+            };
+            return if place.starts_with(&format!("{}/", self.inner.base)) { self.own_picture(&place) } else { self.outside_picture(&place) };
+        }
+        if status == 404 {
+            return Err(ApiError::Server { code: 70, message: "no picture".into() });
+        }
+        self.picture_in(&mut response, crate::covers::MOST_BYTES)
+    }
+
+    /// Where a cover's answer sends the app, if core's rule lets it go there: HTTPS, and nothing
+    /// of the sign-in in the address. The Cover Art Archive's own `front` is the scan as it was
+    /// sent in, often tens of megabytes: a size it makes is asked for instead.
+    fn picture_at(&self, url: &str, status: u16, places: &[&[u8]], size: u32) -> Option<String> {
+        use nexus_core::redirect::{Method, Verdict, judge};
+        let (_, query) = url.split_once('?')?;
+        let asked = nexus_core::origin::MusicBase::typed(&self.inner.base).ok()?.request("getCoverArt", Some(query)).ok()?;
+        let Verdict::Picture(place) = judge(&asked, Method::Get, status, places, &[]) else { return None };
+        let whole = place.wire();
+        let sized = if size <= 500 { "-500" } else { "-1200" };
+        let archive = whole.starts_with("https://coverartarchive.org/") && whole.ends_with("/front");
+        Some(if archive { format!("{whole}{sized}") } else { whole })
+    }
+
+    /// A picture the music server has at an open address of its own: asked for as any other of
+    /// its answers, and no further than there.
+    fn own_picture(&self, address: &str) -> ApiResult<Vec<u8>> {
+        self.check_online()?;
+        let mut response = self
+            .inner
+            .agent
+            .get(address)
+            .config()
+            .timeout_global(Some(API_TIMEOUT))
+            .max_redirects(0)
+            .build()
+            .call()
+            .map_err(|e| ApiError::Network(network_hint(&e)))?;
+        if response.status().as_u16() == 404 {
+            return Err(ApiError::Server { code: 70, message: "no picture".into() });
+        }
+        self.picture_in(&mut response, crate::covers::MOST_BYTES)
+    }
+
+    /// A picture on the web (`corehttp::picture`), unless the app is in Offline mode.
+    pub fn outside_picture(&self, address: &str) -> ApiResult<Vec<u8>> {
+        self.check_online()?;
+        crate::corehttp::picture(address, crate::covers::MOST_BYTES).map_err(|status| match status {
+            Some(404) => ApiError::Server { code: 70, message: "no picture".into() },
+            Some(status) => ApiError::Network(format!("HTTP status {status}.")),
+            None => ApiError::Network("The picture didn't come.".into()),
+        })
+    }
+
+    /// The picture in an answer of the music server's own. An error comes as a success with a
+    /// small JSON body: told apart before anything is used as a picture, a refused sign-in
+    /// among them (design 6.3).
+    fn picture_in(&self, response: &mut ureq::http::Response<ureq::Body>, limit: u64) -> ApiResult<Vec<u8>> {
+        if !response.status().is_success() {
+            return Err(ApiError::Network(format!("HTTP status {}.", response.status().as_u16())));
+        }
+        let is_json = response.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("json"));
+        if is_json {
+            return Err(self.stream_error(response, "not a picture"));
+        }
+        response.body_mut().with_config().limit(limit).read_to_vec().map_err(|e| ApiError::Network(e.to_string()))
+    }
+
+    /// The error a JSON body holds where sound or a picture was asked for.
+    fn stream_error(&self, response: &mut ureq::http::Response<ureq::Body>, otherwise: &str) -> ApiError {
+        let text = response.body_mut().with_config().limit(16 * 1024).read_to_string().unwrap_or_default();
+        if stream_refused_sign_in(&text) {
+            self.was_refused();
+            return ApiError::Server { code: 40, message: "wrong name or password".into() };
+        }
+        let code = serde_json::from_str(&text).ok().as_ref().and_then(error_code).unwrap_or(70);
+        ApiError::Server { code, message: otherwise.into() }
+    }
+
     fn call<T: DeserializeOwned + Default>(
         &self,
         endpoint: &str,
@@ -857,11 +964,11 @@ impl Client {
         if body.get("status").and_then(|s| s.as_str()) != Some("ok") {
             let err = body.get("error");
             let code = err.and_then(|e| e.get("code")).and_then(|c| c.as_i64()).unwrap_or(0);
-            if code == WRONG_SIGN_IN {
+            if refuses_sign_in(code) {
                 self.was_refused();
             }
             return Err(ApiError::Server {
-                code: err.and_then(|e| e.get("code")).and_then(|c| c.as_i64()).unwrap_or(0),
+                code,
                 message: err
                     .and_then(|e| e.get("message"))
                     .and_then(|m| m.as_str())
@@ -1039,6 +1146,9 @@ impl Client {
             .song)
     }
 
+    /// Songs like a song (or an album or an artist: Aurral's own radio takes any of them; its
+    /// `getSimilarSongs2` answers for artists only, and with nothing for the rest). The song
+    /// asked about is not among them.
     pub fn similar_songs(&self, id: &str, count: u32) -> ApiResult<Vec<Song>> {
         #[derive(Deserialize, Default)]
         #[serde(default)]
@@ -1047,7 +1157,7 @@ impl Client {
         }
         let count = count.to_string();
         Ok(self
-            .call::<Wrap>("getSimilarSongs2", &[("id", id), ("count", &count)], Some("similarSongs2"))?
+            .call::<Wrap>("getSimilarSongs", &[("id", id), ("count", &count)], Some("similarSongs"))?
             .song)
     }
 
@@ -1343,12 +1453,7 @@ impl Client {
         }
         let is_json = response.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|v| v.contains("json"));
         if is_json && url.starts_with(&self.inner.base) {
-            let text = response.body_mut().with_config().limit(16 * 1024).read_to_string().unwrap_or_default();
-            if stream_refused_sign_in(&text) {
-                self.was_refused();
-                return Err(ApiError::Server { code: WRONG_SIGN_IN, message: "wrong name or password".into() });
-            }
-            return Err(ApiError::Server { code: 70, message: "not a picture".into() });
+            return Err(self.stream_error(&mut response, "not a picture"));
         }
         response
             .body_mut()
@@ -1469,12 +1574,7 @@ impl Client {
             // Subsonic reports stream errors as a JSON body with HTTP 200: among them a
             // refused sign-in, which is never sent again (design 6.3).
             let mut response = response;
-            let text = response.body_mut().with_config().limit(16 * 1024).read_to_string().unwrap_or_default();
-            if stream_refused_sign_in(&text) {
-                self.was_refused();
-                return Err(ApiError::Server { code: WRONG_SIGN_IN, message: "wrong name or password".into() });
-            }
-            return Err(ApiError::Server { code: 70, message: "stream unavailable".into() });
+            return Err(self.stream_error(&mut response, "stream unavailable"));
         }
         if range.is_some_and(|(start, _)| start > 0) && status != 206 {
             return Err(ApiError::Network("The server ignored a range request.".into()));
@@ -1637,6 +1737,16 @@ pub(crate) mod fake {
     pub fn ok(stream: &mut TcpStream, fields: &str) {
         let comma = if fields.is_empty() { "" } else { "," };
         let body = format!(r#"{{"subsonic-response":{{"status":"ok","version":"1.16.1"{comma}{fields}}}}}"#);
+        let _ = write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+    }
+
+    /// Answers with a Subsonic error, as a success with a JSON body.
+    pub fn failed(stream: &mut TcpStream, code: i64) {
+        let body = format!(r#"{{"subsonic-response":{{"status":"failed","version":"1.16.1","error":{{"code":{code},"message":"No"}}}}}}"#);
         let _ = write!(
             stream,
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -1983,7 +2093,11 @@ mod tests {
         let ended = [ok, b"\r\n"].concat();
         assert_eq!(check_answer(200, &ended), accepted, "a line end after the answer leaves it whole");
         let more = [ok, b"<html>"].concat();
-        let other: &[u8] = br#"{"subsonic-response":{"status":"failed","error":{"code":41,"message":"Token authentication not supported"}}}"#;
+        for code in [41, 44] {
+            let body = format!(r#"{{"subsonic-response":{{"status":"failed","error":{{"code":{code},"message":"No"}}}}}}"#);
+            assert_eq!(check_answer(200, body.as_bytes()), refused, "Aurral's answer to a wrong pair");
+        }
+        let other: &[u8] = br#"{"subsonic-response":{"status":"failed","error":{"code":0,"message":"Something went wrong"}}}"#;
         let barred: &[u8] = br#"{"subsonic-response":{"status":"failed","error":{"code":50,"message":"Not allowed"}}}"#;
         let page: &[u8] = br#"<html><body>502 Bad Gateway {"error":{"code":40,"message":"Wrong username or password"}}</body></html>"#;
         let bare: &[u8] = br#"{"status":"ok"}"#;
@@ -2002,6 +2116,85 @@ mod tests {
         ] {
             assert_eq!(check_answer(status, body), no_answer, "{why}");
         }
+    }
+
+    fn whole(stream: &mut std::net::TcpStream, status: &str, more: &str, body: &[u8]) {
+        use std::io::Write;
+        let _ = write!(stream, "HTTP/1.1 {status}\r\n{more}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+        let _ = stream.write_all(body);
+    }
+
+    /// Aurral answers a cover with where the picture is. Its own picture is fetched there; the
+    /// sign-in goes no further than the question itself. None is one request and code 70.
+    #[test]
+    fn a_cover_is_followed_to_where_the_server_has_it() {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = asked.clone();
+        let address = fake::server(move |target, _, stream| {
+            seen.lock().unwrap().push(target.to_string());
+            let sent = |to: &str| format!("Location: {to}\r\n");
+            if target.starts_with("/api/image-proxy/") {
+                whole(stream, "200 OK", "Content-Type: image/jpeg\r\n", b"picture");
+            } else if target.contains("id=moved") {
+                whole(stream, "302 Found", &sent("/api/image-proxy/abc?w=500"), b"");
+            } else if target.contains("id=again") {
+                whole(stream, "302 Found", &sent("/rest/getSong?id=1"), b"");
+            } else if target.contains("id=plain") {
+                whole(stream, "302 Found", &sent("http://pictures.example/a.jpg"), b"");
+            } else if target.contains("id=here") {
+                whole(stream, "200 OK", "Content-Type: image/png\r\n", b"here");
+            } else if target.contains("id=busy") {
+                fake::failed(stream, 0);
+            } else if target.contains("id=out") {
+                fake::failed(stream, 41);
+            } else {
+                whole(stream, "404 Not Found", "", b"");
+            }
+        });
+        let client = Client::from_pair(&address, "someone", "salt", "token");
+        let count = || asked.lock().unwrap().len();
+        let code = |id: &str| match client.cover(id, 500) {
+            Err(ApiError::Server { code, .. }) => Some(code),
+            Err(_) => None,
+            Ok(_) => panic!("a picture for {id}"),
+        };
+        assert_eq!(client.cover("here", 500).unwrap(), b"here");
+        assert_eq!(client.cover("moved", 500).unwrap(), b"picture");
+        assert_eq!(asked.lock().unwrap().last().unwrap(), "/api/image-proxy/abc?w=500", "nothing of the sign-in is added");
+        let before = count();
+        assert_eq!(code("none"), Some(70));
+        assert_eq!(code("again"), None, "not another request of the music server's");
+        assert_eq!(code("plain"), None, "not a picture sent in the clear");
+        assert_eq!(code("busy"), Some(0), "a fault is not \"no picture\"");
+        assert_eq!(count(), before + 4, "one request each");
+        assert_eq!(code("out"), Some(40));
+        assert!(client.refused());
+        assert!(client.cover("here", 500).is_err());
+        assert_eq!(count(), before + 5, "a refused sign-in is not sent again");
+    }
+
+    /// What a cover's answer may lead to, and the size asked of the Cover Art Archive.
+    #[test]
+    fn a_cover_leads_only_to_a_picture() {
+        let client = Client::from_pair("https://music.example/aurral", "someone", "salty", "tokened");
+        let at = |place: &str, size: u32| client.picture_at(&client.cover_url("al-1", size), 302, &[place.as_bytes()], size);
+        let front = "https://coverartarchive.org/release-group/0f/front";
+        assert_eq!(at(front, 160), Some(format!("{front}-500")));
+        assert_eq!(at(front, 500), Some(format!("{front}-500")));
+        assert_eq!(at(front, 1000), Some(format!("{front}-1200")));
+        assert_eq!(at("https://pictures.example/a.jpg", 500).as_deref(), Some("https://pictures.example/a.jpg"));
+        assert_eq!(at("/aurral/api/image-proxy/a", 500).as_deref(), Some("https://music.example/aurral/api/image-proxy/a"));
+        for place in [
+            "/aurral/rest/getSong?id=1",
+            "http://music.example/aurral/rest/getCoverArt?id=al-1",
+            "https://pictures.example/a.jpg?t=tokened",
+            "https://pictures.example/a.jpg?by=salty",
+            "/nexus/api/hello",
+        ] {
+            assert_eq!(at(place, 500), None, "{place}");
+        }
+        assert_eq!(client.picture_at(&client.cover_url("al-1", 500), 302, &[], 500), None);
+        assert_eq!(client.picture_at(&client.cover_url("al-1", 500), 302, &[b"https://a.example/1", b"https://a.example/2"], 500), None);
     }
 
     /// C78 (F1, F2, F3): core's check of a set-aside login is one GET of /rest/ping with that
