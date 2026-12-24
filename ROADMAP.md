@@ -1,9 +1,66 @@
 # Roadmap
 
-What's planned for Nexus Music, in the order it will be done. It comes from a review of
-version 0.23.1 by four independent reviewers in November 2026. Each release below takes one
-theme from that review. A ticked item has shipped; the version it shipped in is beside the
-heading.
+## 1.x
+
+1.x plays from [Aurral](https://github.com/lklynet/aurral), through the Nexus server in
+`server/`. It isn't released, and has no date. What it needs, and what of 0.x it no longer does,
+is in the [README](README.md).
+
+These are written. A ticked one has been tried in the whole app, on a test machine that runs
+Windows apps under Wine, against a real Aurral with made-up music. The others are still to be
+tried so before 1.0: until one is ticked, don't count on it.
+
+- [x] Signing in, the library and its covers, playing a song as it is and converted, search with a
+      typing mistake, likes, making a playlist and adding to it, the queue. What 0.x keeps on the
+      PC stays as it was.
+- [x] Asking for music that isn't in the library: finding it, asking for a song, an album or all
+      of an artist's, the Requests page, taking a request back or trying again, and links pasted
+      into the search box.
+- [ ] The rest of asking: taking a request back with Offline mode on, two people asking for the
+      same music, and an album that is only partly here.
+- [ ] Beside it: artists you might like, similar artists and an artist's popular songs and story,
+      30 seconds of a song that isn't here, and deciding on a file that needs a check.
+- [ ] Playlists: moving a song, renaming, deleting, pinning, a picture made from the songs'
+      covers, and bringing playlists over from Spotify.
+- [ ] Without the server: downloads and their quality, a folder of your own, Offline mode, songs
+      kept as they play and fetched ahead.
+- [ ] Sound: gapless, crossfade, evening out volume, the equaliser, mono, exclusive mode and the
+      choice of output device.
+- [ ] What plays next: autoplay, "Start radio from this song", mixes and their rules, ratings.
+- [ ] Lyrics, and searching in them.
+- [ ] More than one device: playing on another and steering it, "Continue here", and the choices
+      that follow an account.
+- [ ] Jams: hosting one, joining as a guest, and their history.
+- [ ] Your stats, the December recap, and the notice of what is recorded.
+- [ ] Updates and their channels, the installer, media keys, the mini player and diagnostics.
+- [ ] All of it with a library of many thousands of songs.
+
+Open from 0.x:
+
+- [ ] Updates are signed with the project's own key, so they don't depend on GitHub alone.
+      This one needs a decision: where the key is kept, and what happens if it is lost.
+- [ ] The controller is split up area by area as each is worked on. `src/controller/` has the
+      areas that have a module of their own.
+
+### Suggested, not yet decided
+
+- A licence for this repository.
+- Discord presence, share links for playlists, browsing by folder, and playlist folders.
+
+### Not planned
+
+- A browser engine inside the app.
+- Fetching lyrics from the internet in the app: they come from the server.
+- Downloading music from its sources in the app: it asks the Nexus server, and Aurral fetches it.
+- Internet radio, and passing plays on to Last.fm or ListenBrainz.
+- This app on systems other than Windows.
+
+# The history of 0.x
+
+0.x was the app for Navidrome, with Lidarr for asking for music. What follows is its plan as it
+was carried out, and says nothing of 1.x. It comes from a review of version 0.23.1 by four
+independent reviewers in November 2026. Each release below takes one theme from that review. A
+ticked item has shipped; the version it shipped in is beside the heading.
 
 ## Where 0.23.1 stood
 
@@ -142,43 +199,18 @@ Things that lose data or interrupt the music.
 - [x] Releases are tagged at the commit that was built, with a pinned Rust version. (0.33.0)
 - [x] A server address typed without `https://` tries HTTPS first and warns when plain HTTP
       is used outside the home network. (0.33.0)
-- [ ] Updates are signed with the project's own key, so they don't depend on GitHub alone.
-      This one needs a decision: where the key is kept, and what happens if it is lost.
-- [ ] The controller is split up area by area as each is worked on. Started: playlist
-      edits, file saving and download bookkeeping now live in modules of their own.
 
 ## Left over from the numbered steps
 
 - [x] Search results and artist pages scroll to follow the keyboard, and Down in the search
       box moves to the songs found. (0.34.0)
 - [x] A choice of folder for the songs kept as they play. (0.34.0)
-- [ ] Dragging a song to reorder a playlist has unit tests but hasn't been driven in the
-      test app.
 
 ## Since the roadmap
 
 - [x] Asking for everything an import didn't find works at any size. It used to skip
       singles, EPs and any album whose name carried an extra such as "(Remastered)", wait
       for Lidarr after each one, and keep no record until the end. (0.35.0)
-
 - [x] Soundtracks can be asked for, including a film's soundtrack album credited to
       various artists; and an album is still found when Lidarr's own search fails on its
       name. (0.36.0)
-
-## Suggested, not yet decided
-
-- A contact address in the requests to MusicBrainz and ListenBrainz, which ask for one.
-- A licence for this repository.
-- Ranking songs that aren't in the library by popularity, which would send what you search
-  for to one more service.
-- Discord presence, share links for playlists, browsing by folder, a choice of Navidrome
-  library, playlist folders, and playing to another device.
-
-## Not planned
-
-These were decided earlier and the review didn't change them.
-
-- A browser engine inside the app.
-- Fetching lyrics from the internet in the app: they come from the music server.
-- Downloading music in the app: requests go to Lidarr.
-- Supporting systems other than Windows.
