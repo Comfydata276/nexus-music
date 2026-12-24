@@ -987,6 +987,11 @@ pub fn library_file(pages: &Path) -> PathBuf {
     pages.join("library.json")
 }
 
+/// What sound the songs' files hold, as the server's list says it (`controller::sounds`).
+pub fn sounds_file(pages: &Path) -> PathBuf {
+    pages.join("sounds.json")
+}
+
 pub fn lyrics_dir(pages: &Path) -> PathBuf {
     pages.join("lyrics")
 }
@@ -1832,6 +1837,7 @@ mod tests {
             name(&crash_seen(&paths)),
             name(&pending_file(&paths, account)),
             name(&library_file(&pages)),
+            name(&sounds_file(&pages)),
             folder(&lyrics_dir(&pages)),
             name(&crate::sync::kept_file(&paths.settings, account, version)),
             name(&crate::downloads::index_file(&paths.downloads, account)),

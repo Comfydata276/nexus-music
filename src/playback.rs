@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
 use nexus_core::levelling::in_album_order;
+use nexus_core::nexus::quality::{self, Heard, Quality, words::{self, File}};
 use nexus_core::queue::{Lineup, compare_lists, follow_list};
 use nexus_core::queue_keys::{Stands, row_of, stands};
 
@@ -45,12 +46,21 @@ pub(crate) fn song_numbers<'a>(ids: impl Iterator<Item = &'a str>) -> Vec<u64> {
     }).collect()
 }
 
-/// File types that are always lossless. (M4A and CAF can be either; those are judged by
-/// whether the server reports a bit depth, which lossy formats don't have.)
-const LOSSLESS_SUFFIXES: [&str; 4] = ["flac", "wav", "aiff", "aif"];
 /// File types the built-in decoders handle; anything else is converted by the server.
 pub const NATIVE_SUFFIXES: [&str; 12] =
     ["mp3", "flac", "m4a", "aac", "ogg", "oga", "wav", "aiff", "aif", "mka", "caf", "mp4"];
+
+/// How a song's sound comes to be heard here: as the file holds it, or as an MP3 made of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Form {
+    AsStored,
+    /// The copy downloaded to this PC is one.
+    Saved,
+    /// The limit on streaming.
+    Limited,
+    /// This app can't decode the file.
+    Undecodable,
+}
 
 pub struct Playback {
     pub queue: Vec<Song>,
@@ -100,6 +110,8 @@ pub struct Playback {
     /// Engine token of the current track; 0 when the engine has nothing loaded.
     pub(crate) current_token: u64,
     next_token: u64,
+    /// What sound the engine found in the current track and in the next, by its token.
+    pub(crate) heard: Vec<(u64, Heard)>,
     next_cursor: usize,
     /// Where to start when the current track is first loaded (a restored session).
     resume_at: f64,
@@ -198,6 +210,7 @@ impl Playback {
             token_counter: 0,
             current_token: 0,
             next_token: 0,
+            heard: Vec::new(),
             next_cursor: 0,
             resume_at: 0.0,
             left: Vec::new(),
@@ -1759,6 +1772,17 @@ impl Controller {
                 self.report_now_playing();
                 self.link_audio_started();
             }
+            Event::Heard { token, heard } => {
+                let now = {
+                    let mut pb = self.playback.borrow_mut();
+                    let (current, next) = (pb.current_token, pb.next_token);
+                    if token == 0 || (token != current && token != next) { return; }
+                    pb.heard.retain(|(of, _)| *of != token && (*of == current || *of == next));
+                    pb.heard.push((token, heard));
+                    token == current
+                };
+                if now { self.sound_changed(); }
+            }
             Event::Finished => {
                 let next = {
                     let mut pb = self.playback.borrow_mut();
@@ -2370,75 +2394,104 @@ impl Controller {
         self.show_format();
     }
 
-    /// Describes the audio being played, for Settings: the file's own format and, when the
-    /// server is converting it, what it's converted to.
+    /// How `song` is heard on this PC; and for a downloaded copy that is an MP3 made of it, the
+    /// copy's size and the song's length.
+    fn form(&self, song: &Song) -> (Form, Option<(u64, u32)>) {
+        // A downloaded copy plays as it was saved, which is the original only if it was
+        // downloaded at full quality: one saved at a lower quality is an MP3.
+        let suffix = song.suffix.to_lowercase();
+        let (bad, refused) = {
+            let pb = self.playback.borrow();
+            (pb.bad_downloads.contains(&song.id), pb.needs_transcode.contains(&song.id))
+        };
+        let downloads = self.downloads.borrow();
+        let saved = downloads.saved_as(song).filter(|_| !bad);
+        if saved.as_ref().is_some_and(|(kind, _)| *kind != suffix) {
+            return (Form::Saved, Some((downloads.saved_size(song), song.duration)));
+        }
+        let cap = if saved.is_some() { 0 } else { self.settings.borrow().max_bitrate() };
+        let native = NATIVE_SUFFIXES.contains(&suffix.as_str()) && (saved.is_some() || !refused);
+        let form = if as_stored(native, cap, song.bit_rate) {
+            Form::AsStored
+        } else if cap > 0 {
+            Form::Limited
+        } else {
+            Form::Undecodable
+        };
+        (form, None)
+    }
+
+    /// What is known of the song's file: the server's list, and if the file itself is what is
+    /// played now, what the player found in it.
+    pub(crate) fn file_quality(&self, song: &Song) -> Option<Quality> {
+        let listed = self.listed_quality(song);
+        let heard = {
+            let pb = self.playback.borrow();
+            let plays = pb.current().is_some_and(|current| current.id == song.id);
+            pb.heard.iter().find(|(token, _)| plays && *token == pb.current_token).map(|(_, heard)| *heard)
+        };
+        if heard.is_none() || self.form(song).0 != Form::AsStored {
+            return listed;
+        }
+        quality::facts(listed.as_ref(), heard.as_ref(), &song.suffix)
+    }
+
+    /// The line under the song, and the sentence in Settings.
+    fn format_words(&self, song: &Song) -> (words::Line, String) {
+        let (form, copy) = self.form(song);
+        let quality = self.file_quality(song);
+        let file = File { suffix: &song.suffix, kbps: song.bit_rate, quality: quality.as_ref() };
+        let (title, source) = (&song.title, file.details());
+        if form == Form::AsStored {
+            return (file.line(), format!("“{title}” is playing as stored: {source}."));
+        }
+        let heard = {
+            let pb = self.playback.borrow();
+            pb.heard.iter().find(|(token, _)| *token == pb.current_token).map(|(_, heard)| *heard)
+        };
+        let kbps = quality::arriving(heard.as_ref(), copy);
+        let mp3 = words::mp3(kbps);
+        let said = match form {
+            Form::Saved => {
+                let one = if kbps > 0 { "a" } else { "an" };
+                format!("“{title}” is {source}. The copy downloaded to this PC is {one} {mp3}, and that is what's playing.")
+            }
+            Form::Limited => format!("“{title}” is {source}, converted to {mp3} for streaming."),
+            _ => format!("“{title}” is {source}. Nexus Music can't decode that format itself, so the server converts it to {mp3}."),
+        };
+        (words::converted(kbps), said)
+    }
+
+    /// Describes the audio being played: in short under the song in the player bar, and for
+    /// Settings the file's own format and, when the server is converting it, what it's converted to.
     pub fn show_format(&self) {
-        let text = match self.playback.borrow().current() {
+        let current = self.playback.borrow().current().cloned();
+        let player = self.ui.global::<ui::Player>();
+        let said = match &current {
             Some(song) => {
-                let mut parts = vec![song.suffix.to_uppercase()];
-                if song.sampling_rate > 0 {
-                    let khz = song.sampling_rate as f32 / 1000.0;
-                    parts.push(if khz.fract() == 0.0 { format!("{khz:.0} kHz") } else { format!("{khz:.1} kHz") });
-                }
-                if song.bit_depth > 0 {
-                    parts.push(format!("{}-bit", song.bit_depth));
-                }
-                if song.bit_rate > 0 {
-                    parts.push(format!("{} kbps", song.bit_rate));
-                }
-                let source = parts.join(", ");
-                // A downloaded copy plays as it was saved, which is the original only if it
-                // was downloaded at full quality: one saved at a lower quality is an MP3.
-                let suffix = song.suffix.to_lowercase();
-                let bad = self.playback.borrow().bad_downloads.contains(&song.id);
-                let saved = self.downloads.borrow().saved_as(song).filter(|_| !bad);
-                let converted = saved.as_ref().filter(|(kind, _)| *kind != suffix).map(|(_, kbps)| nearest_rate(*kbps));
-                let cap = match (&saved, converted) {
-                    (_, Some(rate)) => rate,
-                    (Some(_), None) => 0,
-                    (None, None) => self.settings.borrow().max_bitrate(),
-                };
-                let native = NATIVE_SUFFIXES.contains(&suffix.as_str())
-                    && (saved.is_some() || !self.playback.borrow().needs_transcode.contains(&song.id));
-                let title = &song.title;
-                // The short form shown under the song in the player bar.
-                let as_stored = converted.is_none() && as_stored(native, cap, song.bit_rate);
-                let lossless = as_stored
-                    && (LOSSLESS_SUFFIXES.contains(&suffix.as_str()) || song.bit_depth > 0);
-                let label = if as_stored {
-                    let mut short = vec![song.suffix.to_uppercase()];
-                    if lossless {
-                        short.extend(parts.iter().skip(1).filter(|p| !p.ends_with("kbps")).cloned());
-                    } else if song.bit_rate > 0 {
-                        short.push(format!("{} kbps", song.bit_rate));
-                    }
-                    short.join(" · ")
-                } else {
-                    format!("MP3 · {} kbps", if cap == 0 { 320 } else { cap })
-                };
+                let (mut line, said) = self.format_words(song);
                 // Exclusive output of an untouched lossless file is what reaches the DAC.
-                let label = if self.output_exclusive.get() { format!("{label} · Exclusive") } else { label };
-                let player = self.ui.global::<ui::Player>();
-                player.set_format(label.into());
-                player.set_lossless(lossless);
-                if as_stored {
-                    format!("“{title}” is playing as stored: {source}.")
-                } else if converted.is_some() {
-                    format!("“{title}” is {source}. The copy downloaded to this PC is a {cap} kbps MP3, and that is what's playing.")
-                } else if cap > 0 {
-                    format!("“{title}” is {source}, converted to {cap} kbps MP3 for streaming.")
-                } else {
-                    format!(
-                        "“{title}” is {source}. Nexus Music can't decode that format itself, so the server converts it to 320 kbps MP3."
-                    )
+                if self.output_exclusive.get() && !line.text.is_empty() {
+                    line.text.push_str(" · Exclusive");
                 }
+                player.set_format(line.text.into());
+                player.set_lossless(line.lossless);
+                said
             }
             None => {
-                self.ui.global::<ui::Player>().set_format("".into());
+                player.set_format("".into());
                 String::new()
             }
         };
-        self.ui.global::<ui::Settings>().set_now_format(text.into());
+        self.ui.global::<ui::Settings>().set_now_format(said.into());
+    }
+
+    /// More is known of what sound is playing. (While another device is steered the line is
+    /// empty, and it is drawn again on coming back.)
+    pub(crate) fn sound_changed(&self) {
+        if !self.link_steering() {
+            self.show_format();
+        }
     }
 
     // ---- pushing state to the interface --------------------------------------------------------
@@ -2526,6 +2579,7 @@ impl Controller {
         if matches!(self.current_route(), Some(Route::Lyrics | Route::NowPlaying)) {
             self.load_lyrics();
         }
+        if let Some(song) = current { self.quality_wanted(song); }
         self.show_format();
         #[cfg(windows)]
         self.media_track(current);
@@ -3625,11 +3679,6 @@ impl Controller {
 /// By what a whole conversion of it is known, asked for at this bit rate.
 pub fn least(song: &Song, bitrate: u32) -> Least {
     Least { seconds: song.duration, kbps: if song.bit_rate > 0 { bitrate.min(song.bit_rate) } else { bitrate } }
-}
-
-/// The usual MP3 bit rate nearest to one worked out from a file's size.
-fn nearest_rate(kbps: u32) -> u32 {
-    [96u32, 128, 160, 192, 256, 320].into_iter().min_by_key(|rate| rate.abs_diff(kbps)).unwrap_or(320)
 }
 
 /// Whether a song is asked for as the server has it: `native` (the app can play the file as it

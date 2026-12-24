@@ -451,9 +451,14 @@ impl Downloads {
     pub fn saved_as(&self, song: &Song) -> Option<(String, u32)> {
         let file = self.files.get(&song.id)?;
         let suffix = file.rsplit('.').next().unwrap_or_default().to_lowercase();
-        let bytes = self.entries.iter().rev().find(|entry| entry.song.id == song.id).map_or(0, |entry| entry.bytes);
+        let bytes = self.saved_size(song);
         let kbps = if song.duration > 0 { (bytes * 8 / song.duration as u64 / 1000) as u32 } else { 0 };
         Some((suffix, kbps))
+    }
+
+    /// The size of a downloaded song's file, in bytes.
+    pub fn saved_size(&self, song: &Song) -> u64 {
+        self.entries.iter().rev().find(|entry| entry.song.id == song.id).map_or(0, |entry| entry.bytes)
     }
 
     /// One line about the songs that couldn't be downloaded, or nothing if they all could.

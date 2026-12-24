@@ -15,7 +15,8 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SizedSample};
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Resampler};
-use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
+use nexus_core::nexus::quality::{Codec, Heard};
+use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions, well_known};
 use symphonia::core::errors::Error as SymError;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType};
@@ -93,6 +94,8 @@ impl TrackRequest {
 pub enum Event {
     /// This track is now the one coming out of the speakers.
     Started(u64),
+    /// What sound this track's file turned out to hold. It comes once, before `Started`.
+    Heard { token: u64, heard: Heard },
     /// Everything queued in the engine has finished playing.
     Finished,
     /// `network` is whether fetching the track is what went wrong, as against playing it;
@@ -345,6 +348,8 @@ struct Deck {
     /// The file's own sample rate and bit depth; 0 when it doesn't say.
     rate: u32,
     bits: u32,
+    /// What sound it holds, until that is told with the first of it.
+    heard: Option<Heard>,
     /// See `TrackRequest::continues`.
     continues: bool,
     // Declared last so the reader inside `format` is dropped before the file is deleted.
@@ -1033,6 +1038,12 @@ impl Worker {
         if packet.track_id != deck.track_id {
             return;
         }
+        if let Some(mut heard) = deck.heard.take() {
+            if heard.codec == Codec::Mp3 {
+                heard.bitrate = crate::songcache::mp3_rate(&packet.data).unwrap_or_default() * 1_000;
+            }
+            (self.on_event)(Event::Heard { token: deck.token, heard });
+        }
         let mut samples = std::mem::take(&mut self.samples);
         let (rate, channels) = match deck.decoder.decode(&packet) {
             Ok(decoded) => {
@@ -1427,6 +1438,34 @@ fn open_failure_words(network: bool, fetched: Option<String>, probe: &SymError) 
     }
 }
 
+/// What the file's own header says of the sound in it. None: a kind of sound without a name here.
+fn heard(params: &AudioCodecParameters) -> Option<Heard> {
+    use well_known::*;
+    const PCM: [symphonia::core::codecs::audio::AudioCodecId; 18] = [
+        CODEC_ID_PCM_S8, CODEC_ID_PCM_S16LE, CODEC_ID_PCM_S16BE, CODEC_ID_PCM_S24LE, CODEC_ID_PCM_S24BE, CODEC_ID_PCM_S32LE,
+        CODEC_ID_PCM_S32BE, CODEC_ID_PCM_U8, CODEC_ID_PCM_U16LE, CODEC_ID_PCM_U16BE, CODEC_ID_PCM_U24LE, CODEC_ID_PCM_U24BE,
+        CODEC_ID_PCM_U32LE, CODEC_ID_PCM_U32BE, CODEC_ID_PCM_F32LE, CODEC_ID_PCM_F32BE, CODEC_ID_PCM_F64LE, CODEC_ID_PCM_F64BE,
+    ];
+    let codec = match params.codec {
+        CODEC_ID_FLAC => Codec::Flac,
+        CODEC_ID_ALAC => Codec::Alac,
+        CODEC_ID_MP3 => Codec::Mp3,
+        CODEC_ID_AAC => Codec::Aac,
+        CODEC_ID_OPUS => Codec::Opus,
+        CODEC_ID_VORBIS => Codec::Vorbis,
+        codec if PCM.contains(&codec) => Codec::Pcm,
+        _ => return None,
+    };
+    let bits = match (codec, &params.extra_data) {
+        // Only Apple Lossless's own header has it: four bytes of the frame's length, one of
+        // its version, and this.
+        (Codec::Alac, Some(header)) => header.get(5).copied().unwrap_or_default(),
+        _ => params.bits_per_sample.and_then(|bits| u8::try_from(bits).ok()).unwrap_or_default(),
+    };
+    // (The rate of an MP3 is in its frames.)
+    Some(Heard { codec, hz: params.sample_rate.unwrap_or_default(), bits, bitrate: 0 })
+}
+
 fn open_deck(client: Client, request: TrackRequest, dir: &std::path::Path, interrupt: Arc<Interrupt>) -> Result<Deck, OpenError> {
     let fail = |message: String, unsupported: bool, shape| OpenError { message, unsupported, network: false, silent: false, shape };
     let (source, download): (Box<dyn symphonia::core::io::MediaSource>, Option<Download>) = match &request.local {
@@ -1494,6 +1533,7 @@ fn open_deck(client: Client, request: TrackRequest, dir: &std::path::Path, inter
         .ok_or_else(|| fail("This file's audio format isn't recognised.".into(), true, FaultShape::Decode))?;
     let rate = params.sample_rate.unwrap_or(0);
     let bits = params.bits_per_sample.unwrap_or(0);
+    let heard = heard(params);
     let decoder = symphonia::default::get_codecs()
         .make_audio_decoder(params, &AudioDecoderOptions::default())
         .map_err(|e| fail(format!("This audio format isn't supported: {e}"), true, FaultShape::Decode))?;
@@ -1523,6 +1563,7 @@ fn open_deck(client: Client, request: TrackRequest, dir: &std::path::Path, inter
         time: request.base_secs + start,
         rate,
         bits,
+        heard,
         continues: request.continues,
         download,
     })

@@ -45,6 +45,13 @@ pub(crate) fn sound_address() -> Option<String> {
     Some(format!("{origin}{}", nexus_core::nexus::asks::SOUND_PATH))
 }
 
+/// The same for the list of what sound the files hold: looked at while it is due.
+static SOUNDS: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn sounds_offered() -> bool {
+    SOUNDS.load(Ordering::Acquire)
+}
+
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(0);
 /// C61 (K2): how much longer a call whose deed was written is waited for, past the 57 s: core's
 /// own limits end it well inside this (a parked answer's check, 18 s; a reconciliation, 10 s
@@ -149,6 +156,7 @@ pub(super) fn publish() {
         | (u64::from(machine.client.stats_lookback_supported()) << 1);
     let stats_changed = STATS.swap(capabilities, Ordering::AcqRel) != capabilities;
     let lyrics = state.is_some() && machine.client.lyrics_search_supported();
+    SOUNDS.store(state.is_some() && machine.client.song_quality_supported(), Ordering::Release);
     let previously = LYRICS.swap(lyrics, Ordering::AcqRel);
     let more = state.is_some() && machine.client.asks_more_supported();
     drop(machine);

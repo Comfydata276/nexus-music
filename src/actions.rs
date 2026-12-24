@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use nexus_core::nexus::jam::joined::aims::Asked;
+use nexus_core::nexus::{jam::joined::aims::Asked, quality::words::File};
 use slint::{ComponentHandle, ModelRc, VecModel, Model as _};
 
 use crate::controller::{Controller, Route, with};
@@ -1326,13 +1326,9 @@ impl Controller {
         line("Year", number(song.year, ""));
         line("Genre", song.genre.clone());
         line("Length", if song.duration > 0 { crate::controller::clock(song.duration) } else { String::new() });
-        let mut format = vec![song.suffix.to_uppercase()];
-        if song.sampling_rate > 0 {
-            let khz = song.sampling_rate as f32 / 1000.0;
-            format.push(if khz.fract() == 0.0 { format!("{khz:.0} kHz") } else { format!("{khz:.1} kHz") });
-        }
-        format.extend([number(song.bit_depth, "-bit"), number(song.bit_rate, " kbps")].into_iter().filter(|part| !part.is_empty()));
-        line("Format", format.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(", "));
+        self.quality_wanted(song);
+        let quality = self.file_quality(song);
+        line("Format", File { suffix: &song.suffix, kbps: song.bit_rate, quality: quality.as_ref() }.details());
         line("Size", if song.size > 0 { format!("{:.1} MB", song.size as f64 / (1024.0 * 1024.0)) } else { String::new() });
         if let Some(tags) = &song.replay_gain {
             let db = |gain: Option<f32>| gain.map(|gain| format!("{gain:+.1} dB"));

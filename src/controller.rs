@@ -24,6 +24,7 @@ use crate::ui;
 
 mod asking;
 mod sampling;
+mod sounds;
 mod habits;
 mod december;
 pub(crate) mod lyric_search;
@@ -728,6 +729,7 @@ pub struct Controller {
     /// What is known of the person's requests, and what of them is still to be told.
     asking: asking::Asking,
     sampling: sampling::Sampling,
+    sounds: RefCell<sounds::Sounds>,
     /// Counts ticks, to refresh the Requests page now and then while it's open.
     requests_ticks: Cell<u32>,
     requests_was_visible: Cell<bool>,
@@ -946,6 +948,7 @@ impl Controller {
             arrived_in_vain: Default::default(),
             asking: Default::default(),
             sampling: Default::default(),
+            sounds: Default::default(),
             requests_ticks: Cell::new(0),
             requests_was_visible: Cell::new(true),
             device_name_typed: RefCell::new(None),
@@ -2591,6 +2594,7 @@ impl Controller {
         let ticks = self.requests_ticks.get() + 1;
         crate::requests::refresh_when_due();
         self.look_when_due();
+        self.look_at_sounds(asking::clock());
         if !was_visible || ticks >= if on_requests { 120 } else { 1_200 } {
             self.requests_ticks.set(0);
             crate::requests::refresh();
@@ -2783,6 +2787,7 @@ impl Controller {
             }
             post(move |ctl| {
                 ctl.library_busy.set(false);
+                if renewed { ctl.new_songs_may_be_there(); }
                 ctl.look_for_arrived_albums();
                 // Has anything that was asked for turned up?
                 ctl.library_looked();

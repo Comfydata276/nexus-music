@@ -58,7 +58,7 @@ use crate::config::{self, SignedIn};
 use crate::ui;
 
 mod app_calls;
-pub(crate) use app_calls::{asks_more, lyrics_enabled, lookup_lyrics, revoke_stats, sound_address};
+pub(crate) use app_calls::{asks_more, lyrics_enabled, lookup_lyrics, revoke_stats, sound_address, sounds_offered};
 use nexus_core::nexus::events::{december::RecordingState, read_queue::Access};
 use crate::listening::reads::Live;
 #[cfg(test)]

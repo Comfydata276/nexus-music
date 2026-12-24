@@ -226,6 +226,11 @@ fn mp3_kbps(mut file: impl Read + std::io::Seek) -> Option<u32> {
     Some(near.get(at + length..).and_then(mp3_frame).map_or(kbps, |(kbps, _)| kbps))
 }
 
+/// The bit rate of the MP3 frame that begins here, in kbps.
+pub(crate) fn mp3_rate(frame: &[u8]) -> Option<u32> {
+    mp3_frame(frame).map(|(kbps, _)| kbps)
+}
+
 /// The bit rate and the length in bytes of the MP3 frame that begins here, if one does.
 fn mp3_frame(frame: &[u8]) -> Option<(u32, usize)> {
     if frame.len() < 3 { return None; }

@@ -21,7 +21,7 @@ use crate::pages::beyond::{self, InVain};
 use crate::ui;
 
 /// The clock that core's looks go by: it only goes on.
-fn clock() -> u64 {
+pub(super) fn clock() -> u64 {
     static START: LazyLock<Instant> = LazyLock::new(Instant::now);
     START.elapsed().as_millis() as u64
 }
