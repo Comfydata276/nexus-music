@@ -334,7 +334,8 @@ impl Profile {
         }
     }
 
-    /// A profile already shared can follow its own backend into a newer restore.
+    /// A profile can follow its own backend into a newer restore, and this PC to a new device
+    /// number. (What was read of the server stays with the latter: `Replica::reset`.)
     pub(super) fn carry(&mut self, scope: Scope) -> Result<(), wire::BadMessage> {
         if scope != self.writer.stream.scope() {
             self.outbox.carry(scope)?;

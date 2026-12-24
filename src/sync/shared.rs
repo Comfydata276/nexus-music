@@ -99,6 +99,42 @@ impl Entry {
         Ok(profile)
     }
 
+    /// The account's choices as this PC holds them: the shared copy, or the draft. Where the
+    /// server knows this PC by a new number they go on under that one, and are kept so first.
+    fn open(&self) -> io::Result<Projection> {
+        if Store::queue_scrub_owed(&self.path) {
+            return Err(io::Error::other("The signed-out queue still needs to be removed"));
+        }
+        if self.kept {
+            return Store::with(&self.path, |store| {
+                if self.renumber(&mut store.profile)? {
+                    store.keep()?;
+                }
+                Ok(store.profile.projection())
+            });
+        }
+        let mut profile = self.drafted()?;
+        if self.renumber(&mut profile)? {
+            profile.keep(&self.draft())?;
+        }
+        Ok(profile.projection())
+    }
+
+    /// Puts `profile` under this PC's number now, if that is another. Returns whether it was.
+    /// Another account's, or one of a newer history of the server, is refused. (A newer history
+    /// under the same number: `carry_shared_profile`, once the server is verified.)
+    fn renumber(&self, profile: &mut Profile) -> io::Result<bool> {
+        let held = profile.writer.stream.scope();
+        if (held.backend, held.account) != (self.scope.backend, self.scope.account) || held.restore > self.scope.restore {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Shared profile identity changed"));
+        }
+        let another = held.device != self.scope.device;
+        if another {
+            profile.carry(self.scope).map_err(|error| io::Error::other(format!("{error:?}")))?;
+        }
+        Ok(another)
+    }
+
     fn draft(&self) -> PathBuf {
         self.path.with_extension("local.json")
     }
@@ -221,21 +257,7 @@ impl Controller {
         *self.sharing.entry.borrow_mut() = Some(entry.clone());
         *self.sharing.own_theme.borrow_mut() = Some(self.settings.borrow().theme.clone());
         self.saver.transaction(move || {
-            let opened = if Store::queue_scrub_owed(&entry.path) {
-                Err(io::Error::other("The signed-out queue still needs to be removed"))
-            } else if entry.kept {
-                Store::with(&entry.path, |store| Ok(store.profile.projection()))
-            } else {
-                entry.drafted().map(|profile| profile.projection())
-            }.and_then(|projection| {
-                let held = projection.scope;
-                if (held.backend, held.account, held.device) != (entry.scope.backend, entry.scope.account, entry.scope.device)
-                    || held.restore > entry.scope.restore
-                {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "Shared profile identity changed"));
-                }
-                Ok(projection)
-            });
+            let opened = entry.open();
             post(move |ctl| {
                 if ctl.sharing.serial.get() != serial {
                     return;
@@ -946,6 +968,113 @@ mod tests {
                 Ok(())
             }).unwrap();
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// This PC as the server knows it: by this device number.
+    fn numbered(device: u64) -> Scope {
+        Scope { backend: BackendId::from_bytes([8; 16]), account: AccountId::new(1).unwrap(),
+            device: DeviceId::new(device).unwrap(), restore: 1 }
+    }
+
+    /// The server gives a PC a new number when the PC's device secret is lost, or when it signed
+    /// in to another server meanwhile. Nothing the person chose is lost by that.
+    #[test]
+    fn a_shared_copy_goes_on_under_a_new_device_number_with_every_choice() {
+        use nexus_core::{nexus::record::{Edit, Item, Key, Outcome, Refused, Version, WriteAnswer}, step::Change};
+        let root = std::env::temp_dir().join(format!("nexus-new-number-{}-{}", std::process::id(), fastrand::u64(..)));
+        std::fs::create_dir_all(&root).unwrap();
+        let entry = |scope| Entry { scope, life: 1, path: root.join("owner.json"), kept: true };
+        let mut profile = Profile::new(numbered(1), Default::default(), Default::default(), true);
+        // Half way through the first sharing: one choice was refused, the other has no answer yet.
+        profile.choose(Change::Theme("Rose".into()), 10).unwrap();
+        profile.choose(Change::Pin("fern".into()), 10).unwrap();
+        profile.plan(10).unwrap();
+        // The server's own, as last read.
+        profile.replica.items.insert(Key::List("playlist:p".into()), Version {
+            edit: Edit::new(5, Item::List { key: "playlist:p".into(), shuffle: false, sort: 3, descending: true, sort_chosen: true }).unwrap(),
+            device: DeviceId::new(1).unwrap(), restore: 1, number: std::num::NonZeroU64::MIN,
+        });
+        (profile.replica.revision, profile.replica.observed) = (Some(60), 60);
+        Store::initialize(&entry(numbered(1)).path, profile).unwrap();
+        Store::with(&entry(numbered(1)).path, |store| {
+            let write = store.reserve_record()?.unwrap();
+            store.finish_record(WriteAnswer { identity: write.identity().unwrap(), floor: write.number.get(), revision: 60,
+                outcome: Outcome::Refused(Refused::AccountFull) })?;
+            assert!(store.reserve_record()?.is_some());
+            let prior = store.profile.outbox.pending().len();
+            store.profile.choose(Change::Pin("ivy".into()), 30).unwrap();
+            store.keep_local(prior)
+        }).unwrap();
+
+        // At the sign-in, and at the next start.
+        for _ in 0..2 {
+            Store::forget();
+            let opened = entry(numbered(2)).open().unwrap();
+            assert!(opened.scope == numbered(2) && opened.record_waiting);
+            assert_eq!((opened.choices.theme.as_str(), &opened.choices.pins[..]), ("Rose", &["fern".to_string(), "ivy".into()][..]));
+            assert_eq!(opened.choices.lists["playlist:p"].sort, 3);
+        }
+        Store::with(&entry(numbered(2)).path, |store| {
+            assert!(store.profile.import.seeding() && store.profile.holds.len() == 1);
+            assert_eq!(store.profile.replica.revision, Some(60), "read on from there");
+            assert_eq!(store.profile.outbox.pending().iter().map(Edit::changed_at).collect::<Vec<_>>(), [10, 30]);
+            let write = store.reserve_record()?.unwrap();
+            assert!(write.scope == numbered(2) && write.number.get() == 1 && write.payload.changed_at() == 10);
+            Ok(())
+        }).unwrap();
+
+        // A new number and a server put back: what was read of it is read afresh.
+        let opened = entry(Scope { restore: 2, ..numbered(3) }).open().unwrap();
+        assert_eq!((opened.choices.theme.as_str(), opened.choices.pins.len(), opened.choices.lists.len()), ("Rose", 2, 0));
+        Store::forget();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_draft_goes_on_under_a_new_device_number() {
+        let root = std::env::temp_dir().join(format!("nexus-new-number-draft-{}-{}", std::process::id(), fastrand::u64(..)));
+        std::fs::create_dir_all(&root).unwrap();
+        let entry = |scope| Entry { scope, life: 1, path: root.join("owner.json"), kept: false };
+        let mut draft = entry(numbered(1)).drafted().unwrap();
+        draft.choose(nexus_core::step::Change::Theme("Rose".into()), 20).unwrap();
+        draft.keep(&entry(numbered(1)).draft()).unwrap();
+        for _ in 0..2 {
+            let opened = entry(numbered(2)).open().unwrap();
+            assert!(opened.scope == numbered(2) && opened.choices.theme == "Rose");
+            assert!(Profile::read(&entry(numbered(2)).draft()).unwrap().writer.stream.scope() == numbered(2), "kept so");
+        }
+        let Cutover::Kept(shared) = entry(numbered(2)).commit_cutover(25).unwrap() else { panic!("seed refused") };
+        assert!(shared.scope == numbered(2) && shared.choices.theme == "Rose" && shared.record_waiting);
+        Store::forget();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_choices_of_another_account_or_of_a_newer_history_are_refused_and_left_as_they_are() {
+        let root = std::env::temp_dir().join(format!("nexus-new-number-refused-{}-{}", std::process::id(), fastrand::u64(..)));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("owner.json");
+        let entry = |scope, kept| Entry { scope, life: 1, path: path.clone(), kept };
+        entry(numbered(1), false).drafted().unwrap();
+        Store::initialize(&path, Profile::new(numbered(1), Default::default(), Default::default(), true)).unwrap();
+        for (kept, file) in [(true, root.join("owner.store/queue.json")), (false, entry(numbered(1), false).draft())] {
+            let before = std::fs::read(&file).unwrap();
+            for other in [
+                Scope { account: AccountId::new(2).unwrap(), ..numbered(2) },
+                Scope { backend: BackendId::from_bytes([9; 16]), ..numbered(2) },
+                Scope { restore: 0, ..numbered(2) },
+            ] {
+                assert!(entry(other, kept).open().is_err());
+                assert!(std::fs::read(&file).unwrap() == before);
+            }
+        }
+        // Nor while the queue of who signed out is still to be removed.
+        std::fs::write(Store::queue_scrub_marker(&path), b"").unwrap();
+        assert!(entry(numbered(2), true).open().is_err());
+        std::fs::remove_file(Store::queue_scrub_marker(&path)).unwrap();
+        assert!(entry(numbered(1), true).open().unwrap().scope == numbered(1));
+        Store::forget();
         std::fs::remove_dir_all(root).unwrap();
     }
 
