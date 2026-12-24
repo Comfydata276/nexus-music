@@ -100,6 +100,13 @@ impl Downloads {
         (now, some)
     }
 
+    /// The library has been read again since these were asked for.
+    fn library_read_for(&mut self, waited: &[String]) {
+        for id in waited {
+            if let Some(read) = self.awaited.get_mut(id) { *read = true; }
+        }
+    }
+
     /// The songs that wait for the library to be read again.
     pub(crate) fn wait_for_library(&self) -> Vec<String> {
         self.awaited.iter().filter(|(id, read)| !**read && self.held.iter().any(|held| held.id == **id)).map(|(id, _)| id.clone()).collect()
@@ -110,14 +117,10 @@ impl Controller {
     /// The library was looked at. `current`: this PC's copy is whole, and as the server has it.
     /// `waited`: the songs it was read anew for (`Downloads::wait_for_library`), if it was.
     pub(crate) fn downloads_after_library(self: &Rc<Self>, current: bool, waited: &[String]) {
-        if current {
-            self.follow_new_ids();
-            if !waited.is_empty() {
-                for id in waited {
-                    if let Some(read) = self.downloads.borrow_mut().awaited.get_mut(id) { *read = true; }
-                }
-                self.ask_waiting();
-            }
+        // (If they couldn't be given their ids, what waits may still be one of them.)
+        if current && self.follow_new_ids() && !waited.is_empty() {
+            self.downloads.borrow_mut().library_read_for(waited);
+            self.ask_waiting();
         }
         // (Asked for while that look was under way. Else it is tried again as time goes by.)
         let more = self.downloads.borrow().wait_for_library().iter().any(|id| !waited.contains(id));
@@ -126,23 +129,27 @@ impl Controller {
 
     /// Gives the downloads the ids their files have in the copy of the library in use, once for
     /// each copy. If the list can't be written, or waits for a move of the folder, at the next look.
-    fn follow_new_ids(self: &Rc<Self>) {
-        let Some((number, index)) = crate::search::numbered() else { return };
-        if self.downloads.borrow().followed == number || self.downloads_held(Asked::Download, true) {
-            return;
+    /// Says whether they have them now.
+    fn follow_new_ids(self: &Rc<Self>) -> bool {
+        let Some((number, index)) = crate::search::numbered() else { return false };
+        if self.downloads.borrow().followed == number {
+            return true;
+        }
+        if self.downloads_held(Asked::Download, true) {
+            return false;
         }
         let library = &index.library;
         let (ids, songs) = self.downloads.borrow().new_ids(library);
         if !songs.is_empty() && !self.carry_out(&ids, &songs) {
             diagnostics::fault(FaultPlace::Downloads, FaultShape::Write);
-            return;
+            return false;
         }
         let mut downloads = self.downloads.borrow_mut();
         downloads.followed = number;
         downloads.know_former_ids(&ids, &songs, library);
         drop(downloads);
         if songs.is_empty() {
-            return;
+            return true;
         }
         for (old, song) in &songs {
             self.mark_download(old);
@@ -151,6 +158,7 @@ impl Controller {
         self.sync_downloads();
         // What the kept lists said before was said of the old ids.
         self.sync_collections();
+        true
     }
 
     /// The downloads and all that goes by their ids, in one step.
