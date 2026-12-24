@@ -393,6 +393,10 @@ function adminStandIn() {
       pendingGrant = { secret, ...data.change };
       return done({ grant: secret });
     }
+    if (path === "/nexus/api/admin/asks") {
+      assert.deepEqual(data.call, { sources: {} });
+      return done({ sources: { lossy: true, youtube: false } });
+    }
     let action = path.split("/").at(-1).replaceAll("-", "_");
     if (action === "change_music_admin") action = "music";
     const target = {
@@ -900,6 +904,60 @@ test("a request is cancelled or tried again where it stands", async () => {
   await settle();
   assert.match(page.from("request-history-error").textContent, /no longer kept here/);
   assert.equal(list.children.length, 0, "the list is read again");
+});
+
+test("a file Aurral isn’t sure of is kept or let go, and nothing else is pressed meanwhile", async () => {
+  const held = [{ held: "job-1", found_ms: 77, title: "Night <b>Walk</b>", doubts: ["longer", "title"] }, { held: "job-2", found_ms: 78, title: "Lamp", doubts: ["cannot_tell"] }];
+  const row = { ...albumAsked, row: { ...albumAsked.row, state: "check", why: "needs_review", held } };
+  let answerNow;
+  const { page, calls, list } = await requestsPage((count, call) => call.list ? doneAsks({ list: { rows: [row], more: false } }) :
+    call.keep ? new Promise(answer => { answerNow = () => answer(doneAsks({ row: { ...row, row: { ...row.row, held: held.slice(1) } } })); }) :
+      doneAsks({ row: { ...row, row: { ...row.row, state: "coming", why: null, held: undefined } } }));
+  assert.match(textOf(list), /A file was found for Night <b>Walk<\/b>, but it’s longer than the song, and its title isn’t quite the same\./);
+  assert.match(textOf(list), /A file was found for Lamp, but it can’t be told what it is\./);
+  const [, actions, held1] = list.children[0].children;
+  const first = held1.children[1].children;
+  assert.deepEqual([...first].map(button => button.ariaLabel), ["Keep it: Night <b>Walk</b>", "Find another: Night <b>Walk</b>"]);
+  page.press("request-history-list", "Keep it");
+  await settle();
+  assert.deepEqual(JSON.parse(calls[1]).call, { keep: { row: 31, held: "job-1", found_ms: 77 } });
+  assert.ok([...first, ...actions.children].every(button => button.disabled) && actions.children.length === 2);
+  answerNow();
+  await settle();
+  assert.doesNotMatch(textOf(list), /Night <b>Walk/);
+  page.press("request-history-list", "Find another");
+  await settle();
+  assert.deepEqual(JSON.parse(calls[2]).call, { another: { row: 31, held: "job-2", found_ms: 78 } });
+  assert.match(textOf(list), /Downloading\./);
+  assert.doesNotMatch(textOf(list), /A file was found/);
+});
+
+test("the Aurral area says what Aurral takes, only when it can be asked", async () => {
+  const asked = [];
+  let answer = () => doneAsks({ sources: { lossy: false, youtube: true } });
+  const opened = async name => {
+    const mock = adminStandIn();
+    const page = loadPage((path, options) => {
+      if (path === "/nexus/api/admin/music-admin") return doneAsks({ name, pending: [], available: Boolean(name) });
+      if (path !== "/nexus/api/admin/asks") return mock.fetch(path, options);
+      asked.push([JSON.parse(options.body).call, options.headers["X-Nexus-Passive"]]);
+      return answer();
+    });
+    await page.signIn("owner@example.test", adminPassword);
+    await settle();
+    page.go("aurral");
+    await settle();
+    return page;
+  };
+  assert.deepEqual([(await opened(null)).from("aurral-sources").textContent, asked.length], ["", 0]);
+  const page = await opened("keeper");
+  assert.deepEqual(asked.at(-1), [{ sources: {} }, "1"]);
+  assert.equal(page.from("aurral-sources").textContent, "Aurral is set to take FLAC only. YouTube is on. You can change both on Aurral’s own page.");
+  answer = () => doneAsks({ not: "unreachable" });
+  page.go("accounts");
+  page.go("aurral");
+  await settle();
+  assert.equal(page.from("aurral-sources").textContent, "Couldn’t read what Aurral is set to take.");
 });
 
 test("only what isn’t finished can be asked for, and a list that can’t be read is asked for again", async () => {

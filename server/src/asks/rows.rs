@@ -5,11 +5,12 @@ use std::collections::HashMap;
 use std::num::NonZeroU64;
 
 use nexus_core::nexus::account::{DeviceId, RequestId};
-use nexus_core::nexus::asks::{FINISHED_KEPT_MS, MISSING_PER_PERSON, Mbid, OPEN_MAX, OPEN_PER_PERSON, Picture, Row, RowId, Song, State, What, Which, Why};
+use nexus_core::nexus::asks::{FINISHED_KEPT_MS, HELD_MAX, Held, MISSING_PER_PERSON, Mbid, OPEN_MAX, OPEN_PER_PERSON, Picture, Row, RowId, Song, State, What, Which, Why};
 use rusqlite::{Connection, OptionalExtension, Result, Transaction, params, types::Type};
 use serde::{Serialize, de::DeserializeOwned};
 
 use super::aurral::Doing;
+use super::held::Blocked;
 use crate::events::sql;
 
 /// A row, with what only the server knows of it.
@@ -29,6 +30,8 @@ pub(super) struct Kept {
     pub next_ms: u64,
     /// When it came to the state it is in.
     pub changed_ms: u64,
+    /// The files that wait for a check. Not in the data: see [`with_held`].
+    pub held: Vec<Held>,
 }
 
 /// Failed, or partly here, and still looked for: Aurral tries again by itself about once a day,
@@ -75,6 +78,7 @@ fn kept(row: &rusqlite::Row<'_>) -> Result<Kept> {
         tries: small(9)?,
         next_ms: unsigned(row, 10)?,
         changed_ms: unsigned(row, 11)?,
+        held: Vec::new(),
     })
 }
 
@@ -85,6 +89,9 @@ fn many(db: &Connection, rest: &str, given: impl rusqlite::Params) -> Result<Vec
 impl Kept {
     /// Aurral has been told of it, and has not ended with it.
     pub(super) fn under_way(&self) -> bool { self.state.open() && self.state != State::Asked }
+
+    /// Whether a file may be held for it.
+    pub(super) fn may_wait(&self) -> bool { self.under_way() || self.state.missing() }
 
     /// As its owner is shown it.
     pub(super) fn shown(&self) -> Row {
@@ -99,7 +106,7 @@ impl Kept {
             of: if song { 1 } else { self.of },
             // Aurral gives none for a download that is running.
             percent: None,
-            held: Vec::new(), may_decide: false, may_take_back: false, may_try_again: false,
+            held: self.held.clone(), may_decide: false, may_take_back: false, may_try_again: false,
         }.with_buttons()
     }
 }
@@ -230,6 +237,18 @@ pub(super) fn unsent_at(db: &Connection) -> Result<Option<u64>> {
 
 pub(super) fn jobs(db: &Connection, row: RowId) -> Result<Vec<String>> {
     db.prepare("SELECT job FROM request_jobs WHERE request = ?1 ORDER BY job")?.query_map([sql(row.0.get())?], |row| row.get(0))?.collect()
+}
+
+/// The row with the files that are held for it: by its own jobs, and for an album also those that
+/// came later or that somebody else asked for by the song.
+pub(super) fn with_held(db: &Connection, row: Kept, blocked: &[Blocked]) -> Result<Kept> {
+    if !row.may_wait() { return Ok(row); }
+    let jobs = jobs(db, row.row)?;
+    let album = match &row.what { What::Album(album) => Some(&album.album_id), What::Song(_) => None };
+    let held = blocked.iter()
+        .filter(|blocked| jobs.iter().any(|job| job == blocked.held.held.as_str()) || album.is_some() && blocked.album.as_ref() == album)
+        .take(HELD_MAX).map(|blocked| blocked.held.clone()).collect();
+    Ok(Kept { held, ..row })
 }
 
 /// Aurral was told: what it said, and its numbers in place of any from before.

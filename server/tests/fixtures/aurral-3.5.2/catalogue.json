@@ -405,6 +405,52 @@
       }
      ]
     }
+   ],
+   "topTracks": [
+    {
+     "id": "04d5a9a0-5f84-458d-aac2-a1a327b54a83",
+     "title": "Marsh Bell",
+     "duration_ms": 48000,
+     "album": "Lanterns for the Low Tide",
+     "albumMbid": "b753d0e7-03fd-4ef8-a379-b0d4613e2c74",
+     "trackMbid": "04d5a9a0-5f84-458d-aac2-a1a327b54a83",
+     "artworkUrl": "https://coverartarchive.org/release-group/b753d0e7-03fd-4ef8-a379-b0d4613e2c74/front",
+     "preview_url": "/api/deezer/preview?artist=Brindle+Hollow&track=Marsh+Bell&durationMs=48000"
+    },
+    {
+     "id": "30ca25a5-9192-4e2d-a029-5ddcdaf242df",
+     "title": "Halfway Tram",
+     "duration_ms": 62000,
+     "album": "Lanterns for the Low Tide",
+     "albumMbid": "b753d0e7-03fd-4ef8-a379-b0d4613e2c74",
+     "trackMbid": "30ca25a5-9192-4e2d-a029-5ddcdaf242df",
+     "artworkUrl": "https://coverartarchive.org/release-group/b753d0e7-03fd-4ef8-a379-b0d4613e2c74/front",
+     "preview_url": "/api/deezer/preview?artist=Brindle+Hollow&track=Halfway+Tram&durationMs=62000"
+    },
+    {
+     "id": "c9a412a3-226c-424a-a4f0-0b7e71705079",
+     "title": "Kindling",
+     "duration_ms": 56000,
+     "album": "Lanterns for the Low Tide",
+     "albumMbid": "b753d0e7-03fd-4ef8-a379-b0d4613e2c74",
+     "trackMbid": "c9a412a3-226c-424a-a4f0-0b7e71705079",
+     "artworkUrl": "https://coverartarchive.org/release-group/b753d0e7-03fd-4ef8-a379-b0d4613e2c74/front",
+     "preview_url": "/api/deezer/preview?artist=Brindle+Hollow&track=Kindling&durationMs=56000"
+    }
+   ],
+   "similar": [
+    {
+     "id": "b7e201f8-4b2f-4476-a9df-7341ff962f87",
+     "name": "Tin Almanac",
+     "image": "https://commons.wikimedia.org/lab/artist-b7e201f8-4b2f-4476-a9df-7341ff962f87.png",
+     "match": 82
+    },
+    {
+     "id": "188d72b2-eea2-4ef5-aa1a-55472ded1e7d",
+     "name": "Wrenfield & Daughters",
+     "image": "https://commons.wikimedia.org/lab/artist-188d72b2-eea2-4ef5-aa1a-55472ded1e7d.png",
+     "match": 80
+    }
    ]
   },
   "00000000-0000-4000-8000-000000000000": {
@@ -884,5 +930,61 @@
    "status": 502,
    "code": "LINK_SERVICE_UNAVAILABLE"
   }
+ },
+ "discover": {
+  "recommendations": [
+   {
+    "id": "d02d99ad-3803-43d1-af22-039e1ca53539",
+    "navigateTo": "d02d99ad-3803-43d1-af22-039e1ca53539",
+    "name": "Saffron Pylon",
+    "type": "Artist",
+    "image": "https://commons.wikimedia.org/lab/artist-d02d99ad-3803-43d1-af22-039e1ca53539.png",
+    "tags": [
+     "electronic",
+     "ambient",
+     "synth pop"
+    ],
+    "sourceArtist": "Møkkelby Støv, Vesna Karrow",
+    "sourceArtists": [
+     "Møkkelby Støv",
+     "Vesna Karrow"
+    ],
+    "sourceType": "library",
+    "supportingSeeds": [
+     {
+      "artistName": "Møkkelby Støv"
+     },
+     {
+      "artistName": "Vesna Karrow"
+     }
+    ],
+    "matchPercent": 99
+   },
+   {
+    "id": "ec0db5ac-f2b8-4ecc-aeaf-58612a00ffac",
+    "navigateTo": "ec0db5ac-f2b8-4ecc-aeaf-58612a00ffac",
+    "name": "Tin Almanac",
+    "type": "Artist",
+    "image": "https://commons.wikimedia.org/lab/artist-ec0db5ac-f2b8-4ecc-aeaf-58612a00ffac.png",
+    "tags": [
+     "noise",
+     "experimental"
+    ],
+    "sourceArtist": "Q/A: \"Quibble\" & <Angles>?",
+    "sourceArtists": [
+     "Q/A: \"Quibble\" & <Angles>?"
+    ],
+    "sourceType": "library",
+    "supportingSeeds": [
+     {
+      "artistName": "Q/A: \"Quibble\" & <Angles>?"
+     }
+    ],
+    "matchPercent": 55
+   }
+  ],
+  "recommendationCount": 2,
+  "isEnriching": false,
+  "configured": true
  }
 }

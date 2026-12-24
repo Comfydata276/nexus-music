@@ -195,6 +195,7 @@ impl Route {
 /// | Route | Callers |
 /// |---|---|
 /// | `hello`, the page's document and root redirect, `signin`, `set-up` | anyone (no session) |
+/// | the sound of a held file | whoever has a ticket for it, in a header of its own (no session) |
 /// | `signout` | a session of either kind, or none (a note alone can end its session) |
 /// | every `/nexus/api/admin/…` (the grant included) | the admin's page's session only |
 /// | every other `/nexus/api/…` (devices, force-out, change-password, music-login, grant, delete-listening-data, events, Diagnostics, and requests) | an app's session only |
@@ -211,7 +212,7 @@ impl Callers {
     /// `/nexus/api/admin/` and an app's otherwise, unless it is one of the few without a session.
     pub const fn of(path: &str) -> Callers {
         if same(path, proto::HELLO) || same(path, crate::admin::PAGE) || same(path, crate::admin::ROOT_REDIRECT)
-            || same(path, account::SIGN_IN) || same(path, account::SET_UP) {
+            || same(path, account::SIGN_IN) || same(path, account::SET_UP) || same(path, asks::SOUND_PATH) {
             Callers::Anyone
         } else if same(path, account::SIGN_OUT) {
             Callers::EitherOrNone
@@ -342,6 +343,7 @@ pub const ROUTES: &[Route] = &[
     Route::new(admin::SET_MUSIC_LOGIN, "POST", account::PASSWORD_REQUEST_MAX_BYTES),
     Route::new(admin::SET_REQUESTS_ENABLED, "POST", account::GRANTED_CHANGE_MAX_BYTES),
     Route::new(asks::PATH, "POST", asks::CALL_MAX_BYTES),
+    Route::new(asks::SOUND_PATH, "GET", 0),
     Route::new(admin::asks::PATH, "POST", account::SMALL_REQUEST_MAX_BYTES),
     Route::new(admin::SET_MUSIC_SERVER, "POST", account::GRANTED_CHANGE_MAX_BYTES),
     Route::new(admin::GET_MUSIC_SERVER, "POST", account::SMALL_REQUEST_MAX_BYTES),

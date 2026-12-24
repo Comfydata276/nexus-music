@@ -1,35 +1,46 @@
 //! What everybody asked for, on the admin's page: the rows people see of their own, each with
-//! who asked, and the same two things to do about them.
+//! who asked, and the same things to do about them. And what Aurral takes music from.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use super::{AccountId, LIST_REPLY_MAX_BYTES, Name, RequestHead, ResultBody};
-use crate::nexus::asks::{Refusal, Row, RowId, Which};
+use crate::nexus::asks::{Refusal, Row, RowId, This, Which};
 use crate::nexus::wire::{self, BadMessage, Fields, plain_json};
 
 pub const PATH: &str = "/nexus/api/admin/asks";
 pub const PAGE_ROWS: usize = 100;
+/// The held files of all of a page's rows together: a row past them comes without some of its own.
+pub const PAGE_HELD: usize = 200;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Call {
     /// Everybody's, newest first: those before the row `before`, or the newest.
     List { before: Option<RowId>, which: Which },
     TakeBack(RowId),
     Again(RowId),
+    /// The held file is the right one: into the library with it.
+    Keep(This),
+    /// It is not: away with it, and look for another.
+    Another(This),
+    /// What Aurral takes music from.
+    Sources {},
 }
 
 impl Call {
-    pub fn read_only(self) -> bool { matches!(self, Self::List { .. }) }
+    pub fn read_only(&self) -> bool { matches!(self, Self::List { .. } | Self::Sources {}) }
 }
 
 impl wire::Value for Call {
     fn read(raw: &RawValue) -> Result<Self, BadMessage> {
-        let (call, value) = Fields::read(raw)?.select(&["list", "take_back", "again"])?;
+        let (call, value) = Fields::read(raw)?.select(&["list", "take_back", "again", "keep", "another", "sources"])?;
         match call {
             "take_back" => plain_json(value.get()).map(Self::TakeBack),
             "again" => plain_json(value.get()).map(Self::Again),
+            "keep" => plain_json(value.get()).map(Self::Keep),
+            "another" => plain_json(value.get()).map(Self::Another),
+            "sources" => Fields::read(value).map(|_| Self::Sources {}),
             _ => {
                 let fields = Fields::read(value)?;
                 let of = |key| fields.0.get(key).map(|raw| raw.get()).ok_or(BadMessage::Form);
@@ -72,21 +83,32 @@ impl wire::Value for Asked {
     }
 }
 
+/// All that is read of Aurral's settings, which hold other services' passwords as well.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sources {
+    /// It takes MP3 and AAC too. Otherwise FLAC only.
+    pub lossy: bool,
+    /// It may take a song from YouTube.
+    pub youtube: bool,
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Answer {
     /// `more`: ask again with the last row's number.
     List { rows: Vec<Asked>, more: bool },
     Row(Box<Asked>),
+    Sources(Sources),
     /// The words people get for it too ([`Refusal::sentence`]).
     Not(Refusal),
 }
 
 impl wire::Value for Answer {
     fn read(raw: &RawValue) -> Result<Self, BadMessage> {
-        let (answer, value) = Fields::read(raw)?.select(&["list", "row", "not"])?;
+        let (answer, value) = Fields::read(raw)?.select(&["list", "row", "sources", "not"])?;
         match answer {
             "row" => Asked::read(value).map(Box::new).map(Self::Row),
+            "sources" => plain_json(value.get()).map(Self::Sources),
             "not" => plain_json(value.get()).map(Self::Not),
             _ => {
                 let fields = Fields::read(value)?;
@@ -106,7 +128,7 @@ impl ResultBody for Answer {
 mod tests {
     use super::*;
     use crate::nexus::admin::{Reply, encode, read};
-    use crate::nexus::asks::{Album, Mbid, State, Text, What, Why};
+    use crate::nexus::asks::{Album, Doubt, HELD_MAX, Held, HeldId, Mbid, State, Text, What, Why};
     use crate::nexus::proto::SPEAKS;
     use std::num::NonZeroU64;
 
@@ -126,13 +148,19 @@ mod tests {
         }
     }
 
+    fn held(found_ms: u64) -> Held {
+        Held { held: HeldId::new(&"j".repeat(128)).unwrap(), found_ms, title: Text::new(&"\u{1f3b5}".repeat(200)).unwrap(), doubts: vec![Doubt::Longer, Doubt::Title, Doubt::NoArtist] }
+    }
+
     #[test]
     fn the_calls_and_answers_read_back_as_they_were_written() {
-        for call in [Call::List { before: None, which: Which::Open }, Call::List { before: Some(number(7)), which: Which::All }, Call::TakeBack(number(7)), Call::Again(number(9))] {
+        for call in [Call::List { before: None, which: Which::Open }, Call::List { before: Some(number(7)), which: Which::All }, Call::TakeBack(number(7)), Call::Again(number(9)),
+            Call::Keep(held(5).this(number(9))), Call::Another(held(6).this(number(8))), Call::Sources {}] {
             let sent = Asks { head: RequestHead { speaks: SPEAKS, restore: 3 }, call };
             assert_eq!(read::<Asks>(encode(&sent).unwrap().bytes()).unwrap(), sent);
         }
-        for answer in [Answer::List { rows: vec![asked(9), asked(8)], more: true }, Answer::Row(Box::new(asked(3))), Answer::Not(Refusal::NotNow)] {
+        for answer in [Answer::List { rows: vec![asked(9), asked(8)], more: true }, Answer::Row(Box::new(asked(3))), Answer::Not(Refusal::NotNow),
+            Answer::Sources(Sources { lossy: true, youtube: false })] {
             let body = encode(&Reply::Done(answer)).unwrap();
             let again = super::super::read_reply::<Answer>(200, body.bytes()).unwrap();
             assert_eq!(encode(&again).unwrap().bytes(), body.bytes());
@@ -146,6 +174,8 @@ mod tests {
             let What::Album(album) = &mut asked.row.what else { unreachable!() };
             album.title = Text::new(&"\u{1f3b5}".repeat(200)).unwrap();
             album.artist = album.title.clone();
+            // As the server fills it: the newest rows first, until the page has no room for more.
+            asked.row.held = (0..HELD_MAX.min(PAGE_HELD.saturating_sub((PAGE_ROWS - row as usize) * HELD_MAX)) as u64).map(held).collect();
             asked
         }).collect();
         encode(&Reply::Done(Answer::List { rows, more: true })).unwrap();
@@ -153,7 +183,7 @@ mod tests {
 
     #[test]
     fn a_call_that_names_two_things_or_none_is_not_one() {
-        for call in [r#"{"take_back":3,"again":3}"#, "{}", r#"{"take_back":0}"#, r#"{"list":{"which":"open"}}"#] {
+        for call in [r#"{"take_back":3,"again":3}"#, "{}", r#"{"take_back":0}"#, r#"{"keep":7}"#, r#"{"keep":{"row":7,"held":"a/b","found_ms":1}}"#, r#"{"list":{"which":"open"}}"#] {
             let body = format!(r#"{{"head":{{"speaks":[2,2],"restore":3}},"call":{call}}}"#);
             assert!(read::<Asks>(body.as_bytes()).is_err(), "{call}");
         }

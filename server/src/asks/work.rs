@@ -12,6 +12,7 @@ use tokio::sync::Notify;
 
 use super::Asks;
 use super::aurral::{Aurral, Doing, Told, Trouble, Who};
+use super::held;
 use super::rows::{self, Cancel, Job, Kept, Pace};
 use crate::accounts::rows as account_rows;
 use crate::music::aurral::Login;
@@ -51,11 +52,12 @@ const GONE_AFTER: u32 = 2;
 
 pub(super) struct Shared {
     send: Notify,
-    look: Notify,
+    pub(super) look: Notify,
     watched: Mutex<Option<Instant>>,
     /// Held while Aurral is told something that depends on who else wants the same: a row that
     /// is just being told may be about to share the job another gives up.
-    turn: tokio::sync::Mutex<()>,
+    pub(super) turn: tokio::sync::Mutex<()>,
+    pub(super) held: held::Shared,
     seen: Mutex<Seen>,
     /// Whose login Aurral refused: which one of theirs, and until when it is not tried.
     away: Mutex<HashMap<u64, (u64, u64)>>,
@@ -74,7 +76,7 @@ struct Seen {
 
 impl Default for Shared {
     fn default() -> Self {
-        Self { send: Notify::new(), look: Notify::new(), watched: Mutex::default(), turn: Default::default(), seen: Mutex::default(), away: Mutex::default(), quiet: Mutex::default() }
+        Self { send: Notify::new(), look: Notify::new(), watched: Mutex::default(), turn: Default::default(), held: Default::default(), seen: Mutex::default(), away: Mutex::default(), quiet: Mutex::default() }
     }
 }
 
@@ -107,7 +109,7 @@ pub(super) fn login_of(keeper: &Keeper, account: &Account, internal: &str) -> Op
 }
 
 /// A person, for as long as one call takes that they asked for.
-struct Own { account: u64, count: u64, login: OwnLogin }
+pub(super) struct Own { account: u64, count: u64, login: OwnLogin }
 
 /// Who takes a row back.
 #[derive(Clone, Copy)]
@@ -115,7 +117,7 @@ pub(super) enum By { Person(u64), Admin }
 
 /// One thing done to what Aurral has. `false` from it: there was nothing left to do it to.
 #[derive(Clone, Copy)]
-enum Step<'a> { Stop(&'a str), Again(&'a str), StopAlbum(&'a str), Unwatch(&'a str), Lacks(&'a str) }
+pub(super) enum Step<'a> { Keep(&'a str), Another(&'a str), Stop(&'a str), Again(&'a str), StopAlbum(&'a str), Unwatch(&'a str), Lacks(&'a str) }
 
 /// What a look has found so far: kept also where a later question has no answer.
 #[derive(Default)]
@@ -211,7 +213,7 @@ impl Asks {
         Aurral { client: &self.accounts.music.client, address: &self.accounts.music.internal }
     }
 
-    async fn admin(&self) -> Result<Login, Trouble> {
+    pub(super) async fn admin(&self) -> Result<Login, Trouble> {
         use nexus_core::nexus::admin::MusicProblem;
         self.accounts.aurral_admin().await.map_err(|problem| match problem {
             MusicProblem::Unreachable => Trouble::Unreachable,
@@ -314,7 +316,7 @@ impl Asks {
     /// One thing done as the person who asked for it. Where Aurral says that it is in another
     /// person's name, and for nothing else it may refuse, the admin does it: the row is this
     /// person's, and a job is shared by all who want its song.
-    async fn as_person(&self, person: &Own, step: Step<'_>) -> Result<bool, Trouble> {
+    pub(super) async fn as_person(&self, person: &Own, step: Step<'_>) -> Result<bool, Trouble> {
         match self.step(Who::Own(&person.login), step).await {
             Err(Trouble::NotYours) => {}
             Err(Trouble::Login) => {
@@ -327,7 +329,7 @@ impl Asks {
         self.as_admin(step).await.map_err(|trouble| if trouble == Trouble::Login { Trouble::Failed } else { trouble })
     }
 
-    async fn as_admin(&self, step: Step<'_>) -> Result<bool, Trouble> {
+    pub(super) async fn as_admin(&self, step: Step<'_>) -> Result<bool, Trouble> {
         let login = self.admin().await?;
         let done = self.step(Who::Admin(&login), step).await;
         if done == Err(Trouble::Login) { self.accounts.aurral_admin_ended(&login).await; }
@@ -338,6 +340,8 @@ impl Asks {
         let aurral = self.aurral();
         let done = match step {
             Step::Again(job) => return aurral.retry_job(who, job).await.map(|()| true),
+            Step::Keep(job) => return aurral.approve_job(who, job).await.map(|()| true),
+            Step::Another(job) => return aurral.deny_job(who, job).await.map(|()| true),
             Step::Stop(job) => {
                 let mut answer = aurral.cancel_job(who, job).await;
                 // One that is held for somebody to look at is not stopped as it is.
@@ -359,7 +363,7 @@ impl Asks {
     }
 
     /// A person as they are now, for one thing they asked for. Not one whose login was refused.
-    async fn own(&self, account: u64) -> Result<Own, Trouble> {
+    pub(super) async fn own(&self, account: u64) -> Result<Own, Trouble> {
         let (clock, internal, shared) = (self.accounts.clock.clone(), self.accounts.music.internal.clone(), self.shared.clone());
         self.accounts.desk.ask(move |keeper| {
             let kept = keeper.load(account).map_err(|_| Trouble::Failed)?;
@@ -463,7 +467,7 @@ impl Asks {
         self.read(rows::pace).await.unwrap_or(Pace::Often)
     }
 
-    async fn look_at(&self, followed: Vec<(Kept, Vec<String>)>) -> Result<(), Trouble> {
+    pub(super) async fn look_at(&self, followed: Vec<(Kept, Vec<String>)>) -> Result<(), Trouble> {
         let login = self.admin().await?;
         let mut found = Looked::default();
         let looked = self.look_as(&login, followed, &mut found).await;
@@ -483,6 +487,9 @@ impl Asks {
         let (aurral, admin) = (self.aurral(), Who::Admin(login));
         let now = (self.accounts.clock)();
         let (mut songs, mut albums) = (Vec::new(), Vec::new());
+        // First, as an album's row and a song's both show what is held for them.
+        let (blocked, waiting) = aurral.blocked_jobs(admin).await?;
+        self.shared.held.found(blocked);
         for (row, jobs) in followed {
             match (&row.what, &row.album) {
                 (What::Album(_), Some(_)) => albums.push(row),
@@ -504,7 +511,10 @@ impl Asks {
         // One of Aurral's states at a time, and no more of them than it takes to find all.
         let mut left: HashSet<&str> = songs.iter().filter_map(|(_, job)| job.as_deref()).collect();
         let mut doing = HashMap::new();
-        for status in ["pending", "downloading", "blocked", "saved", "cancel_requested", "failed", "cancelled"] {
+        for (job, how) in waiting {
+            if left.remove(job.as_str()) { doing.insert(job, how); }
+        }
+        for status in ["pending", "downloading", "saved", "cancel_requested", "failed", "cancelled"] {
             if left.is_empty() { break; }
             for (job, how) in aurral.jobs(admin, status).await? {
                 if left.remove(job.as_str()) { doing.insert(job, how); }
@@ -633,7 +643,7 @@ pub(super) fn refused(trouble: Trouble) -> Refusal {
         Trouble::TooMany(_) => Refusal::Busy,
         Trouble::Login => Refusal::NotSetUp,
         Trouble::TooLate => Refusal::NotNow,
-        Trouble::Link(reason) => reason,
+        Trouble::Said(reason) => reason,
         _ => Refusal::NotDealtWith,
     }
 }

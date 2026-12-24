@@ -11,7 +11,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, Response};
 use nexus_core::nexus::account::{self, AccountId, DeviceId, Name, Receipt};
 use nexus_core::nexus::admin::{self, asks as listed};
-use nexus_core::nexus::asks::{self, Answer, Call, FOUND_MAX, Kinds, LISTED_MAX, OPEN_MAX, OPEN_PER_PERSON, ROWS_MAX, Refusal, RowId, What, fitted};
+use nexus_core::nexus::asks::{self, Answer, Call, FOUND_MAX, Kinds, LISTED_MAX, OPEN_MAX, OPEN_PER_PERSON, ROWS_MAX, Refusal, RowId, Sound, What, fitted};
 use nexus_core::nexus::kept::{Access, SessionKind};
 use nexus_core::nexus::music::OwnLogin;
 
@@ -69,7 +69,7 @@ pub(super) async fn call(
             })
         }).await)?;
         // For looking something up as the person, and for that alone.
-        let login = person.login.take().filter(|_| matches!(message.call, Call::Find { .. } | Call::Artist { .. } | Call::Album { .. }));
+        let login = person.login.take().filter(|_| matches!(message.call, Call::Find { .. } | Call::Artist { .. } | Call::Album { .. } | Call::Suggest | Call::Clip { .. }));
         let dealt = tokio::time::timeout(DEAL_WITHIN, service.deal(&person, login, message.call)).await.unwrap_or(Err(Refusal::Unreachable));
         let result = dealt.unwrap_or_else(|reason| Answer::Refused { reason });
         events::result(asks::Reply::Done { result, receipt: person.receipt }, asks::write_reply)
@@ -100,8 +100,8 @@ impl Asks {
                 })
             }
             Call::Artist { artist_id } => {
-                let (artist, albums) = self.looked_up(person, login, async |own| self.aurral().artist(own, &artist_id).await).await?;
-                Ok(asks::artist_answer(artist, albums, asks::Beside::default()))
+                let (artist, albums, beside) = self.looked_up(person, login, async |own| self.aurral().artist(own, &artist_id).await).await?;
+                Ok(asks::artist_answer(artist, albums, beside))
             }
             Call::Album { album_id } => {
                 let (album, songs) = self.looked_up(person, login, async |own| self.aurral().album_page(own, &album_id).await).await?;
@@ -109,7 +109,7 @@ impl Asks {
             }
             Call::Ask { request_id, what } => {
                 let row = self.written(person, request_id, vec![what]).await?.1.ok_or(Refusal::Busy)?;
-                Ok(Answer::Row { row: row.shown() })
+                self.shown(row).await
             }
             Call::AskMany { request_id, what } => {
                 let count = self.written(person, request_id, what).await?.0;
@@ -120,20 +120,34 @@ impl Asks {
                 let account = person.account;
                 let kept = self.read(move |db, _| rows::mine(db, account, before, which, ROWS_MAX)).await?;
                 let there = kept.len();
-                let rows = fitted(kept.iter().map(Kept::shown).collect(), ROWS_MAX);
+                let rows = fitted(self.with_held(kept).await?.iter().map(Kept::shown).collect(), ROWS_MAX);
                 Ok(Answer::Mine { more: rows.len() < there, rows })
             }
             Call::TakeBack { row } => {
                 let kept = self.one_of(Some(person.account), row).await?;
-                Ok(Answer::Row { row: self.take_back(kept, By::Person(person.account)).await?.shown() })
+                self.shown(self.take_back(kept, By::Person(person.account)).await?).await
             }
             Call::Again { row } => {
                 let kept = self.one_of(Some(person.account), row).await?;
-                Ok(Answer::Row { row: self.again(kept).await?.shown() })
+                self.shown(self.again(kept).await?).await
             }
-            // (Not said to be there: `asks_more` is not in `hello`.)
-            Call::Suggest | Call::Clip { .. } | Call::Listen { .. } | Call::Keep { .. } | Call::Another { .. } => Err(Refusal::NotDealtWith),
+            Call::Suggest => {
+                let artists = self.looked_up(person, login, async |own| self.aurral().suggested(own).await).await?;
+                Ok(Answer::Suggested { artists: fitted(artists, FOUND_MAX) })
+            }
+            Call::Clip { song } => {
+                let address = self.looked_up(person, login, async |own| self.aurral().clip(own, &song).await).await?;
+                Ok(Answer::Sound { sound: Sound::Clip(address) })
+            }
+            Call::Listen { this } => Ok(Answer::Sound { sound: self.listen(person.account, this).await? }),
+            Call::Keep { this } => self.shown(self.decide(this, true, By::Person(person.account)).await?).await,
+            Call::Another { this } => self.shown(self.decide(this, false, By::Person(person.account)).await?).await,
         }
+    }
+
+    async fn shown(&self, row: Kept) -> Result<Answer, Refusal> {
+        let row = self.with_held(vec![row]).await?.pop().ok_or(Refusal::NoSuchRow)?;
+        Ok(Answer::Row { row: row.shown() })
     }
 
     async fn looked_up<T>(&self, person: &Person, login: Option<OwnLogin>, ask: impl AsyncFnOnce(Who<'_>) -> Result<T, Trouble>) -> Result<T, Refusal> {
@@ -163,7 +177,7 @@ impl Asks {
     }
 
     /// A row, of `account` alone if one is named.
-    async fn one_of(&self, account: Option<u64>, row: RowId) -> Result<Kept, Refusal> {
+    pub(super) async fn one_of(&self, account: Option<u64>, row: RowId) -> Result<Kept, Refusal> {
         self.read(move |db, _| rows::one(db, row)).await?
             .filter(|kept| account.is_none_or(|account| kept.account == account)).ok_or(Refusal::NoSuchRow)
     }
@@ -211,6 +225,12 @@ impl Asks {
                 }).await?;
                 let more = kept.len() > listed::PAGE_ROWS;
                 kept.truncate(listed::PAGE_ROWS);
+                let mut kept = self.with_held(kept).await?;
+                let mut room = listed::PAGE_HELD;
+                for row in &mut kept {
+                    row.held.truncate(room);
+                    room -= row.held.len();
+                }
                 let rows = kept.iter().zip(names).filter_map(|(row, name)| asked(row, name)).collect();
                 Ok(listed::Answer::List { rows, more })
             }
@@ -222,10 +242,26 @@ impl Asks {
                 let kept = self.one_of(None, row).await?;
                 self.shown_to_admin(self.again(kept).await?).await
             }
+            listed::Call::Keep(this) => self.shown_to_admin(self.decide(this, true, By::Admin).await?).await,
+            listed::Call::Another(this) => self.shown_to_admin(self.decide(this, false, By::Admin).await?).await,
+            listed::Call::Sources {} => self.sources().await.map(listed::Answer::Sources),
+        }
+    }
+
+    /// What Aurral takes music from, read now and kept nowhere.
+    async fn sources(&self) -> Result<listed::Sources, Refusal> {
+        let login = self.admin().await.map_err(refused)?;
+        match self.aurral().sources(Who::Admin(&login)).await {
+            Ok(sources) => Ok(sources),
+            Err(trouble) => {
+                if trouble == Trouble::Login { self.accounts.aurral_admin_ended(&login).await; }
+                Err(refused(trouble))
+            }
         }
     }
 
     async fn shown_to_admin(&self, row: Kept) -> Result<listed::Answer, Refusal> {
+        let row = self.with_held(vec![row]).await?.pop().ok_or(Refusal::NoSuchRow)?;
         let account = row.account;
         let name = self.read(move |db, _| account_rows::shown(db, account)).await?;
         asked(&row, name).map(Box::new).map(listed::Answer::Row).ok_or(Refusal::NoSuchRow)

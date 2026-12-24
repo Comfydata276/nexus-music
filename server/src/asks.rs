@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use axum::http::HeaderMap;
 use axum::http::header::AUTHORIZATION;
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Extension, Router};
 use nexus_core::nexus::account::{self, DeviceId, NotSignedIn, RequestHead, SessionId};
 use nexus_core::nexus::{admin, asks};
@@ -19,6 +19,7 @@ use crate::accounts::{admit::Caller, session::Accounts};
 
 mod aurral;
 mod calls;
+mod held;
 mod page;
 mod rows;
 mod work;
@@ -41,6 +42,7 @@ impl Asks {
     pub(crate) fn router(self: &Arc<Self>, base: Router) -> Router {
         base.merge(Router::new()
             .route(asks::PATH, post(calls::call))
+            .route(asks::SOUND_PATH, get(held::sound))
             .route(admin::asks::PATH, post(calls::everybodys))
             .route(admin::SET_REQUESTS_ENABLED, post(page::set_requests_enabled))
             .with_state(self.clone()))

@@ -228,6 +228,7 @@ legend { font-weight: 600; padding: 0; }
 .set.stack .actions { justify-content: flex-start; margin-top: .5rem; }
 .set > .error, .set > .home, .set > .inline-form, .set > .devices { grid-column: 1 / -1; }
 .set > .error { margin-top: .4rem; }
+.set > .held { grid-column: 1 / -1; margin: .5rem 0 0; padding: .6rem 0 0 1rem; border-top: 1px solid var(--line); border-bottom: 0; }
 .inline-form { margin-top: .5rem; padding: 1rem; background: var(--raised); border-radius: var(--radius); max-width: 34rem; }
 .inline-form .error { margin-bottom: 0; }
 .home:empty { display: none; }
@@ -737,6 +738,7 @@ dialog .choice { border-color: #ffffff24; }
           <div class="set">
             <div class="said">
               <p id="aurral-status" class="title" role="status"></p>
+              <p id="aurral-sources" class="note" role="status"></p>
             </div>
             <div class="actions">
               <button id="aurral-open" type="button">Add the admin sign-in</button>
@@ -1549,7 +1551,10 @@ dialog .choice { border-color: #ffffff24; }
       byId(each === "listening" ? "listening-panel" : "area-" + each).hidden = each !== name;
       byId("nav-" + each).ariaCurrent = each === name ? "page" : null;
     }
-    if (name === "aurral") void loadLyrics(session, false, true);
+    if (name === "aurral") {
+      void loadLyrics(session, false, true);
+      void loadSources();
+    }
     else byId("lyrics-confirm").hidden = true;
     if (name === "listening" && !listening) void loadListening();
     if (name === "listening" && listening?.top) armListening();
@@ -3152,6 +3157,24 @@ dialog .choice { border-color: #ffffff24; }
     if (!byId("lyrics-confirm").hidden) return loadLyrics(session, true, false);
   });
 
+  /* What Aurral takes music from. It is set on Aurral’s own page, and only said here. */
+  async function loadSources() {
+    const current = session;
+    const said = byId("aurral-sources");
+    if (!current || !aurral?.available) return writeText(said, "");
+    const asked = aurral;
+    let words;
+    try {
+      const { sources } = await readAdmin(current, "/nexus/api/admin/asks", { call: { sources: {} } }, 4096, true);
+      if (typeof sources?.lossy !== "boolean" || typeof sources.youtube !== "boolean") throw new Error();
+      words = "Aurral is set to take " + (sources.lossy ? "MP3 and AAC as well as FLAC" : "FLAC only") +
+        ". YouTube is " + (sources.youtube ? "on" : "off") + ". You can change both on Aurral’s own page.";
+    } catch {
+      words = "Couldn’t read what Aurral is set to take.";
+    }
+    if (session === current && aurral === asked) writeText(said, words);
+  }
+
   async function loadAurral(current, passive = false) {
     clearTimeout(aurralTimer);
     const generation = ++aurralRead;
@@ -3183,6 +3206,7 @@ dialog .choice { border-color: #ffffff24; }
     renderJobs();
     createFields();
     renderGuide();
+    if (area === "aurral") void loadSources();
     if (aurral?.pending.some(job => job.waiting)) {
       aurralTimer = setTimeout(async () => {
         if (session !== current) return;
@@ -3461,10 +3485,15 @@ dialog .choice { border-color: #ffffff24; }
   };
   const requestReasons = {
     not_found: "Nobody offers it.", source_failed: "Aurral has nowhere to download from. Check its download sources.",
-    needs_review: "Aurral isn’t sure of the file it found. Look at it on Aurral’s own page.",
+    needs_review: "Aurral isn’t sure of the file it found. You can hear it on Aurral’s own page.",
     not_allowed: "Aurral doesn’t let this person ask for it. Check their account in Aurral.",
     unclear: "Aurral couldn’t tell which one is meant.", unreachable: "Aurral hasn’t answered yet. This server asks again.",
     gone: "Aurral no longer knows of it.", not_taken: "Aurral couldn’t take it. Nobody is looking for it until somebody tries again.",
+  };
+  /* What doesn’t fit about a file that is held, as the apps say it. */
+  const requestDoubts = {
+    longer: "it’s longer than the song", shorter: "it’s shorter than the song", no_length: "its length can’t be compared",
+    title: "its title isn’t quite the same", artist: "its artist isn’t quite the same", no_artist: "it doesn’t say who the artist is",
   };
   const requestRefusals = {
     not_set_up: "Add the Aurral admin sign-in under Aurral first.",
@@ -3483,7 +3512,10 @@ dialog .choice { border-color: #ffffff24; }
         !words(what?.title) || !words(what.artist) || !isU64(asked.asked_ms) || asked.asked_ms > 8640000000000000n ||
         typeof asked.state !== "string" || !isU64(asked.here) || !isU64(asked.of) ||
         typeof asked.may_take_back !== "boolean" || typeof asked.may_try_again !== "boolean") throw new Error();
-    return { name: row.name, album: Boolean(asked.what.album), title: what.title, artist: what.artist, ...asked };
+    const held = asked.held ?? [];
+    if (!Array.isArray(held) || held.length > 50 || held.some(file => typeof file?.held !== "string" || !/^[\w-]{1,128}$/.test(file.held) ||
+        !isU64(file.found_ms) || !words(file.title) || !Array.isArray(file.doubts ?? []))) throw new Error();
+    return { name: row.name, album: Boolean(asked.what.album), title: what.title, artist: what.artist, ...asked, held };
   }
 
   function drawRequest(item, row) {
@@ -3494,15 +3526,25 @@ dialog .choice { border-color: #ffffff24; }
       element("p", "title", outside(row.title), " by ", outside(row.artist)),
       element("p", "", (row.album ? "Album" : "Song") + ", asked for by ", outside(row.name), " on ", outside(requestDate.format(Number(row.asked_ms))), "."),
       element("p", look === "warn" ? "warn" : "", state + "." + songs + why));
-    const actions = element("div", "actions");
-    const act = (label, call) => {
-      const button = keyedButton("request:" + row.row + ":" + call, label, () => void changeRequest(item, row, call));
-      button.ariaLabel = label + ": " + displayText(row.title);
-      actions.append(button);
+    const buttons = [];
+    const act = (label, title, key, call) => {
+      const button = keyedButton("request:" + row.row + ":" + key, label, () => void changeRequest(item, row, call, buttons));
+      button.ariaLabel = label + ": " + displayText(title);
+      buttons.push(button);
+      return button;
     };
-    if (row.may_take_back) act("Cancel it", "take_back");
-    if (row.may_try_again) act("Try again", "again");
-    item.replaceChildren(said, ...(actions.children.length ? [actions] : []));
+    const held = row.held.map(file => {
+      const doubts = (file.doubts ?? []).filter(doubt => Object.hasOwn(requestDoubts, doubt)).map(doubt => requestDoubts[doubt]);
+      const which = { row: row.row, held: file.held, found_ms: file.found_ms };
+      return element("div", "set held",
+        element("div", "said", element("p", "", "A file was found for ", outside(file.title), ", but " + (doubts.join(", and ") || "it can’t be told what it is") + ".")),
+        element("div", "actions", act("Keep it", file.title, "keep:" + file.held, { keep: which }),
+          act("Find another", file.title, "another:" + file.held, { another: which })));
+    });
+    const actions = element("div", "actions");
+    if (row.may_take_back) actions.append(act("Cancel it", row.title, "take_back", { take_back: row.row }));
+    if (row.may_try_again) actions.append(act("Try again", row.title, "again", { again: row.row }));
+    item.replaceChildren(said, ...(actions.children.length ? [actions] : []), ...held);
   }
 
   function requestItem(asked) {
@@ -3511,14 +3553,14 @@ dialog .choice { border-color: #ffffff24; }
     return item;
   }
 
-  async function changeRequest(item, row, call) {
+  async function changeRequest(item, row, call, buttons) {
     const current = session;
     const error = byId("request-history-error");
     if (!current) return;
     writeText(error, "");
-    for (const button of item.children[1]?.children ?? []) button.disabled = true;
+    for (const button of buttons) button.disabled = true;
     try {
-      const result = await readAdmin(current, "/nexus/api/admin/asks", { call: { [call]: row.row } }, 64 * 1024);
+      const result = await readAdmin(current, "/nexus/api/admin/asks", { call }, 256 * 1024);
       if (session !== current) return;
       if (result.row) return drawRequest(item, checkedRequest(result.row));
       writeText(error, Object.hasOwn(requestRefusals, result.not ?? "") ? requestRefusals[result.not] : "That didn’t work. Reload the list to see how it stands.");
@@ -3891,7 +3933,7 @@ dialog .choice { border-color: #ffffff24; }
     byId("aurral-jobs").replaceChildren();
     byId("aurral-pending").hidden = true;
     for (const each of [requestsStatus, internalAddress, publicAddress, musicStatus, diagnostics, changeStatus,
-      byId("you-name"), byId("you-email"), byId("aurral-status"), byId("nav-aurral-count"), byId("aurral-jobs-error")]) {
+      byId("you-name"), byId("you-email"), byId("aurral-status"), byId("aurral-sources"), byId("nav-aurral-count"), byId("aurral-jobs-error")]) {
       writeText(each, "");
     }
     clearTimeout(idleTimer);

@@ -49,5 +49,6 @@ pub fn hello(id: nexus_core::nexus::proto::BackendId) -> Hello {
         nexus_core::nexus::events::recap::CHOICE_CAPABILITY,
         nexus_core::nexus::events::held::CAPABILITY,
         nexus_core::nexus::asks::CAPABILITY,
+        nexus_core::nexus::asks::MORE_CAPABILITY,
     ]).expect("valid backend capabilities")
 }

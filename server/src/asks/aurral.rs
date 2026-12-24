@@ -16,19 +16,24 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use axum::http::Method;
-use nexus_core::nexus::asks::{self, Album, AlbumJobs, FOUND_MAX, FoundAlbum, FoundArtist, FoundSong, Mbid, Picture, Refusal, Song, State, Text, Why};
+use axum::http::header::LOCATION;
+use nexus_core::nexus::asks::{self, Album, AlbumJobs, Beside, ClipAddress, Doubt, FOUND_MAX, FoundAlbum, FoundArtist, FoundSong, Held, HeldId, Mbid, Picture, Refusal, Song, State, Story, Suggestion, Text, Why, BECAUSE_MAX};
+use nexus_core::nexus::admin::asks::Sources;
 use nexus_core::nexus::music::OwnLogin;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use zeroize::Zeroizing;
 
-use crate::music::MusicClient;
+use super::held::Blocked;
+use crate::music::{MusicClient, Opened};
 use crate::music::aurral::{As, Login};
 
 /// One search or page: the catalogue behind Aurral may be asked for it, at its own pace.
 pub(super) const CATALOGUE_WITHIN: Duration = Duration::from_secs(20);
 const ASK_WITHIN: Duration = Duration::from_secs(30);
 const LOOK_WITHIN: Duration = Duration::from_secs(10);
+/// For a held file to begin.
+const SOUND_WITHIN: Duration = Duration::from_secs(5);
 const PAGE_BYTES: usize = 4 * 1024 * 1024;
 /// Jobs are about 1.5 KB each, and somebody may have asked for a list of thousands.
 const JOBS_BYTES: usize = 32 * 1024 * 1024;
@@ -60,8 +65,8 @@ pub(super) enum Trouble {
     Failed,
     /// Not an answer this version gives.
     Strange,
-    /// A link leads to nothing that can be asked for: why.
-    Link(Refusal),
+    /// There is nothing to be had for this one: the very words for it.
+    Said(Refusal),
 }
 
 /// A song the library has.
@@ -138,12 +143,26 @@ impl Aurral<'_> {
     async fn answer(
         &self, who: Who<'_>, method: Method, path: &str, body: &[u8], ceiling: usize, within: Duration,
     ) -> Result<(u16, Option<Vec<u8>>, Option<String>), Trouble> {
-        // A person's own is given only for the address it was checked with.
-        let header = match who {
+        self.client.catalogue(self.address, path, method, &*self.header(who)?, body, ceiling, within).await.ok_or(Trouble::Unreachable)
+    }
+
+    fn header(&self, who: Who<'_>) -> Result<Zeroizing<String>, Trouble> {
+        Ok(match who {
+            // A person's own is given only for the address it was checked with.
             Who::Own(login) => Zeroizing::new(login.authorization(self.address).ok_or(Trouble::Login)?.to_owned()),
             Who::Admin(login) => As::SignedIn(login).header(),
-        };
-        self.client.catalogue(self.address, path, method, &header, body, ceiling, within).await.ok_or(Trouble::Unreachable)
+        })
+    }
+
+    /// The head of an answer, with its body still to come.
+    async fn open(&self, who: Who<'_>, path: &str, range: Option<&str>, within: Duration) -> Result<Opened, Trouble> {
+        let opened = self.client.open(self.address, path, &self.header(who)?, range, within).await.ok_or(Trouble::Unreachable)?;
+        match opened.status {
+            401 => Err(Trouble::Login),
+            429 => Err(Trouble::TooMany(None)),
+            500..=599 => Err(Trouble::Unreachable),
+            _ => Ok(opened),
+        }
     }
 
     async fn get<T: DeserializeOwned>(&self, who: Who<'_>, path: &str, ceiling: usize, within: Duration) -> Result<T, Trouble> {
@@ -234,6 +253,90 @@ impl Aurral<'_> {
         Ok(jobs.into_iter().map(|job| (job.id, job_doing(&job.status, job.error.as_deref()))).collect())
     }
 
+    /// The downloads that wait for a check, the longest held first, and how each is doing.
+    pub(super) async fn blocked_jobs(&self, admin: Who<'_>) -> Result<(Vec<Blocked>, HashMap<String, Doing>), Trouble> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Job {
+            id: String,
+            track_name: String,
+            #[serde(default)] error: Option<String>,
+            /// When it was found.
+            #[serde(default)] completed_at: Option<u64>,
+            #[serde(default)] album_mbid: Option<String>,
+            #[serde(default)] playlist_type: Option<String>,
+        }
+        let jobs: Vec<Job> = self.get(admin, "/api/playlists/jobs?status=blocked", JOBS_BYTES, LOOK_WITHIN).await?;
+        let doing = jobs.iter().map(|job| (job.id.clone(), job_doing("blocked", None))).collect();
+        let mut blocked: Vec<Blocked> = jobs.into_iter().filter_map(|job| Some(Blocked {
+            held: Held {
+                held: HeldId::new(&job.id)?, found_ms: job.completed_at?, title: Text::new(&job.track_name)?,
+                doubts: Doubt::read(job.error.as_deref().unwrap_or("")),
+            },
+            album: job.album_mbid.as_deref().filter(|_| job.playlist_type.as_deref() == Some("library")).and_then(Mbid::new),
+        })).collect();
+        blocked.sort_by(|a, b| (a.held.found_ms, a.held.held.as_str()).cmp(&(b.held.found_ms, b.held.held.as_str())));
+        Ok((blocked, doing))
+    }
+
+    pub(super) async fn blocked(&self, admin: Who<'_>) -> Result<Vec<Blocked>, Trouble> {
+        self.blocked_jobs(admin).await.map(|(blocked, _)| blocked)
+    }
+
+    /// Puts the file a job is held for into the library. `Missing`: it is not held.
+    pub(super) async fn approve_job(&self, who: Who<'_>, job: &str) -> Result<(), Trouble> {
+        self.ask(who, Method::POST, &format!("/api/playlists/jobs/{}/approve", part(job)), b"{}", SMALL_BYTES, ASK_WITHIN).await.map(|_| ())
+    }
+
+    /// The file a job is held for, as it comes.
+    pub(super) async fn held_file(&self, admin: Who<'_>, job: &str, range: Option<&str>) -> Result<Opened, Trouble> {
+        self.open(admin, &format!("/api/playlists/staging-stream/{}", part(job)), range, SOUND_WITHIN).await
+    }
+
+    /// What Aurral takes music from. Its answer holds other services' passwords too: these two
+    /// things are read out of it, and the rest is let go.
+    pub(super) async fn sources(&self, admin: Who<'_>) -> Result<Sources, Trouble> {
+        #[derive(Deserialize)]
+        struct Answer { #[serde(rename = "qualityProfile")] quality: Quality, integrations: Integrations }
+        #[derive(Deserialize)]
+        struct Quality { enabled: Vec<String> }
+        #[derive(Deserialize)]
+        struct Integrations { ytdlp: YouTube }
+        #[derive(Deserialize)]
+        struct YouTube { enabled: bool }
+        let answer: Answer = self.get(admin, "/api/settings", PAGE_BYTES, CATALOGUE_WITHIN).await?;
+        if answer.quality.enabled.is_empty() { return Err(Trouble::Strange); }
+        Ok(Sources { lossy: answer.quality.enabled.iter().any(|kind| !kind.starts_with("flac")), youtube: answer.integrations.ytdlp.enabled })
+    }
+
+    /// Where 30 seconds of a song are to be had. Aurral sends us on to it, and we do not go.
+    pub(super) async fn clip(&self, who: Who<'_>, song: &Song) -> Result<ClipAddress, Trouble> {
+        let mut query = Query::new("/api/deezer/preview");
+        query.add("artist", song.artist.as_str()).add("track", song.title.as_str());
+        if let Some(ms) = song.length_ms.filter(|ms| *ms > 0) { query.add("durationMs", &ms.to_string()); }
+        if let Some(album) = &song.album { query.add("album", album.as_str()); }
+        let opened = self.open(who, &query.path(), None, CATALOGUE_WITHIN).await?;
+        let address = opened.headers.get(LOCATION).filter(|_| opened.status == 302).and_then(|address| address.to_str().ok());
+        address.and_then(ClipAddress::new).ok_or(Trouble::Said(Refusal::NoClip))
+    }
+
+    /// Artists the person might like. Aurral works them out by itself about once a day, from what
+    /// the library has and the person plays, and leaves out the artists it has.
+    pub(super) async fn suggested(&self, who: Who<'_>) -> Result<Vec<Suggestion>, Trouble> {
+        #[derive(Deserialize)]
+        struct Answer { #[serde(default)] recommendations: Vec<Row> }
+        #[derive(Deserialize)]
+        struct Row { #[serde(flatten)] artist: ArtistRow, #[serde(default, rename = "sourceArtists")] because: Vec<String> }
+        let mut query = Query::new("/api/discover");
+        query.add("limit", &FOUND_MAX.to_string());
+        let answer: Answer = self.get(who, &query.path(), PAGE_BYTES, CATALOGUE_WITHIN).await?;
+        let mut seen = HashSet::new();
+        Ok(answer.recommendations.into_iter().filter_map(|row| Some(Suggestion {
+            because: row.because.iter().filter_map(|name| Text::new(name)).take(BECAUSE_MAX).collect(),
+            artist: row.artist.artist()?,
+        })).filter(|suggestion| seen.insert(suggestion.artist.artist_id.clone())).take(FOUND_MAX).collect())
+    }
+
     /// How these albums are doing, as the admin. One that is left out is not known: not done.
     pub(super) async fn albums(&self, admin: Who<'_>, ids: &[String]) -> Result<HashMap<String, Doing>, Trouble> {
         let mut found = HashMap::new();
@@ -307,7 +410,7 @@ impl Aurral<'_> {
         struct Named { name: String, #[serde(default)] mbid: Option<String> }
         #[derive(Deserialize)]
         struct Titled { title: String, #[serde(default)] mbid: Option<String> }
-        let nothing = || Trouble::Link(Refusal::LinkNotFound);
+        let nothing = || Trouble::Said(Refusal::LinkNotFound);
         let only = Found { looked: true, ..Found::default() };
         let mut query = Query::new("/api/search/link");
         query.add("url", address);
@@ -319,9 +422,9 @@ impl Aurral<'_> {
             Ok((401, ..)) => return Err(Trouble::Login),
             Ok((_, body, _)) => {
                 let code = body.and_then(|body| serde_json::from_slice::<Not>(&body).ok()).map_or_else(String::new, |not| not.code);
-                return Err(Trouble::Link(Refusal::of_link(&code)));
+                return Err(Trouble::Said(Refusal::of_link(&code)));
             }
-            Err(Trouble::Unreachable) => return Err(Trouble::Link(Refusal::LinkNotReached)),
+            Err(Trouble::Unreachable) => return Err(Trouble::Said(Refusal::LinkNotReached)),
             Err(trouble) => return Err(trouble),
         };
         let id = |text: &Option<String>| text.as_deref().and_then(Mbid::new);
@@ -364,22 +467,48 @@ impl Aurral<'_> {
         Ok(Found { looked: found.looked, artists: found.artists, ..only })
     }
 
-    /// An artist and their albums.
-    pub(super) async fn artist(&self, who: Who<'_>, id: &Mbid) -> Result<(FoundArtist, Vec<FoundAlbum>), Trouble> {
+    /// An artist, their albums, and what else is known of them.
+    pub(super) async fn artist(&self, who: Who<'_>, id: &Mbid) -> Result<(FoundArtist, Vec<FoundAlbum>, Beside), Trouble> {
         #[derive(Deserialize)]
         struct Page {
             name: String,
             #[serde(default)] disambiguation: Option<String>,
             #[serde(default, rename = "release-groups")] groups: Vec<Group>,
+            #[serde(default, rename = "topTracks")] popular: Vec<Popular>,
+            #[serde(default)] similar: Vec<ArtistRow>,
+            #[serde(default)] bio: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Popular {
+            title: String,
+            #[serde(default, rename = "trackMbid")] recording: Option<String>,
+            #[serde(default)] duration_ms: Option<f64>,
+            #[serde(default)] album: Option<String>,
+            #[serde(default, rename = "albumMbid")] album_id: Option<String>,
+            #[serde(default, rename = "artworkUrl")] picture: Option<String>,
         }
         let page: Page = self.get(who, &format!("/api/artists/{}", part(id.as_str())), PAGE_BYTES, CATALOGUE_WITHIN).await?;
         let name = Text::new(&page.name).ok_or(Trouble::Strange)?;
         // Its way of saying that nobody has this ID.
         if page.groups.is_empty() && page.name == "Unknown Artist" { return Err(Trouble::Missing); }
         let mut albums: Vec<FoundAlbum> = page.groups.into_iter().filter_map(|group| group.album(Some((id, &name)))).collect();
-        self.mark(who, &mut albums).await?;
+        let owned = self.mark(who, &mut albums).await?;
+        let of = |text: &Option<String>| text.as_deref().and_then(Mbid::new);
+        let popular = page.popular.into_iter().filter_map(|song| {
+            let recording_id = of(&song.recording);
+            Some(FoundSong {
+                have: recording_id.as_ref().is_some_and(|id| owned.contains(id)), year: None, picture: picture(song.picture),
+                song: Song {
+                    title: Text::new(&song.title)?, artist: name.clone(), recording_id, artist_id: Some(id.clone()),
+                    album: song.album.as_deref().and_then(Text::new), album_id: of(&song.album_id),
+                    length_ms: length(song.duration_ms), track: None, disc: None,
+                },
+            })
+        }).collect();
+        let similar = page.similar.into_iter().filter_map(ArtistRow::artist).collect();
+        let beside = Beside { popular, similar, story: page.bio.as_deref().and_then(Story::new) };
         let about = page.disambiguation.as_deref().and_then(Text::new);
-        Ok((FoundArtist { artist_id: id.clone(), name, about, picture: None }, albums))
+        Ok((FoundArtist { artist_id: id.clone(), name, about, picture: None }, albums, beside))
     }
 
     /// An album and its songs, each with whether the library has it.

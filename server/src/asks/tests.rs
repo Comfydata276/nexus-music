@@ -12,7 +12,7 @@ use axum::{Extension, Router};
 use base64::Engine;
 use nexus_core::nexus::account::{self, AccountId, SignedIn};
 use nexus_core::nexus::admin::{self, asks as listed};
-use nexus_core::nexus::asks::{self, Album, Answer, Call, Kinds, Mbid, Message, Refusal, Row, Song, State, Text, What, Which, Why, Words};
+use nexus_core::nexus::asks::{self, Album, Answer, Call, Kinds, Mbid, Message, Refusal, Row, Song, Sound, State, Text, This, What, Which, Why, Words};
 use nexus_core::nexus::kept::{Fingerprint, SessionKind};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -34,7 +34,7 @@ const HOLLOW: &str = "35a1b8b2-8392-4f26-a8bc-f292658865a4";
 const ISOBAR: &str = "bc26c623-4555-44ca-ac53-ea8d9851c0d9";
 const SALT_LEDGER: &str = "84bd2cef-049f-43a8-ae25-2df8a6ea8a77";
 
-struct Job { id: String, status: &'static str, title: String, artist: String, by: String, alone: bool }
+struct Job { id: String, status: &'static str, title: String, artist: String, by: String, alone: bool, found: Option<u64> }
 
 struct Record { number: u64, songs: Vec<String>, unreleased: bool, watched: bool }
 
@@ -56,6 +56,10 @@ struct World {
     fail_after: Option<(&'static str, usize)>,
     /// Ana's name and password are not taken while this is so.
     refuse_ana: bool,
+    /// Where 30 seconds of any song are.
+    clip: Option<&'static str>,
+    /// The kinds of file it takes.
+    kinds: Vec<&'static str>,
     /// Hangs on to a question for the album or song asked for until told.
     hold: Option<Arc<tokio::sync::Notify>>,
     made: u64,
@@ -69,12 +73,18 @@ impl World {
         }
         self.made += 1;
         let id = format!("0000{:04}-job", self.made);
-        self.jobs.push(Job { id: id.clone(), status: "pending", title: title.into(), artist: artist.into(), by: by.into(), alone });
+        self.jobs.push(Job { id: id.clone(), status: "pending", title: title.into(), artist: artist.into(), by: by.into(), alone, found: None });
         id
     }
 
     fn set(&mut self, title: &str, status: &'static str) {
         self.jobs.iter_mut().find(|job| job.title == title).expect("a job of that name").status = status;
+    }
+
+    /// A file was found that may not be the song.
+    fn block(&mut self, title: &str, found: u64) {
+        self.set(title, "blocked");
+        self.jobs.iter_mut().find(|job| job.title == title).unwrap().found = Some(found);
     }
 
     /// The download has ended and the library has the song.
@@ -218,7 +228,41 @@ fn answer(world: &Mutex<World>, method: Method, uri: Uri, headers: HeaderMap, by
         }
         ("GET", ["api", "playlists", "jobs"]) => {
             say(200, world.jobs.iter().filter(|job| asked.get("status").is_none_or(|status| job.status == status))
-                .map(|job| json!({"id": job.id, "status": job.status, "trackName": job.title, "artistName": job.artist, "error": world.failing.unwrap_or("Soulseek: /downloads/secret-path")})).collect())
+                .map(|job| json!({"id": job.id, "status": job.status, "trackName": job.title, "artistName": job.artist, "completedAt": job.found, "playlistType": "library",
+                    "albumMbid": world.albums.iter().find(|(_, album)| album.songs.contains(&job.title)).map(|(id, _)| id), "error": world.failing.unwrap_or("Soulseek: /downloads/secret-path")})).collect())
+        }
+        ("GET", ["api", "playlists", "staging-stream", id]) => {
+            let Some(job) = world.jobs.iter().find(|job| job.id == *id && job.status == "blocked" && (who == "admin" || job.by == who)) else {
+                return say(404, json!({"error": "Staging file not found"}));
+            };
+            let file = format!("fLaC of {}, found at {}", job.title, job.found.unwrap()).into_bytes();
+            let sound = [("content-type", "audio/flac".to_owned()), ("accept-ranges", "bytes".to_owned()), ("x-aurral", "secret-path".to_owned())];
+            match headers.get("range").map(|range| range.to_str().unwrap().strip_prefix("bytes=").unwrap().split_once('-').unwrap()) {
+                None => (StatusCode::OK, sound, file).into_response(),
+                Some((from, _)) if from.parse::<usize>().unwrap() >= file.len() => (StatusCode::RANGE_NOT_SATISFIABLE, sound, "no").into_response(),
+                Some((from, to)) => {
+                    let (from, to) = (from.parse::<usize>().unwrap(), to.parse::<usize>().unwrap_or(file.len() - 1));
+                    let of = format!("bytes {from}-{to}/{}", file.len());
+                    (StatusCode::PARTIAL_CONTENT, sound, [("content-range", of)], file[from..=to].to_vec()).into_response()
+                }
+            }
+        }
+        ("GET", ["api", "deezer", "preview"]) => match world.clip {
+            Some(place) => (StatusCode::FOUND, [("location", place)]).into_response(),
+            None => say(404, json!({"error": "Preview not found"})),
+        },
+        // As the real one, with what is nobody's business.
+        ("GET", ["api", "settings"]) if who == "admin" => say(200, json!({
+            "qualityProfile": {"order": ["flac-hires", "mp3-320"], "enabled": world.kinds, "cutoff": "flac-standard"},
+            "integrations": {"slskd": {"apiKey": "secret-path"}, "ytdlp": {"enabled": true, "cookiesPath": "/secret-path"}},
+        })),
+        ("GET", ["api", "discover"]) => say(200, recorded()["discover"].clone()),
+        ("POST", ["api", "playlists", "jobs", id, "approve"]) => {
+            let Some(at) = world.jobs.iter().position(|job| job.id == *id && job.status == "blocked") else { return say(404, json!({"error": "Blocked job not found"})); };
+            if who != "admin" && world.jobs[at].by != who { return say(403, json!({"error": "Forbidden"})); }
+            let title = world.jobs[at].title.clone();
+            world.arrive(&title);
+            say(200, json!({"success": true, "path": "/data/downloads/secret-path"}))
         }
         ("POST", ["api", "playlists", "jobs", id, what]) => {
             let Some(job) = world.jobs.iter_mut().find(|job| job.id == *id) else { return say(404, json!({"error": "Track not found"})); };
@@ -367,6 +411,34 @@ impl Rig {
 
     fn page(&self) -> SignedIn {
         bench::signed_in(&self.bench.sign_in_at_the_page(bench::with_password(self.made[0].email, NEXUS_PASSWORD), 9))
+    }
+
+    /// The sound a ticket is for: the status, two of the headers, and what came.
+    /// What the admin's page is answered.
+    fn listed(&self, page: &SignedIn, call: listed::Call) -> listed::Answer {
+        let body = serde_json::to_vec(&listed::Asks { head: bench::head(page.restore), call }).unwrap();
+        let (status, bytes) = self.send(listed::PATH, 0, page, SessionKind::AdminPage, true, body);
+        match admin::read_reply::<listed::Answer>(status, &bytes).unwrap() { admin::Reply::Done(answer) => answer, admin::Reply::Refused(why) => panic!("{why:?}") }
+    }
+
+    fn hear(&self, ticket: &str, range: Option<&str>) -> (u16, Option<String>, Option<String>, Vec<u8>) {
+        let mut request = Request::get(asks::SOUND_PATH).header(asks::SOUND_HEADER, ticket);
+        if let Some(range) = range { request = request.header("range", range); }
+        let router = self.router.clone();
+        self.bench.runtime.block_on(async move {
+            let answer = router.oneshot(request.body(Body::empty()).unwrap()).await.unwrap();
+            assert!(answer.headers().get("x-aurral").is_none(), "nothing else of Aurral's answer is passed on");
+            let of = |name: &str| answer.headers().get(name).map(|value| value.to_str().unwrap().to_owned());
+            let (status, kind, part) = (answer.status().as_u16(), of("content-type"), of("content-range"));
+            (status, kind, part, axum::body::to_bytes(answer.into_body(), usize::MAX).await.unwrap().to_vec())
+        })
+    }
+
+    fn ticket(&self, who: usize, this: &This) -> String {
+        match self.call(who, Call::Listen { this: this.clone() }) {
+            Answer::Sound { sound: Sound::Held(ticket) } => ticket.as_str().to_owned(),
+            other => panic!("{other:?}"),
+        }
     }
 
     /// Who may ask, switched at the admin's page.
@@ -1247,21 +1319,211 @@ fn the_admins_page_sees_everybodys_and_can_take_back_and_try_again() {
     rig.ask(2, song("Marsh Bell"));
     rig.told();
     let page = rig.page();
-    let ask = |rig: &Rig, call| {
-        let body = serde_json::to_vec(&listed::Asks { head: bench::head(page.restore), call }).unwrap();
-        let (status, bytes) = rig.send(listed::PATH, 0, &page, SessionKind::AdminPage, true, body);
-        match admin::read_reply::<listed::Answer>(status, &bytes).unwrap() { admin::Reply::Done(answer) => answer, admin::Reply::Refused(why) => panic!("{why:?}") }
-    };
-    let listed::Answer::List { rows, more } = ask(&rig, listed::Call::List { before: None, which: Which::All }) else { panic!() };
+    let listed::Answer::List { rows, more } = rig.listed(&page, listed::Call::List { before: None, which: Which::All }) else { panic!() };
     let titles: Vec<_> = rows.iter().map(|row| (row.account.get(), row.row.what.title().to_owned())).collect();
     assert_eq!((titles, more), (vec![(rig.made[2].number, "Marsh Bell".to_owned()), (rig.made[1].number, "Isobar".to_owned())], false));
-    let listed::Answer::Row(row) = ask(&rig, listed::Call::TakeBack(ana.row)) else { panic!() };
+    let listed::Answer::Row(row) = rig.listed(&page, listed::Call::TakeBack(ana.row)) else { panic!() };
     assert_eq!((row.row.state, row.account.get()), (State::TakenBack, rig.made[1].number));
     assert_eq!(rig.world().jobs[0].status, "cancelled");
-    let listed::Answer::Row(row) = ask(&rig, listed::Call::Again(ana.row)) else { panic!() };
+    let listed::Answer::Row(row) = rig.listed(&page, listed::Call::Again(ana.row)) else { panic!() };
     assert_eq!(row.row.state, State::Asked);
     rig.told();
     assert_eq!(rig.world().jobs[0].status, "pending");
-    let listed::Answer::List { rows, .. } = ask(&rig, listed::Call::List { before: Some(ana.row), which: Which::Open }) else { panic!() };
+    let listed::Answer::List { rows, .. } = rig.listed(&page, listed::Call::List { before: Some(ana.row), which: Which::Open }) else { panic!() };
     assert!(rows.is_empty());
+}
+
+#[test]
+fn suggestions_are_asked_for_as_the_person_and_say_whom_they_are_like() {
+    let rig = Rig::new("suggest");
+    let Answer::Suggested { artists } = rig.call(1, Call::Suggest) else { panic!() };
+    let said: Vec<_> = artists.iter().map(|one| (one.artist.name.as_str(), one.line(), one.artist.picture.is_some())).collect();
+    assert_eq!(said[0], ("Saffron Pylon", "Like Møkkelby Støv and Vesna Karrow".to_owned(), true));
+    assert_eq!(said[1].1, "Like Q/A: \"Quibble\" & <Angles>?");
+    assert_eq!(rig.world().calls, [("ana".to_owned(), Method::GET, "/api/discover".to_owned())]);
+    rig.world().refuse.push(("/api/discover", 503, "{\"error\":\"Later\"}"));
+    assert_eq!(rig.call(1, Call::Suggest), Answer::Refused { reason: Refusal::Unreachable });
+}
+
+#[test]
+fn an_artists_page_has_what_is_popular_who_is_alike_and_their_story() {
+    let rig = Rig::new("beside");
+    let Answer::Artist { albums, beside, .. } = rig.call(1, Call::Artist { artist_id: Mbid::new(HOLLOW).unwrap() }) else { panic!() };
+    assert_eq!((albums.len(), beside.popular.len()), (4, 3));
+    let first = &beside.popular[0];
+    assert_eq!((first.song.title.as_str(), first.song.artist.as_str(), first.song.length_ms), ("Marsh Bell", "Brindle Hollow", Some(48_000)));
+    assert!(first.song.recording_id.is_some() && first.song.album_id.is_some() && first.picture.is_some());
+    assert!(!beside.similar.is_empty() && beside.similar.iter().all(|artist| artist.name.as_str() != "Brindle Hollow"));
+    assert!(beside.story.unwrap().as_str().ends_with("an & and a <tag>."), "plain text, as it is");
+}
+
+#[test]
+fn a_clip_is_an_address_on_the_web_and_nobody_goes_there_from_here() {
+    let rig = Rig::new("clip");
+    let What::Song(wanted) = song("Isobar") else { panic!() };
+    let clip = |rig: &Rig| rig.call(1, Call::Clip { song: wanted.clone() });
+    assert_eq!(clip(&rig), Answer::Refused { reason: Refusal::NoClip });
+    rig.world().clip = Some("https://audio-ssl.itunes.apple.com/lab/1.m4a");
+    let Answer::Sound { sound: Sound::Clip(address) } = clip(&rig) else { panic!() };
+    assert_eq!(address.as_str(), "https://audio-ssl.itunes.apple.com/lab/1.m4a");
+    // Never one at home, or without its lock.
+    for place in ["http://audio-ssl.itunes.apple.com/lab/1.m4a", "https://aurral.lan/1.m4a", "https://127.0.0.1/1.m4a", "/api/previews"] {
+        rig.world().clip = Some(place);
+        assert_eq!(clip(&rig), Answer::Refused { reason: Refusal::NoClip }, "{place}");
+    }
+    assert!(rig.world().calls.iter().all(|(who, _, path)| who == "ana" && path == "/api/deezer/preview"));
+    rig.world().refuse.push(("/api/deezer", 502, "{\"error\":\"Deezer is unavailable\"}"));
+    assert_eq!(clip(&rig), Answer::Refused { reason: Refusal::Unreachable });
+}
+
+/// Ana's song, with a file that is held for it.
+fn with_a_held_file(test: &str) -> (Rig, This) {
+    let mut rig = Rig::new(test);
+    rig.ask(1, song("Isobar"));
+    rig.told();
+    rig.world().failing = Some("downloaded file is 20.0s longer than the requested track: /downloads/secret-path");
+    rig.world().block("Isobar", 77);
+    rig.look();
+    let row = rig.mine(1).remove(0);
+    assert_eq!((row.state, row.held.len(), row.may_decide), (State::Check, 1, true));
+    assert_eq!((row.held[0].title.as_str(), row.held[0].words().as_str()), ("Isobar", "It's longer than the song"));
+    let this = row.held[0].this(row.row);
+    (rig, this)
+}
+
+#[test]
+fn a_held_file_is_heard_with_a_ticket_and_by_nobody_else() {
+    let (rig, this) = with_a_held_file("listen");
+    assert_eq!(rig.call(2, Call::Listen { this: this.clone() }), Answer::Refused { reason: Refusal::NoSuchRow }, "it is not Ben's");
+    let ticket = rig.ticket(1, &this);
+    let whole = b"fLaC of Isobar, found at 77".to_vec();
+    assert_eq!(rig.hear(&ticket, None), (200, Some("audio/flac".into()), None, whole.clone()));
+    assert_eq!(rig.hear(&ticket, Some("bytes=0-3")), (206, Some("audio/flac".into()), Some("bytes 0-3/27".into()), whole[..4].to_vec()));
+    assert_eq!(rig.hear(&ticket, Some("bytes=8-")).3, whole[8..]);
+    assert_eq!((rig.hear(&ticket, Some("bytes=99-")).0, rig.hear(&ticket, Some("bytes=99-")).3), (416, Vec::new()));
+    assert_eq!(rig.hear(&ticket, Some("bytes=0-1,4-5")).0, 200, "a form that is not passed on");
+    for wrong in ["", "x", &"0".repeat(64), &ticket[1..]] { assert_eq!(rig.hear(wrong, None).0, 404); }
+    // Another file was found for the same song: the ticket is not for that one.
+    rig.world().block("Isobar", 88);
+    assert_eq!(rig.hear(&ticket, None).0, 404);
+    assert_eq!(rig.call(1, Call::Listen { this: this.clone() }), Answer::Refused { reason: Refusal::NotNow });
+    let next = This { found_ms: 88, ..this };
+    let ticket = rig.ticket(1, &next);
+    assert_eq!(rig.hear(&ticket, None).0, 200);
+    rig.bench.advance(asks::TICKET_MS);
+    assert_eq!(rig.hear(&ticket, None).0, 404, "its quarter of an hour is over");
+    let ticket = rig.ticket(1, &next);
+    rig.call(1, Call::TakeBack { row: next.row });
+    assert_eq!(rig.hear(&ticket, None).0, 404, "and so is the request");
+}
+
+#[test]
+fn only_the_newest_few_of_a_persons_tickets_are_good() {
+    let (rig, this) = with_a_held_file("tickets");
+    let tickets: Vec<String> = (0..6).map(|_| { rig.bench.advance(1); rig.ticket(1, &this) }).collect();
+    let good: Vec<bool> = tickets.iter().map(|ticket| rig.hear(ticket, None).0 == 200).collect();
+    assert_eq!(good, [false, false, true, true, true, true]);
+}
+
+#[test]
+fn a_held_file_that_is_kept_is_here_at_once_and_one_that_is_not_is_looked_for_again() {
+    let (rig, this) = with_a_held_file("keep");
+    assert_eq!(rig.call(2, Call::Keep { this: this.clone() }), Answer::Refused { reason: Refusal::NoSuchRow });
+    let other = This { found_ms: 78, ..this.clone() };
+    assert_eq!(rig.call(1, Call::Keep { this: other }), Answer::Refused { reason: Refusal::NotNow }, "not the file that was heard");
+    assert_eq!(rig.world().jobs[0].status, "blocked");
+    rig.world().calls.clear();
+    let Answer::Row { row } = rig.call(1, Call::Keep { this: this.clone() }) else { panic!() };
+    assert_eq!((row.state, row.held.len(), row.may_decide, row.arrived_ms.is_some()), (State::Here, 0, false, true));
+    let who: Vec<_> = rig.world().calls.iter().filter(|(_, _, path)| path.ends_with("/approve")).map(|(who, _, _)| who.clone()).collect();
+    assert_eq!(who, ["ana"], "it is hers to say");
+    assert_eq!(rig.call(1, Call::Another { this }), Answer::Refused { reason: Refusal::NotNow }, "said once already");
+
+    let (rig, this) = with_a_held_file("another");
+    let Answer::Row { row } = rig.call(1, Call::Another { this }) else { panic!() };
+    assert_eq!((row.state, row.why, row.held.len()), (State::Waiting, None, 0));
+    assert_eq!(rig.world().jobs[0].status, "pending");
+}
+
+#[test]
+fn the_admins_page_shows_what_is_held_and_decides_as_the_admin() {
+    let (rig, this) = with_a_held_file("page_held");
+    let page = rig.page();
+    let listed::Answer::List { rows, .. } = rig.listed(&page, listed::Call::List { before: None, which: Which::Open }) else { panic!() };
+    assert_eq!((rows.len(), rows[0].row.state, rows[0].row.held[0].this(rows[0].row.row)), (1, State::Check, this.clone()));
+    let other = This { found_ms: 78, ..this.clone() };
+    assert_eq!(rig.listed(&page, listed::Call::Keep(other)), listed::Answer::Not(Refusal::NotNow), "not the file the page showed");
+    let listed::Answer::Row(row) = rig.listed(&page, listed::Call::Another(this.clone())) else { panic!() };
+    assert_eq!((row.row.state, row.row.held.len()), (State::Waiting, 0));
+    rig.world().block("Isobar", 90);
+    rig.look();
+    rig.world().calls.clear();
+    let listed::Answer::Row(row) = rig.listed(&page, listed::Call::Keep(This { found_ms: 90, ..this.clone() })) else { panic!() };
+    assert_eq!((row.row.state, row.row.held.len()), (State::Here, 0));
+    let who: Vec<_> = rig.world().calls.iter().filter(|(_, _, path)| path.ends_with("/approve")).map(|(who, _, _)| who.clone()).collect();
+    assert_eq!(who, ["admin"]);
+    assert_eq!(rig.listed(&page, listed::Call::Keep(this)), listed::Answer::Not(Refusal::NotNow));
+}
+
+#[test]
+fn the_admins_page_says_what_aurral_takes_and_nothing_else_of_its_settings() {
+    let rig = Rig::new("sources");
+    let page = rig.page();
+    let read = |kinds: &[&'static str]| {
+        rig.world().kinds = kinds.to_vec();
+        rig.listed(&page, listed::Call::Sources {})
+    };
+    assert_eq!(read(&["flac-hires", "flac-standard"]), listed::Answer::Sources(listed::Sources { lossy: false, youtube: true }));
+    assert_eq!(read(&["flac-standard", "m4a-256"]), listed::Answer::Sources(listed::Sources { lossy: true, youtube: true }));
+    assert!(matches!(read(&[]), listed::Answer::Not(_)), "nothing is claimed that Aurral does not say");
+    let body = serde_json::to_vec(&listed::Asks { head: bench::head(page.restore), call: listed::Call::Sources {} }).unwrap();
+    rig.world().kinds = vec!["flac-standard"];
+    let (_, bytes) = rig.send(listed::PATH, 0, &page, SessionKind::AdminPage, true, body);
+    assert!(!String::from_utf8(bytes).unwrap().contains("secret"));
+}
+
+#[test]
+fn either_of_two_who_asked_may_decide_and_the_first_answer_counts() {
+    let mut rig = Rig::new("held-shared");
+    let rows = [rig.ask(1, song("Isobar")), rig.ask(2, song("Isobar"))];
+    rig.told();
+    rig.world().block("Isobar", 77);
+    rig.look();
+    let this = |who: usize| rig.mine(who)[0].held[0].this(rows[who - 1].row);
+    let (anas, bens) = (this(1), this(2));
+    // The job is in Ana's name: Ben's word is passed on by the admin.
+    let Answer::Row { row } = rig.call(2, Call::Keep { this: bens }) else { panic!() };
+    assert_eq!(row.state, State::Here);
+    assert_eq!(rig.call(1, Call::Another { this: anas }), Answer::Refused { reason: Refusal::NotNow });
+    rig.look();
+    assert_eq!(rig.state(1).0, State::Here);
+}
+
+#[test]
+fn an_album_lists_its_held_songs_and_each_is_decided_by_itself() {
+    let mut rig = Rig::new("held-album");
+    known(&mut rig.world(), 1, &["One", "Two", "Three"]);
+    let row = rig.ask(1, album("Small Hours", 1));
+    rig.told();
+    rig.world().block("Two", 90);
+    rig.world().block("One", 80);
+    rig.world().set("Three", "downloading");
+    rig.look();
+    let held = rig.mine(1).remove(0).held;
+    assert_eq!(held.iter().map(|held| held.title.as_str()).collect::<Vec<_>>(), ["One", "Two"], "the longest held first");
+    let Answer::Row { row } = rig.call(1, Call::Keep { this: held[0].this(row.row) }) else { panic!() };
+    assert_eq!((row.here, row.of, row.held.len()), (1, 3, 1));
+    let Answer::Row { row } = rig.call(1, Call::Another { this: held[1].this(row.row) }) else { panic!() };
+    assert_eq!((row.state, row.held.len(), row.may_decide), (State::Coming, 0, false));
+}
+
+#[test]
+fn a_held_file_whose_time_was_up_is_not_decided_any_more() {
+    let (rig, this) = with_a_held_file("held-late");
+    // Aurral threw it away between our look and the person's word.
+    rig.world().refuse.push(("POST /api/playlists/jobs/", 404, "{\"error\":\"Blocked job not found\"}"));
+    assert_eq!(rig.call(1, Call::Keep { this: this.clone() }), Answer::Refused { reason: Refusal::NotNow });
+    rig.world().away = true;
+    assert_eq!(rig.call(1, Call::Keep { this: this.clone() }), Answer::Refused { reason: Refusal::Unreachable });
+    assert_eq!(rig.call(1, Call::Listen { this }), Answer::Refused { reason: Refusal::Unreachable });
 }

@@ -123,9 +123,9 @@ People ask for a song or an album in the apps, and Aurral looks for it. Requests
 
 A person asks with their own Aurral account: Nexus makes that login for the one call and does not
 keep it. If their account in Aurral may not ask, the request says so. They cancel and retry with it
-too. The admin sign-in is used only to see how the requests stand, to stop or retry a download that
-Aurral has in another person's name, to stop Aurral looking for an album, and for what you do on the
-admin page. How the requests stand is one look that serves everybody: every
+too. The admin sign-in is used only to see how the requests stand, to stop, retry or decide about a
+download that Aurral has in another person's name, to fetch a file that waits for a check, to stop
+Aurral looking for an album, and for what you do on the admin page. How the requests stand is one look that serves everybody: every
 10 seconds while somebody has Requests open, every minute while anything is unfinished, and
 otherwise not at all.
 
@@ -143,6 +143,16 @@ unless somebody else still waits for it.
 The admin page's **What has been asked for** shows everybody's requests with who asked, and can
 cancel one or try it again. Aurral does one job for two people who ask for the same thing, so
 cancelling one person's request leaves the job alone while somebody else still waits for it.
+
+When Aurral finds a file and isn't sure it is the right song, the request says **Needs a check**. The
+person who asked can listen to it, keep it, or have Aurral look for another; if nobody does within
+three days, Aurral looks for another by itself. The file passes through Nexus and is not kept there.
+It is fetched with a ticket that is good for that one file and for 15 minutes, and travels in a
+header (`X-Nexus-Sound`), never in an address.
+
+Suggested artists, and what an artist's page has beside the albums, come from Aurral. **30 seconds
+of a song** come from Apple: Nexus gives the app the address, and the app fetches it from there
+itself, without any sign-in.
 
 Aurral's own error texts are not shown or written to the log, as they can name files and addresses.
 

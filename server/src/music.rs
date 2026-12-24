@@ -19,17 +19,23 @@
 //! carries a token made from the password, is wiped once sent where its buffer is this
 //! request's alone.
 
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::http::header::{AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST};
-use axum::http::{Method, Request};
+use axum::http::header::{AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, RANGE};
+use axum::http::{HeaderMap, Method, Request};
 use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::{Frame, Incoming, SizeHint};
+use hyper::client::conn::http1::SendRequest;
 use hyper_util::rt::TokioIo;
 use nexus_core::nexus::music::{self, Post};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::time::Sleep;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::{self, ClientConfig, RootCertStore, pki_types::ServerName};
 use zeroize::Zeroize;
@@ -121,20 +127,12 @@ impl MusicClient {
         &self, address: &str, path: &str, method: Method, authorization: Option<&str>,
         content_type: &'static str, body: &[u8], ceiling: usize, within: Duration,
     ) -> Detailed {
-        let url = url::Url::parse(address).ok()?;
-        let port = url.port_or_known_default()?;
-        let (connect, name) = match url.host()? {
-            url::Host::Domain(domain) => (domain.to_string(), ServerName::try_from(domain.to_string()).ok()?),
-            url::Host::Ipv4(ip) => (ip.to_string(), ServerName::IpAddress(std::net::IpAddr::V4(ip).into())),
-            url::Host::Ipv6(ip) => (ip.to_string(), ServerName::IpAddress(std::net::IpAddr::V6(ip).into())),
-        };
-        let authority = url[url::Position::BeforeHost..url::Position::AfterPort].to_string();
-        let target = format!("{}{}", url.path().trim_end_matches('/'), path);
+        let place = Place::of(address)?;
         let mut form = Bytes::from(body.to_vec());
         let mut request = Request::builder()
             .method(method)
-            .uri(target)
-            .header(HOST, authority)
+            .uri(format!("{}{path}", place.base))
+            .header(HOST, &place.authority)
             .header(CONTENT_TYPE, content_type)
             .header(CONTENT_LENGTH, form.len())
             .header(CONNECTION, "close");
@@ -143,14 +141,12 @@ impl MusicClient {
         }
         let request = request.body(Full::new(form.clone())).ok()?;
         let answered = tokio::time::timeout(within, async {
-            let tcp = TcpStream::connect((connect.as_str(), port)).await.ok()?;
-            match url.scheme() {
-                "http" => exchange(tcp, request, ceiling).await,
-                "https" => {
-                    let tls = TlsConnector::from(self.tls.clone()).connect(name, tcp).await.ok()?;
-                    exchange(tls, request, ceiling).await
-                }
-                _ => None,
+            let tcp = TcpStream::connect((place.connect.as_str(), place.port)).await.ok()?;
+            if place.https {
+                let tls = TlsConnector::from(self.tls.clone()).connect(place.name, tcp).await.ok()?;
+                exchange(tls, request, ceiling).await
+            } else {
+                exchange(tcp, request, ceiling).await
             }
         })
         .await
@@ -162,6 +158,94 @@ impl MusicClient {
         }
         answered
     }
+}
+
+/// An address taken apart: where to connect, and what to say there.
+struct Place { connect: String, port: u16, name: ServerName<'static>, https: bool, authority: String, base: String }
+
+impl Place {
+    fn of(address: &str) -> Option<Place> {
+        let url = url::Url::parse(address).ok()?;
+        let https = match url.scheme() { "http" => false, "https" => true, _ => return None };
+        let (connect, name) = match url.host()? {
+            url::Host::Domain(domain) => (domain.to_string(), ServerName::try_from(domain.to_string()).ok()?),
+            url::Host::Ipv4(ip) => (ip.to_string(), ServerName::IpAddress(std::net::IpAddr::V4(ip).into())),
+            url::Host::Ipv6(ip) => (ip.to_string(), ServerName::IpAddress(std::net::IpAddr::V6(ip).into())),
+        };
+        Some(Place {
+            connect, port: url.port_or_known_default()?, name, https,
+            authority: url[url::Position::BeforeHost..url::Position::AfterPort].to_string(),
+            base: url.path().trim_end_matches('/').to_owned(),
+        })
+    }
+}
+
+/// How long a body that is passed on may say nothing.
+const SILENT_WITHIN: Duration = Duration::from_secs(10);
+
+/// An answer of which only the head was read: its body is passed on as it comes, and is never
+/// here as a whole. The connection ends with it.
+pub(crate) struct Opened { pub status: u16, pub headers: HeaderMap, pub body: Flowing }
+
+pub(crate) struct Flowing {
+    body: Incoming,
+    silent: Option<Pin<Box<Sleep>>>,
+    /// Given back when the last of it is sent, or nobody wants it any more.
+    place: Option<OwnedSemaphorePermit>,
+    _sender: SendRequest<Full<Bytes>>,
+    _driving: Driving,
+}
+
+impl Flowing {
+    pub(crate) fn with(self, place: OwnedSemaphorePermit) -> Self { Self { place: Some(place), ..self } }
+}
+
+impl hyper::body::Body for Flowing {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let this = self.get_mut();
+        if let Poll::Ready(frame) = Pin::new(&mut this.body).poll_frame(cx) {
+            this.silent = None;
+            if frame.is_none() { this.place = None; }
+            return Poll::Ready(frame.map(|frame| frame.map_err(std::io::Error::other)));
+        }
+        let silent = this.silent.get_or_insert_with(|| Box::pin(tokio::time::sleep(SILENT_WITHIN)));
+        silent.as_mut().poll(cx).map(|()| Some(Err(std::io::ErrorKind::TimedOut.into())))
+    }
+
+    fn is_end_stream(&self) -> bool { self.body.is_end_stream() }
+
+    fn size_hint(&self) -> SizeHint { self.body.size_hint() }
+}
+
+impl MusicClient {
+    /// One `GET`, of which the answer's head is read: no redirect is followed, and the body is
+    /// for whoever asked to read or to drop.
+    pub(crate) async fn open(&self, address: &str, path: &str, authorization: &str, range: Option<&str>, within: Duration) -> Option<Opened> {
+        let place = Place::of(address)?;
+        let mut request = Request::builder().method(Method::GET).uri(format!("{}{path}", place.base))
+            .header(HOST, &place.authority).header(AUTHORIZATION, authorization).header(CONNECTION, "close");
+        if let Some(range) = range { request = request.header(RANGE, range); }
+        let request = request.body(Full::new(Bytes::new())).ok()?;
+        tokio::time::timeout(within, async {
+            let tcp = TcpStream::connect((place.connect.as_str(), place.port)).await.ok()?;
+            if place.https {
+                begin(TlsConnector::from(self.tls.clone()).connect(place.name, tcp).await.ok()?, request).await
+            } else {
+                begin(tcp, request).await
+            }
+        }).await.ok().flatten()
+    }
+}
+
+async fn begin(io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static, request: Request<Full<Bytes>>) -> Option<Opened> {
+    let (mut sender, connection) = hyper::client::conn::http1::Builder::new().max_buf_size(ANSWER_HEAD_MAX_BYTES).handshake(TokioIo::new(io)).await.ok()?;
+    let driving = Driving(tokio::spawn(async move { let _ = connection.await; }));
+    let (head, body) = sender.send_request(request).await.ok()?.into_parts();
+    let body = Flowing { body, silent: None, place: None, _sender: sender, _driving: driving };
+    Some(Opened { status: head.status.as_u16(), headers: head.headers, body })
 }
 
 /// What one look at an address found (A1): no answer; an answer whose body was more than the
