@@ -469,7 +469,9 @@ pub enum Looked {
 
 pub fn looked(id: &str, answer: ApiResult<Song>) -> Looked {
     match answer {
-        Ok(song) if song.id == id => Looked::Found(Box::new(song)),
+        // (The same recording under another form of its id is that song: it stays under the
+        // id it was played as.)
+        Ok(song) if crate::ids::same(&song.id, id) => Looked::Found(Box::new(Song { id: id.to_owned(), ..song })),
         // (Subsonic's "the requested data was not found".)
         Err(ApiError::Server { code: 70, .. }) => Looked::Gone,
         _ => Looked::NotNow,

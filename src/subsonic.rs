@@ -24,6 +24,9 @@ pub enum ApiError {
     NotSubsonic(String),
     /// A gateway reported the music server unavailable in place of a Subsonic answer.
     Gateway(u16),
+    /// The request went, and whether it was done isn't known; nor may it be sent again (a play:
+    /// `Client::scrobble_at`).
+    Lost,
     /// The server understood the request and refused it.
     Server { code: i64, message: String },
 }
@@ -46,6 +49,7 @@ impl fmt::Display for ApiError {
         match self {
             _ if self.not_accepted() => f.write_str(REFUSED),
             ApiError::Network(m) => write!(f, "Can't reach the server. {m}"),
+            ApiError::Lost => write!(f, "The server didn't answer."),
             ApiError::Gateway(status) => write!(f, "Your music server isn't answering (HTTP status {status})."),
             ApiError::NotSubsonic(m) => {
                 write!(f, "That address didn't answer like a music server. {m}")
@@ -151,6 +155,12 @@ struct ProofState {
     found: String,
 }
 
+thread_local! {
+    /// Whether any byte of a request has left on this thread since this was cleared (only
+    /// `scrobble_at` asks). A connection that was never made sends none.
+    static LEFT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// How long the ping that proves a login may take.
 const PROOF_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -211,6 +221,7 @@ mod gated {
             if !(self.allow)() {
                 return Err(ureq::Error::Io(std::io::Error::other(super::REFUSED)));
             }
+            super::LEFT.set(true);
             self.inner.transmit_output(amount, timeout)
         }
 
@@ -1319,10 +1330,19 @@ impl Client {
     }
 
     /// Records that a song was played at an earlier time (milliseconds since 1970).
+    ///
+    /// The server counts the same play twice if it is sent twice. So it may be sent again only if
+    /// it certainly didn't arrive: it never left, the sign-in was refused, or something in front
+    /// of the server said the server wasn't there (502, 503). Anything else without an answer is
+    /// `ApiError::Lost`, and the play is let go (the contract, 2.1).
     pub fn scrobble_at(&self, id: &str, at: i64) -> ApiResult<()> {
         let at = at.to_string();
-        self.call::<serde_json::Value>("scrobble", &[("id", id), ("submission", "true"), ("time", &at)], None)
-            .map(drop)
+        LEFT.set(false);
+        let sent = self.call::<serde_json::Value>("scrobble", &[("id", id), ("submission", "true"), ("time", &at)], None);
+        match sent {
+            Err(ApiError::Network(_) | ApiError::NotSubsonic(_) | ApiError::Gateway(504)) if LEFT.get() => Err(ApiError::Lost),
+            sent => sent.map(drop),
+        }
     }
 
     /// Rates a song from 1 to 5 stars; 0 removes the rating.
@@ -2187,6 +2207,39 @@ mod tests {
         assert!(client.refused());
         assert!(client.cover("here", 500).is_err());
         assert_eq!(count(), before + 5, "a refused sign-in is not sent again");
+    }
+
+    /// A play is sent again only where it can't have been counted.
+    #[test]
+    fn a_play_that_may_have_arrived_is_never_one_to_send_again() {
+        use std::io::Write;
+        let address = fake::server(|target, _, stream| {
+            let part = |status: &str| format!("HTTP/1.1 {status}\r\nContent-Length: 6\r\nConnection: close\r\n\r\n<html>");
+            let _ = match target {
+                t if t.contains("id=done") => return fake::ok(stream, ""),
+                t if t.contains("id=away") => return fake::failed(stream, 70),
+                // (No answer at all: the connection just closes.)
+                t if t.contains("id=silent") => return,
+                t if t.contains("id=502") => write!(stream, "{}", part("502 Bad Gateway")),
+                t if t.contains("id=503") => write!(stream, "{}", part("503 Service Unavailable")),
+                t if t.contains("id=504") => write!(stream, "{}", part("504 Gateway Timeout")),
+                _ => write!(stream, "{}", part("500 Internal Server Error")),
+            };
+        });
+        let client = Client::from_pair(&address, "someone", "salt", "token");
+        assert!(client.scrobble_at("done", 5).is_ok());
+        assert!(matches!(client.scrobble_at("away", 5), Err(ApiError::Server { code: 70, .. })));
+        for id in ["silent", "504", "500"] {
+            assert!(matches!(client.scrobble_at(id, 5), Err(ApiError::Lost)), "{id}: it may be there");
+        }
+        assert!(matches!(client.scrobble_at("502", 5), Err(ApiError::Gateway(502))));
+        assert!(matches!(client.scrobble_at("503", 5), Err(ApiError::Gateway(503))));
+        // Nothing listens there: it never left. Nor does it in Offline mode.
+        let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let gone = Client::from_pair(&format!("http://{nobody}"), "someone", "salt", "token");
+        assert!(matches!(gone.scrobble_at("a", 5), Err(ApiError::Network(_))));
+        client.set_offline(true);
+        assert!(matches!(client.scrobble_at("done", 5), Err(ApiError::Network(_))));
     }
 
     /// What a cover's answer may lead to, and the size asked of the Cover Art Archive.

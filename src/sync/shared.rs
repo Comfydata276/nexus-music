@@ -50,9 +50,13 @@ static HTTP: std::sync::LazyLock<SharingWorkers> = std::sync::LazyLock::new(Shar
 
 pub(crate) type Opened = Option<(Entry, io::Result<Projection>, Option<(String, bool)>)>;
 
+/// Whether the queue, its place and the rest may be shared through the music server itself (its
+/// saved play queue, and a playlist of the app's): **never in 1.x** (the contract, 2.1), where only
+/// the Nexus server is asked. The tests of that code run it until it is deleted (M2).
 pub(super) fn legacy_service_allowed() -> bool {
-    !crate::nexus::shared_state_enabled()
-        || crate::nexus::link_account().is_some_and(|(_, capability)| capability == Some(true))
+    cfg!(test)
+        && (!crate::nexus::shared_state_enabled()
+            || crate::nexus::link_account().is_some_and(|(_, capability)| capability == Some(true)))
 }
 
 fn sharing_capability_note(capability: Option<bool>) -> &'static str {

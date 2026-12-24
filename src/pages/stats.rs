@@ -50,7 +50,7 @@ impl Sources<'_> {
     }
 
     pub fn song(&self, id: &str) -> Option<&crate::subsonic::Song> {
-        self.library?.songs.iter().find(|s| s.id == id)
+        self.library?.song(id)
     }
 
     pub fn artist_cover(&self, id: Option<&str>) -> Option<&str> {

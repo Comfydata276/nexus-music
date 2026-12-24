@@ -866,8 +866,13 @@ fn start_facts(song: &crate::subsonic::Song, player: StartPlayer<'_>, from: &Pla
 }
 
 fn journal_id(id: &str) -> Option<String> {
-    // Do not clone an arbitrarily large music ID into the hand-off. Core validates
-    // exact IDs and prepares the display strings once it builds the record.
+    // An id that can't be carried (core's rule) is left out here, with nothing copied: a play
+    // of such a song isn't recorded, and where one was played from is then not said.
+    crate::ids::ok(id).then(|| id.to_owned())
+}
+
+/// A mix's id is the app's own, and holds a genre's name: any text that isn't too long.
+fn mix_id(id: &str) -> Option<String> {
     (id.chars().take(events::TEXT_CHARS + 1).count() <= events::TEXT_CHARS).then(|| id.to_owned())
 }
 
@@ -885,7 +890,7 @@ fn played_from(route: &str, song: &crate::subsonic::Song) -> events::PlayedFrom 
     if kind == "search" {
         return search_origin(id).unwrap_or(PlayedFrom::Queue);
     }
-    let Some(id) = journal_id(id) else { return PlayedFrom::Queue };
+    let Some(id) = (if kind == "mix" { mix_id(id) } else { journal_id(id) }) else { return PlayedFrom::Queue };
     match kind {
         "album" => PlayedFrom::Album { id },
         "playlist" => PlayedFrom::Playlist { id },
@@ -1265,6 +1270,23 @@ pub(crate) mod tests {
         let claims = std::fs::read_dir(probe.claims(&root)).map_or(0, Iterator::count);
         assert_eq!(claims, if held { 2_000 } else { 0 });
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// A mix's id is the app's own: a genre's name in it never costs the play its origin. An id
+    /// of the server's that can't be carried is left out.
+    #[test]
+    fn where_a_play_is_from_with_aurrals_ids_and_the_apps_own() {
+        use events::PlayedFrom;
+        let song = crate::subsonic::Song::default();
+        let from = |route: &str| played_from(route, &song);
+        assert_eq!(from("mix:genre:Post Rock"), PlayedFrom::Mix { id: "genre:Post Rock".into() });
+        assert_eq!(from("mix:genre:Cançó"), PlayedFrom::Mix { id: "genre:Cançó".into() });
+        assert_eq!(from("album:album:release-group:7a"), PlayedFrom::Album { id: "album:release-group:7a".into() });
+        assert_eq!(from("playlist:shared:6f"), PlayedFrom::Playlist { id: "shared:6f".into() });
+        assert_eq!(from("album:not an id"), PlayedFrom::Queue);
+        let long = format!("song:name:track:{}", "%E6%BD%AE".repeat(60));
+        assert_eq!(journal_id(&long).as_deref(), Some(long.as_str()), "longer than any title is allowed");
+        assert_eq!(journal_id(&"a".repeat(1025)), None);
     }
 
     #[test]

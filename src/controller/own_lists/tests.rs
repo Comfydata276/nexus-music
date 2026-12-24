@@ -93,7 +93,8 @@ impl Library {
     /// A reading's answer, as the server stands now (None: not a reading).
     fn read(&self, path: &str, query: &str) -> Option<Reply> {
         let other = params(query, "u").contains(&"other");
-        let id = params(query, "id").first().copied().unwrap_or_default();
+        let id = params(query, "id").first().copied().unwrap_or_default().replace("%3A", ":");
+        let id = id.as_str();
         Some(match path {
             "/rest/getStarred2" => {
                 let liked = if other { &self.other_liked } else { &self.liked };
@@ -104,14 +105,14 @@ impl Library {
                 Reply::Ok(format!(
                     r#""playlist":{{"id":"q","name":"{name}","songCount":{},"entry":[{}]}}"#,
                     songs.len(),
-                    songs.iter().map(|id| entries(&[id.clone()], self.liked.contains(id))).collect::<Vec<_>>().join(",")
+                    songs.iter().map(|id| entries(&[id.clone()], self.likes(id))).collect::<Vec<_>>().join(",")
                 ))
             }
             "/rest/getPlaylist" if self.deleted => Reply::Fail(70),
             "/rest/getPlaylist" => Reply::Ok(format!(
                 r#""playlist":{{"id":"p","name":"{}","songCount":{},"entry":[{}]}}"#,
                 self.name, self.playlist.len(),
-                self.playlist.iter().map(|id| entries(&[id.clone()], self.liked.contains(id))).collect::<Vec<_>>().join(",")
+                self.playlist.iter().map(|id| entries(&[id.clone()], self.likes(id))).collect::<Vec<_>>().join(",")
             )),
             "/rest/getPlaylists" if self.deleted => Reply::Ok(r#""playlists":{"playlist":[]}"#.into()),
             "/rest/getPlaylists" => {
@@ -124,7 +125,7 @@ impl Library {
             "/rest/getAlbum" => Reply::Ok(format!(
                 r#""album":{{"id":"a","name":"Field","songCount":{},"song":[{}]}}"#,
                 self.album.len(),
-                self.album.iter().map(|id| entries(&[id.clone()], self.liked.contains(id))).collect::<Vec<_>>().join(",")
+                self.album.iter().map(|id| entries(&[id.clone()], self.likes(id))).collect::<Vec<_>>().join(",")
             )),
             "/rest/getArtist" => Reply::Ok(
                 r#""artist":{"id":"art-1","name":"Slow Signal","coverArt":"ar-1","album":[{"id":"al-1","name":"Long Hours","artist":"Slow Signal","artistId":"art-1","year":2023}]}"#.into(),
@@ -132,7 +133,7 @@ impl Library {
             "/rest/getArtistInfo2" => Reply::Ok(r#""artistInfo2":{"biography":""}"#.into()),
             "/rest/getTopSongs" => Reply::Ok(format!(r#""topSongs":{{"song":[{}]}}"#, entries(&self.top_songs, false))),
             "/rest/getSong" => {
-                let liked = self.liked.iter().any(|liked| liked == id);
+                let liked = self.likes(id);
                 Reply::Ok(format!(r#""song":{}"#, entries(&[id.to_string()], liked)))
             }
             "/rest/getSimilarSongs" => Reply::Ok(r#""similarSongs":{"song":[]}"#.into()),
@@ -141,16 +142,21 @@ impl Library {
         })
     }
 
+    /// One heart for a recording, whichever of its albums' ids it is asked by, as Aurral has it.
+    fn likes(&self, id: &str) -> bool {
+        self.liked.iter().any(|liked| crate::ids::same(liked, id))
+    }
+
     /// A write, carried out now.
     fn write(&mut self, path: &str, query: &str) -> Reply {
-        let id = params(query, "id").first().copied().unwrap_or_default().to_string();
+        let id = params(query, "id").first().copied().unwrap_or_default().replace("%3A", ":");
         match path {
             "/rest/star" => {
-                if !self.liked.contains(&id) {
+                if !self.likes(&id) {
                     self.liked.insert(0, id);
                 }
             }
-            "/rest/unstar" => self.liked.retain(|liked| *liked != id),
+            "/rest/unstar" => self.liked.retain(|liked| !crate::ids::same(liked, &id)),
             "/rest/updatePlaylist" => {
                 if let Some(name) = params(query, "name").first() {
                     self.name = name.to_string();
@@ -1191,6 +1197,48 @@ fn c59_closing_a_reopen_within_five_seconds_does_not_miss_a_change() {
 /// carried out after the app has gone; at the restart the server ends unliked, the heart is
 /// empty and nothing stays written down. On b72f739 nothing was written down at Quit (and a
 /// press replacing one written down was not), so the server kept the like.
+/// Aurral lists a recording once for each album it is on, and keeps one heart for it. A heart
+/// pressed on the second album shows on every row of the song, settles, and leaves all of them
+/// again; Liked songs has it once.
+#[test]
+fn a_heart_pressed_on_a_songs_second_album_is_that_songs_heart() {
+    const FIRST: &str = "song:recording:tide";
+    const SECOND: &str = "album-song:18:recording:tide";
+    let rig = Rig::new(&["alder"], &[]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Liked, &["alder"]);
+    rig.lib().album = ids(&[SECOND, "cedar", FIRST]);
+    rig.open_read(Route::Album("a".into()), &[SECOND, "cedar", FIRST]);
+    on_bar(ctl, FIRST);
+    let bar = || ctl.ui.global::<ui::Player>().get_track();
+    let row = |id: &str| ctl.tracks_model.row_data(rig.row_of(id)).unwrap();
+    rig.hold("/rest/star", 1);
+    ctl.toggle_song_star(&song(SECOND));
+    let sent = rig.held("/rest/star");
+    for track in [row(FIRST), row(SECOND), bar()] {
+        assert!(track.starred && track.star_pending, "every heart of it, on its way: {track:?}");
+    }
+    assert!(!row("cedar").starred);
+    assert!(ctl.like_pending(FIRST) && ctl.like_pending(SECOND));
+    rig.release(sent, Release::Answer);
+    rig.until("settled", |ctl| !ctl.like_pending(SECOND));
+    rig.settle();
+    for track in [row(FIRST), row(SECOND), bar()] {
+        assert!(track.starred && !track.star_pending, "{track:?}");
+    }
+    assert_eq!(rig.liked_on_server(), [FIRST, "alder"], "asked for as the recording");
+    assert_eq!(rig.kept(LIKED).unwrap().len(), 2, "once in Liked songs");
+    // Taken off by the other of its rows.
+    ctl.toggle_song_star(&Song { starred: Some(String::new()), ..song(FIRST) });
+    rig.until("settled", |ctl| !ctl.like_pending(FIRST));
+    rig.settle();
+    for track in [row(FIRST), row(SECOND), bar()] {
+        assert!(!track.starred && !track.star_pending, "{track:?}");
+    }
+    assert_eq!(rig.kept(LIKED), Some(ids(&["alder"])));
+    assert!(rig.written_down().is_empty());
+}
+
 #[test]
 fn c59_a2_quit_with_an_unlike_behind_a_like_on_its_way_ends_unliked_after_a_restart() {
     let mut rig = Rig::new(&["alder"], &[]);

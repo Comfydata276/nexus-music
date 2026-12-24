@@ -162,7 +162,7 @@ pub(crate) fn fault(place: FaultPlace, shape: FaultShape) {
 
 pub(crate) fn connection_shape(error: &crate::subsonic::ApiError) -> FaultShape {
     match error {
-        crate::subsonic::ApiError::Network(_) | crate::subsonic::ApiError::Gateway(_) => FaultShape::Connection,
+        crate::subsonic::ApiError::Network(_) | crate::subsonic::ApiError::Lost | crate::subsonic::ApiError::Gateway(_) => FaultShape::Connection,
         crate::subsonic::ApiError::NotSubsonic(_) => FaultShape::UnexpectedAnswer,
         crate::subsonic::ApiError::Server { .. } => FaultShape::Refused,
     }
@@ -200,7 +200,7 @@ impl Session {
         pc.unreachable = ctl.unreachable.get();
         pc.sharing = ctl.shared_enabled().unwrap_or_else(|| ctl.sync_on());
         pc.output = SOUND_OUTPUT.get();
-        pc.library_songs = crate::search::current().map_or(0, |index| index.library.songs.len() as u64);
+        pc.library_songs = crate::search::current().map_or(0, |index| index.recordings as u64);
         pc.downloads = ctl.downloads.borrow().downloaded_count() as u64;
         pc.pending = (ctl.pending.borrow().len() as u64).saturating_add(ctl.sending.borrow().len() as u64);
         let mut observations = OBSERVED.take();

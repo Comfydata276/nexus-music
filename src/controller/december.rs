@@ -63,7 +63,7 @@ impl Controller {
         block.rows.iter().enumerate().filter_map(|(i, row)| {
             let id = row.track.id;
             if id.is_empty() { return None; }
-            index.library.songs.iter().find(|s| s.id == id.as_str()).map(|s| (i, s.clone()))
+            index.song(&id).map(|s| (i, s.clone()))
         }).collect()
     }
 

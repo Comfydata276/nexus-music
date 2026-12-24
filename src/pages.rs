@@ -1040,7 +1040,7 @@ fn search(client: &Client, query: &str) -> ApiResult<PageData> {
             crate::search::Results {
                 artists: found.artists.iter().map(CardData::artist).collect(),
                 albums: found.albums.iter().map(CardData::album).collect(),
-                songs: found.songs,
+                songs: crate::ids::one_of_each(found.songs, |song| &song.id),
                 artist_first: false,
             }
         }
@@ -1193,8 +1193,8 @@ fn playlist_extras(client: &Client, page: &PageData) -> Option<PageData> {
     if page.songs.is_empty() {
         return None;
     }
-    let listed: std::collections::HashSet<&str> = page.songs.iter().map(|song| song.id.as_str()).collect();
-    // The same song from another album is no suggestion either.
+    let listed: std::collections::HashSet<_> = page.songs.iter().map(|song| crate::ids::recording(&song.id)).collect();
+    // The same song from another album is no suggestion either, nor another recording of it.
     let named: std::collections::HashSet<(String, String)> = page.songs.iter().map(|song| (plain(&song.title), plain(&song.artist))).collect();
     let mut seeds: Vec<&Song> = page.songs.iter().filter(|song| song.radio_url.is_empty()).collect();
     fastrand::shuffle(&mut seeds);
@@ -1205,7 +1205,7 @@ fn playlist_extras(client: &Client, page: &PageData) -> Option<PageData> {
     });
     let mut picks: Vec<Song> = Vec::new();
     let take = |song: &Song, picks: &mut Vec<Song>| {
-        let known = listed.contains(song.id.as_str()) || named.contains(&(plain(&song.title), plain(&song.artist))) || picks.iter().any(|pick| pick.id == song.id);
+        let known = listed.contains(&crate::ids::recording(&song.id)) || named.contains(&(plain(&song.title), plain(&song.artist))) || picks.iter().any(|pick| crate::ids::same(&pick.id, &song.id));
         // No more than two by one artist, so one seed's artist doesn't fill the list.
         let by = picks.iter().filter(|pick| pick.artist_id == song.artist_id).count();
         if !known && by < 2 && picks.len() < SUGGESTED {
@@ -1266,7 +1266,8 @@ fn playlist_extras(client: &Client, page: &PageData) -> Option<PageData> {
 /// Every song in the library, the newest arrivals first. Made from the copy of the library
 /// kept on this PC, so it's there at once and without the server.
 fn all_songs() -> PageData {
-    let mut songs = crate::search::current().map(|index| index.library.songs.clone()).unwrap_or_default();
+    let songs = crate::search::current().map(|index| index.library.songs.clone()).unwrap_or_default();
+    let mut songs = crate::ids::one_of_each(songs, |song| &song.id);
     // The server's dates are text that sorts as time does; the title settles ties (a whole
     // album arrives at once).
     songs.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| a.album.cmp(&b.album)).then_with(|| a.track.cmp(&b.track)));
@@ -1295,7 +1296,7 @@ fn all_songs() -> PageData {
 fn local_artist_parts(index: Option<&crate::search::Index>, downloads: &[Song], id: &str) -> (Vec<Song>, String, String, bool) {
     let combined: Vec<Song> = index.map(|i| i.library.songs.as_slice()).unwrap_or(&[])
         .iter().chain(downloads.iter()).filter(|song| song.credited_to(id)).cloned().collect();
-    let songs = nexus_core::model::artist_songs(&combined, id);
+    let songs = crate::ids::one_of_each(nexus_core::model::artist_songs(&combined, id), |song| &song.id);
     let card = index.and_then(|i| i.library.artists.iter().find(|artist| artist.id == id));
     let mut name = card.map(|artist| artist.title.clone()).unwrap_or_default();
     if name.is_empty() {

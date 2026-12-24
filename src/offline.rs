@@ -160,6 +160,14 @@ fn send_all(waiting: &[Pending], mut send: impl FnMut(&Pending) -> ApiResult<()>
                 held.push(change.id());
                 sent.kept.push(change.clone());
             }
+            // It went, and no answer came: it may be there, and a play sent again counts twice.
+            // Let go; the rest wait.
+            Err(ApiError::Lost) => {
+                sent.done += 1;
+                sent.kept.extend_from_slice(&waiting[index + 1..]);
+                sent.lost_touch = true;
+                break;
+            }
             // No server to speak of: this one and the rest wait.
             Err(_) => {
                 sent.kept.extend_from_slice(&waiting[index..]);
@@ -230,6 +238,11 @@ impl Controller {
                 Err(error @ ApiError::Server { .. }) if !error.sign_in_refused() => {
                     settled(ctl);
                     refused(ctl, error.to_string());
+                }
+                // A play that went and had no answer: let go (`send_all`).
+                Err(ApiError::Lost) => {
+                    settled(ctl);
+                    ctl.set_unreachable(true);
                 }
                 // It couldn't be asked: no connection, or a proxy answering in its place.
                 // (An answer from the network: in passing.)
@@ -577,6 +590,13 @@ mod tests {
         // A sign-in the server no longer accepts refuses nothing in particular: all of it waits.
         let sent = send_all(&waiting, |_| Err(ApiError::Server { code: 40, message: "wrong password".into() }));
         assert_eq!((sent.done, sent.kept.len(), sent.lost_touch), (0, 4, true));
+    }
+
+    #[test]
+    fn a_play_that_had_no_answer_is_let_go_and_the_rest_wait() {
+        let waiting = ["a", "b", "c"].map(|id| Pending::Played { id: id.into(), at: 5 });
+        let sent = send_all(&waiting, |change| if change.id() == "b" { Err(ApiError::Lost) } else { Ok(()) });
+        assert_eq!((sent.done, ids(&sent.kept), sent.lost_touch), (2, vec!["c"], true));
     }
 
     #[test]

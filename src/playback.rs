@@ -2234,25 +2234,26 @@ impl Controller {
             seed
         };
         let known: HashSet<String> =
-            self.playback.borrow().queue.iter().map(|s| s.id.clone()).collect();
+            self.playback.borrow().queue.iter().map(|s| crate::ids::recording(&s.id).into_owned()).collect();
         let asked_for = seed.id.clone();
         self.request(
             move |client| {
-                // Best match first: songs the server considers similar. That needs Last.fm or
-                // another source set up in Navidrome, so fall back to the same genre, then to
-                // anything at all.
+                // Best match first: songs the server considers similar. If it has next to none:
+                // the same artist's, then the same genre's, then anything at all.
                 let fresh = |songs: Vec<Song>| -> Vec<Song> {
-                    songs.into_iter().filter(|s| !known.contains(&s.id)).collect()
+                    songs.into_iter().filter(|s| !known.contains(&*crate::ids::recording(&s.id))).collect()
                 };
                 let mut songs = fresh(client.similar_songs(&seed.id, 40).unwrap_or_default());
+                if songs.len() < 5 && !seed.artist.is_empty() {
+                    songs.extend(fresh(client.top_songs(&seed.artist, 10).unwrap_or_default()));
+                }
                 if songs.len() < 5 && !seed.genre.is_empty() {
                     songs.extend(fresh(client.random_songs(30, Some(&seed.genre)).unwrap_or_default()));
                 }
                 if songs.len() < 5 {
                     songs.extend(fresh(client.random_songs(30, None)?));
                 }
-                let mut seen = HashSet::new();
-                songs.retain(|s| seen.insert(s.id.clone()));
+                let mut songs = crate::ids::one_of_each(songs, |song| &song.id);
                 songs.truncate(30);
                 Ok(songs)
             },

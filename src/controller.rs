@@ -2740,7 +2740,7 @@ impl Controller {
 
     /// Plays a song that's suggested for the playlist on screen, by itself.
     fn play_suggestion(self: &Rc<Self>, song: &str) {
-        let Some(found) = crate::search::current().and_then(|index| index.library.songs.iter().find(|known| known.id == song).cloned()) else { return };
+        let Some(found) = crate::search::current().and_then(|index| index.song(song).cloned()) else { return };
         let title = found.title.clone();
         self.play_songs(vec![found], 0, &title, Asked::Song);
     }
@@ -2755,7 +2755,7 @@ impl Controller {
             offer.requested = true;
             (playlist, offer.song.clone())
         };
-        let Some(found) = crate::search::current().and_then(|index| index.library.songs.iter().find(|known| known.id == song).cloned()) else { return };
+        let Some(found) = crate::search::current().and_then(|index| index.song(&song).cloned()) else { return };
         let view = self.ui.global::<ui::View>();
         let offers = view.get_offers();
         if let Some(mut row) = offers.row_data(index) {

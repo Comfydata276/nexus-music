@@ -980,16 +980,9 @@ impl Controller {
             ("star-all", Target::Songs { songs, .. }) | ("unstar-all", Target::Songs { songs, .. }) => {
                 let like = id == "star-all";
                 // Only the songs this changes anything for, each once.
-                let mut ids: Vec<String> =
-                    songs.iter().filter(|song| self.is_starred(song) != like).map(|song| song.id.clone()).collect();
-                ids.sort_unstable();
-                ids.dedup();
-                let changed = ids.len();
-                let mut chosen: Vec<Song> =
-                    songs.iter().filter(|song| self.is_starred(song) != like).cloned().collect();
-                chosen.sort_by(|a, b| a.id.cmp(&b.id));
-                chosen.dedup_by(|a, b| a.id == b.id);
-                debug_assert_eq!(chosen.len(), ids.len());
+                let chosen: Vec<Song> = songs.iter().filter(|song| self.is_starred(song) != like).cloned().collect();
+                let chosen = crate::ids::one_of_each(chosen, |song| &song.id);
+                let changed = chosen.len();
                 self.set_song_stars(chosen, like);
                 self.toast(self.like_words(match (changed, like) {
                     (1, true) => "1 song added to Liked songs".to_string(),
@@ -1850,7 +1843,7 @@ impl Controller {
         let context = format!("{} radio", seed.title);
         let origin = crate::journal::radio_origin(&seed.id);
         let mut songs = vec![seed];
-        songs.extend(similar.into_iter().filter(|song| song.id != songs[0].id).collect::<Vec<_>>());
+        songs.extend(similar.into_iter().filter(|song| !crate::ids::same(&song.id, &songs[0].id)).collect::<Vec<_>>());
         self.play_songs_from_origin(songs, 0, &context, Asked::Radio, origin);
     }
 

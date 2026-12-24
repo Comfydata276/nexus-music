@@ -88,6 +88,16 @@ impl Library {
         Ok(library)
     }
 
+    /// The song with this id; or, where a kept id has changed its form since (an album with a
+    /// lower number came or went), the same recording. Only if neither is there is it gone.
+    pub fn song(&self, id: &str) -> Option<&Song> {
+        let songs = &self.songs;
+        songs.iter().find(|song| song.id == id).or_else(|| {
+            let recording = crate::ids::recording(id);
+            crate::ids::one_of_each(songs.iter().filter(|song| crate::ids::recording(&song.id) == recording).collect(), |song| &song.id).pop()
+        })
+    }
+
     pub fn load(path: &Path) -> Option<Library> {
         let mut library: Library = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
         library.compact();
@@ -196,6 +206,11 @@ impl Index {
         let artists = library.artists.iter().map(|artist| split(&artist.title)).collect();
         let recordings = library.songs.iter().map(|song| crate::ids::recording(&song.id)).collect::<HashSet<_>>().len();
         Index { library, words, songs, albums, artists, recordings }
+    }
+
+    /// `Library::song`.
+    pub fn song(&self, id: &str) -> Option<&Song> {
+        self.library.song(id)
     }
 
     /// Finds what matches `query`, best first. `liked` says whether a song is liked: those
@@ -539,6 +554,29 @@ mod tests {
         // Short words have to be right: "mas" is the start of "Masterpiece", not a typo for "Max".
         assert_eq!(titles(&index.search("mas", &none, 5, 5, 10).songs), ["Masterpiece / Madonna"]);
         assert!(index.search("zzzz", &none, 5, 5, 10).songs.is_empty());
+    }
+
+    /// Aurral lists a recording once for each album it is on.
+    #[test]
+    fn a_recording_on_two_albums_is_found_once_and_by_either_id() {
+        let index = Index::new(Library {
+            songs: vec![
+                song("album-song:4:recording:low", "Low Tide", "The Salt Road", "Lanterns"),
+                song("song:recording:low", "Low Tide", "The Salt Road", "Low Tide"),
+                song("song:recording:high", "High Tide", "The Salt Road", "Lanterns"),
+            ],
+            ..Default::default()
+        });
+        assert_eq!(index.recordings, 2);
+        let found = index.search("tide", &|_: &Song| false, 5, 5, 2).songs;
+        let mut shown: Vec<&str> = found.iter().map(|song| song.id.as_str()).collect();
+        shown.sort_unstable();
+        assert_eq!(shown, ["song:recording:high", "song:recording:low"], "two places, two songs");
+        // An id as it was kept; then, as the server writes it now.
+        assert_eq!(index.song("album-song:4:recording:low").unwrap().album, "Lanterns");
+        assert_eq!(index.song("album-song:9:recording:low").unwrap().album, "Low Tide");
+        assert_eq!(index.song("album-song:9:recording:high").unwrap().title, "High Tide");
+        assert!(index.song("song:recording:gone").is_none());
     }
 
     #[test]

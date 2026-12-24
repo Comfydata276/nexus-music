@@ -2268,6 +2268,15 @@ fn found_songs(index: Option<&Arc<crate::search::Index>>, client: Option<crate::
         .flat_map(|index| index.library.songs.iter())
         .filter(|song| song.radio_url.is_empty() && unique.contains(song.id.as_str()))
         .map(|song| (song.id.clone(), song.clone())).collect();
+    // An id that has changed its form since is the same recording, kept under the id asked for:
+    // the other device knows the song by that.
+    if let Some(index) = index {
+        for id in unique.iter().filter(|id| !found.contains_key(**id)).copied().collect::<Vec<_>>() {
+            if crate::ids::ok(id) && let Some(song) = index.song(id) {
+                found.insert(id.to_owned(), Song { id: id.to_owned(), ..song.clone() });
+            }
+        }
+    }
     let mut seen = HashSet::new();
     let mut missing: Vec<&str> = ids.iter().map(String::as_str).filter(|key| !found.contains_key(*key) && seen.insert(*key)).collect();
     if whole_list { missing.truncate(MOST_LOOKED_UP); }
@@ -2282,9 +2291,9 @@ fn found_songs(index: Option<&Arc<crate::search::Index>>, client: Option<crate::
             }
             let song = if whole_list { client.song_within(key, left) } else { client.song(key) };
             if let Ok(song) = song
-                && song.id == key && song.radio_url.is_empty()
+                && crate::ids::same(&song.id, key) && song.radio_url.is_empty()
             {
-                found.insert(key.to_owned(), song);
+                found.insert(key.to_owned(), Song { id: key.to_owned(), ..song });
             } else if whole_list && ids.first().is_some_and(|first| first == key) {
                 break;
             }

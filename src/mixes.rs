@@ -106,7 +106,7 @@ impl Rules {
 
     /// The songs these rules pick out, in the order asked for.
     pub fn songs(&self, index: &Index, now: i64) -> Vec<Song> {
-        let mut songs: Vec<&Song> = index.library.songs.iter().filter(|song| self.lets_in(song, now)).collect();
+        let mut songs = once(index.library.songs.iter().filter(|song| self.lets_in(song, now)).collect());
         match self.order {
             1 => songs.sort_by(|a, b| b.play_count.cmp(&a.play_count).then_with(|| a.title.cmp(&b.title))),
             2 => songs.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| a.title.cmp(&b.title))),
@@ -115,6 +115,11 @@ impl Rules {
         }
         songs.into_iter().take(SIZES[(self.size as usize).min(SIZES.len() - 1)]).cloned().collect()
     }
+}
+
+/// A mix has each recording once, on whichever of its albums.
+fn once(songs: Vec<&Song>) -> Vec<&Song> {
+    crate::ids::one_of_each(songs, |song| &song.id)
 }
 
 /// The mixes made to rules, kept here so they can be built off the UI thread.
@@ -147,30 +152,28 @@ fn shuffle_for_today(songs: &mut [&Song], id: &str, now: i64) {
 
 fn on_repeat(index: &Index, plays: &[(String, i64)], now: i64) -> Vec<Song> {
     // How often each song was played in the last month, and when last.
-    let mut counts: HashMap<&str, (u32, i64)> = HashMap::new();
+    let mut counts: HashMap<_, (u32, i64)> = HashMap::new();
     for (id, at) in plays.iter().filter(|(_, at)| now - at < 30 * DAY) {
-        let entry = counts.entry(id.as_str()).or_default();
+        let entry = counts.entry(crate::ids::recording(id)).or_default();
         entry.0 += 1;
         entry.1 = entry.1.max(*at);
     }
-    let mut repeated: Vec<(&Song, (u32, i64))> = index
-        .library
-        .songs
-        .iter()
-        .filter_map(|song| counts.get(song.id.as_str()).filter(|(times, _)| *times >= 2).map(|&count| (song, count)))
+    let mut repeated: Vec<(&Song, (u32, i64))> = once(index.library.songs.iter().collect())
+        .into_iter()
+        .filter_map(|song| counts.get(&crate::ids::recording(&song.id)).filter(|(times, _)| *times >= 2).map(|&count| (song, count)))
         .collect();
     repeated.sort_by(|a, b| b.1.cmp(&a.1));
     repeated.into_iter().take(30).map(|(song, _)| song.clone()).collect()
 }
 
 fn top_songs(index: &Index) -> Vec<Song> {
-    let mut played: Vec<&Song> = index.library.songs.iter().filter(|song| song.play_count > 0).collect();
+    let mut played = once(index.library.songs.iter().filter(|song| song.play_count > 0).collect());
     played.sort_by(|a, b| b.play_count.cmp(&a.play_count));
     played.into_iter().take(50).cloned().collect()
 }
 
 fn rediscover(index: &Index, now: i64) -> Vec<Song> {
-    let mut old: Vec<&Song> = index
+    let old = index
         .library
         .songs
         .iter()
@@ -180,6 +183,7 @@ fn rediscover(index: &Index, now: i64) -> Vec<Song> {
             last > 0 && now - last > 60 * DAY
         })
         .collect();
+    let mut old = once(old);
     shuffle_for_today(&mut old, "rediscover", now);
     old.into_iter().take(40).cloned().collect()
 }
@@ -187,7 +191,7 @@ fn rediscover(index: &Index, now: i64) -> Vec<Song> {
 /// The genres played most, with enough songs to make a mix of.
 fn top_genres(index: &Index) -> Vec<String> {
     let mut genres: HashMap<&str, (u32, u32)> = HashMap::new();
-    for song in index.library.songs.iter().filter(|song| !song.genre.is_empty()) {
+    for song in once(index.library.songs.iter().filter(|song| !song.genre.is_empty()).collect()) {
         let entry = genres.entry(song.genre.as_str()).or_default();
         entry.0 += song.play_count;
         entry.1 += 1;
@@ -199,7 +203,7 @@ fn top_genres(index: &Index) -> Vec<String> {
 }
 
 fn genre_mix(index: &Index, genre: &str, now: i64) -> Vec<Song> {
-    let mut songs: Vec<&Song> = index.library.songs.iter().filter(|song| song.genre == genre).collect();
+    let mut songs = once(index.library.songs.iter().filter(|song| song.genre == genre).collect());
     shuffle_for_today(&mut songs, genre, now);
     songs.into_iter().take(40).cloned().collect()
 }
@@ -253,6 +257,27 @@ mod tests {
             played: if plays > 0 { played } else { String::new() },
             ..Default::default()
         }
+    }
+
+    /// A recording the library lists on two albums is in a mix once, and its plays are counted
+    /// together whichever album they were from.
+    #[test]
+    fn a_mix_has_a_recording_once() {
+        let now = chrono::Utc::now().timestamp();
+        let mut songs = Vec::new();
+        for n in 0..15 {
+            for id in [format!("album-song:{}:recording:{n}", n + 40), format!("song:recording:{n}")] {
+                songs.push(Song { id, ..song(n, "Post Rock", 5, 2, now) });
+            }
+        }
+        let index = Index::new(Library { songs, ..Default::default() });
+        for id in ["top", "genre:Post Rock"] {
+            let mix = one(&index, id).unwrap();
+            assert_eq!(mix.songs.len(), 15, "{id}");
+            assert!(mix.songs.iter().all(|song| song.id.starts_with("song:")), "{id}");
+        }
+        let plays: Vec<_> = (0..5).flat_map(|n| [(format!("song:recording:{n}"), now - 9), (format!("album-song:7:recording:{n}"), now - 5)]).collect();
+        assert_eq!(on_repeat(&index, &plays, now).len(), 5);
     }
 
     #[test]
