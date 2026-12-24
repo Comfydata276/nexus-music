@@ -44,11 +44,16 @@ fn a_recording_on_three_albums_is_read_once_by_its_first_albums_id() {
     assert_eq!(listed.page(&rows(&[&second, &lark])), Ok(2));
     assert_eq!(listed.page(&rows(&[&wren, &third])), Ok(2));
     assert_eq!(listed.recordings.len(), 2);
-    assert_eq!(listed.ids(), [wren, lark].into());
+    assert_eq!(listed.songs(), [(wren, vec![second.clone(), third]), (lark, vec![])].into());
     // Only a copy listed: its own ID is as good.
     let mut listed = Listed::default();
     listed.page(&rows(&[&second])).unwrap();
-    assert_eq!(listed.ids(), [second].into());
+    assert_eq!(listed.songs(), [(second, vec![])].into());
+    // Its words are not looked for on every album of many.
+    let mut listed = Listed::default();
+    let many = (1..20).map(|n| format!("album-song:{n}:{WREN}")).collect::<Vec<_>>();
+    listed.page(&rows(&many.iter().map(String::as_str).collect::<Vec<_>>())).unwrap();
+    assert_eq!(listed.songs(), [(many[0].clone(), many[1..5].to_vec())].into());
 }
 
 #[test]
@@ -57,7 +62,7 @@ fn a_name_that_cannot_be_an_id_here_is_counted_and_left_out_alone() {
     let mut listed = Listed::default();
     assert_eq!(listed.page(&rows(&["song:name:wren:first", &long])), Ok(2));
     assert_eq!(listed.recordings.len(), 2);
-    assert_eq!(listed.ids(), ["song:name:wren:first".to_string()].into());
+    assert_eq!(listed.songs(), [("song:name:wren:first".to_string(), vec![])].into());
 }
 
 #[test]
@@ -148,7 +153,7 @@ async fn oversized_pages_retry_the_same_place_and_keep_the_smaller_size() {
         (place != 200 || size <= 50).then(|| (place..(place + size).min(251)).map(name).collect())
     }));
     let shelf = reader.shelf().await.unwrap();
-    assert_eq!(reader.list(shelf).await.unwrap(), (0..251).map(name).collect());
+    assert_eq!(reader.list(shelf).await.unwrap(), (0..251).map(|n| (name(n), vec![])).collect());
 }
 
 #[tokio::test(start_paused = true)]
@@ -255,5 +260,39 @@ async fn a_piece_of_a_file_is_taken_only_if_it_is_that_piece_of_that_file() {
         let (got, asked) = tokio::join!(reader.piece("song:recording:a", 90, 4, 4), answer);
         assert_eq!(got, expected, "{head}");
         assert!(asked.starts_with("get /rest/stream?") && asked.contains("format=raw") && asked.contains("range: bytes=4-7\r\n"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn words_beside_another_albums_copy_are_found_and_nothing_is_asked_in_vain() {
+    use std::sync::{Arc, Mutex};
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let seen = asked.clone();
+    let mut reader = Reader::fake(Arc::new(|| 0), Box::new(move |_, extra| {
+        let id = extra.strip_prefix("&id=").unwrap().to_owned();
+        seen.lock().unwrap().push(id.clone());
+        let line = |words: &str| serde_json::json!({"status":"ok","lyricsList":{"structuredLyrics":[{"synced":false,"line":[{"value":words}]}]}});
+        let value = match id.as_str() {
+            "words" => line("a tram halfway"),
+            "odd" => serde_json::json!({"status":"failed","error":{"code":70}}),
+            "busy" => return Some((429, None, Some("7".into()))),
+            _ => serde_json::json!({"status":"ok","lyricsList":{}}),
+        };
+        Some((200, Some(serde_json::json!({"subsonic-response":value}).to_string().into_bytes()), None))
+    }));
+    let found = || Ok(Some("a tram halfway".to_string()));
+    for (id, more, said, calls) in [
+        ("words", vec!["none", "busy"], found(), 1),
+        ("none", vec!["none", "words", "busy"], found(), 3),
+        ("none", vec!["odd", "words"], found(), 3),
+        ("none", vec!["odd", "none"], Ok(None), 3),
+        ("none", vec![], Ok(None), 1),
+        ("odd", vec!["words"], Err(Failure::BadItem), 1),
+        ("none", vec!["busy", "words"], Err(Failure::Later(7)), 2),
+    ] {
+        asked.lock().unwrap().clear();
+        let more = more.into_iter().map(String::from).collect::<Vec<_>>();
+        assert_eq!(reader.words(id, &more).await, said, "{id} {more:?}");
+        assert_eq!(asked.lock().unwrap().len(), calls, "{id} {more:?}");
     }
 }

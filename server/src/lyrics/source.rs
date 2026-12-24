@@ -6,8 +6,9 @@
 //!   far future `ifModifiedSince` it answers with `lastModified` alone, the moment anything in
 //!   the library last changed.
 //! - The empty search lists a recording once for each album it is on: `song:<key>` for its
-//!   first album, `album-song:<row>:<key>` for each other. The count is of recordings. Their
-//!   words are the same, so one of them is read and indexed.
+//!   first album, `album-song:<row>:<key>` for each other. The count is of recordings. One of
+//!   them is read and indexed; the others only if it has no words, as Aurral looks for the
+//!   words beside the file of the album it is asked for.
 use std::{collections::{BTreeMap, BTreeSet}, fs, io::Read, path::Path, time::Duration};
 
 use axum::http::{Method, header::{CONTENT_RANGE, RETRY_AFTER}};
@@ -20,9 +21,11 @@ use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 use crate::{accounts::{session::{Accounts, Clock}, setup::random}, music::{MusicClient, aurral::As}};
-use super::index::{MAX_BODY, MAX_SONGS};
+use super::index::{MAX_BODY, MAX_SONGS, Songs};
 
 const PAGE: usize = 200;
+/// On how many more albums a recording's words are looked for.
+const MORE_ALBUMS: usize = 4;
 /// The least time from one question to the next, for the lyrics.
 pub(crate) const APART: Duration = Duration::from_millis(250);
 /// What Aurral lets one login ask in a quarter of an hour (3.5.2, `rateLimit.ts`); after that it
@@ -60,9 +63,9 @@ impl From<rusqlite::Error> for Failure {
 struct Listed {
     /// Every row's ID: a page with none that is new means the paging went nowhere.
     seen: BTreeSet<String>,
-    /// One ID for each recording, its first album's where there is one; `None` where no ID
-    /// of it can be used here.
-    recordings: BTreeMap<String, Option<String>>,
+    /// The IDs of each recording, its first album's in front if it was met; none where none
+    /// of them can be used here.
+    recordings: BTreeMap<String, Vec<String>>,
 }
 
 pub struct Reader {
@@ -135,9 +138,8 @@ impl Listed {
             if !self.seen.insert(id.to_owned()) { continue; }
             let recording = ids::recording(id);
             let first = recording == id;
-            let usable = ids::ok(id).then(|| id.to_owned());
             let kept = self.recordings.entry(recording.into_owned()).or_default();
-            if usable.is_some() && (first || kept.is_none()) { *kept = usable; }
+            if ids::ok(id) { kept.insert(if first { 0 } else { kept.len() }, id.to_owned()); }
         }
         if self.recordings.len() > MAX_SONGS || !songs.is_empty() && self.seen.len() == before {
             return Err(Failure::BadItem);
@@ -145,7 +147,12 @@ impl Listed {
         Ok(songs.len())
     }
 
-    fn ids(self) -> BTreeSet<String> { self.recordings.into_values().flatten().collect() }
+    fn songs(self) -> Songs {
+        self.recordings.into_values().filter_map(|ids| {
+            let mut ids = ids.into_iter();
+            Some((ids.next()?, ids.take(MORE_ALBUMS).collect()))
+        }).collect()
+    }
 }
 
 fn text(reply: &Value) -> Result<Option<String>, Failure> {
@@ -306,7 +313,7 @@ impl Reader {
 
     /// One ID for every recording. The rows are asked for by place, to the first empty page: a
     /// page may be short in the middle, where a row went as it was read.
-    pub async fn list(&mut self, before: Stamp) -> Result<BTreeSet<String>, Failure> {
+    pub async fn list(&mut self, before: Stamp) -> Result<Songs, Failure> {
         let mut listed = Listed::default();
         let (mut size, mut place) = (PAGE, 0);
         loop {
@@ -327,16 +334,27 @@ impl Reader {
         // pages, whatever else about the library changed meanwhile (the next look sees that).
         let after = self.shelf().await?;
         let met = listed.recordings.len();
-        if after.count == before.count && met as u64 == before.count { return Ok(listed.ids()); }
+        if after.count == before.count && met as u64 == before.count { return Ok(listed.songs()); }
         if after != before { return Err(Failure::Scanning); }
         // The same difference twice, of a library that did not change: Aurral counts otherwise
         // than it lists, and will go on doing so.
-        if self.uneven.replace((before, met)) == Some((before, met)) { return Ok(listed.ids()); }
+        if self.uneven.replace((before, met)) == Some((before, met)) { return Ok(listed.songs()); }
         Err(Failure::Mismatch)
     }
 
-    pub async fn lyrics(&mut self, id: &str) -> Result<Option<String>, Failure> {
+    async fn lyrics(&mut self, id: &str) -> Result<Option<String>, Failure> {
         text(&self.ask("/rest/getLyricsBySongId", &format!("&id={}", encode(id)), 512 * 1024).await?)
+    }
+
+    /// The words of a recording: beside its first album's file, else beside another's. Only the
+    /// first answer may call the song unreadable.
+    pub async fn words(&mut self, id: &str, more: &[String]) -> Result<Option<String>, Failure> {
+        let mut found = self.lyrics(id).await?;
+        for id in more {
+            if found.is_some() { break; }
+            found = match self.lyrics(id).await { Err(Failure::BadItem) => None, answer => answer? };
+        }
+        Ok(found)
     }
 }
 

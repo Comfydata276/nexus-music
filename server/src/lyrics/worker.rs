@@ -207,8 +207,8 @@ impl Worker {
                 let shelf = self.reader.shelf().await?;
                 let (listed, checked) = index.stamp()?;
                 if list_again(listed, checked, shelf, now) {
-                    let ids = self.reader.list(shelf).await?;
-                    index.reconcile(&ids, shelf, self.now())?;
+                    let songs = self.reader.list(shelf).await?;
+                    index.reconcile(&songs, shelf, self.now())?;
                 }
                 self.shared.ready.store(true, Ordering::Release);
                 check = self.now() + POLL;
@@ -231,7 +231,7 @@ impl Worker {
                 self.wait(idle_seconds(self.now(), check)).await;
                 continue;
             };
-            let answer = self.reader.lyrics(&due.id).await;
+            let answer = self.reader.words(&due.id, &due.more).await;
             if self.shared.damaged.load(Ordering::Acquire) { return Ok(()); }
             let now = self.now();
             match answer {

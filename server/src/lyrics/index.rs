@@ -1,9 +1,10 @@
 //! A disposable, private SQLite file. Never attach it to the account database.
 //! Only the worker writes. Each read sees one complete snapshot of text and postings.
-use std::{collections::BTreeSet, path::Path};
+use std::{collections::BTreeMap, path::Path};
 
 use nexus_core::nexus::lyrics;
-use rusqlite::{Connection, Error, OpenFlags, OptionalExtension, Result, params};
+use rusqlite::{Connection, Error, OpenFlags, OptionalExtension, Result, params, types::Type};
+use serde_json::Value;
 
 use crate::store::cache;
 use nexus_core::library::Stamp;
@@ -12,7 +13,7 @@ use nexus_core::library::Stamp;
 const FILE: &str = "lyric-search.db";
 const MARK: i64 = 0x4e584c59; // NXLY
 // High half is the cache schema and SQLite tokeniser, low half the shared folding.
-const VERSION: i64 = (2 << 16) | lyrics::WORD_VERSION as i64;
+const VERSION: i64 = (3 << 16) | lyrics::WORD_VERSION as i64;
 pub const MAX_BODY: usize = 128 * 1024;
 pub const MAX_SONGS: usize = 100_000;
 
@@ -29,8 +30,12 @@ pub struct Counts {
     pub skipped: u64,
 }
 
+/// Every recording by the ID it is known by here, with its IDs on other albums.
+pub type Songs = BTreeMap<String, Vec<String>>;
+
 pub struct Due {
     pub id: String,
+    pub more: Vec<String>,
     pub added: u64,
 }
 
@@ -73,7 +78,7 @@ impl Index {
                 CREATE TABLE library(source TEXT NOT NULL, stamp TEXT NOT NULL, counted INTEGER NOT NULL,
                     checked INTEGER NOT NULL);
                 CREATE TABLE songs(id TEXT NOT NULL UNIQUE, body TEXT, added INTEGER NOT NULL,
-                    due INTEGER NOT NULL, state TEXT NOT NULL);
+                    due INTEGER NOT NULL, state TEXT NOT NULL, more TEXT NOT NULL);
                 CREATE INDEX by_due ON songs(due);
                 CREATE VIRTUAL TABLE matches USING fts5(body,content='',contentless_delete=1,
                     tokenize='unicode61 remove_diacritics 2');")?;
@@ -97,28 +102,41 @@ impl Index {
     }
 
     /// The caller has met every recording `shelf` counts before this point.
-    pub fn reconcile(&mut self, ids: &BTreeSet<String>, shelf: Stamp, now: u64) -> Result<()> {
+    pub fn reconcile(&mut self, songs: &Songs, shelf: Stamp, now: u64) -> Result<()> {
         let now = sql_time(now)?;
         let tx = self.0.transaction()?;
-        let known = tx.prepare("SELECT id FROM songs")?
-            .query_map([], |r| r.get::<_, String>(0))?.collect::<Result<BTreeSet<_>>>()?;
+        let known = tx.prepare("SELECT id,more FROM songs")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<BTreeMap<String, String>>>()?;
         {
             let mut drop_words = tx.prepare("DELETE FROM matches WHERE rowid=(SELECT rowid FROM songs WHERE id=?1 AND body IS NOT NULL)")?;
             let mut remove = tx.prepare("DELETE FROM songs WHERE id=?1")?;
-            for id in known.difference(ids) {
+            for id in known.keys().filter(|id| !songs.contains_key(*id)) {
                 drop_words.execute([id])?;
                 remove.execute([id])?;
             }
-            let mut add = tx.prepare("INSERT INTO songs VALUES(?1,NULL,?2,0,'pending')")?;
-            for id in ids.difference(&known) { add.execute(params![id, now])?; }
+            let mut add = tx.prepare("INSERT INTO songs VALUES(?1,NULL,?2,0,'pending',?3)")?;
+            // Words that were missing may lie beside the album that is new.
+            let mut change = tx.prepare("UPDATE songs SET more=?2,due=CASE state WHEN 'missing' THEN 0 ELSE due END WHERE id=?1")?;
+            for (id, more) in songs {
+                let more = Value::from(more.as_slice()).to_string();
+                match known.get(id) {
+                    None => add.execute(params![id, now, more])?,
+                    Some(was) if *was != more => change.execute([id, &more])?,
+                    Some(_) => 0,
+                };
+            }
         }
         tx.execute("UPDATE library SET stamp=?1,counted=?2,checked=?3", params![shelf.changed_ms.to_string(), shelf.count as i64, now])?;
         tx.commit()
     }
 
     pub fn next(&self, now: u64) -> Result<Option<Due>> {
-        self.0.query_row("SELECT id,added FROM songs WHERE due<=?1 ORDER BY due,rowid LIMIT 1",
-            [sql_time(now)?], |r| Ok(Due { id: r.get(0)?, added: number(r, 1)? })).optional()
+        self.0.query_row("SELECT id,added,more FROM songs WHERE due<=?1 ORDER BY due,rowid LIMIT 1",
+            [sql_time(now)?], |r| {
+                let more = r.get::<_, String>(2)?;
+                let more = serde_json::from_str(&more).map_err(|error| Error::FromSqlConversionFailure(2, Type::Text, error.into()))?;
+                Ok(Due { id: r.get(0)?, added: number(r, 1)?, more })
+            }).optional()
     }
 
     /// A failed read is never interpreted as a lyric disappearing.

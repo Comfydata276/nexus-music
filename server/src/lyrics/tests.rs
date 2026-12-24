@@ -1,6 +1,6 @@
 use nexus_core::library::Stamp;
-use super::{index::Index, search};
-use std::{collections::BTreeSet, path::PathBuf, time::{Duration, Instant}};
+use super::{index::{Index, Songs}, search};
+use std::{path::PathBuf, time::{Duration, Instant}};
 
 struct Rig(PathBuf);
 impl Rig {
@@ -22,8 +22,8 @@ impl Drop for Rig {
     fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
 }
 
-fn ids(names: &[&str]) -> BTreeSet<String> {
-    names.iter().map(|name| name.to_string()).collect()
+fn ids(names: &[&str]) -> Songs {
+    names.iter().map(|name| (name.to_string(), vec![])).collect()
 }
 
 fn shelf(changed_ms: u64) -> Stamp { Stamp { count: 0, changed_ms } }
@@ -87,6 +87,27 @@ fn changes_are_atomic_and_restarts_resume_the_queue() {
 }
 
 #[test]
+fn an_album_more_brings_back_a_song_without_words_and_no_other() {
+    let rig = Rig::new();
+    let mut index = rig.index();
+    let songs = |more: &[&str]| -> Songs { ["a", "b", "c"].map(|id| (id.to_string(), more.iter().map(|m| format!("{m}:{id}")).collect())).into() };
+    index.reconcile(&songs(&[]), shelf(1), 10).unwrap();
+    index.put("a", Some("mossy road"), 11, 1000).unwrap();
+    index.put("b", None, 11, 1000).unwrap();
+    index.skip("c", 1000).unwrap();
+    index.reconcile(&songs(&[]), shelf(2), 20).unwrap();
+    assert!(index.next(20).unwrap().is_none(), "the same albums ask for nothing");
+    index.reconcile(&songs(&["2", "3"]), shelf(3), 30).unwrap();
+    let due = index.next(30).unwrap().unwrap();
+    assert_eq!((due.id.as_str(), due.more), ("b", vec!["2:b".to_string(), "3:b".to_string()]));
+    index.put("b", Some("woven bridge"), 31, 1000).unwrap();
+    assert!(index.next(31).unwrap().is_none());
+    drop(index);
+    assert_eq!(rig.index().next(1000).unwrap().unwrap().more, ["2:a", "3:a"]);
+    assert_eq!(rig.find("mossy road"), ["a"]);
+}
+
+#[test]
 fn foreign_files_are_never_replaced() {
     let rig = Rig::new();
     let file = rig.0.join("lyric-search.db");
@@ -126,9 +147,9 @@ fn an_unreadable_song_keeps_good_text_and_does_not_block_the_next_one() {
 fn results_are_limited_and_expired_work_is_discarded() {
     let rig = Rig::new();
     let mut index = rig.index();
-    let songs = (0..80).map(|i| format!("trial{i:02}")).collect();
+    let songs = (0..80).map(|i| (format!("trial{i:02}"), vec![])).collect::<Songs>();
     index.reconcile(&songs, shelf(1), 10).unwrap();
-    for id in &songs { index.put(id, Some("two spinning lanterns"), 11, 1000).unwrap(); }
+    for id in songs.keys() { index.put(id, Some("two spinning lanterns"), 11, 1000).unwrap(); }
     let hits = rig.find("spinning lanterns");
     assert_eq!(hits.len(), 20);
     assert_eq!(hits[0], "trial00");
