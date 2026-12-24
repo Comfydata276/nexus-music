@@ -11,7 +11,7 @@ use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
-    /// The music server as the container reaches it, e.g. `http://navidrome:4533`. Not used
+    /// The music server as the container reaches it, e.g. `http://aurral:3001`. Not used
     /// at stage 1's first slice; checked all the same, so that a wrong one is said now.
     pub music_server: String,
     /// Who the proxy is: the one address it connects to this container from, or the name of
@@ -63,9 +63,9 @@ impl Settings {
         let setting = |name: &str| get(name).map(|value| value.trim().to_string()).filter(|value| !value.is_empty());
 
         let music_server = match setting("NEXUS_MUSIC_SERVER") {
-            None => return Err("NEXUS_MUSIC_SERVER is missing: give the music server as this container reaches it, for example http://navidrome:4533".into()),
+            None => return Err("NEXUS_MUSIC_SERVER is missing: give the music server as this container reaches it, for example http://aurral:3001".into()),
             Some(value) => music_server(&value).ok_or_else(|| {
-                "NEXUS_MUSIC_SERVER is wrong: give http:// or https://, a host, and if need be a port and a path, with nothing else (no name, password, query or #), for example http://navidrome:4533".to_string()
+                "NEXUS_MUSIC_SERVER is wrong: give http:// or https://, a host, and if need be a port and a path, with nothing else (no name, password, query or #), for example http://aurral:3001".to_string()
             })?,
         };
         let proxy = match setting("NEXUS_PROXY") {
@@ -281,7 +281,7 @@ mod tests {
         std::os::unix::fs::symlink(root.join("data/inner"), root.join("inner-link")).unwrap();
         std::fs::create_dir_all(root.join("state")).unwrap();
         let settings = |state: &str| Settings {
-            music_server: "http://navidrome:4533".into(),
+            music_server: "http://aurral:3001".into(),
             proxy: "172.18.0.2".parse().unwrap(),
             data: root.join("data"),
             state: root.join(state),
@@ -346,7 +346,7 @@ mod tests {
         }
     }
 
-    const BOTH: &[(&str, &str)] = &[("NEXUS_MUSIC_SERVER", "http://navidrome:4533"), ("NEXUS_PROXY", "172.18.0.2")];
+    const BOTH: &[(&str, &str)] = &[("NEXUS_MUSIC_SERVER", "http://aurral:3001"), ("NEXUS_PROXY", "172.18.0.2")];
 
     fn with(extra: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'static str)> {
         let mut pairs: Vec<_> = BOTH.iter().copied().filter(|(name, _)| !extra.iter().any(|(other, _)| other == name)).collect();
@@ -357,7 +357,7 @@ mod tests {
     #[test]
     fn two_settings_given_and_the_rest_by_default() {
         let settings = read(BOTH).unwrap();
-        assert_eq!(settings.music_server, "http://navidrome:4533");
+        assert_eq!(settings.music_server, "http://aurral:3001");
         assert_eq!(settings.proxy, "172.18.0.2".parse::<IpAddr>().unwrap());
         assert_eq!(settings.data, PathBuf::from("/data"));
         assert_eq!(settings.state, PathBuf::from("/state"));
@@ -378,23 +378,23 @@ mod tests {
     #[test]
     fn a_wrong_setting_is_named() {
         let cases: &[(&str, &str)] = &[
-            ("NEXUS_MUSIC_SERVER", "navidrome:4533"),
-            ("NEXUS_MUSIC_SERVER", "ftp://navidrome"),
+            ("NEXUS_MUSIC_SERVER", "aurral:3001"),
+            ("NEXUS_MUSIC_SERVER", "ftp://aurral"),
             ("NEXUS_MUSIC_SERVER", "http://"),
-            ("NEXUS_MUSIC_SERVER", "http://user:secret@navidrome:4533"),
-            ("NEXUS_MUSIC_SERVER", "http://navidrome:4533/?u=me"),
-            ("NEXUS_MUSIC_SERVER", "http://navidrome:4533/#x"),
-            ("NEXUS_MUSIC_SERVER", "http://navidrome:port"),
-            ("NEXUS_MUSIC_SERVER", "http://navidrome:0"),
-            ("NEXUS_MUSIC_SERVER", "http://navidrome:65536"),
-            ("NEXUS_MUSIC_SERVER", "http://navidrome:"),
+            ("NEXUS_MUSIC_SERVER", "http://user:secret@aurral:3001"),
+            ("NEXUS_MUSIC_SERVER", "http://aurral:3001/?u=me"),
+            ("NEXUS_MUSIC_SERVER", "http://aurral:3001/#x"),
+            ("NEXUS_MUSIC_SERVER", "http://aurral:port"),
+            ("NEXUS_MUSIC_SERVER", "http://aurral:0"),
+            ("NEXUS_MUSIC_SERVER", "http://aurral:65536"),
+            ("NEXUS_MUSIC_SERVER", "http://aurral:"),
             ("NEXUS_MUSIC_SERVER", "http://navi drome"),
-            ("NEXUS_MUSIC_SERVER", "http://-navidrome"),
+            ("NEXUS_MUSIC_SERVER", "http://-aurral"),
             ("NEXUS_MUSIC_SERVER", "http://[::1"),
-            ("NEXUS_MUSIC_SERVER", "http://[nope]:4533"),
+            ("NEXUS_MUSIC_SERVER", "http://[nope]:3001"),
             ("NEXUS_MUSIC_SERVER", "http://[::1]x"),
-            ("NEXUS_MUSIC_SERVER", "http://navidrome/../rest"),
-            ("NEXUS_MUSIC_SERVER", "http://navidrome//music"),
+            ("NEXUS_MUSIC_SERVER", "http://aurral/../rest"),
+            ("NEXUS_MUSIC_SERVER", "http://aurral//music"),
             ("NEXUS_PROXY", "172.18.0.0/16"),
             ("NEXUS_PROXY", "http://npm"),
             ("NEXUS_PROXY", "npm:81"),
@@ -430,12 +430,12 @@ mod tests {
     #[test]
     fn right_settings_are_taken() {
         for value in [
-            "http://navidrome:4533",
+            "http://aurral:3001",
             "https://music.example.org",
-            "http://192.0.2.20:4533/music/",
-            "http://[fd00::20]:4533",
+            "http://192.0.2.20:3001/music/",
+            "http://[fd00::20]:3001",
             "http://[fd00::20]",
-            "http://navidrome.local:4533/a-b_c.d~e",
+            "http://aurral.local:3001/a-b_c.d~e",
         ] {
             let pairs = with(&[("NEXUS_MUSIC_SERVER", value)]);
             assert_eq!(read(&pairs).unwrap().music_server, value.trim_end_matches('/'), "{value}");
@@ -502,7 +502,7 @@ mod tests {
     /// S12's audit, S1: a data budget mistyped stops the start, by name; a right one is taken.
     #[test]
     fn the_data_budget_is_a_size_or_the_start_stops() {
-        let base = [("NEXUS_MUSIC_SERVER", "http://navidrome:4533"), ("NEXUS_PROXY", "172.18.0.2")];
+        let base = [("NEXUS_MUSIC_SERVER", "http://aurral:3001"), ("NEXUS_PROXY", "172.18.0.2")];
         let with_budget = |value: &'static str| {
             let mut pairs = base.to_vec();
             pairs.push(("NEXUS_DATA_BUDGET", value));

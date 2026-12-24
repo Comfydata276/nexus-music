@@ -84,7 +84,7 @@ impl Fixture {
     fn program(&self) -> Command {
         let mut cmd = Command::new(PROGRAM);
         cmd.env_clear()
-            .env("NEXUS_MUSIC_SERVER", "http://navidrome:4533")
+            .env("NEXUS_MUSIC_SERVER", "http://aurral:3001")
             .env("NEXUS_PROXY", "127.0.0.1")
             .env("NEXUS_LISTEN", self.child_listen.to_string())
             .env("NEXUS_DATA", self.root.join("data"))
@@ -157,7 +157,7 @@ impl Fixture {
                 desk: Desk::open(keeper, clock.clone()).unwrap(),
                 clock,
                 backend,
-                music: MusicSide::new(MusicClient::from_this_machine().0, "http://navidrome:4533".into()),
+                music: MusicSide::new(MusicClient::from_this_machine().0, "http://aurral:3001".into()),
                 lidarr: None,
             });
             tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap().block_on(async {
@@ -1679,7 +1679,7 @@ mod listening {
         apart.account.music_login = 1;
         let binding = CredentialBinding {
             backend: keeper.backend(), account: rows.account.id, count: 1,
-            internal: "http://navidrome:4533".into(), name: Name::new("Fixture listener").unwrap(),
+            internal: "http://aurral:3001".into(), name: Name::new("Fixture listener").unwrap(),
         };
         let sealed = SealingKey::new(keeper.seal_key()).seal(&binding, b"a fixture music passphrase", [3; 24]).unwrap();
         keeper.persist(&Effects {

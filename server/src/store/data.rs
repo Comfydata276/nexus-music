@@ -421,19 +421,19 @@ CREATE INDEX listening_stream_received
 
 // Form 6 keeps managed ownership, sealed admin logins, and one half of the recovery key.
 const FORM_6: &str = "
-ALTER TABLE music_logins ADD COLUMN navidrome_id TEXT;
-ALTER TABLE music_logins ADD COLUMN navidrome_owner BLOB CHECK (length(navidrome_owner) = 32);
-CREATE TABLE navidrome_admin (
+ALTER TABLE music_logins ADD COLUMN aurral_id TEXT;
+ALTER TABLE music_logins ADD COLUMN aurral_owner BLOB CHECK (length(aurral_owner) = 32);
+CREATE TABLE aurral_admin (
     revision INTEGER PRIMARY KEY CHECK (revision > 0),
     internal TEXT NOT NULL,
     name TEXT NOT NULL,
     sealed BLOB NOT NULL
 ) STRICT;
-CREATE TABLE navidrome_work_key (
+CREATE TABLE aurral_work_key (
     one INTEGER PRIMARY KEY CHECK (one = 1),
     part BLOB NOT NULL CHECK (length(part) = 32)
 ) STRICT;
-INSERT INTO navidrome_work_key VALUES (1, randomblob(32));
+INSERT INTO aurral_work_key VALUES (1, randomblob(32));
 ";
 
 /// Form 2 (S13, for the audit's B-M1): the asked history keeps what it shows of each release
@@ -1322,13 +1322,13 @@ impl Change<'_> {
                 step.execute("DELETE FROM codes WHERE account = ?1 AND (?2 IS NULL OR number != ?2)", params![number(account)?, keep.map(number).transpose()?])?;
             }
             Change::ManagedMusicOwner { account, id, proof } => {
-                step.execute("UPDATE music_logins SET navidrome_id = ?2, navidrome_owner = ?3 WHERE account = ?1", params![number(account)?, id, proof.as_slice()])?;
+                step.execute("UPDATE music_logins SET aurral_id = ?2, aurral_owner = ?3 WHERE account = ?1", params![number(account)?, id, proof.as_slice()])?;
             }
             Change::MusicLogin { account, install } => {
                 let binding = &install.binding;
                 step.execute(
                     "INSERT INTO music_logins (account, count, name, sealed, internal) VALUES (?1, ?2, ?3, ?4, ?5)
-                     ON CONFLICT (account) DO UPDATE SET count = excluded.count, name = excluded.name, sealed = excluded.sealed, internal = excluded.internal, navidrome_id = NULL, navidrome_owner = NULL",
+                     ON CONFLICT (account) DO UPDATE SET count = excluded.count, name = excluded.name, sealed = excluded.sealed, internal = excluded.internal, aurral_id = NULL, aurral_owner = NULL",
                     params![number(account)?, number(binding.count)?, binding.name.as_str(), install.sealed.as_bytes(), binding.internal.as_str()],
                 )?;
             }

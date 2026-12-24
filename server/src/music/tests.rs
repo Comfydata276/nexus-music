@@ -266,7 +266,7 @@ mod look {
     use super::*;
     use nexus_core::nexus::admin::{self, MUSIC_CHECK_MAX_BYTES, MUSIC_CHECK_PATH, MusicReach};
 
-    const PING: &str = r#"{"subsonic-response":{"status":"failed","version":"1.16.1","type":"navidrome","error":{"code":10,"message":"missing"}}}"#;
+    const PING: &str = r#"{"subsonic-response":{"status":"failed","version":"1.16.1","type":"aurral","error":{"code":10,"message":"missing"}}}"#;
 
     fn looker() -> MusicClient {
         MusicClient::trusting(RootCertStore::empty())

@@ -2053,7 +2053,7 @@ fn a_music_login_is_kept_only_with_its_own_account_and_count_and_its_internal_ad
         binding: CredentialBinding {
             backend: keeper.backend(),
             account: AccountId::new(account).unwrap(),
-            internal: "http://navidrome:4533".into(),
+            internal: "http://aurral:3001".into(),
             name: Name::new("alice").unwrap(),
             count,
         },
@@ -2073,7 +2073,7 @@ fn a_music_login_is_kept_only_with_its_own_account_and_count_and_its_internal_ad
     assert_eq!(logins(&keeper), 1);
     let (count_kept, internal): (i64, String) =
         keeper.data().connection().query_row("SELECT count, internal FROM music_logins WHERE account = ?1", [ALICE as i64], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
-    assert_eq!((count_kept, internal.as_str()), (1, "http://navidrome:4533"));
+    assert_eq!((count_kept, internal.as_str()), (1, "http://aurral:3001"));
     assert_eq!(state(&mut keeper, ALICE).unwrap().music_login, 1);
     keeper.close();
 }
@@ -2591,7 +2591,7 @@ fn a_deployed_world(root: &Root) -> Ids {
     rows.account.music_login = 1;
     apart.account.music_login = 1;
     let install = MusicInstallation {
-        binding: CredentialBinding { backend: keeper.backend(), account: AccountId::new(ALICE).unwrap(), internal: "http://navidrome:4533".into(), name: Name::new("alice").unwrap(), count: 1 },
+        binding: CredentialBinding { backend: keeper.backend(), account: AccountId::new(ALICE).unwrap(), internal: "http://aurral:3001".into(), name: Name::new("alice").unwrap(), count: 1 },
         sealed: SealedCredential::from_bytes(&[7; 64]).unwrap(),
     };
     let effects = Effects { high_water: keeper.clock(T0 + 2 * MINUTE).effective(), updates: vec![Update { apart_first: apart.clone(), data: rows, change: DataChange::InstallMusicLogin(install), music: None, apart_last: apart }] };
@@ -2738,7 +2738,7 @@ fn a_copy_of_the_deployed_form_put_back_is_brought_forward_and_a_newer_one_refus
 
 #[test]
 fn form_5_music_login_survives_form_6_and_form_5_cannot_open_the_new_store() {
-    let root = Root::new("navidrome-form");
+    let root = Root::new("aurral-form");
     let backend = BackendId::from_bytes([12; 16]);
     let old = &data::MIGRATIONS[..5];
     Data::create_with(&root.data(), &backend, T0, old).unwrap().close();
@@ -2756,7 +2756,7 @@ fn form_5_music_login_survives_form_6_and_form_5_cannot_open_the_new_store() {
     let data::Opened::Open(upgraded) = Data::open_with(&root.data(), T0 + MINUTE, current).unwrap() else { panic!("missing data"); };
     assert_eq!(upgraded.form().unwrap(), 6);
     let retained: (String, Vec<u8>, Option<String>, Option<Vec<u8>>) = upgraded.connection().query_row(
-        "SELECT name, sealed, navidrome_id, navidrome_owner FROM music_logins WHERE account = 1",
+        "SELECT name, sealed, aurral_id, aurral_owner FROM music_logins WHERE account = 1",
         [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
     ).unwrap();
     assert_eq!(retained, ("listener".into(), vec![1, 35, 69], None, None));
@@ -2769,7 +2769,7 @@ fn form_5_music_login_survives_form_6_and_form_5_cannot_open_the_new_store() {
     again.close();
     assert_eq!(before_form_copies(&root), 1);
     let compact = |sql: &str| sql.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
-    assert_eq!(compact(data::MIGRATIONS[5].sql), compact(include_str!("fixtures/form-6-navidrome.sql")));
+    assert_eq!(compact(data::MIGRATIONS[5].sql), compact(include_str!("fixtures/form-6-aurral.sql")));
 }
 
 

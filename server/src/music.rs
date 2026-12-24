@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::http::header::{CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST};
+use axum::http::header::{AUTHORIZATION, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST};
 use axum::http::{Method, Request};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::rt::TokioIo;
@@ -97,9 +97,9 @@ impl MusicClient {
     }
 
     pub(crate) async fn native(
-        &self, address: &str, path: &str, method: Method, token: Option<&str>, body: &[u8],
+        &self, address: &str, path: &str, method: Method, authorization: Option<&str>, body: &[u8],
     ) -> Answered {
-        ordinary(self.request(address, path, method, token, "application/json", body, 256 * 1024,
+        ordinary(self.request(address, path, method, authorization, "application/json", body, 256 * 1024,
             self.within.min(Duration::from_secs(2))).await)
     }
 
@@ -110,7 +110,7 @@ impl MusicClient {
 
     #[allow(clippy::too_many_arguments)]
     async fn request(
-        &self, address: &str, path: &str, method: Method, token: Option<&str>,
+        &self, address: &str, path: &str, method: Method, authorization: Option<&str>,
         content_type: &'static str, body: &[u8], ceiling: usize, within: Duration,
     ) -> Detailed {
         let url = url::Url::parse(address).ok()?;
@@ -130,8 +130,8 @@ impl MusicClient {
             .header(CONTENT_TYPE, content_type)
             .header(CONTENT_LENGTH, form.len())
             .header(CONNECTION, "close");
-        if let Some(token) = token {
-            request = request.header("X-ND-Authorization", format!("Bearer {token}"));
+        if let Some(authorization) = authorization {
+            request = request.header(AUTHORIZATION, authorization);
         }
         let request = request.body(Full::new(form.clone())).ok()?;
         let answered = tokio::time::timeout(within, async {
@@ -275,7 +275,7 @@ impl Drop for Driving {
     }
 }
 
-pub(crate) mod navidrome;
+pub(crate) mod aurral;
 
 #[cfg(test)]
 mod tests;

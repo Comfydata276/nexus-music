@@ -19,4 +19,4 @@ pub mod lock;
 pub mod private;
 pub mod sharing;
 
-pub(crate) mod navidrome;
+pub(crate) mod aurral;

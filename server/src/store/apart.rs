@@ -98,7 +98,7 @@ pub struct Store {
     /// Each account's switch for requests, if it was ever set.
     pub requests: BTreeMap<u64, RequestsSwitch>,
     pub lidarr: LidarrKept,
-    pub(crate) navidrome: super::navidrome::Settings,
+    pub(crate) aurral: super::aurral::Settings,
     pub pending: Option<Pending>,
 }
 
@@ -148,7 +148,7 @@ impl Store {
             accounts: BTreeMap::new(),
             requests: BTreeMap::new(),
             lidarr: LidarrKept::default(),
-            navidrome: super::navidrome::Settings::default(),
+            aurral: super::aurral::Settings::default(),
             pending: None,
         }
     }
@@ -223,9 +223,9 @@ impl Store {
             self.lidarr.address.as_deref().map_or_else(|| "-".to_string(), text_word),
             self.lidarr.sealed.as_deref().map_or_else(|| "-".to_string(), hex)
         ));
-        if self.navidrome != super::navidrome::Settings::default() {
-            let value = serde_json::to_vec(&self.navidrome).expect("Navidrome settings serialize");
-            line(format!("navidrome {}", hex(&value)));
+        if self.aurral != super::aurral::Settings::default() {
+            let value = serde_json::to_vec(&self.aurral).expect("Aurral settings serialize");
+            line(format!("aurral {}", hex(&value)));
         }
         for (number, switch) in &self.requests {
             line(format!("requests {number} {} {}", u8::from(switch.enabled), switch.revision));
@@ -311,10 +311,10 @@ impl Store {
         drop(next);
         let mut store = Store { restore, high_water, mark, mark_at, set_up, data_made, next_account, next_device, next_session, lidarr, ..Store::new(backend, key, seal, 0) };
         let mut line = lines.next()?;
-        if let Some(value) = line.strip_prefix("navidrome ") {
-            store.navidrome = serde_json::from_slice(&unhex_any(value)?).ok()?;
-            if let Some(work) = store.navidrome.work.take() {
-                store.navidrome.queue(work);
+        if let Some(value) = line.strip_prefix("aurral ") {
+            store.aurral = serde_json::from_slice(&unhex_any(value)?).ok()?;
+            if let Some(work) = store.aurral.work.take() {
+                store.aurral.queue(work);
             }
             line = lines.next()?;
         }
@@ -835,7 +835,7 @@ mod tests {
         ];
         let more = [
             AdminAction::ForceOut(SessionTarget { device: DeviceId::new(8).unwrap(), session: SessionId::new(12).unwrap() }),
-            AdminAction::SetMusicAddress(MusicAddress::new("https://music.example.org:4533/music/").unwrap()),
+            AdminAction::SetMusicAddress(MusicAddress::new("https://music.example.org:3001/music/").unwrap()),
             AdminAction::SetDiagnosticsDefault(true),
             AdminAction::SetDiagnosticsDefault(false),
             AdminAction::SetRequests { enabled: true, revision: 4 },

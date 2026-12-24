@@ -57,9 +57,9 @@ pub struct MusicSide {
     pub internal: String,
     checks: std::sync::Arc<tokio::sync::Semaphore>,
     within: std::time::Duration,
-    pub(super) running: super::navidrome::Running,
+    pub(super) running: super::aurral::Running,
     pub(super) native_slots: tokio::sync::Semaphore,
-    pub(super) managed: tokio::sync::Mutex<crate::music::navidrome::SessionCache>,
+    pub(super) managed: tokio::sync::Mutex<crate::music::aurral::SessionCache>,
     /// A1: one look at an address at a time, for the whole server; another is "busy" at once.
     looks: tokio::sync::Semaphore,
     look_within: std::time::Duration,
@@ -203,7 +203,7 @@ pub fn grant_intent(keeper: &mut Keeper, caller: &Account, change: &NamedChange,
     let number = caller.state().id.get();
     let change_request_id = change.request_id;
     match &change.action {
-        Action::Navidrome(change) => super::navidrome::intent(keeper, caller, change, change_request_id),
+        Action::Navidrome(change) => super::aurral::intent(keeper, caller, change, change_request_id),
         Action::SetLidarr(_) => {
             // Requests are not set up here: there is nothing to bind a key to.
             let configured = lidarr.ok_or(Refusal::NotAllowed(Denial::Denied))?;
@@ -355,7 +355,7 @@ impl Accounts {
                     live_admin(keeper, &mut account, head.restore, device, &hash, now)?;
                     let intent = resolve(keeper, &account, &change)?;
                     let binding = match &change.action {
-                        Action::Navidrome(change) => Some(super::navidrome::binding(keeper, &account, &internal, change)?),
+                        Action::Navidrome(change) => Some(super::aurral::binding(keeper, &account, &internal, change)?),
                         _ => None,
                     };
                     let stored = keeper.data().password(number).map_err(not_dealt_with)?;
@@ -381,7 +381,7 @@ impl Accounts {
                     let receipt = check.check(derived, keeper.clock(now)).map_err(said)?;
                     let mut account = keeper.load(number).map_err(not_dealt_with)?;
                     let grant = account::GrantSecret::from_bytes(*random::<32>().ok_or(Refusal::NotDealtWith)?);
-                    let stored_grant = binding.as_ref().map(|binding| super::navidrome::bound_secret(binding, &grant));
+                    let stored_grant = binding.as_ref().map(|binding| super::aurral::bound_secret(binding, &grant));
                     account
                         .request(head.restore, keeper.clock(now), |turn| turn.grant_leave(receipt, stored_grant.as_ref().unwrap_or(&grant)))
                         .apply(|effects| keeper.persist(effects, &[], now))
@@ -423,7 +423,7 @@ impl Accounts {
                     let now = clock();
                     let (number, device, mut account) = caller(keeper, &head, &hash)?;
                     live_admin(keeper, &mut account, head.restore, device, &hash, now)?;
-                    if super::navidrome::pending_for(keeper, target_id) {
+                    if super::aurral::pending_for(keeper, target_id) {
                         return Err(Refusal::NotAllowed(Denial::Conflict));
                     }
                     let other = target(keeper, number, target_id)?;
@@ -480,7 +480,7 @@ impl Accounts {
                     let now = clock();
                     let (number, device, mut account) = caller(keeper, &again, &hash)?;
                     live_admin(keeper, &mut account, again.restore, device, &hash, now)?;
-                    if super::navidrome::pending_for(keeper, target_id) {
+                    if super::aurral::pending_for(keeper, target_id) {
                         return Err(Refusal::NotAllowed(Denial::Conflict));
                     }
                     let mut other = target(keeper, number, target_id)?;

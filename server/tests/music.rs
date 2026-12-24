@@ -1,14 +1,14 @@
 //! The music login, typed in by an admin, end to end (slice S9; design 9.3 to 9.5): the
 //! program itself on this machine's loopback, spoken to as the proxy speaks to it, against the
-//! TEST Navidrome on this machine (never a real one; no request leaves the machine). Its
+//! TEST Aurral on this machine (never a real one; no request leaves the machine). Its
 //! address is `NEXUS_TEST_NAVIDROME` (e.g. `http://127.0.0.1:4690`, the test kit's
 //! `scripts/server --instance s9 start`), with its made-up user `tester` / `tester-pass-1`.
 //!
-//! Run by hand, one at a time (Navidrome refuses a name after five wrong tries in twenty
+//! Run by hand, one at a time (Aurral refuses a name after five wrong tries in twenty
 //! seconds):
 //! `NEXUS_TEST_NAVIDROME=http://127.0.0.1:4690 cargo test --manifest-path server/Cargo.toml --test music -- --ignored --test-threads 1`
 //!
-//! Between the backend and Navidrome, in this process: a **forwarder** standing for the
+//! Between the backend and Aurral, in this process: a **forwarder** standing for the
 //! container's own address (`NEXUS_MUSIC_SERVER`, plain HTTP), which the test can switch to
 //! "down" (every connection closed at once) or to "redirect" (a 302 to a trap that counts
 //! anyone arriving); and a **TLS front** standing for the address people use
@@ -56,15 +56,15 @@ fn page_headers() -> String {
     format!("Origin: {PAGE_ORIGIN}\r\nX-Nexus-Admin: 1\r\n")
 }
 
-fn navidrome() -> (String, u16) {
-    let address = std::env::var("NEXUS_TEST_NAVIDROME").expect("NEXUS_TEST_NAVIDROME: the test Navidrome's address, e.g. http://127.0.0.1:4690");
+fn aurral() -> (String, u16) {
+    let address = std::env::var("NEXUS_TEST_NAVIDROME").expect("NEXUS_TEST_NAVIDROME: the test Aurral's address, e.g. http://127.0.0.1:4690");
     let url = url::Url::parse(&address).unwrap();
-    assert!(matches!(url.host_str(), Some("127.0.0.1" | "localhost")), "the test Navidrome is on this machine only");
+    assert!(matches!(url.host_str(), Some("127.0.0.1" | "localhost")), "the test Aurral is on this machine only");
     (url.host_str().unwrap().to_string(), url.port().unwrap())
 }
 
 // ---------------------------------------------------------------------------------------------
-// Between the backend and Navidrome
+// Between the backend and Aurral
 // ---------------------------------------------------------------------------------------------
 
 const FORWARD: u8 = 0;
@@ -88,15 +88,15 @@ struct Between {
 }
 
 async fn pipe(mut from: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin, to: (String, u16)) {
-    if let Ok(mut navidrome) = tokio::net::TcpStream::connect((to.0.as_str(), to.1)).await {
-        let _ = tokio::io::copy_bidirectional(&mut from, &mut navidrome).await;
+    if let Ok(mut aurral) = tokio::net::TcpStream::connect((to.0.as_str(), to.1)).await {
+        let _ = tokio::io::copy_bidirectional(&mut from, &mut aurral).await;
     }
 }
 
 impl Between {
     fn start(root: &std::path::Path) -> Between {
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
-        let to = navidrome();
+        let to = aurral();
         let mode = Arc::new(AtomicU8::new(FORWARD));
         let (taken, trapped) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         let fronted = Arc::new(AtomicUsize::new(0));
@@ -131,7 +131,7 @@ impl Between {
                     });
                 }
             });
-            // The address people use: TLS made here, then on to Navidrome.
+            // The address people use: TLS made here, then on to Aurral.
             let made = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
             let cert_file = root.join("front.pem");
             std::fs::write(&cert_file, made.cert.pem()).unwrap();
@@ -151,7 +151,7 @@ impl Between {
             tokio::spawn(async move {
                 while let Ok((stream, _)) = front.accept().await {
                     fronting.fetch_add(1, Ordering::SeqCst);
-                    let (acceptor, to) = (acceptor.clone(), navidrome());
+                    let (acceptor, to) = (acceptor.clone(), aurral());
                     tokio::spawn(async move {
                         if let Ok(tls) = acceptor.accept(stream).await {
                             pipe(tls, to).await;
@@ -470,11 +470,11 @@ fn refused<T: std::fmt::Debug>(reply: admin::Reply<T>) -> admin::Refusal {
 
 /// The milestone, then the music server's refusals and failures: an admin made by the owner's
 /// command signs in, takes a grant and sets the address people use and a person's music login
-/// (a real user of the test Navidrome); the person signs in from a second device and plays with
+/// (a real user of the test Aurral); the person signs in from a second device and plays with
 /// the salt and token in the answer. A wrong password, the music server down, and the music
 /// server answering a redirect each keep nothing and leave the working login as it was.
 #[test]
-#[ignore = "needs the test Navidrome: NEXUS_TEST_NAVIDROME=http://127.0.0.1:4690"]
+#[ignore = "needs the test Aurral: NEXUS_TEST_NAVIDROME=http://127.0.0.1:4690"]
 fn an_admin_sets_a_music_login_and_the_person_plays_and_no_failure_touches_it() {
     let folders = Folders::new("milestone");
     let between = Between::start(&folders.root);
@@ -573,7 +573,7 @@ fn an_admin_sets_a_music_login_and_the_person_plays_and_no_failure_touches_it() 
 /// The sealed login moved or changed in the data does not open; an older copy of the data put
 /// back does not hand out the login it held; the admin typing it again makes it good again.
 #[test]
-#[ignore = "needs the test Navidrome: NEXUS_TEST_NAVIDROME=http://127.0.0.1:4690"]
+#[ignore = "needs the test Aurral: NEXUS_TEST_NAVIDROME=http://127.0.0.1:4690"]
 fn a_sealed_login_tampered_moved_or_put_back_from_an_older_copy_is_not_handed_out() {
     let folders = Folders::new("sealed");
     let between = Between::start(&folders.root);
@@ -588,7 +588,7 @@ fn a_sealed_login_tampered_moved_or_put_back_from_an_older_copy_is_not_handed_ou
     let mut admin = Admin::at_the_page(&backend, 0);
     assert!(matches!(admin.set_music_server(&between.public()), admin::Reply::Done(_)));
     let admin_id = admin.signed.person.id;
-    // Both accounts have the same music user's login (the test Navidrome's one user), each
+    // Both accounts have the same music user's login (the test Aurral's one user), each
     // sealed for its own account.
     assert_eq!(admin.set_music_login(person.person.id, MUSIC_USER, MUSIC_PASSWORD).0, 200);
     assert_eq!(admin.set_music_login(admin_id, MUSIC_USER, MUSIC_PASSWORD).0, 200);
@@ -708,11 +708,11 @@ fn set_a_music_login_on_a_running_backend() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Without the test Navidrome: a stand-in music server, and a trap at the address people use
+// Without the test Aurral: a stand-in music server, and a trap at the address people use
 // ---------------------------------------------------------------------------------------------
 
 /// A stand-in for the music server at the container's address (plain HTTP on loopback): it
-/// answers `ping` and `getUser` (for `tester`) as Navidrome does, and counts its connections.
+/// answers `ping` and `getUser` (for `tester`) as Aurral does, and counts its connections.
 fn stand_in(runtime: &tokio::runtime::Runtime) -> (String, Arc<AtomicUsize>) {
     const PING: &str = r#"{"subsonic-response":{"status":"ok","version":"1.16.1"}}"#;
     const USER: &str = r#"{"subsonic-response":{"status":"ok","version":"1.16.1","user":{"username":"tester"}}}"#;

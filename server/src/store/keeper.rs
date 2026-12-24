@@ -660,14 +660,14 @@ impl Keeper {
         Ok(Decided::load(&record, rows.as_ref()))
     }
 
-    pub(crate) fn navidrome(&self) -> &super::navidrome::Settings {
-        &self.store.navidrome
+    pub(crate) fn aurral(&self) -> &super::aurral::Settings {
+        &self.store.aurral
     }
 
-    pub(crate) fn keep_navidrome(&mut self, settings: super::navidrome::Settings) -> Result<(), Failed> {
+    pub(crate) fn keep_aurral(&mut self, settings: super::aurral::Settings) -> Result<(), Failed> {
         self.heal()?;
         let mut next = self.store.clone();
-        next.navidrome = settings;
+        next.aurral = settings;
         self.write_store(next)
     }
 
@@ -784,9 +784,9 @@ impl Keeper {
                     _ => {}
                 },
                 Change::ManagedMusicOwner { account, id, .. } => {
-                    if !crate::music::navidrome::valid_id(id) || !update_of(account).is_some_and(|update|
+                    if !crate::music::aurral::valid_id(id) || !update_of(account).is_some_and(|update|
                         update.data.account.music_managed && matches!(&update.change, DataChange::InstallMusicLogin(_))) {
-                        return refuse("A Navidrome user ID was given without a managed music login");
+                        return refuse("An Aurral user ID was given without a managed music login");
                     }
                     kept.push(change.clone());
                 }
@@ -847,12 +847,12 @@ impl Keeper {
     /// code for `ResetPassword`; a device's description). If this fails, the answer is not
     /// given and the account is loaded again before it is used.
     pub fn persist(&mut self, effects: &Effects, extra: &[Change<'_>], now: u64) -> Result<(), Failed> {
-        self.persist_with_navidrome(effects, extra, now, None)
+        self.persist_with_aurral(effects, extra, now, None)
     }
 
-    pub(crate) fn persist_with_navidrome(
+    pub(crate) fn persist_with_aurral(
         &mut self, effects: &Effects, extra: &[Change<'_>], now: u64,
-        navidrome: Option<super::navidrome::Settings>,
+        aurral: Option<super::aurral::Settings>,
     ) -> Result<(), Failed> {
         self.heal()?;
         self.observe_store_time(effects.high_water);
@@ -862,9 +862,9 @@ impl Keeper {
             // the mark once its minute is out (12.3; the ruling of 13:59).
             let due = now.saturating_sub(self.store.mark_at) >= MARK_EVERY_MS || now < self.store.mark_at;
             let clock_due = effects.clock_mark_due(self.store.high_water);
-            if navidrome.is_some() || clock_due || (self.changes > self.store.mark && due) {
+            if aurral.is_some() || clock_due || (self.changes > self.store.mark && due) {
                 let mut next = self.store.clone();
-                if let Some(navidrome) = navidrome { next.navidrome = navidrome; }
+                if let Some(aurral) = aurral { next.aurral = aurral; }
                 next.high_water = high_water;
                 if due && self.changes > self.store.mark {
                     next.mark = self.changes;
@@ -921,7 +921,7 @@ impl Keeper {
             }
         }
         let mut next = self.store.clone();
-        if let Some(navidrome) = navidrome { next.navidrome = navidrome; }
+        if let Some(aurral) = aurral { next.aurral = aurral; }
         next.high_water = high_water;
         next.mark = self.changes;
         for (update, &number) in effects.updates.iter().zip(&numbers) {
@@ -1489,7 +1489,7 @@ pub fn take_as_is(state: &Path, folder: &Path, now: u64) -> Result<Said, Refused
         // What only this store knows of requests: each account's switch, and the Lidarr key.
         store.requests = old.requests.clone();
         store.lidarr = old.lidarr.clone();
-        store.navidrome = old.navidrome.clone();
+        store.aurral = old.aurral.clone();
         for (&number, account) in &old.accounts {
             if !view.accounts.contains_key(&number) {
                 let mut tombstone = account.clone();

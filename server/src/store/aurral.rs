@@ -95,7 +95,7 @@ pub(crate) struct Work {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum WorkKind {
-    Create { name: String, email: String, candidate: Vec<u8>, user_id: Option<String> },
+    Create { candidate: Vec<u8>, user_id: Option<String> },
     Renew { user_id: String, candidate: Vec<u8>, switching_off: bool },
     Remove { user_id: String },
 }
@@ -105,9 +105,9 @@ const WORK_SECRET: &str = "pending user password";
 
 impl Admin {
     pub fn saved(keeper: &Keeper) -> Result<Option<Self>, ()> {
-        let revision = i64::try_from(keeper.navidrome().revision).map_err(|_| ())?;
+        let revision = i64::try_from(keeper.aurral().revision).map_err(|_| ())?;
         keeper.data().connection().query_row(
-            "SELECT internal, name, sealed FROM navidrome_admin WHERE revision = ?1", [revision],
+            "SELECT internal, name, sealed FROM aurral_admin WHERE revision = ?1", [revision],
             |row| Ok(Self { internal: row.get(0)?, name: row.get(1)?, sealed: row.get(2)? }),
         ).optional().map_err(|_| ())
     }
@@ -115,33 +115,33 @@ impl Admin {
     pub fn save(keeper: &mut Keeper, revision: u64, internal: &str, name: &str, password: &str, now: u64) -> Result<(), ()> {
         let binding = binding(keeper, ADMIN_SECRET, revision, 0, internal, name);
         let sealed = seal(&Zeroizing::new(keeper.seal_key()), &binding, password).ok_or(())?;
-        let old = i64::try_from(keeper.navidrome().revision).map_err(|_| ())?;
+        let old = i64::try_from(keeper.aurral().revision).map_err(|_| ())?;
         let version = i64::try_from(revision).map_err(|_| ())?;
         // Leave the current seal in place until the new seal is committed and
         // the apart store has published its revision.
         keeper.write_data(now, |tx| {
-            tx.execute("DELETE FROM navidrome_admin WHERE revision != ?1", [old])?;
-            tx.execute("INSERT INTO navidrome_admin VALUES (?1, ?2, ?3, ?4)",
+            tx.execute("DELETE FROM aurral_admin WHERE revision != ?1", [old])?;
+            tx.execute("INSERT INTO aurral_admin VALUES (?1, ?2, ?3, ?4)",
                 rusqlite::params![version, internal, name, sealed])?;
             Ok(((), true))
         }).map_err(|_| ())?;
-        let mut settings = keeper.navidrome().clone();
+        let mut settings = keeper.aurral().clone();
         settings.revision = revision;
-        keeper.keep_navidrome(settings).map_err(|_| ())?;
+        keeper.keep_aurral(settings).map_err(|_| ())?;
         Self::remove_retired(keeper, version, now)
     }
 
     pub fn forget(keeper: &mut Keeper, now: u64) -> Result<(), ()> {
-        let mut settings = keeper.navidrome().clone();
+        let mut settings = keeper.aurral().clone();
         settings.revision = settings.revision.checked_add(1).ok_or(())?;
         // Revoke first. A cut before the deletion cannot bring back the password.
-        keeper.keep_navidrome(settings).map_err(|_| ())?;
+        keeper.keep_aurral(settings).map_err(|_| ())?;
         Self::remove_retired(keeper, 0, now)
     }
 
     fn remove_retired(keeper: &mut Keeper, current: i64, now: u64) -> Result<(), ()> {
         keeper.write_data(now, |tx| {
-            let removed = tx.execute("DELETE FROM navidrome_admin WHERE revision != ?1", [current])?;
+            let removed = tx.execute("DELETE FROM aurral_admin WHERE revision != ?1", [current])?;
             Ok(((), removed > 0))
         }).map_err(|_| ())
     }
@@ -187,7 +187,7 @@ impl Work {
 }
 
 fn binding(keeper: &Keeper, purpose: &str, revision: u64, account: u64, internal: &str, name: &str) -> Vec<u8> {
-    let mut bytes = b"Nexus native Navidrome v1\0".to_vec();
+    let mut bytes = b"Nexus Aurral user v1\0".to_vec();
     bytes.extend_from_slice(keeper.backend().as_bytes());
     bytes.extend_from_slice(&revision.to_be_bytes());
     bytes.extend_from_slice(&account.to_be_bytes());
@@ -202,10 +202,10 @@ fn binding(keeper: &Keeper, purpose: &str, revision: u64, account: u64, internal
 // seal key are in the apart store. The other key input is in SQLite.
 fn work_key(keeper: &Keeper) -> Option<Zeroizing<[u8; 32]>> {
     let part = Zeroizing::new(keeper.data().connection().query_row(
-        "SELECT part FROM navidrome_work_key WHERE one = 1", [], |row| row.get::<_, [u8; 32]>(0),
+        "SELECT part FROM aurral_work_key WHERE one = 1", [], |row| row.get::<_, [u8; 32]>(0),
     ).ok()?);
     let mut mac = <Hmac<Sha256> as MacKeyInit>::new_from_slice(Zeroizing::new(keeper.seal_key()).as_slice()).expect("HMAC key");
-    mac.update(b"Nexus Navidrome recovery key v1\0");
+    mac.update(b"Nexus Aurral recovery key v1\0");
     mac.update(part.as_slice());
     Some(Zeroizing::new(mac.finalize().into_bytes().into()))
 }
@@ -240,7 +240,7 @@ pub(crate) fn owner(keeper: &mut Keeper, account: AccountId, internal: &str) -> 
     let account = i64::try_from(account.get()).map_err(|_| ())?;
     let count = i64::try_from(state.music_login).map_err(|_| ())?;
     let saved: Option<(String, String, [u8; 32])> = keeper.data().connection().query_row(
-        "SELECT navidrome_id, name, navidrome_owner FROM music_logins WHERE account = ?1 AND count = ?2 AND internal = ?3 AND navidrome_id IS NOT NULL AND navidrome_owner IS NOT NULL",
+        "SELECT aurral_id, name, aurral_owner FROM music_logins WHERE account = ?1 AND count = ?2 AND internal = ?3 AND aurral_id IS NOT NULL AND aurral_owner IS NOT NULL",
         rusqlite::params![account, count, internal], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).optional().map_err(|_| ())?;
     let Some((id, name, proof)) = saved else { return Ok(None); };
@@ -306,7 +306,7 @@ mod tests {
     use std::{fs, path::{Path, PathBuf}};
 
     const NOW: u64 = 1_800_000_000_000;
-    const INTERNAL: &str = "http://navidrome.example.test:4533";
+    const INTERNAL: &str = "http://aurral.example.test:3001";
 
     struct Folders(PathBuf);
 
@@ -342,13 +342,12 @@ mod tests {
             account: account.get(), restore: keeper.restore(), count: 0,
             internal: INTERNAL.into(), username: "member".into(),
             cutoff: false, retain_user: false, failures: 0, due: 0, cutoff_since: None, last_problem: None,
-            kind: WorkKind::Create { name: "Member".into(), email: "member@example.test".into(),
-                candidate: Vec::new(), user_id: user_id.map(str::to_owned) },
+            kind: WorkKind::Create { candidate: Vec::new(), user_id: user_id.map(str::to_owned) },
         };
         let sealed = work.seal(keeper, candidate).unwrap();
         let WorkKind::Create { candidate, .. } = &mut work.kind else { unreachable!() };
         *candidate = sealed;
-        keeper.keep_navidrome(Settings { jobs: [(work.account, work.clone())].into(), ..Settings::default() }).unwrap();
+        keeper.keep_aurral(Settings { jobs: [(work.account, work.clone())].into(), ..Settings::default() }).unwrap();
         work
     }
 
@@ -357,11 +356,11 @@ mod tests {
     }
 
     #[test]
-    fn restart_after_nexus_add_leaves_a_nexus_account_with_no_navidrome_write() {
+    fn restart_after_nexus_add_leaves_a_nexus_account_with_no_aurral_write() {
         let (root, keeper, account, _) = fixture("cut-after-account");
         keeper.close();
         let mut keeper = root.keeper();
-        assert!(keeper.navidrome().jobs.is_empty());
+        assert!(keeper.aurral().jobs.is_empty());
         assert!(owner(&mut keeper, account, INTERNAL).unwrap().is_none());
         assert_eq!(keeper.load(account.get()).unwrap().state().music_login, 0);
     }
@@ -372,7 +371,7 @@ mod tests {
         intent(&mut keeper, account, &candidate, None);
         keeper.close();
         let mut keeper = root.keeper();
-        let work = keeper.navidrome().jobs.get(&account.get()).unwrap();
+        let work = keeper.aurral().jobs.get(&account.get()).unwrap();
         assert!(matches!(work.kind, WorkKind::Create { user_id: None, .. }));
         assert!(work.open(&keeper).is_some_and(|password| *password == *candidate));
         assert!(!contains(&super::super::apart::place(&root.state()), &candidate));
@@ -383,41 +382,41 @@ mod tests {
     #[test]
     fn restart_after_remote_id_is_saved_has_the_id_and_candidate_to_finish_locally() {
         let (root, mut keeper, account, candidate) = fixture("cut-after-id");
-        intent(&mut keeper, account, &candidate, Some("remote-1"));
+        intent(&mut keeper, account, &candidate, Some("7"));
         keeper.close();
         let mut keeper = root.keeper();
-        let work = keeper.navidrome().jobs.get(&account.get()).unwrap().clone();
-        assert!(!installed(&mut keeper, &work, "remote-1"));
+        let work = keeper.aurral().jobs.get(&account.get()).unwrap().clone();
+        assert!(!installed(&mut keeper, &work, "7"));
         assert!(work.open(&keeper).is_some_and(|password| *password == *candidate));
-        install(&mut keeper, &work, "remote-1", &candidate, NOW).unwrap();
-        assert!(installed(&mut keeper, &work, "remote-1"));
+        install(&mut keeper, &work, "7", &candidate, NOW).unwrap();
+        assert!(installed(&mut keeper, &work, "7"));
     }
 
     #[test]
     fn restart_after_local_install_recognizes_completion_without_a_second_user_write() {
         let (root, mut keeper, account, candidate) = fixture("cut-after-commit");
-        let work = intent(&mut keeper, account, &candidate, Some("remote-1"));
-        install(&mut keeper, &work, "remote-1", &candidate, NOW).unwrap();
+        let work = intent(&mut keeper, account, &candidate, Some("7"));
+        install(&mut keeper, &work, "7", &candidate, NOW).unwrap();
         keeper.close();
         let mut keeper = root.keeper();
-        let saved = keeper.navidrome().jobs.get(&account.get()).unwrap().clone();
-        assert!(installed(&mut keeper, &saved, "remote-1"));
+        let saved = keeper.aurral().jobs.get(&account.get()).unwrap().clone();
+        assert!(installed(&mut keeper, &saved, "7"));
         assert_eq!(keeper.load(account.get()).unwrap().state().music_login, 1);
-        assert_eq!(owner(&mut keeper, account, INTERNAL).unwrap().unwrap().0, "remote-1");
-        keeper.keep_navidrome(Settings::default()).unwrap();
+        assert_eq!(owner(&mut keeper, account, INTERNAL).unwrap().unwrap().0, "7");
+        keeper.keep_aurral(Settings::default()).unwrap();
         keeper.close();
         let mut keeper = root.keeper();
-        assert!(keeper.navidrome().jobs.is_empty());
+        assert!(keeper.aurral().jobs.is_empty());
         assert!(owner(&mut keeper, account, INTERNAL).unwrap().is_some());
     }
 
     #[test]
     fn changing_only_the_data_cannot_make_another_user_owned() {
         let (_root, mut keeper, account, candidate) = fixture("owner-authentication");
-        let work = intent(&mut keeper, account, &candidate, Some("remote-1"));
-        install(&mut keeper, &work, "remote-1", &candidate, NOW).unwrap();
+        let work = intent(&mut keeper, account, &candidate, Some("7"));
+        install(&mut keeper, &work, "7", &candidate, NOW).unwrap();
         keeper.data().connection().execute(
-            "UPDATE music_logins SET name = 'other', navidrome_id = 'other-1'", [],
+            "UPDATE music_logins SET name = 'other', aurral_id = '8'", [],
         ).unwrap();
         assert!(owner(&mut keeper, account, INTERNAL).unwrap().is_none());
     }

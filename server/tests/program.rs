@@ -57,7 +57,7 @@ fn settings_for(folders: &Folders, at: SocketAddr) -> Vec<(&'static str, String)
 
 fn settings_with_proxy(folders: &Folders, at: SocketAddr, proxy: &str) -> Vec<(&'static str, String)> {
     vec![
-        ("NEXUS_MUSIC_SERVER", "http://navidrome:4533".into()),
+        ("NEXUS_MUSIC_SERVER", "http://aurral:3001".into()),
         ("NEXUS_PROXY", proxy.into()),
         ("NEXUS_DATA", folders.data().display().to_string()),
         ("NEXUS_STATE", folders.state().display().to_string()),
@@ -127,11 +127,11 @@ fn a_missing_or_wrong_setting_is_named_and_it_stops() {
     std::fs::create_dir_all(&inside).unwrap();
     let inside = inside.display().to_string();
     let missing = folders.root.join("nowhere").display().to_string();
-    let base = [("NEXUS_MUSIC_SERVER", "http://navidrome:4533"), ("NEXUS_PROXY", "172.18.0.2"), ("NEXUS_DATA", data.as_str()), ("NEXUS_STATE", state.as_str()), ("NEXUS_LISTEN", "127.0.0.1:9")];
+    let base = [("NEXUS_MUSIC_SERVER", "http://aurral:3001"), ("NEXUS_PROXY", "172.18.0.2"), ("NEXUS_DATA", data.as_str()), ("NEXUS_STATE", state.as_str()), ("NEXUS_LISTEN", "127.0.0.1:9")];
     let cases: &[(&str, Option<&str>, &str)] = &[
         ("NEXUS_MUSIC_SERVER", None, "NEXUS_MUSIC_SERVER is missing"),
         ("NEXUS_PROXY", None, "NEXUS_PROXY is missing"),
-        ("NEXUS_MUSIC_SERVER", Some("navidrome:4533"), "NEXUS_MUSIC_SERVER is wrong"),
+        ("NEXUS_MUSIC_SERVER", Some("aurral:3001"), "NEXUS_MUSIC_SERVER is wrong"),
         ("NEXUS_PROXY", Some("npm:81"), "NEXUS_PROXY is wrong"),
         ("NEXUS_LISTEN", Some("everywhere"), "NEXUS_LISTEN is wrong"),
         ("NEXUS_LIDARR", Some("lidarr:8686"), "NEXUS_LIDARR is wrong"),
@@ -376,7 +376,7 @@ fn its_log_holds_no_address_header_target_or_body() {
     }
     // What it does say: that it started, and with which settings.
     assert!(written.contains("Nexus server 0.1.0 started"), "{written}");
-    assert!(written.contains("127.0.0.2") && written.contains("http://navidrome:4533"), "{written}");
+    assert!(written.contains("127.0.0.2") && written.contains("http://aurral:3001"), "{written}");
 }
 
 /// Everything a guest's browser sends, or a stranger in its place, marked: none of it is in

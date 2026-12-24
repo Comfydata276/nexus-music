@@ -109,7 +109,7 @@ pub(super) fn check_removal(
 pub(super) fn spend<T: admin::Change>(
     keeper: &mut Keeper, request: &admin::Granted<T>, hash: &Fingerprint, now: u64,
     reset_print: Option<&[u8; 32]>, seen: &Seen,
-    music: Option<(AccountId, crate::store::navidrome::Settings)>,
+    music: Option<(AccountId, crate::store::aurral::Settings)>,
 ) -> Result<(), Refusal> {
     spend_inner(keeper, request, hash, now, reset_print, seen, music, false)
 }
@@ -121,7 +121,7 @@ fn spend_inner<T: admin::Change>(
     now: u64,
     reset_print: Option<&[u8; 32]>,
     seen: &Seen,
-    music: Option<(AccountId, crate::store::navidrome::Settings)>,
+    music: Option<(AccountId, crate::store::aurral::Settings)>,
     check_only: bool,
 ) -> Result<(), Refusal> {
     let (number, device, mut actor) = caller(keeper, &request.head, hash)?;
@@ -162,7 +162,7 @@ fn spend_inner<T: admin::Change>(
                     update.data.account.id == id && (update.data.account.status == Status::Off
                         || matches!(update.change, DataChange::ResetPassword | DataChange::DeleteAccount))
                 }).then_some(settings));
-                keeper.persist_with_navidrome(effects, extra.as_slice(), now, music)
+                keeper.persist_with_aurral(effects, extra.as_slice(), now, music)
             }
         })
         .map_err(not_dealt_with)?
@@ -322,7 +322,7 @@ impl Accounts {
         let prepared = self.desk.ask(move |keeper| {
             let (code, print) = setup::make_code(&setup::CodeKey::of(keeper)).ok_or(Refusal::NotDealtWith)?;
             let now = clock();
-            let cutoff = super::navidrome::prepare_cutoff(keeper, id, &internal, false, false, now);
+            let cutoff = super::aurral::prepare_cutoff(keeper, id, &internal, false, false, now);
             spend(keeper, &request, &hash, now, Some(&print), &admission.seen, cutoff.settings)?;
             Ok((code, cutoff.result))
         }).await;

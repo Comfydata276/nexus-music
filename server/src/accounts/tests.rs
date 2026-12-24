@@ -468,7 +468,7 @@ fn a_device_is_known_to_its_own_account_and_not_once_forced_out() {
 fn the_page_is_told_whether_a_music_login_is_set_or_to_be_typed_again() {
     use nexus_core::nexus::admin::{self, Action, MusicPassword, MusicServerAddress, NamedChange, TypedMusicLogin};
     use super::music::{MusicState, music_state};
-    // A stand-in music server: `ping` and `getUser` (for `tester`) as Navidrome answers them.
+    // A stand-in music server: `ping` and `getUser` (for `tester`) as Aurral answers them.
     let standing = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let internal = format!("http://{}", standing.local_addr().unwrap());
     std::thread::spawn(move || {
@@ -730,9 +730,9 @@ mod music_check {
     use nexus_core::nexus::admin::{CheckMusicServer, MusicCheckTarget, MusicReach, MusicServerChecked};
     use std::io::{Read, Write};
 
-    /// A plain stand-in Navidrome on loopback, answering every request with an unsigned ping's
+    /// A plain stand-in Aurral on loopback, answering every request with an unsigned ping's
     /// refusal, which is a Subsonic answer.
-    fn navidrome() -> String {
+    fn aurral() -> String {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let at = listener.local_addr().unwrap();
         std::thread::spawn(move || {
@@ -763,7 +763,7 @@ mod music_check {
     #[test]
     fn an_admin_at_the_page_checks_both_addresses_and_learns_only_the_outcome() {
         let client = crate::music::MusicClient::trusting(tokio_rustls::rustls::RootCertStore::empty());
-        let music = super::super::music::MusicSide::new(client, navidrome()).look_within(std::time::Duration::from_secs(2));
+        let music = super::super::music::MusicSide::new(client, aurral()).look_within(std::time::Duration::from_secs(2));
         let (bench, made) = Bench::with_music("music-check", &[("admin@example.test", true), ("person@example.test", false)], music);
         let app = bench::signed_in(&bench.sign_in(bench::with_code(&made[0].code, PASSWORD), 1));
         let page = bench::signed_in(&bench.sign_in_at_the_page(bench::with_password(made[0].email, PASSWORD), 2));

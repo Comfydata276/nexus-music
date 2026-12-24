@@ -48,7 +48,7 @@ async fn authorize(accounts: &Accounts, head: &RequestHead, hash: &Fingerprint) 
         let state = account.state();
         let data = keeper.data().connection();
         // Check the binding only. No decryption, hand-out, contact with
-        // Navidrome, or new record of the device using the music server.
+        // Aurral, or new record of the device using the music server.
         let login = super::rows::music_login(data, keeper.backend(), number).map_err(events::unavailable)?;
         if state.music_login == 0 || state.music_recovery.is_some()
             || super::rows::music_public(data).map_err(events::unavailable)?.is_none()

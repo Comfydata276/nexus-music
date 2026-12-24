@@ -36,7 +36,7 @@ impl Folders {
 
     fn settings(&self, at: SocketAddr) -> Vec<(&'static str, String)> {
         vec![
-            ("NEXUS_MUSIC_SERVER", "http://navidrome:4533".into()),
+            ("NEXUS_MUSIC_SERVER", "http://aurral:3001".into()),
             // The proxy is this machine's loopback, so every request carries the proxy's mark.
             ("NEXUS_PROXY", "127.0.0.1".into()),
             ("NEXUS_DATA", self.root.join("data").display().to_string()),

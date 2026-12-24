@@ -59,7 +59,7 @@ impl Fixture {
     fn program(&self) -> Command {
         let mut cmd = Command::new(PROGRAM);
         cmd.env_clear()
-            .env("NEXUS_MUSIC_SERVER", "http://navidrome:4533")
+            .env("NEXUS_MUSIC_SERVER", "http://aurral:3001")
             .env("NEXUS_PROXY", "127.0.0.1")
             .env("NEXUS_LISTEN", self.address.to_string())
             .env("NEXUS_DATA", self.root.join("data"))
@@ -600,7 +600,7 @@ fn cache_is_evicted_immediately_on_history_delete_and_second_account_isolated() 
         desk: Desk::open(keeper, clock.clone()).unwrap(),
         clock,
         backend,
-        music: MusicSide::new(MusicClient::from_this_machine().0, "http://navidrome:4533".into()),
+        music: MusicSide::new(MusicClient::from_this_machine().0, "http://aurral:3001".into()),
         lidarr: None,
     });
     let (stop, stopped) = tokio::sync::oneshot::channel();
