@@ -7,7 +7,9 @@
 //! *changes* something is done as the person, as everything else of theirs is.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::State as Of;
@@ -24,6 +26,9 @@ use crate::serve::refusal;
 
 /// So many are listened to at once, everybody together.
 const SOUNDS: usize = 8;
+/// Aurral moves a file that is kept into the library before it answers. How long a person is
+/// kept waiting for that; it goes on without them. (Less than a whole call may take.)
+const DECIDED_WITHIN: Duration = Duration::from_secs(20);
 /// Of one person's tickets the newest so many are good: a player uses one, over and over.
 const TICKETS: usize = 4;
 
@@ -45,14 +50,28 @@ pub(super) struct Shared {
     /// Never written down: a restart ends them all.
     tickets: Mutex<HashMap<String, Hearing>>,
     sounds: Arc<Semaphore>,
+    pub(super) patience: Mutex<Duration>,
 }
 
 impl Default for Shared {
-    fn default() -> Self { Self { now: Mutex::default(), tickets: Mutex::default(), sounds: Arc::new(Semaphore::new(SOUNDS)) } }
+    fn default() -> Self {
+        Self { now: Mutex::default(), tickets: Mutex::default(), sounds: Arc::new(Semaphore::new(SOUNDS)), patience: Mutex::new(DECIDED_WITHIN) }
+    }
 }
+
+/// How far a decision is: Aurral was not told yet, is told, or is not to be told any more.
+const NOT_TOLD: u8 = 0;
+const TOLD: u8 = 1;
+const CALLED_OFF: u8 = 2;
 
 impl Shared {
     pub(super) fn found(&self, blocked: Vec<Blocked>) { *self.now.lock().unwrap() = Arc::new(blocked); }
+
+    /// Somebody has said what is to become of it.
+    fn decided(&self, this: &This) {
+        let mut now = self.now.lock().unwrap();
+        *now = Arc::new(now.iter().filter(|blocked| blocked.held.held != this.held).cloned().collect());
+    }
 
     fn ticket(&self, account: u64, this: This, now: u64) -> Option<Ticket> {
         let bytes = crate::accounts::setup::random::<32>()?;
@@ -123,31 +142,46 @@ impl Asks {
     }
 
     /// `keep`: it is the right one, and goes into the library. Otherwise it is thrown away, and
-    /// Aurral looks for another.
-    pub(super) async fn decide(&self, this: This, keep: bool, by: By) -> Result<Kept, Refusal> {
+    /// Aurral looks for another. If that takes long, what is answered is that it is under way:
+    /// once Aurral is told it cannot be called back, so nobody hears that it failed.
+    pub(super) async fn decide(self: &Arc<Self>, this: This, keep: bool, by: By) -> Result<Kept, Refusal> {
         let account = match by { By::Person(account) => Some(account), By::Admin => None };
         if account.is_some() && !WHO_DECIDES.asker_may() { return Err(Refusal::NotNow); }
+        let far = Arc::new(AtomicU8::new(NOT_TOLD));
+        let patience = *self.shared.held.patience.lock().unwrap();
+        let going = tokio::spawn({
+            let (service, this, far) = (self.clone(), this.clone(), far.clone());
+            async move { service.tell_decision(this, keep, account, &far).await }
+        });
+        if let Ok(decided) = tokio::time::timeout(patience, going).await { return decided.unwrap_or(Err(Refusal::NotDealtWith)); }
+        if far.compare_exchange(NOT_TOLD, CALLED_OFF, Ordering::AcqRel, Ordering::Acquire).is_ok() { return Err(Refusal::Unreachable); }
+        // Not shown as held meanwhile. The look after it has ended says how it did.
+        self.shared.held.decided(&this);
+        let row = self.one_of(account, this.row).await?;
+        let song = matches!(row.what, What::Song(_)) && row.may_wait();
+        Ok(if song { Kept { state: if keep { State::Coming } else { State::Waiting }, why: None, ..row } } else { row })
+    }
+
+    async fn tell_decision(&self, this: This, keep: bool, account: Option<u64>, far: &AtomicU8) -> Result<Kept, Refusal> {
         let _turn = self.shared.turn.lock().await;
         let row = self.still_held(account, &this).await?;
         let job = this.held.as_str();
         let step = if keep { Step::Keep(job) } else { Step::Another(job) };
-        let done = match account {
-            Some(account) => self.as_person(&self.own(account).await.map_err(refused)?, step).await,
+        let own = match account { Some(account) => Some(self.own(account).await.map_err(refused)?), None => None };
+        if far.compare_exchange(NOT_TOLD, TOLD, Ordering::AcqRel, Ordering::Acquire).is_err() { return Err(Refusal::Unreachable); }
+        let done = match &own {
+            Some(own) => self.as_person(own, step).await,
             None => self.as_admin(step).await,
         };
+        // Whatever came of it, the next look shows it.
+        self.shared.look.notify_one();
         match done {
             Ok(_) => {}
             // Somebody else has said so meanwhile, or its three days are over.
-            Err(Trouble::Missing | Trouble::TooLate) => {
-                self.shared.look.notify_one();
-                return Err(Refusal::NotNow);
-            }
+            Err(Trouble::Missing | Trouble::TooLate) => return Err(Refusal::NotNow),
             Err(trouble) => return Err(refused(trouble)),
         }
-        {
-            let mut now = self.shared.held.now.lock().unwrap();
-            *now = Arc::new(now.iter().filter(|blocked| blocked.held.held != this.held).cloned().collect());
-        }
+        self.shared.held.decided(&this);
         let id = this.row;
         // It is not held any more, whatever the look that follows finds.
         let followed = self.write(move |tx, now| {

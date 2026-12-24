@@ -62,6 +62,10 @@ struct World {
     kinds: Vec<&'static str>,
     /// Hangs on to a question for the album or song asked for until told.
     hold: Option<Arc<tokio::sync::Notify>>,
+    /// The same with a file that is kept, before it moves it.
+    moving: Option<Arc<tokio::sync::Notify>>,
+    /// And with the list of what is held.
+    listing: Option<Arc<tokio::sync::Notify>>,
     made: u64,
 }
 
@@ -124,6 +128,11 @@ fn say(status: u16, body: Value) -> Response { (StatusCode::from_u16(status).unw
 async fn aurral(Of(world): Of<Arc<Mutex<World>>>, method: Method, uri: Uri, headers: HeaderMap, bytes: Bytes) -> Response {
     let asked = method == Method::POST && uri.path() == "/api/library/downloads/track";
     let hold = if asked { world.lock().unwrap().hold.clone() } else { None };
+    let before = {
+        let world = world.lock().unwrap();
+        if uri.path().ends_with("/approve") { world.moving.clone() } else if uri.path() == "/api/playlists/jobs" { world.listing.clone() } else { None }
+    };
+    if let Some(before) = before { before.notified().await; }
     let answer = answer(&world, method, uri, headers, bytes);
     if let Some(hold) = hold { hold.notified().await; }
     answer
@@ -1469,6 +1478,45 @@ fn a_held_file_that_is_kept_is_here_at_once_and_one_that_is_not_is_looked_for_ag
     assert_eq!(rig.hear(&ticket, None).0, 404);
     assert_eq!((row.state, row.why, row.held.len()), (State::Waiting, None, 0));
     assert_eq!(rig.world().jobs[0].status, "pending");
+}
+
+#[test]
+fn a_file_that_takes_long_to_keep_is_said_to_be_on_its_way_and_not_to_have_failed() {
+    for at_the_page in [false, true] {
+        let (rig, this) = with_a_held_file(if at_the_page { "slow-page" } else { "slow" });
+        let moving = Arc::new(tokio::sync::Notify::new());
+        rig.world().moving = Some(moving.clone());
+        *rig.asks.shared.held.patience.lock().unwrap() = std::time::Duration::from_secs(2);
+        let row = if at_the_page {
+            let listed::Answer::Row(row) = rig.listed(&rig.page(), listed::Call::Keep(this.clone())) else { panic!() };
+            row.row
+        } else {
+            let Answer::Row { row } = rig.call(1, Call::Keep { this: this.clone() }) else { panic!() };
+            row
+        };
+        assert_eq!((row.state, row.held.len(), row.may_decide), (State::Coming, 0, false));
+        assert_eq!(rig.world().jobs[0].status, "blocked", "it isn't there yet");
+        // Nobody waits for it any more, and it is kept all the same.
+        moving.notify_one();
+        rig.bench.runtime.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while rig.world().jobs[0].status == "blocked" { tokio::time::sleep(std::time::Duration::from_millis(10)).await; }
+            drop(rig.asks.shared.turn.lock().await);
+        }).await.expect("it is kept") });
+        assert_eq!(rig.state(1).0, State::Here);
+    }
+}
+
+#[test]
+fn a_decision_nobody_waits_for_any_more_is_not_passed_on_if_aurral_was_not_told_yet() {
+    let (rig, this) = with_a_held_file("slow-list");
+    let listing = Arc::new(tokio::sync::Notify::new());
+    rig.world().listing = Some(listing.clone());
+    *rig.asks.shared.held.patience.lock().unwrap() = std::time::Duration::from_millis(100);
+    assert_eq!(rig.call(1, Call::Keep { this }), Answer::Refused { reason: Refusal::Unreachable });
+    listing.notify_one();
+    rig.bench.runtime.block_on(async { drop(rig.asks.shared.turn.lock().await); });
+    assert!(rig.world().calls.iter().all(|(_, _, path)| !path.ends_with("/approve")), "they were told that nothing came of it");
+    assert_eq!(rig.world().jobs[0].status, "blocked");
 }
 
 #[test]

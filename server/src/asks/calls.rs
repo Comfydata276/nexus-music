@@ -77,7 +77,7 @@ pub(super) async fn call(
 }
 
 impl Asks {
-    async fn deal(&self, person: &Person, login: Option<OwnLogin>, call: Call) -> Result<Answer, Refusal> {
+    async fn deal(self: &Arc<Self>, person: &Person, login: Option<OwnLogin>, call: Call) -> Result<Answer, Refusal> {
         if !person.on && !matches!(call, Call::Status | Call::Mine { .. } | Call::TakeBack { .. }) { return Err(Refusal::SwitchedOff); }
         // Aurral may never have been told of a row that is taken back.
         if !person.set_up && !matches!(call, Call::Status | Call::Mine { .. } | Call::TakeBack { .. }) { return Err(Refusal::NotSetUp); }
@@ -214,7 +214,7 @@ pub(super) async fn everybodys(
 }
 
 impl Asks {
-    async fn deal_for_admin(&self, call: listed::Call) -> Result<listed::Answer, Refusal> {
+    async fn deal_for_admin(self: &Arc<Self>, call: listed::Call) -> Result<listed::Answer, Refusal> {
         match call {
             listed::Call::List { before, which } => {
                 self.shared.watch();
