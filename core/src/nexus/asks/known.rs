@@ -7,10 +7,10 @@
 //! what to send, when to look again, and what is shown meanwhile. (`now_ms` is the time of day.)
 
 use super::many::Many;
-use super::{FoundAlbum, FoundSong, Refusal, Row, RowId, Song, State, Trouble, What};
+use super::{FoundAlbum, FoundSong, Own, Refusal, Row, RowId, Song, State, Trouble, What};
 use crate::nexus::account::RequestId;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// What has arrived is shown on the page for this long.
 pub const ARRIVED_SHOWN_MS: u64 = 14 * 24 * 60 * 60 * 1000;
@@ -65,6 +65,20 @@ struct Press {
     what: What,
     id: RequestId,
     out: bool,
+}
+
+/// What a list of songs still asks for, now that it was pressed ([`Known::left_of`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Left {
+    /// These, in their order: they are asked about first ([`super::Question::songs`]). None:
+    /// say [`super::NOTHING_LEFT`].
+    Songs(Vec<What>),
+    /// What was taken of the last list is not read yet: look at the list, and ask again when
+    /// that has ended. Without an answer, say [`Trouble::sentence`].
+    LookFirst,
+    /// Say [`super::Note::still_asking`].
+    StillAsking,
 }
 
 /// One look at the list, page by page: `mine` with this `before`, and [`super::Which::All`].
@@ -306,9 +320,11 @@ impl Known {
         if !matches!(alone, Mark::Free | Mark::TryAgain(_)) {
             return alone;
         }
-        // (Where the album couldn't be had, or not all of it, the song can be asked for by itself.)
+        // (Where the album couldn't be had, or not all of it, the song can be asked for by itself;
+        // and where it isn't out yet, the song may be out on a single.)
         match self.mark_of(|other| matches!(other, What::Album(album) if album.album_id == *album_id)) {
             Mark::Free | Mark::TryAgain(_) => alone,
+            Mark::Requested(row) if self.row(row).is_some_and(|row| row.state == State::NotOut) => alone,
             with_album => with_album,
         }
     }
@@ -442,6 +458,52 @@ impl Known {
         }
         self.many = Many::new(wants, new_id);
         self.many.is_some()
+    }
+
+    /// A list of songs was pressed: the ones that are neither on their way nor here. So a list
+    /// longer than may be open at once is finished by pressing it again, when some have arrived.
+    /// `own`: the app's own copy of the library. (The list itself is left as it is: which of its
+    /// songs were taken is not known by their number.)
+    pub fn left_of(&self, wants: &[What], own: &dyn Own) -> Left {
+        if self.many.is_some() {
+            return Left::StillAsking;
+        }
+        if !self.whole || !self.ended.is_empty() {
+            return Left::LookFirst;
+        }
+        // As `What::same` and `Known::mark` have it, but for a long list and many rows. By the
+        // rows' states: a song that came before the app was opened is here, too.
+        type Name = (bool, String, String);
+        fn name(what: &What) -> Name {
+            (matches!(what, What::Song(_)), what.title().to_lowercase(), what.artist().to_lowercase())
+        }
+        fn id(what: &What) -> Option<(bool, &str)> {
+            match what {
+                What::Song(song) => song.recording_id.as_ref().map(|id| (true, id.as_str())),
+                What::Album(album) => Some((false, album.album_id.as_str())),
+            }
+        }
+        let mut ids: HashMap<(bool, &str), (RowId, bool)> = HashMap::new();
+        let mut names: HashMap<Name, (RowId, bool)> = HashMap::new();
+        let mut without_id: HashMap<Name, (RowId, bool)> = HashMap::new();
+        // (The newest is last, and says how it stands.)
+        for (row, held) in &self.rows {
+            let (what, done) = (&held.row.what, held.row.state.open() || held.row.state == State::Here);
+            names.insert(name(what), (*row, done));
+            match id(what) {
+                Some(id) => ids.insert(id, (*row, done)),
+                None => without_id.insert(name(what), (*row, done)),
+            };
+        }
+        let done = |what: &What| {
+            let newest = match id(what) {
+                Some(id) => ids.get(&id).max(without_id.get(&name(what))),
+                None => names.get(&name(what)),
+            };
+            newest.is_some_and(|(_, done)| *done) || self.had.iter().any(|had| had.same(what))
+                || self.presses.iter().any(|press| press.out && press.what.same(what)) || what.own(own).is_some()
+        };
+        Left::Songs(wants.iter().filter(|what| !done(what)).cloned().collect())
     }
 
     /// The `ask_many` to send now.

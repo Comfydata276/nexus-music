@@ -151,16 +151,20 @@ pub enum SampleMark {
     Playing,
 }
 
-/// What the app does now, in this order.
+/// What the app does now, in this order. Each [`SampleDo::Play`] is followed by one
+/// [`SampleDo::Stop`], whatever ended it, and that before the person's own music goes on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SampleDo {
     /// Send this, and give the answer to [`Sampler::answered`] with this number.
     Ask(u64, Call),
-    /// Stop what [`SampleDo::Play`] started.
+    /// Let go of the player that [`SampleDo::Play`] started, and of its sound device. (It may have
+    /// come to its end already.)
     Stop,
     PauseOwn,
-    /// Play it once from its start, in a player of its own.
+    /// Play it once from its start, in a player of its own. A sound device that the app's own
+    /// player holds for itself alone is given back first, also where that was paused before and
+    /// there is no [`SampleDo::PauseOwn`].
     Play(u64, Sound),
     ResumeOwn,
     /// A sentence that passes.
@@ -237,9 +241,18 @@ impl Sampler {
 
     /// The person stopped it: their own music goes on. (Signed out: [`Sampler::silence`].)
     pub fn stop(&mut self) -> Vec<SampleDo> {
-        let mut does = self.quiet();
-        does.extend(self.over(None));
-        does
+        self.over(None)
+    }
+
+    /// The page has changed: another was opened, or its rows are others now. `buttons`: all that
+    /// has a button on it, in view or scrolled away. What is heard and has none there any more
+    /// cannot be stopped by hand: it stops as if it had been.
+    ///
+    /// Not while the page is being read and is empty for a moment, nor for a menu or a player
+    /// over it, nor when the app goes to the back.
+    pub fn on_page<'a>(&mut self, buttons: impl IntoIterator<Item = &'a Sampled>) -> Vec<SampleDo> {
+        let Some(now) = &self.now else { return Vec::new() };
+        if buttons.into_iter().any(|there| there.same(&now.what)) { Vec::new() } else { self.stop() }
     }
 
     /// "Keep it" or "Find another" was pressed for this: it is not heard any longer.
@@ -254,7 +267,8 @@ impl Sampler {
     }
 
     /// The person signed out; or their own music was started, by them or by another device; or
-    /// everything is to be silent (headphones pulled out, a call). Their own music is left as
+    /// everything is to be silent (headphones pulled out, a call; or Pause, a sleep timer or a
+    /// linked device, while their own music waits). Their own music is left as
     /// it is, and is not started afterwards.
     pub fn silence(&mut self) -> Vec<SampleDo> {
         self.own_waits = false;
@@ -282,9 +296,10 @@ impl Sampler {
     }
 
     fn over(&mut self, words: Option<&'static str>) -> Vec<SampleDo> {
-        self.now = None;
-        let resume = std::mem::take(&mut self.own_waits).then_some(SampleDo::ResumeOwn);
-        resume.into_iter().chain(words.map(SampleDo::Say)).collect()
+        let mut does = self.quiet();
+        does.extend(std::mem::take(&mut self.own_waits).then_some(SampleDo::ResumeOwn));
+        does.extend(words.map(SampleDo::Say));
+        does
     }
 }
 

@@ -39,12 +39,12 @@ fn own_music_stops_for_it_and_goes_on_after() {
     assert_eq!(sampler.answered(1, Ok(clip()), true), [PauseOwn, Play(1, clip())], "paused only when there is something to hear");
     assert_eq!(sampler.mark(&song("ISOBAR")), SampleMark::Playing);
     assert_eq!(sampler.answered(1, Ok(clip()), true), [], "answered twice");
-    assert_eq!(sampler.ended(1), [ResumeOwn]);
+    assert_eq!(sampler.ended(1), [Stop, ResumeOwn], "its player is let go of first");
     assert_eq!((sampler.mark(&song("Isobar")), sampler.ended(1)), (SampleMark::Quiet, vec![]));
     // Nothing of their own was playing: nothing starts afterwards.
     sampler.press(song("Isobar"), home());
     assert_eq!(sampler.answered(2, Ok(clip()), false), [Play(2, clip())]);
-    assert_eq!(sampler.ended(2), []);
+    assert_eq!(sampler.ended(2), [Stop]);
 }
 
 #[test]
@@ -68,7 +68,7 @@ fn one_after_another_own_music_waits_for_the_last() {
     assert!(matches!(does[..], [Stop, Ask(2, _)]), "{does:?}");
     assert_eq!(sampler.ended(1), [], "of the one before");
     assert_eq!(sampler.answered(2, Ok(clip()), false), [Play(2, clip())], "it is paused already");
-    assert_eq!(sampler.ended(2), [ResumeOwn]);
+    assert_eq!(sampler.ended(2), [Stop, ResumeOwn]);
 }
 
 #[test]
@@ -85,7 +85,7 @@ fn what_cannot_be_heard_is_said_and_own_music_goes_on() {
     sampler.press(song("Halfway Tram"), home());
     assert_eq!(sampler.answered(2, Err(Trouble::NoAnswer), false), [ResumeOwn, Say(NOT_PLAYED)]);
     let mut sampler = playing(song("Isobar"), clip());
-    assert_eq!(sampler.broke(1), [ResumeOwn, Say(NOT_PLAYED)]);
+    assert_eq!(sampler.broke(1), [Stop, ResumeOwn, Say(NOT_PLAYED)]);
 }
 
 #[test]
@@ -115,6 +115,30 @@ fn a_file_of_a_row_that_is_taken_off_is_not_heard_any_longer() {
     assert_eq!(sampler.leave_row(row(5)), []);
     let mut sampler = playing(song("Isobar"), clip());
     assert_eq!(sampler.leave_row(row(5)), [], "a song is of no row");
+}
+
+#[test]
+fn what_has_no_stop_button_any_more_is_stopped() {
+    let mut sampler = playing(song("Isobar"), clip());
+    assert_eq!(sampler.on_page(&[song("Halfway Tram"), song("ISOBAR")]), [], "it is there, among others");
+    assert_eq!(sampler.on_page(&[song("Halfway Tram")]), [Stop, ResumeOwn], "another page");
+    assert_eq!(sampler.on_page(&[]), [], "nothing is heard");
+    // Settled elsewhere: the row holds another file by now, or none.
+    let other = Sampled::Held(This { row: RowId(5.try_into().unwrap()), held: HeldId::new("8").unwrap(), found_ms: 10 });
+    for left in [&[][..], &[other]] {
+        let mut sampler = playing(held(), file());
+        assert_eq!(sampler.on_page(&[held()]), []);
+        assert_eq!(sampler.on_page(left), [Stop, ResumeOwn]);
+    }
+    // Left before the answer came: it does not begin on the next page.
+    let mut sampler = Sampler::default();
+    sampler.press(song("Isobar"), home());
+    assert_eq!(sampler.on_page(&[]), []);
+    assert_eq!(sampler.answered(1, Ok(clip()), true), []);
+    // Own music that waited for the one before goes on.
+    let mut sampler = playing(song("Isobar"), clip());
+    sampler.press(song("Halfway Tram"), home());
+    assert_eq!(sampler.on_page(&[song("Isobar")]), [ResumeOwn]);
 }
 
 #[test]

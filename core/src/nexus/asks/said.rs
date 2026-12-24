@@ -9,6 +9,9 @@ pub const NOTE_MS: u64 = 8_000;
 /// Said of a press that Offline mode stopped, and on the Requests page.
 pub const OFFLINE: &str = "Turn off Offline mode to use Requests.";
 
+/// Said when a list of songs was pressed and none of it is left to ask for ([`super::Left`]).
+pub const NOTHING_LEFT: &str = "Everything on this list is asked for or in your library.";
+
 /// A sentence that passes, with one button at most.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Note {

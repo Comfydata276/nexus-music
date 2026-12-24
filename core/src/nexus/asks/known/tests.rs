@@ -342,9 +342,9 @@ fn a_song_of_an_album_that_is_asked_for_is_asked_for_with_it() {
     let of_album = |state| Row { what: album(50), ..row(9, state) };
     let song = What::Song(on_album(50));
     for (state, mark) in [
-        (Asked, Mark::Requested(id(9))), (Waiting, Mark::Requested(id(9))), (Coming, Mark::Requested(id(9))), (Check, Mark::Requested(id(9))), (NotOut, Mark::Requested(id(9))),
+        (Asked, Mark::Requested(id(9))), (Waiting, Mark::Requested(id(9))), (Coming, Mark::Requested(id(9))), (Check, Mark::Requested(id(9))),
         // Then the song by itself may be had, or the album was asked for no longer.
-        (Failed, Mark::Free), (Part, Mark::Free), (TakenBack, Mark::Free),
+        (Failed, Mark::Free), (Part, Mark::Free), (TakenBack, Mark::Free), (NotOut, Mark::Free),
     ] {
         let mut known = known(vec![of_album(state)]);
         assert_eq!(known.mark(&song), mark, "{state:?}");
@@ -415,6 +415,83 @@ fn several_are_marked_until_their_rows_are_read() {
     let look = known.look(0).unwrap();
     known.took(look, Vec::new(), false, 0);
     assert_eq!(known.mark(&song(3)), Mark::Free);
+}
+
+/// A copy of the library with these recordings, and with one song that is known by its names.
+struct Copy(Vec<u64>, &'static str);
+
+impl Own for Copy {
+    fn song(&self, id: &str) -> Option<String> {
+        self.0.iter().any(|n| id == format!("song:recording:{}", mbid(*n).as_str())).then(|| id.to_owned())
+    }
+
+    fn named(&self, title: &str, _: &str) -> Vec<String> {
+        if title == self.1 { vec!["song:named".into()] } else { Vec::new() }
+    }
+
+    fn album(&self, _: &str) -> bool {
+        false
+    }
+}
+
+const NOTHING: Copy = Copy(Vec::new(), "");
+
+/// 500 songs, while 37 others are open: 463 are taken. When 40 have come, the 37 left go out.
+#[test]
+fn a_list_longer_than_may_be_open_is_finished_by_pressing_it_again() {
+    let mut ids = 1..;
+    let mut new_id = || ids.next().and_then(RequestId::new);
+    let others: Vec<Row> = (1..=37).rev().map(|n| Row { what: song(1_000 + n), ..row(n, State::Waiting) }).collect();
+    let mut known = known(others.clone());
+    let list: Vec<What> = (1..=500).map(song).collect();
+    assert_eq!(known.left_of(&list, &NOTHING), Left::Songs(list.clone()));
+    assert!(known.press_many(list.clone(), &mut new_id));
+    assert_eq!(known.left_of(&list, &NOTHING), Left::StillAsking);
+    let (sent, wants) = known.many_call().unwrap();
+    assert_eq!(wants.len(), 500);
+    assert_eq!(known.many_answered(ON, sent, Ok(463), 0).unwrap().taken, 463);
+    assert_eq!(known.left_of(&list, &NOTHING), Left::LookFirst, "which were taken is in the rows");
+    // The songs taken are not the first 463: some of the last were open already.
+    let taken: Vec<u64> = (1..=500).filter(|n| !(101..=137).contains(n)).collect();
+    let state = |n: u64| if n <= 40 { State::Here } else { State::Waiting };
+    let mut rows: Vec<Row> = taken.iter().map(|n| Row { what: song(*n), ..row(100 + n, state(*n)) }).rev().collect();
+    rows.extend(others);
+    let look = known.look(0).unwrap();
+    known.took(look, rows.clone(), false, 0);
+    let left: Vec<What> = (101..=137).map(song).collect();
+    assert_eq!(known.left_of(&list, &NOTHING), Left::Songs(left.clone()));
+    // The app was closed in between: what had come before it opened is not asked for again.
+    let known = self::known(rows);
+    assert_eq!(known.mark(&song(1)), Mark::Free, "a search that does not find it knows better");
+    assert_eq!(known.left_of(&list, &NOTHING), Left::Songs(left));
+}
+
+#[test]
+fn what_a_list_leaves_out() {
+    use State::*;
+    let named = |title: &str| What::Song(Song::named(text(title), text("Saffron Pylon")));
+    assert_eq!(Known::default().left_of(&[song(1)], &NOTHING), Left::LookFirst, "the list was never read");
+    let rows = |rows| known(rows);
+    let left = |known: &Known, what: &What| known.left_of(std::slice::from_ref(what), &NOTHING) != Left::Songs(Vec::new());
+    for (state, stays) in [(Asked, false), (Waiting, false), (Coming, false), (Check, false), (NotOut, false), (Here, false), (Failed, true), (Part, true), (TakenBack, true)] {
+        let known = rows(vec![row(1, state)]);
+        assert_eq!(left(&known, &song(1)), stays, "{state:?}");
+        assert_eq!(left(&known, &named("SONG 1")), stays, "by its names: {state:?}");
+        assert!(left(&known, &song(2)));
+    }
+    // The newest request for it says how it stands.
+    assert!(left(&rows(vec![Row { what: song(1), ..row(9, Failed) }, row(1, Here)]), &song(1)));
+    assert!(!left(&rows(vec![Row { what: song(1), ..row(9, Coming) }, row(1, Failed)]), &song(1)));
+    assert!(!left(&rows(vec![Row { what: named("Song 1"), ..row(9, Coming) }, row(1, Failed)]), &song(1)));
+    // Pressed by itself, or found to be here by a press.
+    let mut known = rows(Vec::new());
+    known.press(song(1), request(1));
+    assert!(!left(&known, &song(1)));
+    assert!(known.pressed(ON, request(1), row(1, Here), 0));
+    assert!(!left(&known, &song(1)));
+    // In the app's own copy.
+    let wants = [song(3), song(4), named("Isobar")];
+    assert_eq!(known.left_of(&wants, &Copy(vec![4], "Isobar")), Left::Songs(vec![song(3)]));
 }
 
 #[test]
