@@ -356,7 +356,6 @@ pub fn load_with_downloads(client: &Client, route: &Route, downloads: &[Song]) -
         Route::Playlist(id) => playlist(client, id),
         Route::Liked => liked(client),
         Route::Songs => Ok(all_songs()),
-        Route::Radio => radio(client),
         Route::Mix(id) => Ok(mix(id)),
         // (With a connection the page has reads of its own, `Controller::read_asked_for`.)
         Route::Requests => Ok(requests_off("Requests")),
@@ -1377,21 +1376,6 @@ pub fn liked_page(songs: Vec<Song>) -> PageData {
         songs,
         ..Default::default()
     }
-}
-
-fn radio(client: &Client) -> ApiResult<PageData> {
-    let songs = client.radio_stations()?;
-    Ok(PageData {
-        label: "Live streams".into(),
-        title: "Radio".into(),
-        meta: count(songs.len() as u32, "station"),
-        can_play: !songs.is_empty(),
-        show_number: true,
-        empty: "No stations yet. Add them in Navidrome's web interface, under Radios, and they'll appear here.".into(),
-        context: "Radio".into(),
-        songs,
-        ..Default::default()
-    })
 }
 
 /// Last.fm biographies arrive with a trailing HTML link; show the prose only.

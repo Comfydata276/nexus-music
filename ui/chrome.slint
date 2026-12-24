@@ -307,13 +307,6 @@ export component Sidebar inherits Rectangle {
                     }
 
                     NavItem {
-                        icon: Icons.radio;
-                        text: "Radio";
-                        selected: App.route == "radio";
-                        clicked => { App.navigate("radio"); }
-                    }
-
-                    NavItem {
                         icon: Icons.chart-no-axes-column;
                         text: "Your stats";
                         selected: App.route == "stats";

@@ -1390,48 +1390,6 @@ impl Client {
         self.call::<serde_json::Value>("setRating", &[("id", id), ("rating", &rating)], None).map(drop)
     }
 
-    /// The internet radio stations set up on the server, as playable entries.
-    pub fn radio_stations(&self) -> ApiResult<Vec<Song>> {
-        #[derive(Deserialize, Default)]
-        #[serde(rename_all = "camelCase", default)]
-        struct Station {
-            id: String,
-            name: String,
-            stream_url: String,
-            home_page_url: String,
-        }
-        #[derive(Deserialize, Default)]
-        #[serde(rename_all = "camelCase", default)]
-        struct Stations {
-            internet_radio_station: Vec<Station>,
-        }
-        let stations: Stations = self.call("getInternetRadioStations", &[], Some("internetRadioStations"))?;
-        Ok(stations
-            .internet_radio_station
-            .into_iter()
-            .filter(|station| !station.stream_url.is_empty())
-            .map(|station| {
-                // Shown where a song's artist would be: the station's site, without the clutter.
-                let site = station
-                    .home_page_url
-                    .trim_start_matches("https://")
-                    .trim_start_matches("http://")
-                    .trim_start_matches("www.")
-                    .trim_end_matches('/')
-                    .to_string();
-                Song {
-                    id: format!("radio:{}", station.id),
-                    title: station.name,
-                    artist: if site.is_empty() { "Internet radio".into() } else { site },
-                    album: "Internet radio".into(),
-                    radio_url: station.stream_url,
-                    suffix: "mp3".into(),
-                    ..Default::default()
-                }
-            })
-            .collect())
-    }
-
     pub fn search(&self, query: &str, artists: u32, albums: u32, songs: u32) -> ApiResult<Found> {
         let (a, b, c) = (artists.to_string(), albums.to_string(), songs.to_string());
         self.call(

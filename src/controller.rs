@@ -299,8 +299,6 @@ pub enum Route {
     Songs,
     /// Songs saved on this PC.
     Downloads,
-    /// Internet radio stations set up on the server.
-    Radio,
     /// Carries the index of the chosen sort order.
     Albums(usize),
     Artists,
@@ -340,7 +338,6 @@ impl Route {
             "liked" => Route::Liked,
             "songs" => Route::Songs,
             "downloads" => Route::Downloads,
-            "radio" => Route::Radio,
             "albums" => Route::Albums(rest.parse().unwrap_or(0)),
             "artists" => Route::Artists,
             "genres" => Route::Genres,
@@ -370,7 +367,6 @@ impl Route {
             Route::Liked => "liked".into(),
             Route::Songs => "songs".into(),
             Route::Downloads => "downloads".into(),
-            Route::Radio => "radio".into(),
             Route::Albums(_) => "albums".into(),
             Route::Artists => "artists".into(),
             Route::Genres => "genres".into(),
@@ -404,7 +400,7 @@ impl Route {
             Route::Home => ui::Page::Home,
             Route::Search(_) | Route::Import | Route::Requests | Route::Stats(_) => ui::Page::Search,
             Route::December { .. } => ui::Page::Search,
-            Route::Album(_) | Route::Playlist(_) | Route::Liked | Route::Songs | Route::ArtistSongs(_) | Route::Downloads | Route::Radio | Route::Mix(_) => {
+            Route::Album(_) | Route::Playlist(_) | Route::Liked | Route::Songs | Route::ArtistSongs(_) | Route::Downloads | Route::Mix(_) => {
                 ui::Page::Tracklist
             }
             Route::Artist(_) | Route::OutsideArtist(_) | Route::OutsideAlbum(_) => ui::Page::Artist,

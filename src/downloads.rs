@@ -2212,7 +2212,7 @@ impl Controller {
         } else {
             let at = (downloads.batch_done + downloads.batch_failed + 1).min(downloads.batch_total);
             match self.client().and_then(|client| client.busy_for()) {
-                Some(_) => format!("Waiting for the server: {at} of {}", downloads.batch_total),
+                Some(_) => format!("Downloads paused: {at} of {}", downloads.batch_total),
                 None => format!("Downloading {at} of {}", downloads.batch_total),
             }
         };
