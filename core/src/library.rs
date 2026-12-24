@@ -79,7 +79,16 @@ impl Stamp {
     ///
     /// A listing is read by place, 500 at a time, to the first **empty** page: one in the
     /// middle can be short.
+    ///
+    /// The time alone says nothing here: the person's own like moves it. Such a copy is good
+    /// and keeps the stamp from **before** it was read, so that a real change is still met by
+    /// the next look once the copy is an hour old.
     pub fn held(self, after: Stamp, scanning: bool) -> bool {
+        !scanning && self.count == after.count
+    }
+
+    /// As [`Stamp::held`], for the lyric index, which likes nothing: any difference at all.
+    pub fn held_index(self, after: Stamp, scanning: bool) -> bool {
         !scanning && self == after
     }
 
@@ -129,7 +138,11 @@ mod tests {
     #[test]
     fn a_copy_that_may_not_be_whole_is_made_again() {
         assert!(KEPT.held(KEPT, false));
-        assert!(!KEPT.held(Stamp { changed_ms: 7, ..KEPT }, false) && !KEPT.held(Stamp { count: 1, ..KEPT }, false));
+        assert!(!KEPT.held(Stamp { count: 1, ..KEPT }, false) && !KEPT.held_index(Stamp { count: 1, ..KEPT }, false));
+        // A like made while it was read: good for the apps, and read again for the index.
+        let liked = Stamp { changed_ms: KEPT.changed_ms + 7, ..KEPT };
+        assert!(KEPT.held(liked, false) && !KEPT.held_index(liked, false) && KEPT.held_index(KEPT, false));
+        assert_eq!(KEPT.look(liked, false, SETTLE_S), Look::Fetch, "the change is met an hour later");
         assert_eq!(Stamp::unsure().look(KEPT, false, 0), Look::Fetch);
         // A clock put back does not keep a copy for ever.
         assert_eq!(KEPT.look(KEPT, false, -1), Look::Fetch);

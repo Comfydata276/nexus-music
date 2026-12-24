@@ -30,6 +30,7 @@ pub fn operation(name: &str) -> Operation {
         | "getPlaylists"
         | "getRandomSongs"
         | "getScanStatus"
+        | "getSimilarSongs"
         | "getSimilarSongs2"
         | "getSong"
         | "getStarred2"
@@ -455,6 +456,7 @@ mod tests {
             "getPlaylists",
             "getRandomSongs",
             "getScanStatus",
+            "getSimilarSongs",
             "getSimilarSongs2",
             "getSong",
             "getStarred2",

@@ -122,21 +122,63 @@ pub struct Step {
     pub add: Vec<String>,
 }
 
-/// The `updatePlaylist` calls, in order, that turn the playlist from `now` (the list the
-/// server just sent) into `next`. None if there is nothing to change.
+/// A change on its way to the server, one `updatePlaylist` at a time:
 ///
-/// Aurral only adds at the end, so everything from the first song that has to come later is
-/// taken out and put back in the new order; a plain removal takes out only what goes, and a
-/// plain addition takes out nothing. A song is taken out and put back by the same call, which
-/// Aurral does whole or not at all: where a change is too long for one ([`STEP_BYTES`]: about
-/// a thousand ordinary songs moved), a call that never arrives leaves some songs in the wrong
-/// place and never loses one. Read the playlist again then, and ask again for what is left.
+/// 1. read the playlist, work out `next` from it ([`apply`]), and make a [`sending`] of the two;
+/// 2. [`Sending::step`] with the list just read gives the call to make;
+/// 3. after **every** call read the playlist again, and go on from 2 until there is no step.
+///
+/// The list has to be read between two calls because Aurral, at any change, lists again the
+/// songs it had left out for their missing file (as `shared-song:…`): every place after such a
+/// song is then one further on, and a place worked out before would take out the wrong song.
+#[derive(Debug, Clone)]
+pub struct Sending {
+    next: Vec<String>,
+    /// What was in the list when the change was worked out. A song that turns up later is
+    /// nobody's to move or take out here, and one that has gone was taken out elsewhere.
+    known: HashSet<String>,
+    /// Calls it may still take, so that a server that does something else is not asked for ever.
+    left: usize,
+}
+
+/// The change from `now` (the list the server just sent) to `next`.
 ///
 /// Aurral keeps a song once in a playlist: one added that is there already is answered "ok"
 /// and changes nothing. So a second of the same id in `next` is left out here.
-pub fn sending(now: &[String], next: &[String]) -> Vec<Step> {
+pub fn sending(now: &[String], next: &[String]) -> Sending {
+    let known: HashSet<String> = now.iter().cloned().collect();
     let mut given = HashSet::with_capacity(next.len());
-    let next: Vec<&String> = next.iter().filter(|id| given.insert(id.as_str())).collect();
+    let next: Vec<String> = next.iter().filter(|id| given.insert(id.as_str())).cloned().collect();
+    // One more than it should take: places grow a digit where a song is listed again.
+    let left = match steps(now, &next, &known).len() {
+        0 => 0,
+        calls => calls + 1,
+    };
+    Sending { next, known, left }
+}
+
+impl Sending {
+    /// The next call to make, given the playlist as the server has it now. None: it is done.
+    ///
+    /// A call is done whole or not at all, and takes out and puts back the same songs, so a
+    /// change that stops part way (a refusal, or no answer) leaves some songs in the wrong
+    /// place and never loses one.
+    pub fn step(&mut self, now: &[String]) -> Option<Step> {
+        self.left = self.left.checked_sub(1)?;
+        steps(now, &self.next, &self.known).into_iter().next()
+    }
+}
+
+/// The calls it would take if nothing else happened to the list between them.
+///
+/// Aurral only adds at the end, so everything from the first song that has to come later is
+/// taken out and put back in the new order; a plain removal takes out only what goes, and a
+/// plain addition takes out nothing. About a thousand ordinary songs moved fit in one call
+/// ([`STEP_BYTES`]).
+fn steps(now: &[String], next: &[String], known: &HashSet<String>) -> Vec<Step> {
+    let listed: HashSet<&String> = now.iter().collect();
+    let next: Vec<&String> = next.iter().filter(|id| listed.contains(id) || !known.contains(*id)).collect();
+    let wanted: HashSet<&String> = next.iter().copied().collect();
     // What can stay: the most of `next`, from its start, that `now` has in that order.
     let mut kept = 0;
     let mut there = vec![true; now.len()];
@@ -144,7 +186,7 @@ pub fn sending(now: &[String], next: &[String]) -> Vec<Step> {
     for (place, id) in now.iter().enumerate() {
         if next.get(kept) == Some(&id) {
             kept += 1;
-        } else {
+        } else if known.contains(id) || wanted.contains(id) {
             moving.entry(id).or_default().push(place);
         }
     }
@@ -362,18 +404,28 @@ mod tests {
 
     /// The list the server ends with, as Aurral 3.5.2 answered a try of each: out by place,
     /// then the additions at the end, but for a song that is there already.
-    fn carried(now: &[String], steps: &[Step]) -> Vec<String> {
-        let mut list = now.to_vec();
-        for step in steps {
-            assert!(step.remove.iter().all(|place| *place < list.len()), "a place that is not there is refused");
-            list = list.into_iter().enumerate().filter(|(place, _)| !step.remove.contains(place)).map(|(_, id)| id).collect();
-            for id in &step.add {
-                if !list.contains(id) {
-                    list.push(id.clone());
-                }
-            }
-        }
+    fn carried(now: &[String], step: &Step) -> Vec<String> {
+        assert!(step.remove.iter().all(|place| *place < now.len()), "a place that is not there is refused");
+        let out: HashSet<usize> = step.remove.iter().copied().collect();
+        let mut list: Vec<String> = now.iter().enumerate().filter(|(place, _)| !out.contains(place)).map(|(_, id)| id.clone()).collect();
+        let mut there: HashSet<String> = list.iter().cloned().collect();
+        list.extend(step.add.iter().filter(|id| there.insert((*id).clone())).cloned());
         list
+    }
+
+    /// The change carried out call by call as an app does it: the calls, and the list after
+    /// each of them.
+    fn sent(now: &[String], next: &[String]) -> Vec<(Step, Vec<String>)> {
+        let (mut list, mut sending, mut done) = (now.to_vec(), sending(now, next), Vec::new());
+        while let Some(step) = sending.step(&list) {
+            list = carried(&list, &step);
+            done.push((step, list.clone()));
+        }
+        done
+    }
+
+    fn ends(now: &[String], next: &[String]) -> Vec<String> {
+        sent(now, next).pop().map_or_else(|| now.to_vec(), |(_, list)| list)
     }
 
     #[test]
@@ -394,17 +446,17 @@ mod tests {
             // Moved, taken out and added at once.
             ("a b c d", "c a e", step(&[0, 1, 3], "a e")),
         ] {
-            let sent = sending(&list(now), &list(next));
-            assert_eq!(sent, steps, "{now} -> {next}");
-            assert_eq!(carried(&list(now), &sent), list(next));
+            let calls: Vec<Step> = sent(&list(now), &list(next)).into_iter().map(|(step, _)| step).collect();
+            assert_eq!(calls, steps, "{now} -> {next}");
+            assert_eq!(ends(&list(now), &list(next)), list(next));
         }
         // A song is in a playlist once: the first place it is given.
-        assert_eq!(sending(&list("a b"), &list("a b a")), []);
-        assert_eq!(carried(&list("a b"), &sending(&list("a b"), &list("b c a c b"))), list("b c a"));
+        assert_eq!(sending(&list("a b"), &list("a b a")).step(&list("a b")), None);
+        assert_eq!(ends(&list("a b"), &list("b c a c b")), list("b c a"));
         // The same recording from two albums is two songs to a playlist.
         use crate::ids::samples::{SONG, SONG_COPY};
         let both = vec![SONG_COPY.to_string(), SONG.to_string()];
-        assert_eq!(carried(&[], &sending(&[], &both)), both);
+        assert_eq!(ends(&[], &both), both);
     }
 
     #[test]
@@ -413,25 +465,69 @@ mod tests {
         let mut next = apply(&now, &moving(&now, 2_999, 0));
         next.retain(|id| !id.ends_with("77"));
         next.push("new".into());
-        let sent = sending(&now, &next);
-        assert!(sent.len() > 1 && sent.len() < 8, "{}", sent.len());
-        assert_eq!(carried(&now, &sent), next);
-        for step in &sent {
+        let calls = sent(&now, &next);
+        assert!(calls.len() > 1 && calls.len() < 8, "{}", calls.len());
+        assert_eq!(calls.last().unwrap().1, next);
+        for (step, list) in &calls {
             let form: usize = step.remove.iter().map(|place| 19 + place.to_string().len()).sum::<usize>()
                 + step.add.iter().map(|id| 13 + crate::text::encode(id).len()).sum::<usize>();
             assert!(form <= STEP_BYTES);
-        }
-        // Cut off after any of them: every song that is to stay is still there, and what is
-        // left can be worked out from the list as it is then.
-        for reached in 1..sent.len() {
-            let half = carried(&now, &sent[..reached]);
-            let there: HashSet<&String> = half.iter().collect();
-            assert!(next.iter().filter(|id| *id != "new").all(|id| there.contains(id)), "after {reached}");
-            assert_eq!(carried(&half, &sending(&half, &next)), next, "after {reached}");
+            // Cut off after any of them: every song that is to stay is still there, and what
+            // is left can be worked out from the list as it is then.
+            let there: HashSet<&String> = list.iter().collect();
+            assert!(next.iter().filter(|id| *id != "new").all(|id| there.contains(id)));
+            assert_eq!(ends(list, &next), next);
         }
         // The longest ids there can be still go, a few to a call.
         let long: Vec<String> = (0..100).map(crate::ids::samples::longest).collect();
-        assert_eq!(carried(&[], &sending(&[], &long)), long);
+        assert_eq!(ends(&[], &long), long);
+    }
+
+    /// Recorded from Aurral 3.5.2 (`rest-playlist-gap`): a song whose file is gone is left out
+    /// of the list until the playlist is changed, and is in it from then on.
+    #[test]
+    fn a_missing_song_that_is_listed_again_part_way_is_left_where_it_is() {
+        let now: Vec<String> = (0..3_000).map(|n| format!("song:recording:0f3b1c2d-4e5f-4a6b-8c7d-9e0f1a2b{n:04}")).collect();
+        let next = apply(&now, &moving(&now, 2_999, 0));
+        let mut sending = sending(&now, &next);
+        let mut list = carried(&now, &sending.step(&now).unwrap());
+        // It was the third song, and the first two have been moved by now or not: at the start.
+        let missing = crate::ids::samples::SONG_OF_A_PLAYLIST.to_string();
+        list.insert(0, missing.clone());
+        let mut calls = 1;
+        while let Some(step) = sending.step(&list) {
+            list = carried(&list, &step);
+            calls += 1;
+        }
+        assert!(calls > 1);
+        assert_eq!(list[0], missing);
+        assert_eq!(list[1..], next, "nothing lost, nothing out of its order");
+        // The next change of the person's knows it, and can take it out.
+        assert_eq!(ends(&list, &next), next);
+    }
+
+    #[test]
+    fn what_another_device_does_between_two_calls_stands() {
+        let now: Vec<String> = (0..3_000).map(|n| format!("song:recording:0f3b1c2d-4e5f-4a6b-8c7d-9e0f1a2b{n:04}")).collect();
+        let next = apply(&now, &moving(&now, 2_999, 0));
+        let mut sending = sending(&now, &next);
+        let mut list = carried(&now, &sending.step(&now).unwrap());
+        let gone = now[2_500].clone();
+        list.retain(|id| *id != gone);
+        list.push("theirs".into());
+        while let Some(step) = sending.step(&list) {
+            list = carried(&list, &step);
+        }
+        let expected: Vec<String> = next.into_iter().filter(|id| *id != gone).collect();
+        assert_eq!(list.iter().filter(|id| *id != "theirs").cloned().collect::<Vec<_>>(), expected);
+        assert_eq!(list.iter().filter(|id| *id == "theirs").count(), 1);
+    }
+
+    #[test]
+    fn a_server_that_does_not_do_it_is_not_asked_for_ever() {
+        let (now, next) = (list("a b"), list("b a"));
+        let mut sending = sending(&now, &next);
+        assert_eq!((0..5).filter(|_| sending.step(&now).is_some()).count(), 2);
     }
 
     #[test]
