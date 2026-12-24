@@ -11,7 +11,6 @@ use slint::ComponentHandle as _;
 
 mod player;
 mod recent;
-pub(crate) use recent::{cache_path as recent_cache_path, expire_cache as expire_recent_cache};
 
 use nexus_core::nexus::{
     client::{AppScope, LinePage},

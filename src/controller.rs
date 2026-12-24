@@ -2313,9 +2313,6 @@ impl Controller {
         *self.history.borrow_mut() = history.filter(|_| !fresh_sign_in)
             .map(|path| config::load_history(&path)).unwrap_or_default();
         self.history.borrow_mut().retain(|play| play.at > cleared);
-        if let Some(context) = crate::app_nexus_calls::current() {
-            crate::sync::shared::expire_recent_cache(&self.paths.settings, context.scope());
-        }
         self.invalidate("stats");
         self.sync_history();
         app.set_signed_in(true);
@@ -6291,7 +6288,6 @@ fn remove_account_plays(
 ) {
     let folder = config::person_folder(&owner.backend_id.to_hex(), owner.account.get());
     let (queue, place, history) = play_files(paths, &folder);
-    saver.remove(crate::sync::shared::recent_cache_path(&paths.settings, owner));
     if let Some(cleared) = history_cleared_at {
         let cutoff = history.with_extension("cleared");
         saver.write_durable(cutoff, move || Some(cleared.to_string().into_bytes()));
@@ -6318,7 +6314,7 @@ mod account_play_tests {
         let named = |who: JournalAccount| config::person_folder(&who.backend_id.to_hex(), who.account.get());
         let file_set = |who: JournalAccount| {
             let (queue, place, history) = play_files(&paths, &named(who));
-            [queue, place, history, crate::sync::shared::recent_cache_path(&paths.settings, who)]
+            [queue, place, history]
         };
         let (own, another) = (file_set(owner), file_set(other));
         // What each still has to download.

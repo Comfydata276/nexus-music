@@ -4,7 +4,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use nexus_core::nexus::{client::JournalAccount, record::Start};
-use serde::Deserialize;
 
 use crate::config::Played;
 use crate::subsonic::Song;
@@ -40,39 +39,6 @@ impl Recent {
             (held.backend, held.account, held.restore, life) == (scope.backend, scope.account, scope.restore, scope.life)
         })
     }
-}
-
-#[derive(Deserialize)]
-struct RecentIdentity {
-    backend: String,
-    account: u64,
-    restore: u64,
-    life: u64,
-}
-
-#[derive(Deserialize)]
-struct RecentCache {
-    identity: RecentIdentity,
-}
-
-fn remove_stale_cache(path: &Path, owner: JournalAccount, restore: u64, life: u64) {
-    let Some(cache) = std::fs::read(path).ok().and_then(|bytes| serde_json::from_slice::<RecentCache>(&bytes).ok()) else { return };
-    let id = cache.identity;
-    if id.backend == owner.backend_id.to_hex() && id.account == owner.account.get()
-        && (id.restore, id.life) != (restore, life)
-    {
-        let _ = std::fs::remove_file(path);
-    }
-}
-
-pub(crate) fn cache_path(settings: &Path, owner: JournalAccount) -> PathBuf {
-    let person = config::person_folder(&owner.backend_id.to_hex(), owner.account.get());
-    settings.with_file_name(format!("sharing-{person}.recent.json"))
-}
-
-pub(crate) fn expire_cache(settings: &Path, scope: AppScope) {
-    let owner = JournalAccount { backend_id: scope.backend, account: scope.account };
-    remove_stale_cache(&cache_path(settings, owner), owner, scope.restore, scope.life);
 }
 
 impl Controller {
@@ -112,8 +78,6 @@ impl Controller {
         }
         recent.clear();
         recent.scope.set(Some((entry.scope, life)));
-        let owner = JournalAccount { backend_id: entry.scope.backend, account: entry.scope.account };
-        remove_stale_cache(&entry.path.with_extension("recent.json"), owner, entry.scope.restore, life);
         self.sync_history();
     }
 
@@ -269,32 +233,6 @@ fn timed_songs(starts: Vec<Start>, mut resolve: impl FnMut(&str) -> Option<Song>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nexus_core::nexus::{account::{AccountId, DeviceId}, proto::BackendId};
-
-    #[test]
-    fn a_stale_life_or_restore_removes_only_this_accounts_cache() {
-        let dir = std::env::temp_dir().join(format!("nexus-recent-{}", fastrand::u64(..)));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("recent.json");
-        let scope = Scope { backend: BackendId::from_bytes([8; 16]), account: AccountId::new(1).unwrap(),
-            device: DeviceId::new(1).unwrap(), restore: 3 };
-        for (backend, account, restore, life, remains) in [
-            (scope.backend, 1, 3, 9, true),
-            (scope.backend, 1, 3, 8, false),
-            (scope.backend, 1, 2, 9, false),
-            (scope.backend, 2, 2, 8, true),
-            (BackendId::from_bytes([9; 16]), 1, 2, 8, true),
-        ] {
-            let cache = serde_json::json!({ "identity": {
-                "backend": backend.to_hex(), "account": account, "restore": restore, "life": life
-            } });
-            std::fs::write(&path, serde_json::to_vec(&cache).unwrap()).unwrap();
-            let owner = JournalAccount { backend_id: scope.backend, account: scope.account };
-            remove_stale_cache(&path, owner, scope.restore, 9);
-            assert_eq!(path.exists(), remains);
-        }
-        std::fs::remove_dir_all(dir).unwrap();
-    }
 
     #[test]
     fn another_start_does_not_resolve_the_previous_projection_again() {

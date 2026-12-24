@@ -2,7 +2,7 @@
 //!
 //! A page loads in two steps. `load` fetches only what the page can't be drawn without, in as
 //! few round trips as possible. `enrich` then adds the extras (other albums by the artist,
-//! biography, popular songs), which can be slow because the server may ask Last.fm for them.
+//! biography, popular songs), which can be slow because the server may ask others for them.
 
 use serde::{Deserialize, Serialize};
 
@@ -1172,7 +1172,7 @@ pub fn liked_page(songs: Vec<Song>) -> PageData {
     }
 }
 
-/// Last.fm biographies arrive with a trailing HTML link; show the prose only.
+/// A biography can come with markup in it, and a link to its source at the end: the prose only.
 fn plain_text(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut in_tag = false;
@@ -1313,7 +1313,7 @@ fn missing_albums(id: &str, mbid: &str, page: &mut PageData) {
 }
 
 /// Popular songs, biography and (with requests on) missing albums. The server gets popular
-/// songs and biography from Last.fm, which can take seconds, so the artist's own albums are
+/// songs and biography from others, which can take seconds, so the artist's own albums are
 /// on screen long before.
 fn artist_extras(client: &Client, id: &str, page: &PageData, publish: &mut dyn FnMut(PageData)) -> Option<PageData> {
     artist_extras_with(client, id, page, crate::requests::current().is_some(), publish)
