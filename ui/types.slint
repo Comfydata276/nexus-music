@@ -47,8 +47,8 @@ export struct Track {
     may-play: bool,
     may-try-now: bool,
     may-take-off: bool,
-    // An album with songs that need a check: "Check", and "Hide" while they are listed.
-    may-check: bool,
+    // An album with songs that need a check: pressing its row lists them.
+    may-list: bool,
     // The files listed under it, in View.held.
     held-from: int,
     held-count: int,
@@ -507,7 +507,6 @@ export global View {
     callback play-asked(index: int);
     callback try-now(index: int);
     callback take-off(index: int);
-    callback check(index: int);
     // The files that need a check, as the rows have them, and their buttons.
     in property <[HeldFile]> held;
     in property <bool> samples-offered;

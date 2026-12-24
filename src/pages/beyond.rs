@@ -125,7 +125,7 @@ pub(crate) fn searched(base: &PageData, connection: u64, found: Result<Found, Tr
 pub(crate) fn artist(connection: u64, artist: &FoundArtist, albums: Vec<FoundAlbum>, beside: Beside, index: Option<&Index>) -> PageData {
     let own = Here::of(index);
     let popular: Vec<OfferData> = beside.popular.into_iter().take(asks::POPULAR_SHOWN).map(|song| song_row(&UnderSong::of(song, &own))).collect();
-    let similar = ShelfData { title: "Similar artists".into(), cards: beside.similar.iter().map(artist_card).collect(), ..Default::default() };
+    let similar = ShelfData { title: "Similar artists".into(), cards: beside.similar.iter().map(|artist| own_artist(artist, index).unwrap_or_else(|| artist_card(artist))).collect(), ..Default::default() };
     let albums: Vec<UnderAlbum> = under_albums(albums, index);
     let cards = |single: bool| -> Vec<CardData> { albums.iter().filter(|album| album.found.single == single).map(|album| album_card(album, index, true)).collect() };
     let shelves = [("Albums", cards(false)), ("Singles and EPs", cards(true))];
@@ -242,6 +242,12 @@ fn artist_card(found: &FoundArtist) -> CardData {
     }
 }
 
+/// An artist the library has is shown, and opens, as its own.
+fn own_artist(found: &FoundArtist, index: Option<&Index>) -> Option<CardData> {
+    let id = nexus_core::ids::of_artist(&found.artist_id);
+    index?.library.artists.iter().find(|artist| artist.id == id).cloned()
+}
+
 fn address(picture: Option<&Picture>) -> String {
     picture.map(|picture| picture.as_str().to_owned()).unwrap_or_default()
 }
@@ -293,13 +299,14 @@ pub(crate) fn came_since(page: &PageData) -> Option<(bool, usize)> {
     (now.0 || now.1 > beyond.here).then_some(now)
 }
 
-/// The shelf of artists somebody might like, put last on Home, or taken off it where there is
-/// nobody to suggest.
+/// The shelf of artists somebody might like, put on Home after what was played lately, where it
+/// always was; or taken off it where there is nobody to suggest.
 pub(crate) fn suggest(page: &mut PageData, artists: &[&Suggestion]) {
     page.shelves.retain(|shelf| shelf.title != asks::SUGGESTED_TITLE);
     if artists.is_empty() { return; }
     let cards = artists.iter().map(|one| CardData { subtitle: one.line(), ..artist_card(&one.artist) }).collect();
-    page.shelves.push(ShelfData { title: asks::SUGGESTED_TITLE.into(), cards, ..Default::default() });
+    let at = page.shelves.iter().position(|shelf| shelf.route == super::RECENTLY_PLAYED).map_or(page.shelves.len(), |at| at + 1);
+    page.shelves.insert(at, ShelfData { title: asks::SUGGESTED_TITLE.into(), cards, ..Default::default() });
 }
 
 // ---- the Requests page ----------------------------------------------------------------------------
@@ -313,17 +320,23 @@ pub(crate) struct Asked {
     pub may_try_again: bool,
     /// Where it is in the library, once this PC's copy has it.
     pub own: Option<String>,
-    /// The files that need a check, which this person may decide on.
-    pub to_check: usize,
+    /// The files that need a check, which this person may decide on. (Here themselves and not
+    /// where they are on the page: a menu goes on being of what it was opened for.)
+    pub to_check: Vec<HeldFile>,
     /// Where those that are listed under the row are in the page's `held`. (A song's always is;
-    /// an album's are once "Check" is pressed.)
+    /// an album's are once its row is pressed.)
     pub held: std::ops::Range<usize>,
 }
 
 impl Asked {
-    /// "Check" and "Hide": an album can have many.
+    /// An album can have many: pressing its row lists them.
     pub fn may_list(&self) -> bool {
-        self.to_check > 0 && matches!(self.what, What::Album(_))
+        !self.to_check.is_empty() && matches!(self.what, What::Album(_))
+    }
+
+    /// The one file that a song waits for.
+    pub fn song_to_check(&self) -> Option<&HeldFile> {
+        self.to_check.first().filter(|_| !self.may_list())
     }
 }
 
@@ -352,17 +365,15 @@ pub(crate) fn requests(asked: &Page<'_>, connection: u64, index: Option<&Index>,
                 ..Default::default()
             });
             page.song_notes.push(shown.line.clone());
-            let files = if shown.may_decide { shown.row.held.as_slice() } else { &[] };
             let album = matches!(what, What::Album(_));
+            let to_check: Vec<HeldFile> = shown.row.held.iter().filter(|_| shown.may_decide).map(|file| HeldFile {
+                this: file.this(shown.row.row), title: file.title.as_str().into(), words: if album { file.words() } else { String::new() },
+            }).collect();
             let from = page.held.len();
-            if !album || listed == Some(shown.row.row) {
-                page.held.extend(files.iter().map(|file| HeldFile {
-                    this: file.this(shown.row.row), title: file.title.as_str().into(), words: if album { file.words() } else { String::new() },
-                }));
-            }
+            if !album || listed == Some(shown.row.row) { page.held.extend(to_check.iter().cloned()); }
             page.asked.push(Asked {
                 row: shown.row.row, what: what.clone(), may_take_back: shown.may_take_back, may_try_again: shown.may_try_again,
-                own: shown.here.then(|| what.own(&own)).flatten(), to_check: files.len(), held: from..page.held.len(),
+                own: shown.here.then(|| what.own(&own)).flatten(), to_check, held: from..page.held.len(),
             });
             page.asked_sections.push(if at == 0 { section.title.clone() } else { String::new() });
         }

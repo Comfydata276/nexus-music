@@ -2762,6 +2762,7 @@ impl Controller {
                     // S19j: the first copy after a start; the renewal below may take a while.
                     post(|ctl| {
                         ctl.draw_requests();
+                        ctl.redraw_suggested();
                         crate::listening::candidates_changed(ctl);
                     });
                 }
@@ -4771,7 +4772,7 @@ impl Controller {
             row.may_play = asked.own.is_some();
             row.may_try_now = asked.may_try_again;
             row.may_take_off = asked.may_take_back;
-            row.may_check = asked.may_list();
+            row.may_list = asked.may_list();
             row.held_from = asked.held.start as i32;
             row.held_count = asked.held.len() as i32;
         }
@@ -4814,7 +4815,7 @@ impl Controller {
             may_play: false,
             may_try_now: false,
             may_take_off: false,
-            may_check: false,
+            may_list: false,
             held_from: 0,
             held_count: 0,
         }
@@ -5580,9 +5581,6 @@ impl Controller {
         });
         view.on_try_now(|index| {
             with(|ctl| ctl.request_row(index, asking::RowPress::TryNow));
-        });
-        view.on_check(|index| {
-            with(|ctl| ctl.request_row(index, asking::RowPress::List));
         });
         view.on_held_listen(|at| {
             with(|ctl| ctl.held_pressed(at, asking::HeldPress::Listen));

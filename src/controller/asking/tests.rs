@@ -1,6 +1,6 @@
 //! The Requests page as it is drawn and used, and a request from its press to its arrival.
 
-use nexus_core::nexus::asks::{Answer, Call, FoundSong, State};
+use nexus_core::nexus::asks::{Answer, Beside, Call, FoundSong, State};
 use slint::Model;
 use slint::platform::{Key, WindowEvent};
 
@@ -1034,7 +1034,7 @@ fn a_link_with_nobody_to_ask_says_why() {
 }
 
 /// A file that may not be the right one: listened to, kept or thrown away from its row; an
-/// album's are listed when "Check" is pressed.
+/// album's are listed when its row is pressed.
 #[test]
 fn a_file_that_needs_a_check_is_decided_on_from_its_row() {
     use nexus_core::nexus::asks::{Doubt, Held, HeldId, Refusal};
@@ -1084,13 +1084,17 @@ fn a_file_that_needs_a_check_is_decided_on_from_its_row() {
     let at = |title: &str| ctl.tracks_model.iter().position(|row| row.title == title).unwrap() as i32;
     ctl.sampling_tick();
     assert!(view.get_samples_offered());
-    let row = |title: &str| { let row = ctl.tracks_model.row_data(at(title) as usize).unwrap(); (row.may_check, row.held_count) };
+    let row = |title: &str| { let row = ctl.tracks_model.row_data(at(title) as usize).unwrap(); (row.may_list, row.held_count) };
     assert_eq!((files(), row("Fog"), row("Cartography of Rain")), (vec!["Fog".to_owned()], (false, 1), (true, 0)));
     page.picture("asks-check");
-    view.invoke_check(at("Cartography of Rain"));
-    page.settle();
+    let press = |title: &str| { ctl.play_page_track(at(title) as usize); page.settle(); };
+    press("Cartography of Rain");
     assert_eq!((files().len(), row("Cartography of Rain")), (3, (true, 2)));
+    assert_eq!(ctl.current_route(), Some(Route::Requests));
     page.picture("asks-check-album");
+    press("Cartography of Rain");
+    assert_eq!((files(), row("Cartography of Rain")), (vec!["Fog".to_owned()], (true, 0)), "pressed again");
+    press("Cartography of Rain");
 
     // "Listen": the server says that it has moved on, and the button is as before.
     let of = |title: &str| files().iter().position(|file| file == title).unwrap() as i32;
@@ -1107,6 +1111,45 @@ fn a_file_that_needs_a_check_is_decided_on_from_its_row() {
     assert_eq!(*calls.lock().unwrap(), ["listen job-1 of 2", "keep job-2 of 2", "another job-3 of 1"]);
     assert_eq!(files(), Vec::<String>::new(), "their rows are on their way again");
     events.finish();
+}
+
+/// The menu of a song's row goes on being of the file it was opened for, though the list is read
+/// again under it: "Keep it" is never pressed for another song's.
+#[test]
+fn a_menu_decides_on_the_file_it_was_opened_for() {
+    use nexus_core::nexus::asks::{Held, HeldId};
+    use std::sync::{Arc, Mutex};
+
+    let _loop = test_loop::take();
+    let page = Page::new("nexus-asks-held-menu");
+    let ctl = &page.ctl;
+    let checks = |n: u64, title: &str| {
+        let held = Held { held: HeldId::new(&format!("job-{n}")).unwrap(), found_ms: n, title: scene::text(title), doubts: Vec::new() };
+        Row { held: vec![held], may_decide: true, ..scene::row(n, What::Song(song(n, title)), State::Check) }
+    };
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    let _scene = scene::server({
+        let kept = kept.clone();
+        move |call| match call {
+            Call::Keep { this } => {
+                kept.lock().unwrap().push(this.held.as_str().to_owned());
+                Answer::Row { row: scene::row(this.row.0.get(), What::Song(song(1, "Fog")), State::Coming) }
+            }
+            Call::Mine { .. } => Answer::Mine { rows: Vec::new(), more: false },
+            other => panic!("{other:?}"),
+        }
+    });
+    page.read(vec![checks(1, "Fog")]);
+    let menu = ctl.asked_row(0).unwrap();
+    let mut entries = Vec::new();
+    ctl.held_entries(&menu, &mut entries);
+    assert_eq!(entries.iter().map(|entry| entry.label.as_str()).collect::<Vec<_>>(), ["Listen", "Keep it", "Find another"]);
+    page.read(vec![checks(2, "Dew"), checks(1, "Fog")]);
+    assert_eq!(ctl.asked_row(0).unwrap().what.title(), "Dew", "another is in its place now");
+    ctl.request_menu_chosen("keep-held", ON, &menu);
+    let end = Instant::now() + Duration::from_secs(10);
+    while kept.lock().unwrap().is_empty() && Instant::now() < end { std::thread::sleep(Duration::from_millis(5)); }
+    assert_eq!(*kept.lock().unwrap(), ["job-1"]);
 }
 
 /// Artists somebody might like, on Home: asked for when it is open, once, and gone with the

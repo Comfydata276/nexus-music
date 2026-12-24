@@ -266,14 +266,19 @@ fn an_open_album_says_what_came_since_it_was_read() {
 fn an_artist_has_their_popular_songs_who_is_like_them_and_their_story() {
     let beside = Beside {
         popular: (1..=8).map(|n| song(n, &format!("Song {n}"))).collect(),
-        similar: vec![artist_of(5, "Saffron Pylon")],
+        similar: vec![artist_of(5, "Saffron Pylon"), artist_of(6, "Vesna Karrow")],
         story: Story::new("Three siblings.\nThey met at sea."),
     };
-    let mut page = artist(ON, &artist_of(1, "Brindle Hollow"), vec![album_of(100, "Cartography of Rain")], beside, Some(&index()));
+    // The library has one of those who are like them: that one opens as its own.
+    let own = CardData { kind: Kind::Artist, id: format!("artist:mbid:{}", mbid(6).as_str()), title: "Vesna Karrow".into(), subtitle: "Artist".into(), cover: "art-6".into() };
+    let library = Index::new(crate::search::Library { songs: vec![mine(recording(1), "Isobar")], artists: vec![own.clone()], ..Default::default() });
+    let mut page = artist(ON, &artist_of(1, "Brindle Hollow"), vec![album_of(100, "Cartography of Rain")], beside, Some(&library));
     mark(&mut page, &known(Vec::new()), None);
+    assert_eq!(page.tail[1].cards.iter().map(|card| card.kind).collect::<Vec<_>>(), [Kind::OutsideArtist, Kind::Artist]);
+    assert_eq!(page.tail[1].cards[1], own);
     assert_eq!((page.offers_heading.as_str(), page.offers.len()), ("Popular", 5));
     assert_eq!((page.offers[0].mark, page.offers[4].mark), (Mark::Here, Mark::Free), "each with its own button");
-    assert_eq!(cards(&page).iter().map(|(title, cards)| (*title, cards.len())).collect::<Vec<_>>(), [("Albums", 1), ("Similar artists", 1)]);
+    assert_eq!(cards(&page).iter().map(|(title, cards)| (*title, cards.len())).collect::<Vec<_>>(), [("Albums", 1), ("Similar artists", 2)]);
     assert_eq!(page.about, "Three siblings.\nThey met at sea.");
     let plain = artist(ON, &artist_of(1, "Brindle Hollow"), vec![], Beside::default(), None);
     assert!(plain.offers.is_empty() && plain.tail.is_empty() && plain.about.is_empty());
@@ -281,17 +286,22 @@ fn an_artist_has_their_popular_songs_who_is_like_them_and_their_story() {
 
 #[test]
 fn home_has_a_shelf_of_suggested_artists_only_while_there_are_any() {
-    let mut page = PageData { shelves: vec![ShelfData { title: "Made for you".into(), ..Default::default() }], ..Default::default() };
+    let shelf = |title: &str, route: &str| ShelfData { title: title.into(), route: route.into(), ..Default::default() };
+    let mut page = PageData { shelves: vec![shelf("Made for you", ""), shelf("Recently played", "albums:3"), shelf("Most played", "albums:4")], ..Default::default() };
     let before = page.clone();
     let one = Suggestion { artist: artist_of(5, "Saffron Pylon"), because: vec![text("Juniper Static"), text("Vesna Karrow")] };
     for _ in 0..2 {
         suggest(&mut page, &[&one]);
-        assert_eq!(page.shelves.iter().map(|shelf| shelf.title.as_str()).collect::<Vec<_>>(), ["Made for you", "Artists you might like"]);
+        assert_eq!(page.shelves.iter().map(|shelf| shelf.title.as_str()).collect::<Vec<_>>(), ["Made for you", "Recently played", "Artists you might like", "Most played"]);
     }
-    let card = &page.shelves[1].cards[0];
+    let card = &page.shelves[2].cards[0];
     assert_eq!((card.title.as_str(), card.subtitle.as_str(), card.kind), ("Saffron Pylon", "Like Juniper Static and Vesna Karrow", Kind::OutsideArtist));
     suggest(&mut page, &[]);
     assert_eq!(page, before);
+    // Nothing was played yet: it is the last.
+    page.shelves.remove(1);
+    suggest(&mut page, &[&one]);
+    assert_eq!(page.shelves.last().unwrap().title, "Artists you might like");
 }
 
 /// A song's file is under its row; an album's are once its row is opened; nobody's are who may

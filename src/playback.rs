@@ -1169,6 +1169,8 @@ impl Controller {
             self.toggle_play_here();
         } else if !playing {
             self.playback.borrow_mut().link_sound.play_press(false, None);
+            // Paused already, for a preview: it is to stay so, and that is to stop too.
+            self.silence_samples();
         }
     }
 

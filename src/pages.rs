@@ -691,6 +691,9 @@ fn last_heard(songs: &[Song]) -> std::collections::HashMap<&str, i64> {
     heard
 }
 
+/// Where the title of Home's shelf of what was played lately leads.
+const RECENTLY_PLAYED: &str = "albums:3";
+
 fn home(client: &Client) -> ApiResult<PageData> {
     // Four independent lists: ask for them all at once.
     let (recent, newest, frequent, random) = std::thread::scope(|scope| {
@@ -748,7 +751,7 @@ fn home(client: &Client) -> ApiResult<PageData> {
     let shelves: Vec<ShelfData> = [
         made,
         shelf("Recently added", "albums:0", &newest),
-        shelf("Recently played", "albums:3", &recent),
+        shelf("Recently played", RECENTLY_PLAYED, &recent),
         shelf("Most played", "albums:4", frequent),
         (neglected.len() >= 4).then(|| shelf("It's been a while", "", &neglected)).flatten(),
         shelf("Something different", "", &random),

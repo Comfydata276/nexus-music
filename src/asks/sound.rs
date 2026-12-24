@@ -28,9 +28,15 @@ impl SoundAt {
     /// What it can be told to be, before it is opened.
     pub fn suffix(&self) -> &'static str {
         match self {
-            Self::Clip(_) => "mp3",
-            Self::Held { .. } => "",
+            // (Deezer's are MP3s, Apple's are not.)
+            Self::Clip(clip) if clip.as_str().split(['?', '#']).next().is_some_and(|path| path.to_ascii_lowercase().ends_with(".mp3")) => "mp3",
+            _ => "",
         }
+    }
+
+    #[cfg(test)]
+    pub fn held_at(address: &str) -> Self {
+        Self::Held { address: address.to_owned(), ticket: Ticket::new(&"5e".repeat(32)).unwrap() }
     }
 
     pub fn open(&self, range: Option<(u64, Option<u64>)>, idle: Duration) -> Result<Opened, String> {
@@ -39,25 +45,24 @@ impl SoundAt {
         match self {
             Self::Held { address, ticket } => opened(&OURS, address, Some(ticket), range, idle)?.ok_or_else(|| "The server sent it elsewhere.".into()),
             Self::Clip(clip) => {
-                let mut at = clip.clone();
-                for _ in 0..=HOPS {
-                    match opened_or_sent(&PUBLIC, at.as_str(), None, range, idle)? {
-                        Sent::Here((body, length)) => {
-                            if length.is_some_and(|length| length > CLIP_BYTES) { return Err("That is no preview.".into()); }
-                            return Ok((Box::new(body.take(CLIP_BYTES)), length));
-                        }
-                        Sent::On(next) => at = sent_on(&next).ok_or("The preview is not where it may be fetched from.")?,
-                    }
-                }
-                Err("The preview was sent on too often.".into())
+                let (body, length) = followed(clip, |at| opened_or_sent(&PUBLIC, at.as_str(), None, range, idle))?;
+                if length.is_some_and(|length| length > CLIP_BYTES) { return Err("That is no preview.".into()); }
+                Ok((Box::new(body.take(CLIP_BYTES)), length))
             }
         }
     }
 }
 
-/// Only to a place core would have fetched it from in the first place.
-fn sent_on(next: &str) -> Option<ClipAddress> {
-    ClipAddress::new(next)
+/// Sent on only to a place that core would have fetched it from in the first place.
+fn followed(clip: &ClipAddress, mut ask: impl FnMut(&ClipAddress) -> Result<Sent, String>) -> Result<Opened, String> {
+    let mut at = clip.clone();
+    for _ in 0..=HOPS {
+        match ask(&at)? {
+            Sent::Here(opened) => return Ok(opened),
+            Sent::On(next) => at = ClipAddress::new(&next).ok_or("The preview is not where it may be fetched from.")?,
+        }
+    }
+    Err("The preview was sent on too often.".into())
 }
 
 enum Sent {
@@ -140,12 +145,34 @@ mod tests {
         }
     }
 
-    /// A clip is sent on only to a public place: never to this machine or its network.
+    /// A clip is sent on only to a public place, never to this machine or its network, and not
+    /// for ever.
     #[test]
     fn a_clip_is_sent_on_only_to_a_public_place() {
-        assert!(sent_on("https://cdn.example.org/a.mp3").is_some());
+        let clip = ClipAddress::new("https://shop.example.org/1").unwrap();
+        let went = |next: &str, times: u32| {
+            let mut asked = Vec::new();
+            let opened = followed(&clip, |at| {
+                asked.push(at.as_str().to_owned());
+                Ok(if asked.len() as u32 > times { Sent::Here((Box::new(std::io::empty()), None)) } else { Sent::On(next.to_owned()) })
+            });
+            (opened.is_ok(), asked.len())
+        };
+        assert_eq!(went("https://cdn.example.org/a.mp3", 1), (true, 2));
+        assert_eq!(went("https://cdn.example.org/a.mp3", HOPS), (true, 4));
+        assert_eq!(went("https://cdn.example.org/a.mp3", 9), (false, 4));
         for next in ["http://cdn.example.org/a.mp3", "https://127.0.0.1/a.mp3", "https://nas.lan/a.mp3", "/a.mp3", "https://cdn.example.org:8443/a.mp3"] {
-            assert!(sent_on(next).is_none(), "{next}");
+            assert_eq!(went(next, 1), (false, 1), "{next}");
+        }
+    }
+
+    /// Only an MP3 is said to be one: told so of another kind, the player would not look at the
+    /// end of the file, where some have what is needed to play them.
+    #[test]
+    fn a_clip_is_called_an_mp3_only_if_it_is_one() {
+        for (address, suffix) in [("https://cdn.example.org/a.mp3", "mp3"), ("https://cdn.example.org/a.MP3?hash=1.m4a", "mp3"),
+            ("https://cdn.example.org/a.plus.aac.p.m4a", ""), ("https://cdn.example.org/a?of=b.mp3", "")] {
+            assert_eq!(SoundAt::Clip(ClipAddress::new(address).unwrap()).suffix(), suffix, "{address}");
         }
     }
 }

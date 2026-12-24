@@ -37,6 +37,8 @@ pub(crate) fn asks_more() -> bool {
 
 /// Where the server that is signed in to gives out the sound of a file it holds.
 pub(crate) fn sound_address() -> Option<String> {
+    #[cfg(test)]
+    if let Some(address) = crate::asks::scene::sound_address() { return Some(address); }
     context()?;
     let view = view();
     let origin = view.record.saved.as_ref()?.get("nexus")?.as_str()?;

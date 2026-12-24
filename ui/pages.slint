@@ -1097,7 +1097,6 @@ component RequestRow inherits VerticalLayout {
     callback play;
     callback try-now;
     callback take-off;
-    callback check;
 
     if root.track.section != "": HorizontalLayout {
         // (The row's own place is 12 px in from the page's side.)
@@ -1122,6 +1121,8 @@ component RequestRow inherits VerticalLayout {
         background: root.track.selected || root.marked ? Theme.press : touch.has-hover ? Theme.hover : transparent;
         accessible-role: list-item;
         accessible-label: root.track.title + ", " + root.track.artist + ", " + root.track.standing;
+        accessible-expandable: root.track.may-list;
+        accessible-expanded: root.track.held-count > 0;
         accessible-action-default => { root.activated(); }
 
         touch := TouchArea {
@@ -1199,15 +1200,6 @@ component RequestRow inherits VerticalLayout {
                         clicked => { root.try-now(); }
                     }
                 }
-                if root.track.may-check: VerticalLayout {
-                    alignment: center;
-                    TextButton {
-                        text: root.track.held-count > 0 ? "Hide" : "Check";
-                        compact: true;
-                        keyboard: true;
-                        clicked => { root.check(); }
-                    }
-                }
                 if root.track.may-take-off: VerticalLayout {
                     alignment: center;
                     TextButton {
@@ -1216,6 +1208,11 @@ component RequestRow inherits VerticalLayout {
                         keyboard: true;
                         clicked => { root.take-off(); }
                     }
+                }
+                // Pressing the row lists its songs, or no longer.
+                if root.track.may-list: VerticalLayout {
+                    alignment: center;
+                    Icon { source: root.track.held-count > 0 ? Icons.chevron-down : Icons.chevron-right; }
                 }
             }
         }
@@ -1612,7 +1609,6 @@ export component StackPage inherits Rectangle {
                     play => { View.play-asked(index); }
                     try-now => { View.try-now(index); }
                     take-off => { View.take-off(index); }
-                    check => { View.check(index); }
                 }
                 if App.route != "requests": TrackRow {
                     track: track;

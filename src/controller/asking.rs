@@ -119,8 +119,6 @@ pub(super) enum RowPress {
     Play,
     TakeOff,
     TryNow,
-    /// "Check", and "Hide".
-    List,
 }
 
 /// What was pressed under a row, for one file.
@@ -294,7 +292,7 @@ impl Controller {
         });
     }
 
-    fn redraw_suggested(self: &Rc<Self>) {
+    pub(super) fn redraw_suggested(self: &Rc<Self>) {
         if self.current_route() == Some(Route::Home) && !self.ui.global::<ui::View>().get_loading() {
             let page = self.page.borrow().clone();
             self.apply_if_changed(page);
@@ -638,7 +636,16 @@ impl Controller {
     }
 
     pub(crate) fn open_request_row(self: &Rc<Self>, row: usize) {
-        if let Some(asked) = self.asked_row(row) { self.open_asked(&asked); }
+        if let Some(asked) = self.asked_row(row) { self.press_asked(&asked); }
+    }
+
+    /// The row itself was pressed. An album with songs that need a check lists them, or no
+    /// longer; its page is in its menu then.
+    fn press_asked(self: &Rc<Self>, asked: &beyond::Asked) {
+        if !asked.may_list() { return self.open_asked(asked); }
+        let listed = self.asking.listed.get() == Some(asked.row);
+        self.asking.listed.set((!listed).then_some(asked.row));
+        self.draw_requests();
     }
 
     /// "Show all" of what has arrived.
@@ -653,16 +660,8 @@ impl Controller {
             RowPress::Play => self.play_arrived(&asked.what),
             RowPress::TakeOff if asked.may_take_back => self.take_back(asked.row),
             RowPress::TryNow if asked.may_try_again => self.ask_again(asked.row),
-            RowPress::List if asked.may_list() => self.list_held(asked.row),
-            RowPress::TakeOff | RowPress::TryNow | RowPress::List => {}
+            RowPress::TakeOff | RowPress::TryNow => {}
         }
-    }
-
-    /// "Check" and "Hide": the files of an album that wait, under its row.
-    fn list_held(self: &Rc<Self>, row: RowId) {
-        let listed = self.asking.listed.get() == Some(row);
-        self.asking.listed.set((!listed).then_some(row));
-        self.draw_requests();
     }
 
     pub(super) fn held_pressed(self: &Rc<Self>, at: i32, press: HeldPress) {
@@ -680,22 +679,14 @@ impl Controller {
         }
     }
 
-    /// The one file that a song's row waits for.
-    fn held_of(&self, asked: &beyond::Asked) -> Option<beyond::HeldFile> {
-        if asked.may_list() { return None; }
-        self.page.borrow().held.get(asked.held.clone())?.first().cloned()
-    }
-
     /// The entries of a song's row for the file that needs a check.
     pub(crate) fn held_entries(&self, asked: &beyond::Asked, entries: &mut Vec<ui::MenuEntry>) {
         let icons = self.ui.global::<ui::Icons>();
-        if asked.may_list() {
-            entries.push(self.entry("list-held", if self.asking.listed.get() == Some(asked.row) { "Hide the songs to check" } else { "Check the songs" }, icons.get_disc_3()));
-        }
-        let Some(file) = self.held_of(asked) else { return };
-        let what = Sampled::Held(file.this);
-        if self.samples_offered() || self.sample_mark(&what) != asks::SampleMark::Quiet {
-            entries.push(self.entry("listen-held", if self.sample_mark(&what) == asks::SampleMark::Quiet { what.button() } else { "Stop" }, if self.sample_mark(&what) == asks::SampleMark::Quiet { icons.get_play_fill() } else { icons.get_square() }));
+        let Some(file) = asked.song_to_check() else { return };
+        let what = Sampled::Held(file.this.clone());
+        let quiet = self.sample_mark(&what) == asks::SampleMark::Quiet;
+        if !quiet || self.samples_offered() {
+            entries.push(self.entry("listen-held", if quiet { what.button() } else { "Stop" }, if quiet { icons.get_play_fill() } else { icons.get_square() }));
         }
         entries.push(self.entry("keep-held", "Keep it", icons.get_check()));
         entries.push(self.entry("another-held", "Find another", icons.get_refresh_cw()));
@@ -709,10 +700,9 @@ impl Controller {
             "try-now" => self.ask_again(asked.row),
             "take-off" => self.take_back(asked.row),
             "open-asked" => self.open_asked(asked),
-            "list-held" => self.list_held(asked.row),
-            "listen-held" | "keep-held" | "another-held" => if let Some(file) = self.held_of(asked) {
+            "listen-held" | "keep-held" | "another-held" => if let Some(file) = asked.song_to_check() {
                 let press = match id { "listen-held" => HeldPress::Listen, "keep-held" => HeldPress::Keep, _ => HeldPress::Another };
-                self.held_chosen(&file, press);
+                self.held_chosen(file, press);
             },
             _ => {}
         }

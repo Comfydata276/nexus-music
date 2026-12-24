@@ -5,6 +5,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Duration;
 
 use nexus_core::nexus::asks::{RowId, SampleDo, SampleMark, Sampled, Sampler, Setting, Sound, Trouble};
 use slint::{ComponentHandle, Model};
@@ -24,8 +25,8 @@ pub(super) struct Sampling {
     offered: Cell<bool>,
 }
 
-/// By when a player that was let go of has given its device back.
-const GONE: std::time::Duration = std::time::Duration::from_millis(400);
+/// By when a player that is let go of has given its device back: it is waited for no longer.
+const GONE: Duration = Duration::from_millis(400);
 
 fn number(mark: SampleMark) -> i32 {
     match mark {
@@ -75,7 +76,7 @@ impl Controller {
         self.do_samples(does);
     }
 
-    /// The person's own music begins, whoever began it; or they signed out.
+    /// The person's own music begins, whoever began it, or is to stay quiet; or they signed out.
     pub(crate) fn silence_samples(self: &Rc<Self>) {
         let does = self.sampling.sampler.borrow_mut().silence();
         self.do_samples(does);
@@ -85,6 +86,8 @@ impl Controller {
     pub(crate) fn sampling_tick(self: &Rc<Self>) {
         let does = self.sampling.sampler.borrow_mut().moved(self.sample_setting());
         self.do_samples(does);
+        // HOOK(A2, lead's ruling of 24 Dec 18:48): core's call for a sound whose Stop button is
+        // no longer on screen goes here (another page, or its row settled elsewhere).
         let offered = self.clips_offered();
         if self.sampling.offered.replace(offered) != offered || self.ui.global::<ui::View>().get_samples_offered() != self.samples_offered() {
             self.show_samples();
@@ -102,21 +105,25 @@ impl Controller {
         for what in does {
             match what {
                 SampleDo::Ask(turn, call) => self.ask_for_sample(turn, call),
-                SampleDo::Stop => if let Some(engine) = self.sampling.engine.take() { engine.stop(); },
-                SampleDo::PauseOwn => {
-                    self.set_playing_here(false);
-                    self.engine.let_go();
-                }
+                SampleDo::Stop => self.end_sample(),
+                SampleDo::PauseOwn => self.set_playing_here(false),
                 SampleDo::Play(turn, sound) => self.play_sample(turn, sound),
-                // (A device taken for this player alone is not to be had until the other has let go.)
-                SampleDo::ResumeOwn if self.settings.borrow().exclusive => slint::Timer::single_shot(GONE, || {
-                    super::with(|ctl| ctl.set_playing_here(true));
-                }),
                 SampleDo::ResumeOwn => self.set_playing_here(true),
                 SampleDo::Say(words) => self.toast(words),
             }
         }
         self.show_samples();
+    }
+
+    /// A device taken for one player alone is not to be had by the other until it is given back.
+    /// Without that there is nothing to wait for.
+    fn sample_waits(&self) -> Duration {
+        if cfg!(windows) && self.settings.borrow().exclusive { GONE } else { Duration::ZERO }
+    }
+
+    fn end_sample(&self) {
+        let engine = self.sampling.engine.take();
+        if let Some(engine) = engine { engine.end(self.sample_waits()); }
     }
 
     fn ask_for_sample(self: &Rc<Self>, turn: u64, call: nexus_core::nexus::asks::Call) {
@@ -147,8 +154,12 @@ impl Controller {
         let (Some(at), Some(client)) = (at, self.client()) else {
             return post(move |ctl| ctl.sample_over(turn, false));
         };
+        // (Also if it was paused before this: it is held for a while after.)
+        if !self.sample_waits().is_zero() { self.engine.let_go(self.sample_waits()); }
         // (With no sound card the player writes what it would have played: this one to a file beside.)
         let record_to = std::env::var_os("NEXUS_AUDIO_DUMP").map(|mut file| { file.push(".sample"); file.into() });
+        #[cfg(test)]
+        let record_to = record_to.or_else(|| Some(self.paths.buffers.join("sample.raw")));
         let engine = Engine::recording_to(self.paths.buffers.clone(), record_to, move |event| match event {
             Event::Finished => post(move |ctl| ctl.sample_over(turn, true)),
             Event::Failed { .. } | Event::NoDevice => post(move |ctl| ctl.sample_over(turn, false)),
@@ -178,7 +189,7 @@ impl Controller {
             if ended { sampler.ended(turn) } else { sampler.broke(turn) }
         };
         // (Another may play by now: that one's turn is its own.)
-        if self.sampling.turn.get() == turn { self.sampling.engine.take(); }
+        if self.sampling.turn.get() == turn { self.end_sample(); }
         self.do_samples(does);
         self.show_samples();
     }
@@ -224,3 +235,6 @@ fn clip(offer: &crate::pages::OfferData) -> Option<Sampled> {
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod tests;

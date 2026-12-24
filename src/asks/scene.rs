@@ -42,6 +42,28 @@ pub(crate) fn more() -> Option<bool> {
     SERVER.lock().unwrap().is_some().then(|| *MORE.lock().unwrap())
 }
 
+static SOUND: Mutex<Option<String>> = Mutex::new(None);
+
+/// Where the server gives out the files it holds (`sound_server`).
+pub(crate) fn sounds_at(address: String) {
+    *SOUND.lock().unwrap() = Some(address);
+}
+
+pub(crate) fn sound_address() -> Option<String> {
+    SOUND.lock().unwrap().clone()
+}
+
+/// A place on this PC that answers every request with this sound, and says how long it is.
+pub(crate) fn sound_server(sound: &'static [u8]) -> String {
+    let address = crate::subsonic::fake::server(move |_, from, stream| {
+        use std::io::Write;
+        let rest = &sound[from.map_or(0, |from| usize::try_from(from).unwrap().min(sound.len()))..];
+        let status = if from.is_some() { "206 Partial Content" } else { "200 OK" };
+        let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", rest.len()).and_then(|_| stream.write_all(rest));
+    });
+    format!("{address}{}", asks::SOUND_PATH)
+}
+
 /// None: no test's server is there.
 pub(crate) fn owns(of: Context) -> Option<bool> {
     SERVER.lock().unwrap().is_some().then(|| ENDED.lock().unwrap().unwrap_or(true) && context().same_session(of))
@@ -55,6 +77,7 @@ impl Drop for Scene {
         *SERVER.lock().unwrap() = None;
         *ENDED.lock().unwrap() = None;
         *MORE.lock().unwrap() = false;
+        *SOUND.lock().unwrap() = None;
         crate::search::set_current(None);
     }
 }

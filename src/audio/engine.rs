@@ -233,8 +233,6 @@ pub(super) struct Shared {
     in_place: AtomicU64,
     /// Set by the device error callback when the stream must be rebuilt.
     pub(super) rebuild: AtomicBool,
-    /// A device held for this player alone is given back at the next pause without waiting.
-    let_go: AtomicBool,
     /// Seconds of overlap between one track and the next; 0 for none.
     crossfade: AtomicU32,
     effects: Controls,
@@ -253,7 +251,6 @@ impl Shared {
             decoding: AtomicU64::new(0),
             in_place: AtomicU64::new(0),
             rebuild: AtomicBool::new(false),
-            let_go: AtomicBool::new(false),
             crossfade: AtomicU32::new(0f32.to_bits()),
             effects: Controls::new(),
         }
@@ -317,6 +314,10 @@ enum Cmd {
     Seek(u64, f64),
     Stop,
     Wake,
+    /// Answered once a device held for this player alone is given back, if it is paused.
+    LetGo(Sender<()>),
+    /// The last one: answered once everything the player had is given back.
+    End(Sender<()>),
 }
 
 struct OpenError {
@@ -452,11 +453,21 @@ impl Engine {
         let _ = self.tx.send(Cmd::Wake);
     }
 
-    /// Paused, for something else of this app's to be heard: a device held for this player alone
-    /// is given back now, not after a while.
-    pub fn let_go(&self) {
-        self.shared.let_go.store(true, Ordering::Relaxed);
-        let _ = self.tx.send(Cmd::Wake);
+    /// Paused, for another player of this app's to be heard: a device held for this one alone is
+    /// given back now, not after a while. Waits for that, for no longer than `within`.
+    pub fn let_go(&self, within: Duration) {
+        let (gone, heard) = mpsc::channel();
+        if self.tx.send(Cmd::LetGo(gone)).is_ok() {
+            let _ = heard.recv_timeout(within);
+        }
+    }
+
+    /// The player is done with, as when it is dropped; but waits for its device to be given
+    /// back, for no longer than `within`.
+    pub fn end(self, within: Duration) {
+        let (gone, heard) = mpsc::channel();
+        self.urgent(Cmd::End(gone));
+        let _ = heard.recv_timeout(within);
     }
 
     /// Chooses the output device (a cpal device id, or empty for the system default) and
@@ -524,6 +535,14 @@ impl Engine {
     /// as it is after all.)
     pub fn seeks_in_place(&self, token: u64) -> bool {
         self.shared.decoding.load(Ordering::Relaxed) == token && self.shared.in_place.load(Ordering::Relaxed) == token
+    }
+}
+
+/// Its thread ends, and what it held (a device, a file being fetched) goes with it. (The thread
+/// can send to itself, so it would never find its channel closed.)
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.urgent(Cmd::End(mpsc::channel().0));
     }
 }
 
@@ -665,9 +684,17 @@ impl Worker {
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
             };
-            if let Some(cmd) = cmd {
-                self.handle(cmd);
-                continue;
+            match cmd {
+                Some(Cmd::End(gone)) => {
+                    drop(self);
+                    let _ = gone.send(());
+                    return;
+                }
+                Some(cmd) => {
+                    self.handle(cmd);
+                    continue;
+                }
+                None => {}
             }
             self.housekeeping();
             if can_decode && !self.ended {
@@ -770,7 +797,15 @@ impl Worker {
             }
             Cmd::Seek(token, secs) => self.seek(token, secs),
             Cmd::Stop => self.reset(),
-            Cmd::Wake => {}
+            Cmd::LetGo(gone) => {
+                #[cfg(windows)]
+                if matches!(self.output, Some(Output::Exclusive(_))) && !self.shared.playing.load(Ordering::Relaxed) {
+                    self.output = None;
+                }
+                let _ = gone.send(());
+            }
+            // (`run` ends by it.)
+            Cmd::Wake | Cmd::End(_) => {}
         }
     }
 
@@ -866,7 +901,6 @@ impl Worker {
         // Suspend the device after a long pause; resume on play.
         let playing = self.shared.playing.load(Ordering::Relaxed);
         if playing {
-            self.shared.let_go.store(false, Ordering::Relaxed);
             self.paused_since = None;
             if self.suspended {
                 if let Some(Output::Device(stream)) = &self.output {
@@ -883,7 +917,7 @@ impl Worker {
         } else {
             let since = *self.paused_since.get_or_insert_with(Instant::now);
             #[cfg(windows)]
-            if matches!(self.output, Some(Output::Exclusive(_))) && (since.elapsed() > EXCLUSIVE_RELEASE_AFTER || self.shared.let_go.load(Ordering::Relaxed)) {
+            if matches!(self.output, Some(Output::Exclusive(_))) && since.elapsed() > EXCLUSIVE_RELEASE_AFTER {
                 // Don't keep other apps silent while nothing is playing.
                 self.output = None;
             }
@@ -1958,11 +1992,38 @@ mod tests {
     /// what kind of file it is.
     #[test]
     fn a_held_file_is_played_from_its_start_to_its_end() {
-        let base = mp3_server(true, longer_mp3());
-        let held = |address: &str| SoundAt::Held { address: format!("{address}/sound"), ticket: nexus_core::nexus::asks::Ticket::new(&"5e".repeat(32)).unwrap() };
-        let frames = played("held", TrackRequest::sample(1, held(base.server())), |_| {});
-        assert!(frames.len() > 90_000, "{} frames came out", frames.len());
-        assert!(quietest(&frames) > 0.01);
+        let frames = played("held", TrackRequest::sample(1, SoundAt::held_at(&crate::asks::scene::sound_server(MP3))), |_| {});
+        assert!(frames.len().abs_diff(24_000) <= 2, "{} frames came out", frames.len());
+        assert!(quietest(&frames) > 0.03);
+    }
+
+    /// Whoever lets go of a player, or ends it, leaves nothing of it behind: no thread, and so
+    /// no device.
+    #[test]
+    fn a_player_let_go_of_is_gone() {
+        let dir = std::env::temp_dir().join(format!("nexus-engine-test-{}-gone", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for ended in [true, false] {
+            // (Its thread alone has the other end of this.)
+            let (events, heard) = mpsc::channel();
+            let engine = Engine::recording_to(dir.clone(), Some(dir.join("out.raw")), move |event| { let _ = events.send(event); });
+            engine.load(Client::new("http://127.0.0.1:9", "someone", "secret"), track(1, "gone.mp3", MP3));
+            engine.set_playing(true);
+            while !matches!(heard.recv_timeout(Duration::from_secs(10)), Ok(Event::Started(1))) {}
+            let began = Instant::now();
+            engine.set_playing(false);
+            engine.let_go(Duration::from_secs(10));
+            if ended { engine.end(Duration::from_secs(10)) } else { drop(engine) }
+            loop {
+                match heard.recv_timeout(Duration::from_secs(10)) {
+                    Ok(_) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                    Err(RecvTimeoutError::Timeout) => panic!("its thread is there still"),
+                }
+            }
+            assert!(began.elapsed() < Duration::from_secs(5), "each is answered as soon as it is done");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A conversion asked for, as a streaming quality below lossless does, starting `from`
