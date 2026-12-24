@@ -3033,7 +3033,9 @@ impl Controller {
         if play {
             self.set_playing_here(true);
         } else {
-            // Held paused: nothing of what was here before goes on sounding.
+            // Held paused: nothing of what was here before goes on sounding, nor does what was
+            // heard by itself, after which the music would go on.
+            self.silence_samples();
             self.engine.set_playing(false);
             self.engine.stop();
             self.sync_transport();

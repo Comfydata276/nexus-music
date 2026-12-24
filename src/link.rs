@@ -2440,7 +2440,8 @@ impl LivePlayer for Player<'_> {
             }
         };
         if already {
-            if matches!(command, Command::Pause) {
+            // (Paused, but for something heard by itself: that goes, and the music stays paused.)
+            if matches!(command, Command::Pause | Command::Moved) {
                 ctl.set_playing_here(false);
             }
             return Carried::AlreadySo;
@@ -2655,6 +2656,12 @@ fn undo_mark_file(path: &Path, stamp: &str, key: MarkKey, installed: &InstalledM
     if let Ok(bytes) = serde_json::to_vec(&position) {
         let _ = config::write_surely(path, &bytes);
     }
+}
+
+/// As if another device had said it.
+#[cfg(test)]
+pub(crate) fn told(ctl: &Rc<Controller>, command: &Command) -> Carried {
+    Player { ctl, songs: &Songs(HashMap::new()), now_ms: 0 }.carry_out(command, &Ready::Nothing, Who::Elsewhere)
 }
 
 #[cfg(test)]

@@ -91,6 +91,13 @@ fn own_music_waits_and_goes_on_afterwards_unless_it_is_to_be_quiet() {
     ctl.set_playing_here(false);
     assert_eq!((mark(), plays()), (SampleMark::Quiet, false), "nothing is to be heard");
     hears();
+    crate::link::told(&ctl, &nexus_core::link::command::Command::Moved);
+    assert_eq!((mark(), plays()), (SampleMark::Quiet, false), "the music is another device's now");
+    hears();
+    let elsewhere = crate::subsonic::Song { id: "two".into(), title: "Slow Rain".into(), duration: 240, ..Default::default() };
+    ctl.link_adopt(vec![elsewhere], 0, 0, 12.0, "", false, None);
+    assert_eq!((mark(), plays()), (SampleMark::Quiet, false), "a queue handed over paused stays so");
+    hears();
     ctl.set_playing_here(true);
     assert_eq!((mark(), plays()), (SampleMark::Quiet, true), "their own music instead");
     hears();
