@@ -55,6 +55,16 @@ pub fn same(a: &str, b: &str) -> bool {
     a == b || recording(a) == recording(b)
 }
 
+/// **Offline only:** which download plays for this song: its own, or, if it has none, that of the
+/// same recording from another album. Of several, the same on every device. None: it can't play.
+///
+/// The song keeps its id in the queue, for what is recorded of the play and for its heart. Only
+/// the sound is the other copy's, and with it the length, the quality and the levelling.
+/// (An app that asks this of every row keeps a table by [`recording`] of what it answers.)
+pub fn plays_for<'a>(id: &str, downloaded: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    downloaded.into_iter().filter(|copy| same(copy, id)).min_by_key(|copy| (*copy != id, recording(copy) != **copy, *copy))
+}
+
 /// The MusicBrainz recording a song's id names. None for a song without MusicBrainz tags.
 pub fn recording_mbid(song: &str) -> Option<Mbid> {
     Mbid::new(recording(song).strip_prefix("song:recording:")?)
@@ -184,6 +194,18 @@ mod tests {
         let copies = vec!["album-song:2:name:a", "album-song:1:name:a", "b"];
         assert_eq!(one_of_each(copies, |id| id), ["album-song:1:name:a", "b"], "in the place of the first, whichever comes first");
         assert!(same(samples::SONG, samples::SONG_COPY) && !same(samples::SONG, samples::SONG_BY_NAME));
+    }
+
+    #[test]
+    fn offline_a_download_from_another_album_plays() {
+        use samples::{SONG, SONG_BY_NAME, SONG_COPY};
+        let third = "album-song:4:recording:0f3b1c2d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+        assert_eq!(plays_for(SONG, [SONG_BY_NAME, SONG_COPY]), Some(SONG_COPY));
+        assert_eq!(plays_for(SONG_COPY, [SONG, SONG_COPY]), Some(SONG_COPY), "its own first");
+        assert_eq!(plays_for(third, [SONG_COPY, SONG]), Some(SONG));
+        assert_eq!(plays_for(SONG, [third, SONG_COPY]), Some(SONG_COPY), "in plain text order");
+        assert_eq!(plays_for(SONG, [SONG_COPY, third]), Some(SONG_COPY));
+        assert_eq!(plays_for(SONG, [SONG_BY_NAME]), None);
     }
 
     #[test]

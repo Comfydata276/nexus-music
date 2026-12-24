@@ -37,6 +37,7 @@ pub mod queue;
 pub mod queue_keys;
 pub mod record;
 pub mod redirect;
+pub mod renamed;
 pub mod requests;
 pub mod search;
 pub mod step;
