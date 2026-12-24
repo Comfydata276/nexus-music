@@ -322,8 +322,7 @@ fn the_sentence_under_a_request() {
     assert!(!one(State::Failed, Some(Why::Unclear)).contains("album"));
     assert_eq!(one(State::Failed, Some(Why::NotTaken)), "The service that gets music couldn't take this just now. Nobody is looking for it until you try again");
     assert_eq!(one(State::Failed, Some(Why::Gone)), "The server lost track of it");
-    assert_eq!(one(State::Here, None), "In your library, on \u{201c}Cartography of Rain\u{201d}");
-    assert_eq!(line(What::Song(Song { album: None, ..song() }), State::Here, None, 1, 1), "In your library");
+    assert_eq!(one(State::Here, None), "In your library", "and not which album: it may be on another than was asked for");
     assert_eq!(whole(State::Here, None), "In your library");
 }
 

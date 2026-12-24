@@ -5,7 +5,7 @@
 //! put back), as [`Kept::write`] gives it, written whenever that differs from what was written
 //! last.
 
-use super::{Arrivals, Known, Own, Row, State, What};
+use super::{Arrivals, Known, Own, Row, State, Trouble, Went, What};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -16,6 +16,8 @@ const WAITED_FOR_S: i64 = 90 * 24 * 60 * 60;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fill {
     pub what: What,
+    /// Its id. Empty: none of its songs were found when it was imported, so it is not made yet,
+    /// and goes by its name.
     pub playlist: String,
     pub name: String,
     /// When the song was put in the playlist it was imported from (0: not said), and when it
@@ -24,9 +26,21 @@ pub struct Fill {
     pub asked: i64,
 }
 
+impl Fill {
+    /// Whether both are for the same playlist.
+    pub(super) fn beside(&self, other: &Self) -> bool {
+        self.is_for(&other.playlist, &other.name)
+    }
+
+    fn is_for(&self, playlist: &str, name: &str) -> bool {
+        self.playlist == playlist && (!playlist.is_empty() || self.name == name)
+    }
+}
+
 /// What one playlist is to be given now, with [`crate::playlists::sending`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Due {
+    /// Empty: give them to the person's own playlist of this name, and make it if there is none.
     pub playlist: String,
     pub name: String,
     /// The library's ids, with the dates of [`Fill::added`].
@@ -57,8 +71,8 @@ struct Telling {
 }
 
 impl Kept {
-    /// `file`: what is there, or None. One that cannot be read is an error: keep nothing then,
-    /// and do not write over it.
+    /// `file`: what is there, or None. One that cannot be read is an error: put it aside under
+    /// another name, never write over it, and begin with an empty one.
     pub fn read(file: Option<&[u8]>) -> Result<Self, serde_json::Error> {
         file.map_or_else(|| Ok(Self::default()), serde_json::from_slice)
     }
@@ -74,12 +88,25 @@ impl Kept {
 
     // ---- playlists that wait for songs ---------------------------------------------------------------
 
-    /// A list was asked for, for a playlist. The same song for the same playlist waits once.
+    /// A list is about to be asked for, for a playlist: write the file, and only then send it,
+    /// so that an app closed meanwhile still knows. The same song for the same playlist waits
+    /// once.
     pub fn wait_for(&mut self, fills: impl IntoIterator<Item = Fill>) {
         for fill in fills {
-            self.fills.retain(|held| held.playlist != fill.playlist || !held.what.same(&fill.what));
+            self.fills.retain(|held| !held.beside(&fill) || !held.what.same(&fill.what));
             self.fills.push(fill);
         }
+    }
+
+    /// How asking for them went. If the server turned all of them down, they are not waited for,
+    /// but for those asked for before. (With no answer it may have taken them.)
+    pub fn went(&mut self, went: &Went, fills: &[Fill], known: &Known) {
+        if went.taken > 0 || !matches!(went.trouble, Some(Trouble::Refused { .. })) {
+            return;
+        }
+        let refused: Vec<&Fill> = fills.iter()
+            .filter(|fill| !known.rows().any(|row| row.state != State::TakenBack && row.what.same(&fill.what))).collect();
+        self.fills.retain(|held| !refused.iter().any(|fill| fill.beside(held) && fill.what.same(&held.what)));
     }
 
     /// Which playlists can be given their songs now: asked each time the app has a new copy of
@@ -97,7 +124,7 @@ impl Kept {
         for fill in &self.fills {
             let row = here.get(&names(&fill.what)).and_then(|rows| rows.iter().find(|row| row.what.same(&fill.what)));
             let Some(song) = row.and_then(|row| row.what.own(own)).or_else(|| fill.what.own(own)) else { continue };
-            let at = due.iter().position(|due| due.playlist == fill.playlist).unwrap_or_else(|| {
+            let at = due.iter().position(|due| fill.is_for(&due.playlist, &due.name)).unwrap_or_else(|| {
                 due.push(Due { playlist: fill.playlist.clone(), name: fill.name.clone(), songs: Vec::new(), fills: Vec::new() });
                 due.len() - 1
             });
@@ -110,15 +137,22 @@ impl Kept {
     }
 
     /// The playlist has them, or is gone. (Not before: if the app is closed meanwhile they are
-    /// due again, and a song that is there already is not added twice.)
-    pub fn filled(&mut self, done: &Due) {
-        self.fills.retain(|fill| fill.playlist != done.playlist || !done.fills.iter().any(|what| what.same(&fill.what)));
+    /// due again, and a song that is there already is not added twice.) `playlist`: its id now;
+    /// one that was just made has the rest of its songs come to it by that.
+    pub fn filled(&mut self, done: &Due, playlist: &str) {
+        self.fills.retain(|fill| !fill.is_for(&done.playlist, &done.name) || !done.fills.iter().any(|what| what.same(&fill.what)));
+        for fill in self.fills.iter_mut().chain(&mut self.taken_off).filter(|fill| fill.playlist.is_empty() && fill.is_for(&done.playlist, &done.name)) {
+            fill.playlist = playlist.to_owned();
+        }
     }
 
     // ---- what arrives ----------------------------------------------------------------------------------
 
     /// A press was taken, or a row tried again: this is the row.
     pub fn asked(&mut self, row: &Row) {
+        if row.state == State::Here {
+            return;
+        }
         self.told_of(row);
         let (back, off) = std::mem::take(&mut self.taken_off).into_iter().partition(|fill| fill.what.same(&row.what));
         self.taken_off = off;
@@ -127,6 +161,10 @@ impl Kept {
 
     /// A row was taken off the list: no playlist gets it any more, unless that is undone.
     pub fn taken_off(&mut self, row: &Row) {
+        // (It came before it could be taken off: the next look at the list tells that.)
+        if row.state == State::Here {
+            return;
+        }
         self.told_of(row);
         let (off, stay) = std::mem::take(&mut self.fills).into_iter().partition(|fill| fill.what.same(&row.what));
         (self.taken_off, self.fills) = (off, stay);

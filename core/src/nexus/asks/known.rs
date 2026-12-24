@@ -17,6 +17,11 @@ pub const ARRIVED_SHOWN_MS: u64 = 14 * 24 * 60 * 60 * 1000;
 /// Between two looks while the page is in front, for each page of the list the last one read:
 /// a list with hundreds that couldn't be had is read less often.
 pub const LOOK_MS: u64 = 10_000;
+/// But no longer than this, however long the list.
+pub const LOOK_LONGEST_MS: u64 = 60_000;
+/// After a press or a change, answered or not: the server knows by then whether the song was
+/// here all along, and what became of a press whose answer was lost.
+pub const LOOK_AFTER_MS: u64 = 10_000;
 /// Between two looks while anything else is in front.
 pub const LOOK_ELSEWHERE_MS: u64 = 5 * 60 * 1000;
 
@@ -103,6 +108,11 @@ pub struct Known {
     changing: BTreeSet<RowId>,
     /// When the last look ended, and how many pages it read.
     looked: Option<(u64, u32)>,
+    /// When the look that is out began.
+    began: u64,
+    /// When to look for what became of the last press or change. It stays until a look that
+    /// began no sooner was answered.
+    after: Option<u64>,
     /// How many looks have had no answer since one had.
     failures: u32,
     trouble: Option<Trouble>,
@@ -142,6 +152,7 @@ impl Known {
         }
         self.turn += 1;
         self.looking = Some(self.turn);
+        self.began = at_ms;
         self.top = None;
         Some(Look { connection: self.connection, turn: self.turn, before: None, pages: 1 })
     }
@@ -176,6 +187,9 @@ impl Known {
             !covered || held.turn > look.turn || there.contains(id)
         });
         for row in rows {
+            // The press was taken, though its answer was lost. Pressed once more, when this has
+            // been taken off, it is a new request.
+            self.presses.retain(|press| press.out || !press.what.same(&row.what));
             self.put(row, look.turn);
         }
         let further = last.filter(|last| look.before.is_none_or(|before| *last < before)).filter(|last| {
@@ -190,6 +204,7 @@ impl Known {
                 self.looking = None;
                 self.looked = Some((at_ms, look.pages));
                 (self.failures, self.trouble) = (0, None);
+                self.after = self.after.filter(|after| *after > self.began);
                 // What was asked for with one press has its rows now.
                 if self.many.as_ref().is_some_and(|many| many.ended().is_some_and(|turn| turn < look.turn)) {
                     self.many = None;
@@ -218,7 +233,9 @@ impl Known {
     /// `in_front`: the Requests page is. `waiting`: [`super::Kept::waiting`].
     ///
     /// - Once after a start or a sign-in, for the number beside "Requests" and what came since.
-    /// - While the page is in front, every [`LOOK_MS`] for each page of the list read.
+    /// - Once [`LOOK_AFTER_MS`] after a press or a change.
+    /// - While the page is in front, every [`LOOK_MS`] for each page of the list read, up to
+    ///   [`LOOK_LONGEST_MS`].
     /// - Elsewhere every [`LOOK_ELSEWHERE_MS`], and only while something is waited for.
     /// - With no answer: after 10 seconds, and twice as long each time up to 5 minutes.
     /// - Never before the time the server said to wait.
@@ -230,19 +247,23 @@ impl Known {
         let every = if self.many.as_ref().is_some_and(|many| many.ended().is_some()) {
             0
         } else if in_front {
-            LOOK_MS.saturating_mul(pages.into())
+            LOOK_MS.saturating_mul(pages.into()).min(LOOK_LONGEST_MS)
         } else if waiting || self.on_their_way() > 0 {
             LOOK_ELSEWHERE_MS
         } else if self.seen.is_none() && !self.whole {
             0
         } else {
-            return None;
+            u64::MAX
         };
+        let next = ended.saturating_add(every).min(self.after.unwrap_or(u64::MAX));
+        if next == u64::MAX {
+            return None;
+        }
         let again = match self.failures {
             0 => 0,
             failures => LOOK_MS.saturating_mul(1 << (failures - 1).min(10)).min(LOOK_ELSEWHERE_MS),
         };
-        Some(ended.saturating_add(every.max(again)).max(self.held_until).saturating_sub(at_ms))
+        Some(next.max(ended.saturating_add(again)).max(self.held_until).saturating_sub(at_ms))
     }
 
     // ---- drawing ---------------------------------------------------------------------------------
@@ -268,6 +289,8 @@ impl Known {
         }
         // (A song asked for last week can come after one of today's.)
         parts.arrived.sort_by_key(|row| std::cmp::Reverse((row.came_ms(), row.row)));
+        // What somebody has to look at is first.
+        parts.coming.sort_by_key(|row| row.state != State::Check);
         parts
     }
 
@@ -335,8 +358,8 @@ impl Known {
 
     /// The answer to a press: the row made for it. True: it is in the library already, and no
     /// request was needed.
-    pub fn pressed(&mut self, connection: u64, id: RequestId, row: Row) -> bool {
-        if !self.answered(connection, id, true) {
+    pub fn pressed(&mut self, connection: u64, id: RequestId, row: Row, at_ms: u64) -> bool {
+        if !self.answered(connection, id, true, at_ms) {
             return false;
         }
         let here = row.state == State::Here;
@@ -350,11 +373,11 @@ impl Known {
     }
 
     /// A press that was turned down, or that got no answer.
-    pub fn not_pressed(&mut self, connection: u64, id: RequestId, trouble: Trouble) {
-        self.answered(connection, id, !trouble.may_have_been_taken());
+    pub fn not_pressed(&mut self, connection: u64, id: RequestId, trouble: Trouble, at_ms: u64) {
+        self.answered(connection, id, !trouble.may_have_been_taken(), at_ms);
     }
 
-    fn answered(&mut self, connection: u64, id: RequestId, for_good: bool) -> bool {
+    fn answered(&mut self, connection: u64, id: RequestId, for_good: bool, at_ms: u64) -> bool {
         if self.connection != connection {
             return false;
         }
@@ -364,6 +387,7 @@ impl Known {
         } else {
             self.presses[at].out = false;
         }
+        self.after = Some(at_ms.saturating_add(LOOK_AFTER_MS));
         true
     }
 
@@ -378,10 +402,11 @@ impl Known {
 
     /// The row as it is after the change; None: there was no answer, or no such change, and a
     /// look shows how it is.
-    pub fn changed(&mut self, connection: u64, id: RowId, row: Option<Row>) {
+    pub fn changed(&mut self, connection: u64, id: RowId, row: Option<Row>, at_ms: u64) {
         if self.connection != connection || !self.changing.remove(&id) {
             return;
         }
+        self.after = Some(at_ms.saturating_add(LOOK_AFTER_MS));
         if let Some(row) = row {
             self.turn += 1;
             self.put(row, self.turn);
@@ -408,7 +433,7 @@ impl Known {
 
     /// The answer to it. Gives how it went once it has ended: say it ([`Went::note`]), and look
     /// at the list. (What was asked for stays marked "Asking…" until its rows are read.)
-    pub fn many_answered(&mut self, connection: u64, id: RequestId, answer: Result<u32, Trouble>) -> Option<super::Went> {
+    pub fn many_answered(&mut self, connection: u64, id: RequestId, answer: Result<u32, Trouble>, at_ms: u64) -> Option<super::Went> {
         if self.connection != connection {
             return None;
         }
@@ -418,6 +443,7 @@ impl Known {
         if went.taken == 0 {
             self.many = None;
         }
+        self.after = Some(at_ms.saturating_add(LOOK_AFTER_MS));
         Some(went)
     }
 

@@ -32,6 +32,8 @@ fn a_press_is_answered_in_words() {
     let asked = Note::asked(&row(song("Isobar"), State::Asked, 0));
     assert_eq!(asked.button, Some(Button::TakeBack(id)));
     assert_eq!(said(Some(asked)), ("Asked for “Isobar”.".into(), "Take back"));
+    let old = Note::asked(&row(song("Isobar"), State::TakenBack, 0));
+    assert_eq!(said(Some(old)), ("Couldn't ask for “Isobar”. Try again.".into(), ""), "nothing was asked for");
     let not = |trouble| said(Note::not_asked(&song("Isobar"), trouble)).0;
     assert_eq!(not(Trouble::NoAnswer), "Couldn't ask for “Isobar”. Try again.");
     assert_eq!(not(Trouble::Busy { wait_ms: 5 }), "Couldn't ask for “Isobar”. Try again.");
@@ -88,4 +90,8 @@ fn many_are_asked_about_first() {
     assert_eq!(detail(&[]), "");
     assert_eq!(detail(&[fill("a"), fill("a")]), "They go into “List a” as they arrive.");
     assert_eq!(detail(&[fill("a"), fill("b")]), "They go into their playlists as they arrive.");
+    // Not made yet, so neither has an id.
+    let unmade = |list: &str| Fill { playlist: String::new(), ..fill(list) };
+    assert_eq!(detail(&[unmade("a"), unmade("a")]), "They go into “List a” as they arrive.");
+    assert_eq!(detail(&[unmade("a"), unmade("b")]), "They go into their playlists as they arrive.");
 }

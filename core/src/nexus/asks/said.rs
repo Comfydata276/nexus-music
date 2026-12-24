@@ -55,7 +55,7 @@ impl Question {
     pub fn songs(count: usize, fills: &[Fill]) -> Self {
         let detail = match fills {
             [] => String::new(),
-            [first, rest @ ..] if rest.iter().all(|fill| fill.playlist == first.playlist) => format!("They go into “{}” as they arrive.", first.name),
+            [first, rest @ ..] if rest.iter().all(|fill| fill.beside(first)) => format!("They go into “{}” as they arrive.", first.name),
             _ => "They go into their playlists as they arrive.".into(),
         };
         Self { title: format!("Request {}?", counted(count, true)), detail, yes: "Request" }
@@ -71,8 +71,12 @@ impl Note {
         Self { words, button: Some(button) }
     }
 
-    /// A press was taken: this is its row.
+    /// A press was answered with this row.
     pub fn asked(row: &Row) -> Self {
+        // The press before it got no answer, and what that asked for was taken off elsewhere.
+        if row.state == State::TakenBack {
+            return Self::plain(format!("Couldn't ask for “{}”. Try again.", row.what.title()));
+        }
         Self::with(format!("Asked for “{}”.", row.what.title()), Button::TakeBack(row.row))
     }
 

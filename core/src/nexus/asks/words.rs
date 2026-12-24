@@ -36,10 +36,8 @@ impl Row {
             (State::Failed, Some(Why::NotTaken)) => "The service that gets music couldn't take this just now. Nobody is looking for it until you try again".into(),
             (State::Failed, Some(Why::Gone)) => "The server lost track of it".into(),
             (State::Failed, _) => "Nobody had it. It's looked for again every day".into(),
-            (State::Here, _) => match &self.what {
-                What::Song(song) => song.album.as_ref().map_or_else(|| "In your library".into(), |album| format!("In your library, on \u{201c}{}\u{201d}", album.as_str())),
-                What::Album(_) => "In your library".into(),
-            },
+            // (Not on which album: a song that was there already may be on another than was asked for.)
+            (State::Here, _) => "In your library".into(),
             (State::TakenBack, _) => "Taken off the list".into(),
         }
     }

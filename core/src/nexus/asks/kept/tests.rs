@@ -1,5 +1,5 @@
 use super::*;
-use crate::nexus::asks::{Mbid, RowId, Song, Text};
+use crate::nexus::asks::{Mbid, Refusal, RowId, Song, Text};
 
 /// The app's copy of the library: recordings and their titles.
 struct Copy(Vec<(u64, &'static str)>);
@@ -65,7 +65,7 @@ fn a_playlist_gets_its_songs_as_they_arrive() {
     assert_eq!(due.iter().map(|due| (due.playlist.as_str(), due.name.as_str(), due.songs.clone())).collect::<Vec<_>>(),
         [("p1", "List p1", vec![isobar.clone()]), ("p2", "List p2", vec![isobar])]);
     // Only what was put in is no longer waited for.
-    kept.filled(&due[0]);
+    kept.filled(&due[0], "p1");
     assert_eq!(kept.fills, [fill("Halfway Tram", "p1"), fill("Isobar", "p2")]);
 }
 
@@ -157,4 +157,59 @@ fn what_is_asked_for_while_something_is_told_is_waited_for_too() {
 fn a_broken_file_is_not_an_empty_one() {
     assert!(Kept::read(Some(b"{")).is_err());
     assert_eq!(Kept::read(Some(b"{}")).unwrap(), Kept::default());
+}
+
+/// None of the songs of either were found when they were imported.
+#[test]
+fn two_playlists_that_are_not_made_yet_each_get_their_own_songs() {
+    let to = |name: &str, title| Fill { name: name.into(), ..fill(title, "") };
+    let fills = [to("Road Trip", "Isobar"), to("Winter", "Halfway Tram"), to("Winter", "Isobar"), to("Winter", "Tidewrack")];
+    let mut kept = Kept::default();
+    kept.wait_for(fills.clone());
+    kept = Kept::read(Some(&kept.write())).unwrap();
+    let due = kept.due(&known(Vec::new()), &Copy(vec![(1, "Isobar"), (2, "Halfway Tram")]));
+    let songs = |due: &[Due]| due.iter().map(|due| (due.name.clone(), due.songs.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>())).collect::<Vec<_>>();
+    assert_eq!(songs(&due), [("Road Trip".into(), vec![recording(1)]), ("Winter".into(), vec![recording(2), recording(1)])]);
+    kept.filled(&due[0], "p1");
+    assert_eq!(kept.fills, fills[1..], "the other still waits");
+    // It is made now, and its last song goes to it and not to a second one.
+    kept.filled(&due[1], "p2");
+    assert_eq!(kept.fills, [Fill { playlist: "p2".into(), ..fills[3].clone() }]);
+}
+
+/// One with an id goes by that, whatever it was called when each song was asked for.
+#[test]
+fn a_playlist_that_was_renamed_is_still_one() {
+    let mut kept = Kept::default();
+    kept.wait_for([fill("Isobar", "p1"), Fill { name: "Winter".into(), ..fill("Halfway Tram", "p1") }, Fill { name: "Winter".into(), ..fill("Isobar", "p1") }]);
+    let due = kept.due(&known(Vec::new()), &Copy(vec![(1, "Isobar"), (2, "Halfway Tram")]));
+    assert_eq!(due.iter().map(|due| due.songs.len()).collect::<Vec<_>>(), [2]);
+}
+
+#[test]
+fn songs_asked_for_are_waited_for_unless_all_were_turned_down() {
+    let fills = [fill("Isobar", "p1"), fill("Halfway Tram", "p1")];
+    let waits = |taken, trouble, rows| {
+        let mut kept = Kept::default();
+        kept.wait_for([vec![fill("Tidewrack", "p1")], fills.to_vec()].concat());
+        kept.went(&Went { songs: true, taken, total: 2, trouble }, &fills, &known(rows));
+        kept.fills.iter().map(|fill| fill.what.title().to_owned()).collect::<Vec<_>>()
+    };
+    let refused = Some(Trouble::Refused { reason: Refusal::SwitchedOff });
+    assert_eq!(waits(0, refused, Vec::new()), ["Tidewrack"]);
+    assert_eq!(waits(0, refused, vec![row("Isobar", 1, State::Coming), row("Halfway Tram", 2, State::TakenBack)]), ["Tidewrack", "Isobar"], "asked for before");
+    for (taken, trouble) in [(0, Some(Trouble::NoAnswer)), (0, Some(Trouble::Stopped)), (1, refused), (1, None)] {
+        assert_eq!(waits(taken, trouble, Vec::new()).len(), 3, "{taken} {trouble:?}");
+    }
+}
+
+#[test]
+fn what_came_before_it_could_be_changed_is_still_told() {
+    let mut kept = Kept::default();
+    kept.wait_for([fill("Isobar", "p1")]);
+    kept.asked(&row("Isobar", 1, State::Asked));
+    kept.taken_off(&row("Isobar", 1, State::Here));
+    kept.asked(&row("Isobar", 1, State::Here));
+    assert!(kept.list_read(&known(vec![row("Isobar", 1, State::Here)])));
+    assert_eq!(kept.fills.len(), 1);
 }
