@@ -1,4 +1,4 @@
-use super::{index::Index, search};
+use super::{index::Index, search, source::Shelf};
 use std::{collections::BTreeSet, path::PathBuf, time::{Duration, Instant}};
 
 struct Rig(PathBuf);
@@ -25,6 +25,8 @@ fn ids(names: &[&str]) -> BTreeSet<String> {
     names.iter().map(|name| name.to_string()).collect()
 }
 
+fn shelf(changed: u64) -> Shelf { Shelf { count: 0, changed } }
+
 #[test]
 fn remembered_lines_rank_by_proximity_and_leave_each_song_in_once() {
     let rig = Rig::new();
@@ -36,7 +38,7 @@ fn remembered_lines_rank_by_proximity_and_leave_each_song_in_once() {
         ("d", "Copper kites drift apart under seven arches while we skim the lilac viaduct"),
         ("e", "白い歯車が雲を縫う"),
     ];
-    index.reconcile(&ids(&["a", "b", "c", "d", "e"]), "scan", 100).unwrap();
+    index.reconcile(&ids(&["a", "b", "c", "d", "e"]), &shelf(4), 100).unwrap();
     for (id, body) in songs { index.put(id, Some(body), 110, 200).unwrap(); }
     for q in ["copper kites skim the lilac viaduct", "copper kites skim the lilac v",
               "copper kites skim the lilac via", "copper kties skim the lilac viaduct",
@@ -59,7 +61,7 @@ fn remembered_lines_rank_by_proximity_and_leave_each_song_in_once() {
 fn changes_are_atomic_and_restarts_resume_the_queue() {
     let rig = Rig::new();
     let mut index = rig.index();
-    index.reconcile(&ids(&["a", "b"]), "first", 10).unwrap();
+    index.reconcile(&ids(&["a", "b"]), &shelf(1), 10).unwrap();
     index.put("a", Some("mossy road"), 11, 1000).unwrap();
     drop(index);
     let mut index = rig.index();
@@ -72,7 +74,7 @@ fn changes_are_atomic_and_restarts_resume_the_queue() {
     index.put("b", Some("woven bridge"), 27, 999).unwrap();
     assert!(rig.find("braided lighthouse").is_empty());
     assert_eq!(rig.find("woven bridge"), ["b"]);
-    index.reconcile(&ids(&["b"]), "second", 30).unwrap();
+    index.reconcile(&ids(&["b"]), &shelf(2), 30).unwrap();
     assert!(rig.find("mossy road").is_empty());
     index.rebuild().unwrap();
     assert!(index.next(30).unwrap().is_some());
@@ -95,7 +97,7 @@ fn foreign_files_are_never_replaced() {
 pub(crate) fn prepared() -> (super::Lyrics, impl Drop) {
     let rig = Rig::new();
     let mut index = rig.index();
-    index.reconcile(&ids(&["fixture"]), "first", 10).unwrap();
+    index.reconcile(&ids(&["fixture"]), &shelf(1), 10).unwrap();
     index.put("fixture", Some("Copper kites skim the lilac viaduct"), 11, 1000).unwrap();
     let mut service = super::Lyrics::inactive("current");
     service.location = Some(std::sync::Arc::new((rig.0.clone(), "fixture".into())));
@@ -107,7 +109,7 @@ pub(crate) fn prepared() -> (super::Lyrics, impl Drop) {
 fn an_unreadable_song_keeps_good_text_and_does_not_block_the_next_one() {
     let rig = Rig::new();
     let mut index = rig.index();
-    index.reconcile(&ids(&["a", "b"]), "first", 10).unwrap();
+    index.reconcile(&ids(&["a", "b"]), &shelf(1), 10).unwrap();
     index.put("a", Some("copper kites"), 11, 1000).unwrap();
     index.rebuild().unwrap();
     assert_eq!(index.next(12).unwrap().unwrap().id, "a");
@@ -124,7 +126,7 @@ fn results_are_limited_and_expired_work_is_discarded() {
     let rig = Rig::new();
     let mut index = rig.index();
     let songs = (0..80).map(|i| format!("trial{i:02}")).collect();
-    index.reconcile(&songs, "first", 10).unwrap();
+    index.reconcile(&songs, &shelf(1), 10).unwrap();
     for id in &songs { index.put(id, Some("two spinning lanterns"), 11, 1000).unwrap(); }
     let hits = rig.find("spinning lanterns");
     assert_eq!(hits.len(), 20);
@@ -137,9 +139,9 @@ fn cache_timestamps_must_fit_sqlite_without_wrapping_or_losing_text() {
     let rig = Rig::new();
     let mut index = rig.index();
     let songs = ids(&["a"]);
-    assert!(index.reconcile(&songs, "bad", u64::MAX).is_err());
+    assert!(index.reconcile(&songs, &shelf(5), u64::MAX).is_err());
     assert_eq!(index.counts().unwrap().total, 0);
-    index.reconcile(&songs, "first", 10).unwrap();
+    index.reconcile(&songs, &shelf(1), 10).unwrap();
     index.put("a", Some("copper kites"), 11, i64::MAX as u64).unwrap();
     assert!(index.put("a", Some("new lyric"), 12, u64::MAX).is_err());
     assert!(index.skip("a", u64::MAX).is_err());
@@ -158,10 +160,10 @@ async fn worker_resumes_after_maintenance_and_backs_off_on_outage_and_partial_li
     let rig = Rig::new();
     let shared = Arc::new(Shared::new("starting"));
     let start = Instant::now();
-    // At 01:59:58.875 Brisbane there is room for five requests before the pause.
+    // At 01:59:58.1 Brisbane there is room for eight requests before the pause.
     let pause_ms = (100 * 86400 - 8 * 3600) * 1000u64;
     let clock: crate::accounts::session::Clock =
-        Arc::new(move || pause_ms - 1125 + start.elapsed().as_millis() as u64);
+        Arc::new(move || pause_ms - 1900 + start.elapsed().as_millis() as u64);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut reads = 0;
     let mut last = None;
@@ -174,9 +176,10 @@ async fn worker_resumes_after_maintenance_and_backs_off_on_outage_and_partial_li
         tx.send((path.to_owned(), at)).unwrap();
         let mut reply = match path {
             "/rest/getUser" => json!({"user":{"username":"reader","adminRole":false}}),
-            "/rest/getScanStatus" => json!({"scanStatus":{"count":if reads < 3 { 2 } else { 3 },
-                "lastScan":"s","scanning":false}}),
-            "/rest/search3" => json!({"searchResult3":{"song":[{"id":"a"},{"id":"b"}]}}),
+            "/rest/getScanStatus" => json!({"scanStatus":{"count":if reads < 3 { 2 } else { 3 }, "scanning":false}}),
+            "/rest/getIndexes" => json!({"indexes":{"ignoredArticles":"The","lastModified":1_800_000_000_000u64}}),
+            "/rest/search3" => json!({"searchResult3":{"song":
+                if extra.ends_with("songOffset=0") { json!([{"id":"a"},{"id":"b"}]) } else { json!([]) }}}),
             "/rest/getLyricsBySongId" => {
                 reads += 1;
                 assert_eq!(extra, if reads == 1 { "&id=a" } else { "&id=b" });
@@ -197,27 +200,32 @@ async fn worker_resumes_after_maintenance_and_backs_off_on_outage_and_partial_li
             at
         }};
     }
+    macro_rules! shelf {
+        () => {{ call!("getScanStatus"); call!("getIndexes") }};
+    }
     call!("getUser");
-    call!("getScanStatus");
+    shelf!();
     call!("search3");
-    call!("getScanStatus");
+    call!("search3");
+    shelf!();
     call!("getLyricsBySongId");
     sleep(Duration::from_secs(1)).await;
     assert_eq!(shared.status().state, "paused");
     assert_eq!(rig.find("kite strings"), ["a"]);
     assert!((pause_ms + 8100000..pause_ms + 8101000).contains(&call!("getUser")));
-    call!("getScanStatus");
+    shelf!();
     let failed = call!("getLyricsBySongId");
     assert_eq!(shared.status().state, "waiting");
     assert!(call!("getUser") >= failed + 30000);
-    call!("getScanStatus");
+    shelf!();
     call!("getLyricsBySongId");
     assert_eq!(shared.status().state, "current");
     assert_eq!(rig.find("kite strings"), ["a", "b"]);
     for seconds in [30, 60, 120, 240, 480, 900, 900] {
-        call!("getScanStatus");
+        shelf!();
         call!("search3");
-        let checked = call!("getScanStatus");
+        call!("search3");
+        let checked = shelf!();
         let status = shared.status();
         assert_eq!(status.state, "mismatch");
         assert_eq!(status.retry_at, checked / 1000 + seconds);
@@ -233,7 +241,7 @@ async fn worker_resumes_after_maintenance_and_backs_off_on_outage_and_partial_li
 fn the_word_index_is_rewritten_even_for_unchanged_text() {
     let rig = Rig::new();
     let mut index = rig.index();
-    index.reconcile(&ids(&["a"]), "first", 10).unwrap();
+    index.reconcile(&ids(&["a"]), &shelf(1), 10).unwrap();
     index.put("a", Some("kite strings"), 11, 1000).unwrap();
     let db = rusqlite::Connection::open(rig.0.join("lyrics-index.db")).unwrap();
     db.execute("DELETE FROM matches", []).unwrap();
@@ -248,7 +256,7 @@ fn incompatible_index_versions_require_a_fresh_list_and_paced_refill() {
     let rig = Rig::new();
     for mask in [1, 1 << 16] {
         let mut index = rig.index();
-        index.reconcile(&ids(&["a"]), "first", 10).unwrap();
+        index.reconcile(&ids(&["a"]), &shelf(1), 10).unwrap();
         index.put("a", Some("kite strings"), 11, 1000).unwrap();
         drop(index);
         let db = rusqlite::Connection::open(rig.0.join("lyrics-index.db")).unwrap();
@@ -260,7 +268,7 @@ fn incompatible_index_versions_require_a_fresh_list_and_paced_refill() {
         let mut index = rig.index();
         assert_eq!(index.stamp().unwrap(), (String::new(), 0, 0));
         assert!(rig.find("kite strings").is_empty());
-        index.reconcile(&ids(&["a"]), "next", 12).unwrap();
+        index.reconcile(&ids(&["a"]), &shelf(3), 12).unwrap();
         assert_eq!(index.next(12).unwrap().unwrap().id, "a");
     }
 }

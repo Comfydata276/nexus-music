@@ -6,11 +6,12 @@ use nexus_core::nexus::lyrics;
 use rusqlite::{Connection, Error, OpenFlags, OptionalExtension, Result, params};
 
 use crate::store::{data, private};
+use super::source::Shelf;
 
 const FILE: &str = "lyrics-index.db";
 const MARK: i64 = 0x4e584c59; // NXLY
 // High half is the cache schema and SQLite tokeniser, low half the shared folding.
-const VERSION: i64 = (1 << 16) | lyrics::WORD_VERSION as i64;
+const VERSION: i64 = (2 << 16) | lyrics::WORD_VERSION as i64;
 pub const MAX_BODY: usize = 128 * 1024;
 pub const MAX_SONGS: usize = 100_000;
 
@@ -95,29 +96,32 @@ impl Index {
             tx.pragma_update(None, "application_id", MARK)?;
             tx.pragma_update(None, "user_version", VERSION)?;
             tx.execute_batch("
-                CREATE TABLE library(source TEXT NOT NULL, scan TEXT NOT NULL, checked INTEGER NOT NULL);
+                CREATE TABLE library(source TEXT NOT NULL, stamp TEXT NOT NULL, counted INTEGER NOT NULL,
+                    checked INTEGER NOT NULL);
                 CREATE TABLE songs(id TEXT NOT NULL UNIQUE, body TEXT, added INTEGER NOT NULL,
                     due INTEGER NOT NULL, state TEXT NOT NULL);
                 CREATE INDEX by_due ON songs(due);
                 CREATE VIRTUAL TABLE matches USING fts5(body,content='',contentless_delete=1,
                     tokenize='unicode61 remove_diacritics 2');")?;
-            tx.execute("INSERT INTO library VALUES(?1,'',0)", [source])?;
+            tx.execute("INSERT INTO library VALUES(?1,'',0,0)", [source])?;
         } else if !tx.query_row("SELECT source=?1 FROM library", [source], |r| r.get::<_, bool>(0))? {
             tx.execute("DELETE FROM matches", [])?;
             tx.execute("DELETE FROM songs", [])?;
-            tx.execute("UPDATE library SET source=?1,scan='',checked=0", [source])?;
+            tx.execute("UPDATE library SET source=?1,stamp='',counted=0,checked=0", [source])?;
         }
         tx.commit()?;
         Ok(Self(db))
     }
 
+    /// The library's own time as last listed, when that was, and how many recordings it counted
+    /// (more than there are songs here, where one's ID could not be used).
     pub fn stamp(&self) -> Result<(String, u64, u64)> {
-        self.0.query_row("SELECT scan,checked,(SELECT count(*) FROM songs) FROM library", [],
+        self.0.query_row("SELECT stamp,checked,counted FROM library", [],
             |r| Ok((r.get(0)?, number(r, 1)?, number(r, 2)?)))
     }
 
-    /// The caller has verified both scan stamps, count and unique IDs before this point.
-    pub fn reconcile(&mut self, ids: &BTreeSet<String>, scan: &str, now: u64) -> Result<()> {
+    /// The caller has met every recording `shelf` counts before this point.
+    pub fn reconcile(&mut self, ids: &BTreeSet<String>, shelf: &Shelf, now: u64) -> Result<()> {
         let now = sql_time(now)?;
         let tx = self.0.transaction()?;
         let known = tx.prepare("SELECT id FROM songs")?
@@ -132,7 +136,7 @@ impl Index {
             let mut add = tx.prepare("INSERT INTO songs VALUES(?1,NULL,?2,0,'pending')")?;
             for id in ids.difference(&known) { add.execute(params![id, now])?; }
         }
-        tx.execute("UPDATE library SET scan=?1,checked=?2", params![scan, now])?;
+        tx.execute("UPDATE library SET stamp=?1,counted=?2,checked=?3", params![shelf.stamp(), shelf.count as i64, now])?;
         tx.commit()
     }
 

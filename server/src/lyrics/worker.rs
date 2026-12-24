@@ -114,9 +114,9 @@ fn missing_due(now: u64, added: u64) -> u64 {
     now + (next - local)
 }
 
-fn refresh_needed(saved: &str, checked: u64, count: u64, stamp: &str, now: u64, total: usize) -> bool {
+fn refresh_needed(saved: &str, checked: u64, counted: u64, stamp: &str, now: u64, total: usize) -> bool {
     let age = now.saturating_sub(checked);
-    checked == 0 || checked > now || count != total as u64 || age >= DAY || (saved != stamp && age >= 3600)
+    checked == 0 || checked > now || counted != total as u64 || age >= DAY || (saved != stamp && age >= 3600)
 }
 
 fn delay(failures: u32, requested: u64) -> u64 {
@@ -200,11 +200,11 @@ impl Worker {
                 check = 0;
             }
             if now >= check {
-                let scan = self.reader.scan().await?;
-                let (saved, checked, count) = index.stamp()?;
-                if refresh_needed(&saved, checked, count, &scan.last_scan, now, scan.count) {
-                    let ids = self.reader.list(&scan).await?;
-                    index.reconcile(&ids, &scan.last_scan, self.now())?;
+                let shelf = self.reader.shelf().await?;
+                let (saved, checked, counted) = index.stamp()?;
+                if refresh_needed(&saved, checked, counted, &shelf.stamp(), now, shelf.count) {
+                    let ids = self.reader.list(&shelf).await?;
+                    index.reconcile(&ids, &shelf, self.now())?;
                 }
                 self.shared.ready.store(true, Ordering::Release);
                 check = self.now() + POLL;

@@ -28,15 +28,51 @@ fn only_the_named_non_admin_can_fill_the_index() {
     assert_eq!(read_reply(302, None, None, 0), Err(Failure::Later(0)));
 }
 
+fn rows(ids: &[&str]) -> Value {
+    serde_json::json!({"searchResult3":{"song":ids.iter().map(|id| serde_json::json!({"id":id})).collect::<Vec<_>>()}})
+}
+
+const WREN: &str = "recording:0a11ce00-0000-4000-8000-000000000001";
+const LARK: &str = "recording:0a11ce00-0000-4000-8000-000000000002";
+
 #[test]
-fn page_assembly_rejects_duplicate_missing_or_extra_ids() {
-    let mut ids = BTreeSet::new();
-    let one = serde_json::json!({"searchResult3":{"song":[{"id":"abc"}]}});
-    assert_eq!(append(&mut ids, &one, 2), Ok(1));
-    assert!(append(&mut ids, &one, 2).is_err());
-    assert!(append(&mut ids, &serde_json::json!({}), 2).is_err());
-    assert!(append(&mut ids, &serde_json::json!({"searchResult3":{"song":[{}]}}), 2).is_err());
-    assert!(append(&mut ids, &serde_json::json!({"searchResult3":{"song":[{"id":"new"}]}}), 1).is_err());
+fn a_recording_on_three_albums_is_read_once_by_its_first_albums_id() {
+    let mut listed = Listed::default();
+    let (wren, lark) = (format!("song:{WREN}"), format!("song:{LARK}"));
+    let (second, third) = (format!("album-song:12:{WREN}"), format!("album-song:7:{WREN}"));
+    // The copies come first here, as an album's place in the order decides, not its number.
+    assert_eq!(listed.page(&rows(&[&second, &lark])), Ok(2));
+    assert_eq!(listed.page(&rows(&[&wren, &third])), Ok(2));
+    assert_eq!(listed.recordings.len(), 2);
+    assert_eq!(listed.ids(), [wren, lark].into());
+    // Only a copy listed: its own ID is as good.
+    let mut listed = Listed::default();
+    listed.page(&rows(&[&second])).unwrap();
+    assert_eq!(listed.ids(), [second].into());
+}
+
+#[test]
+fn a_name_that_cannot_be_an_id_here_is_counted_and_left_out_alone() {
+    let long = format!("song:name:{}", "x".repeat(4000));
+    let mut listed = Listed::default();
+    assert_eq!(listed.page(&rows(&["song:name:wren:first", &long])), Ok(2));
+    assert_eq!(listed.recordings.len(), 2);
+    assert_eq!(listed.ids(), ["song:name:wren:first".to_string()].into());
+    assert_eq!(recording("album-song:x:name:a"), ("album-song:x:name:a", false));
+    assert_eq!(recording("album-song:3:"), ("album-song:3:", false));
+}
+
+#[test]
+fn a_page_of_nothing_new_and_an_unreadable_page_are_refused() {
+    let mut listed = Listed::default();
+    let one = rows(&["song:name:a:b"]);
+    assert_eq!(listed.page(&one), Ok(1));
+    assert_eq!(listed.page(&one), Err(Failure::BadItem));
+    // One row seen again beside a new one is a page that moved as it was read.
+    assert_eq!(listed.page(&rows(&["song:name:a:b", "song:name:a:c"])), Ok(2));
+    assert_eq!(listed.page(&serde_json::json!({"searchResult3":{}})), Ok(0));
+    assert!(listed.page(&serde_json::json!({})).is_err());
+    assert!(listed.page(&serde_json::json!({"searchResult3":{"song":[{}]}})).is_err());
 }
 
 #[tokio::test(start_paused = true)]
@@ -80,38 +116,94 @@ impl Reader {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn oversized_pages_retry_the_same_offset_and_keep_the_smaller_size() {
-    let mut requests = [(200, 0), (200, 200), (100, 200), (50, 200), (50, 250)].into_iter();
-    let mut reader = Reader::fake(std::sync::Arc::new(|| 0), Box::new(move |path, extra| {
-        let value = if path == "/rest/search3" {
-            let (size, start) = requests.next().unwrap();
-            assert!(extra.ends_with(&format!("&songCount={size}&songOffset={start}")));
-            if start == 200 && size > 50 { return Some((200, None, None)); }
-            let songs: Vec<_> = (start..(start + size).min(251))
-                .map(|i| serde_json::json!({"id":i.to_string()})).collect();
-            serde_json::json!({"status":"ok","searchResult3":{"song":songs}})
-        } else {
-            assert_eq!(path, "/rest/getScanStatus");
-            assert!(requests.next().is_none());
-            serde_json::json!({"status":"ok","scanStatus":{"count":251,"lastScan":"s","scanning":false}})
+type Rows = Box<dyn FnMut(usize, usize) -> Option<Vec<String>> + Send + Sync>;
+
+/// Aurral, holding what `shelves` says it does at each look in turn.
+fn aurral(mut shelves: Vec<(usize, u64)>, mut rows: Rows) -> Reader {
+    shelves.reverse();
+    Reader::fake(std::sync::Arc::new(|| 0), Box::new(move |path, extra| {
+        let value = match path {
+            "/rest/getScanStatus" => serde_json::json!({"status":"ok","scanStatus":{"scanning":false,"count":shelves.last().unwrap().0}}),
+            "/rest/getIndexes" => {
+                assert_eq!(extra, "&ifModifiedSince=253402300799000");
+                serde_json::json!({"status":"ok","indexes":{"ignoredArticles":"The","lastModified":shelves.pop().unwrap().1}})
+            }
+            "/rest/search3" => {
+                let asked = |name: &str| extra.split('&').find_map(|part| part.strip_prefix(name)).unwrap().parse().unwrap();
+                let Some(ids) = rows(asked("songCount="), asked("songOffset=")) else { return Some((200, None, None)); };
+                serde_json::json!({"status":"ok","searchResult3":{"song":
+                    ids.iter().map(|id| serde_json::json!({"id":id})).collect::<Vec<_>>()}})
+            }
+            _ => unreachable!(),
         };
         Some((200, Some(serde_json::json!({"subsonic-response":value}).to_string().into_bytes()), None))
+    }))
+}
+
+fn name(i: usize) -> String { format!("song:name:{i}") }
+
+#[tokio::test(start_paused = true)]
+async fn oversized_pages_retry_the_same_place_and_keep_the_smaller_size() {
+    let mut asked = [(200, 0), (200, 200), (100, 200), (50, 200), (50, 250), (50, 300)].into_iter();
+    let mut reader = aurral(vec![(251, 5), (251, 5)], Box::new(move |size, place| {
+        assert_eq!(asked.next(), Some((size, place)));
+        (place != 200 || size <= 50).then(|| (place..(place + size).min(251)).map(name).collect())
     }));
-    let scan = Scan { count: 251, last_scan: "s".into(), scanning: false };
-    assert_eq!(reader.list(&scan).await.unwrap(), (0..251).map(|i| i.to_string()).collect());
+    let shelf = reader.shelf().await.unwrap();
+    assert_eq!(reader.list(&shelf).await.unwrap(), (0..251).map(name).collect());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_short_page_in_the_middle_does_not_end_the_listing() {
+    let mut reader = aurral(vec![(399, 5), (399, 6)], Box::new(|size, place|
+        Some((place..(place + size).min(400)).filter(|&i| i != 7).map(name).collect())));
+    let shelf = reader.shelf().await.unwrap();
+    // The library's time moved while it was read, and yet every recording was met.
+    assert_eq!(reader.list(&shelf).await.unwrap().len(), 399);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_recording_not_met_is_never_taken_for_one_that_went() {
+    let short = || -> Rows { Box::new(|size, place| Some((place..(place + size).min(9)).map(name).collect())) };
+    for (after, said) in [((10, 5), Failure::Mismatch), ((10, 6), Failure::Scanning), ((9, 6), Failure::Scanning)] {
+        let mut reader = aurral(vec![(10, 5), after], short());
+        let shelf = reader.shelf().await.unwrap();
+        assert_eq!(reader.list(&shelf).await, Err(said));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn paging_that_goes_nowhere_stops() {
+    let mut reader = aurral(vec![(10, 5)], Box::new(|_, _| Some((0..10).map(name).collect())));
+    let shelf = reader.shelf().await.unwrap();
+    assert_eq!(reader.list(&shelf).await, Err(Failure::BadItem));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_look_needs_a_count_and_a_time_and_waits_for_a_scan() {
+    for (scan, indexes, said) in [
+        (serde_json::json!({"scanning":true,"count":4}), serde_json::json!({}), Failure::Scanning),
+        (serde_json::json!({"scanning":false}), serde_json::json!({}), Failure::BadItem),
+        (serde_json::json!({"scanning":false,"count":4}), serde_json::json!({"ignoredArticles":""}), Failure::BadItem),
+    ] {
+        let mut reader = Reader::fake(std::sync::Arc::new(|| 0), Box::new(move |path, _| {
+            let value = if path == "/rest/getScanStatus" { serde_json::json!({"status":"ok","scanStatus":scan}) }
+                else { serde_json::json!({"status":"ok","indexes":indexes}) };
+            Some((200, Some(serde_json::json!({"subsonic-response":value}).to_string().into_bytes()), None))
+        }));
+        assert_eq!(reader.shelf().await, Err(said));
+    }
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_single_huge_song_stops_at_one() {
     let mut sizes = [200, 100, 50, 25, 12, 6, 3, 1].into_iter();
-    let mut reader = Reader::fake(std::sync::Arc::new(|| 0), Box::new(move |_, extra| {
-        let size = sizes.next().unwrap();
-        assert!(extra.ends_with(&format!("&songCount={size}&songOffset=0")));
-        Some((200, None, None))
+    let mut reader = aurral(vec![(1, 5)], Box::new(move |size, place| {
+        assert_eq!((Some(size), place), (sizes.next(), 0));
+        None
     }));
-    let scan = Scan { count: 1, last_scan: "s".into(), scanning: false };
+    let shelf = reader.shelf().await.unwrap();
     let start = Instant::now();
-    assert_eq!(reader.list(&scan).await, Err(Failure::Oversized));
+    assert_eq!(reader.list(&shelf).await, Err(Failure::Oversized));
     assert!(start.elapsed() >= Duration::from_millis(7 * 250));
 }
