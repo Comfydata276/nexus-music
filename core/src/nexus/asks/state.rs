@@ -31,7 +31,7 @@ pub enum State {
 pub enum Why {
     /// Nobody offers it.
     NotFound,
-    /// It was found, and the download broke off.
+    /// It was found, and the download broke off; or Aurral has nowhere to download from.
     SourceFailed,
     NeedsReview,
     /// Aurral does not let this person ask for it.
@@ -89,9 +89,10 @@ impl State {
 pub fn song_state(status: &str, in_library: bool) -> Option<State> {
     Some(match status {
         _ if in_library => State::Here,
-        "pending" => State::Waiting,
+        // "saved" is noted down there and not looked for yet: no file has come.
+        "pending" | "saved" => State::Waiting,
         // The file is there, and Aurral has still to put it in the library.
-        "downloading" | "saved" | "done" => State::Coming,
+        "downloading" | "done" => State::Coming,
         "blocked" => State::Check,
         "failed" => State::Failed,
         "cancel_requested" | "cancelled" => State::TakenBack,
@@ -99,19 +100,48 @@ pub fn song_state(status: &str, in_library: bool) -> Option<State> {
     })
 }
 
-/// The state of an album, by its `status` in Aurral's answer, and whether a job for any of its
-/// songs is still open. None as in [`song_state`]. An album Aurral leaves out of its answer
+/// The `counts` of an album's status in Aurral's answer: how many of its songs are where.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct AlbumJobs {
+    pub total: u32,
+    /// In the library.
+    pub available: u32,
+    pub saved: u32,
+    pub pending: u32,
+    pub downloading: u32,
+    pub done: u32,
+    pub cancel_requested: u32,
+}
+
+impl AlbumJobs {
+    /// Whether a song of it may still come by itself. One that waits for a check does not.
+    pub fn open(&self) -> bool {
+        [self.saved, self.pending, self.downloading, self.done, self.cancel_requested].iter().any(|jobs| *jobs > 0)
+    }
+}
+
+/// The state of an album, by its `status`, `counts` and `recovery.code` in Aurral's answer, and
+/// why where that says it. None as in [`song_state`]. An album Aurral leaves out of its answer
 /// has no state: it is what it was, with [`Why::Gone`] once Aurral says it is not there.
-pub fn album_state(status: &str, jobs_open: bool) -> Option<State> {
-    Some(match (status, jobs_open) {
-        ("complete", _) => State::Here,
-        ("queued", _) | ("missing", true) => State::Waiting,
-        ("downloading", _) | ("partial", true) => State::Coming,
-        ("blocked", _) => State::Check,
-        ("partial", false) => State::Part,
-        ("unreleased", _) => State::NotOut,
-        ("failed", _) | ("missing", false) => State::Failed,
-        ("cancelled", _) => State::TakenBack,
+pub fn album_state(status: &str, jobs: &AlbumJobs, recovery: Option<&str>) -> Option<(State, Option<Why>)> {
+    let open = jobs.open();
+    // What came stays, whatever became of the rest.
+    let part = jobs.available > 0 && !open;
+    // "blocked" is two things: a song needs a check, or Aurral has nowhere to download from.
+    let no_source = recovery == Some("download_source_missing");
+    Some(match status {
+        "complete" => (State::Here, None),
+        "queued" => (State::Waiting, None),
+        "missing" if open => (State::Waiting, None),
+        "downloading" => (State::Coming, None),
+        "partial" if open => (State::Coming, None),
+        "blocked" if !no_source => (State::Check, Some(Why::NeedsReview)),
+        "blocked" => (if part { State::Part } else { State::Failed }, Some(Why::SourceFailed)),
+        "partial" => (State::Part, None),
+        "unreleased" => (State::NotOut, None),
+        "failed" | "missing" => (State::Failed, None),
+        "cancelled" => (if part { State::Part } else { State::TakenBack }, None),
         _ => return None,
     })
 }

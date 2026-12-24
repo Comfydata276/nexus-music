@@ -118,7 +118,7 @@ fn what_is_not_a_call_is_refused() {
 #[test]
 fn every_answer_is_read_as_it_was_written() {
     let found = FoundSong { song: song(), have: true, year: Some(2023), picture: picture() };
-    let release = FoundAlbum { album: album(), single: false, have: false, year: None, picture: None };
+    let release = FoundAlbum { album: album(), single: false, have: false, here: Some(3), of: Some(12), year: None, picture: None };
     let artist = FoundArtist { artist_id: mbid(ARTIST), name: text("Brindle Hollow"), about: Some(text("invented")), picture: None };
     for answer in [
         Answer::Status { on: true, reachable: false },
@@ -178,7 +178,7 @@ fn the_longest_answers_fit() {
         .map(widest)
         .filter_map(|what| match what { What::Song(song) => Some(FoundSong { song, have: false, year: Some(2023), picture: picture() }), What::Album(_) => None })
         .collect();
-    let release = FoundAlbum { album: album(), single: false, have: false, year: None, picture: None };
+    let release = FoundAlbum { album: album(), single: false, have: false, here: Some(3), of: Some(12), year: None, picture: None };
     let songs = fitted(songs, LISTED_MAX);
     assert!((300..=LISTED_MAX).contains(&songs.len()), "{}", songs.len());
     write_reply(&done(Answer::Album { album: release, songs })).unwrap();
@@ -217,20 +217,42 @@ fn two_requests_for_the_same_thing() {
 #[test]
 fn what_aurrals_own_states_mean() {
     for (status, state) in [
-        ("pending", State::Waiting), ("downloading", State::Coming), ("saved", State::Coming), ("done", State::Coming),
+        ("pending", State::Waiting), ("downloading", State::Coming), ("saved", State::Waiting), ("done", State::Coming),
         ("blocked", State::Check), ("failed", State::Failed), ("cancel_requested", State::TakenBack), ("cancelled", State::TakenBack),
     ] {
         assert_eq!(song_state(status, false), Some(state), "{status}");
         assert_eq!(song_state(status, true), Some(State::Here), "{status}: the library has it");
     }
-    for (status, open, state) in [
-        ("complete", false, State::Here), ("queued", true, State::Waiting), ("missing", true, State::Waiting), ("missing", false, State::Failed),
-        ("downloading", true, State::Coming), ("partial", true, State::Coming), ("partial", false, State::Part), ("blocked", false, State::Check),
-        ("unreleased", false, State::NotOut), ("failed", false, State::Failed), ("cancelled", false, State::TakenBack),
+    // `counts` as Aurral writes them, with the ones nothing here goes by.
+    let jobs = |counts: &str| serde_json::from_str::<AlbumJobs>(&format!(r#"{{"total":5,"missing":1,"cancelled":1,"blocked":1,"failed":1,{counts}}}"#)).unwrap();
+    let (coming, some, none) = (jobs(r#""available":2,"pending":1"#), jobs(r#""available":2"#), jobs(r#""available":0"#));
+    let source = Some("download_source_missing");
+    for (status, jobs, recovery, state, why) in [
+        ("complete", some, None, State::Here, None),
+        ("queued", coming, None, State::Waiting, None),
+        ("missing", coming, None, State::Waiting, None),
+        ("missing", none, None, State::Failed, None),
+        ("downloading", coming, None, State::Coming, None),
+        ("partial", coming, None, State::Coming, None),
+        ("partial", some, None, State::Part, None),
+        ("blocked", some, Some("review_required"), State::Check, Some(Why::NeedsReview)),
+        ("blocked", none, None, State::Check, Some(Why::NeedsReview)),
+        ("blocked", none, source, State::Failed, Some(Why::SourceFailed)),
+        ("blocked", some, source, State::Part, Some(Why::SourceFailed)),
+        ("unreleased", none, None, State::NotOut, None),
+        ("failed", none, None, State::Failed, None),
+        ("cancelled", none, None, State::TakenBack, None),
+        ("cancelled", some, None, State::Part, None),
+        // Taken back, and Aurral has not let go of everything.
+        ("cancelled", coming, None, State::TakenBack, None),
     ] {
-        assert_eq!(album_state(status, open), Some(state), "{status} {open}");
+        assert_eq!(album_state(status, &jobs, recovery), Some((state, why)), "{status} {jobs:?} {recovery:?}");
     }
-    assert_eq!((song_state("new", false), album_state("new", true)), (None, None));
+    for one in ["saved", "pending", "downloading", "done", "cancel_requested"] {
+        assert!(jobs(&format!(r#""{one}":1"#)).open(), "{one}");
+    }
+    assert!(!some.open());
+    assert_eq!((song_state("new", false), album_state("new", &some, None)), (None, None));
     for state in [State::Asked, State::Waiting, State::Coming, State::Check, State::Part, State::NotOut, State::Here, State::Failed, State::TakenBack] {
         assert!(!(state.may_take_back() && state.may_try_again()), "{state:?}");
         assert_eq!(serde_json::from_value::<State>(serde_json::to_value(state).unwrap()).unwrap(), state);

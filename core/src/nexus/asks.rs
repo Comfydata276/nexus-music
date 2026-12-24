@@ -17,7 +17,7 @@ use serde_json::value::RawValue;
 use std::num::NonZeroU64;
 
 mod state;
-pub use state::{Arrivals, State, Why, album_state, song_state};
+pub use state::{AlbumJobs, Arrivals, State, Why, album_state, song_state};
 
 pub const PATH: &str = "/nexus/api/asks";
 /// In `hello`, where the server can be asked.
@@ -348,6 +348,12 @@ pub struct FoundAlbum {
     pub single: bool,
     /// All of it is in the library already.
     pub have: bool,
+    /// Where the library holds a part of it: the songs that are here, and all of them. The
+    /// rest can be asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub here: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub of: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub year: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
