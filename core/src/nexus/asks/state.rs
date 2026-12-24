@@ -31,7 +31,8 @@ pub enum State {
 pub enum Why {
     /// Nobody offers it.
     NotFound,
-    /// It was found, and the download broke off; or Aurral has nowhere to download from.
+    /// Aurral has nowhere to download from (`download_source_missing`): for its admin to put
+    /// right. A download that broke off is [`Why::NotFound`], as Aurral looks again by itself.
     SourceFailed,
     NeedsReview,
     /// Aurral does not let this person ask for it.
@@ -160,6 +161,11 @@ pub fn album_state(status: &str, jobs: &AlbumJobs, recovery: Option<&str>) -> Op
 /// here says nothing (another device of the person's, or an app opened after a long time,
 /// has not been told of it being asked for), and neither does one that was taken back.
 ///
+/// Give [`Arrivals::look`] the row of every answer to `ask` and `again` at once, and the rows of
+/// `mine` asked with `all`: **a row leaves the list of `open` ones just as it arrives**. Read
+/// `mine` down to [`Arrivals::oldest`], as many pages as that takes: what was asked for long
+/// ago may be far down when it comes.
+///
 /// Kept with the account, so that what arrives while the app is closed is said at the next
 /// start.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,13 +189,18 @@ impl Arrivals {
         arrived
     }
 
+    /// The oldest request waited for: `mine` is read down to this row, and no further.
+    pub fn oldest(&self) -> Option<RowId> {
+        self.waited_for.first().copied()
+    }
+
     /// Whether anything is waited for: if not, there is nothing to ask the server about.
     pub fn waiting(&self) -> bool {
         !self.waited_for.is_empty()
     }
 
     /// The server keeps a finished request for 30 days and then has no row for it: with every
-    /// row there is in hand, what is not among them is not waited for.
+    /// row down to [`Arrivals::oldest`] in hand, what is not among them is not waited for.
     pub fn only(&mut self, rows: &[Row]) {
         let there: BTreeSet<RowId> = rows.iter().map(|row| row.row).collect();
         self.waited_for.retain(|row| there.contains(row));

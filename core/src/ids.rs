@@ -7,13 +7,14 @@
 //! of another alphabet; but each of those letters is up to nine characters, and a song can be
 //! named by several hundred of them.
 //!
-//! An id is opaque: nothing decodes one or makes one up, and only [`recording`] looks inside. Put
+//! An id is opaque: nothing decodes one or makes one up, and nothing outside this file looks inside. Put
 //! in an address it is encoded like any other value, `%` and all.
 //!
 //! A song whose id is longer than [`LONGEST`] plays like any other on its own device. It
 //! cannot be named to another device, in a Jam or in the lyric index, and whatever lists
 //! songs leaves it out and carries on with the rest.
 
+use crate::nexus::asks::Mbid;
 use crate::nexus::wire::{self, BadMessage};
 use serde_json::value::RawValue;
 use std::borrow::Cow;
@@ -54,8 +55,26 @@ pub fn same(a: &str, b: &str) -> bool {
     a == b || recording(a) == recording(b)
 }
 
+/// The MusicBrainz recording a song's id names. None for a song without MusicBrainz tags.
+pub fn recording_mbid(song: &str) -> Option<Mbid> {
+    Mbid::new(recording(song).strip_prefix("song:recording:")?)
+}
+
+/// The release group an album's id names: what the rest of the album is asked for by. (The
+/// `musicBrainzId` in an album's answer is a release of it, not the group.) None for an album
+/// without MusicBrainz tags.
+pub fn release_group(album: &str) -> Option<Mbid> {
+    Mbid::new(album.strip_prefix("album:release-group:")?)
+}
+
+/// The MusicBrainz id of the artist an artist's id names, as [`recording_mbid`].
+pub fn artist_mbid(artist: &str) -> Option<Mbid> {
+    Mbid::new(artist.strip_prefix("artist:mbid:")?)
+}
+
 /// `songs` with each recording once, in the place where it comes first: the one listed as
-/// `song:` if there is one, else the first. Liked songs, and a search of a copy of the
+/// `song:` if there is one, else the one whose id is first in plain text order, so that every
+/// device picks the same. Liked songs, and a search of a copy of the
 /// library, have a recording once for each album it is on.
 pub fn one_of_each<T>(songs: Vec<T>, id: impl Fn(&T) -> &str) -> Vec<T> {
     let mut places = HashMap::with_capacity(songs.len());
@@ -67,9 +86,10 @@ pub fn one_of_each<T>(songs: Vec<T>, id: impl Fn(&T) -> &str) -> Vec<T> {
                 kept.push(song);
             }
             Entry::Occupied(place) => {
-                let first = &mut kept[*place.get()];
-                if id(first) != place.key() && id(&song) == place.key() {
-                    *first = song;
+                let kept = &mut kept[*place.get()];
+                let rank = |song: &T| (id(song) != place.key(), id(song).to_owned());
+                if rank(&song) < rank(kept) {
+                    *kept = song;
                 }
             }
         }
@@ -135,6 +155,16 @@ mod tests {
     }
 
     #[test]
+    fn a_musicbrainz_id_is_taken_out_of_the_ids_that_hold_one() {
+        let of = |ids: fn(&str) -> Option<Mbid>| samples::ALL.iter().filter_map(|id| ids(id).map(|found| (*id, String::from(found)))).collect::<Vec<_>>();
+        let song = "0f3b1c2d-4e5f-4a6b-8c7d-9e0f1a2b3c4d".to_owned();
+        assert_eq!(of(recording_mbid), [(samples::SONG, song.clone()), (samples::SONG_COPY, song)]);
+        assert_eq!(of(release_group), [(samples::ALBUM, "7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d".to_owned())]);
+        assert_eq!(of(artist_mbid), [(samples::ARTIST, "5c1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d".to_owned())]);
+        assert_eq!(release_group("album:release-group:7a1b2c3d"), None);
+    }
+
+    #[test]
     fn a_song_on_two_albums_is_one_song() {
         assert_eq!(recording(samples::SONG_COPY), samples::SONG);
         for id in samples::ALL.iter().copied().filter(|id| *id != samples::SONG_COPY) {
@@ -147,7 +177,7 @@ mod tests {
         let listed = vec![(samples::SONG_COPY, 1), (samples::SONG_BY_NAME, 2), (samples::SONG, 3), (samples::SONG_BY_NAME, 4)];
         assert_eq!(one_of_each(listed, |one| one.0), [(samples::SONG, 3), (samples::SONG_BY_NAME, 2)]);
         let copies = vec!["album-song:2:name:a", "album-song:1:name:a", "b"];
-        assert_eq!(one_of_each(copies, |id| id), ["album-song:2:name:a", "b"]);
+        assert_eq!(one_of_each(copies, |id| id), ["album-song:1:name:a", "b"], "in the place of the first, whichever comes first");
         assert!(same(samples::SONG, samples::SONG_COPY) && !same(samples::SONG, samples::SONG_BY_NAME));
     }
 

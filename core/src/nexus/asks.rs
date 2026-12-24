@@ -16,7 +16,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::num::NonZeroU64;
 
+mod pasted;
 mod state;
+mod words;
+pub use pasted::{Listed, lines, link};
 pub use state::{AlbumJobs, Arrivals, State, Why, album_state, song_state};
 
 pub const PATH: &str = "/nexus/api/asks";
@@ -391,6 +394,7 @@ pub struct Row {
     /// How far the download is, where Aurral says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub percent: Option<u8>,
+    /// Both from [`Row::with_buttons`].
     pub may_take_back: bool,
     pub may_try_again: bool,
 }
@@ -402,7 +406,7 @@ pub struct Row {
 pub enum Refusal {
     /// This person may not ask for music.
     SwitchedOff,
-    /// Too much at once, or [`OPEN_PER_PERSON`] or [`OPEN_MAX`] are open.
+    /// Too much at once, or [`OPEN_MAX`] are open.
     Busy,
     /// No music admin sign-in is set, so the server cannot ask Aurral.
     NotSetUp,
@@ -413,6 +417,14 @@ pub enum Refusal {
     /// It has finished, or cannot be tried again as it is: read it again.
     NotNow,
     TooLarge,
+    /// [`OPEN_PER_PERSON`] of this person's are on their way.
+    TooManyOpen,
+    /// Not a link to a song, an album or an artist on a service Aurral knows.
+    LinkNotKnown,
+    /// The service has nothing there.
+    LinkNotFound,
+    /// The service did not answer, or not in time.
+    LinkNotReached,
     #[serde(other)]
     NotDealtWith,
 }
@@ -427,6 +439,10 @@ impl Refusal {
             Self::NoSuchRow => "The server no longer has that request.",
             Self::NotNow => "That can't be done now: the request has moved on.",
             Self::TooLarge => "There's too much to show. Try a narrower search.",
+            Self::TooManyOpen => "You have 500 requests on their way. Wait for some to arrive.",
+            Self::LinkNotKnown => "That link can't be opened here. Paste a link to a song, an album or an artist.",
+            Self::LinkNotFound => "Nothing was found for that link.",
+            Self::LinkNotReached => "Couldn't look up that link just now. Try again in a moment.",
             Self::NotDealtWith => "The server couldn't deal with the request.",
         }
     }

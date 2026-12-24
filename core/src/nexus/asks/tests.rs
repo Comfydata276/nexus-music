@@ -31,8 +31,9 @@ fn number(n: u64) -> RowId {
 fn row(n: u64, state: State) -> Row {
     Row {
         row: number(n), what: What::Song(song()), picture: picture(), asked_ms: 1_798_077_868_285, state, why: None, here: 0, of: 1, percent: None,
-        may_take_back: state.may_take_back(), may_try_again: state.may_try_again(),
+        may_take_back: false, may_try_again: false,
     }
+    .with_buttons()
 }
 fn message(call: Call) -> Message {
     Message { head: RequestHead { speaks: SPEAKS, restore: 2 }, call }
@@ -273,6 +274,7 @@ fn what_arrives_is_said_once() {
     // Already here when first seen: nothing to say.
     assert!(arrivals.look(&[row(5, State::Here), row(4, State::Waiting), row(3, State::Failed)]).is_empty());
     assert!(arrivals.waiting());
+    assert_eq!(arrivals.oldest(), Some(number(3)));
     // It survives a restart.
     let mut arrivals: Arrivals = serde_json::from_str(&serde_json::to_string(&arrivals).unwrap()).unwrap();
     let rows = [row(5, State::Here), row(4, State::Here), row(3, State::Waiting)];
@@ -286,8 +288,53 @@ fn what_arrives_is_said_once() {
     arrivals.look(&[row(3, State::Asked)]);
     assert_eq!(arrivals.look(&[row(3, State::Here)]).len(), 1);
     assert!(!arrivals.waiting());
+    assert_eq!(arrivals.oldest(), None);
     // One the server has forgotten is not waited for.
     arrivals.look(&[row(2, State::Failed)]);
     arrivals.only(&[row(5, State::Here)]);
     assert!(!arrivals.waiting());
+}
+
+#[test]
+fn the_sentence_under_a_request() {
+    let line = |what: What, state, why, here, of| Row { what, why, here, of, ..row(7, state) }.line();
+    let one = |state, why| line(What::Song(song()), state, why, 0, 1);
+    let whole = |state, why| line(What::Album(album()), state, why, 4, 12);
+    assert_eq!(one(State::Asked, None), "Asked for");
+    assert_eq!(one(State::Asked, Some(Why::Unreachable)), "Waiting for the server to pass it on");
+    assert_eq!([one(State::Waiting, None), whole(State::Waiting, None)], ["Looking for it"; 2]);
+    assert_eq!(one(State::Coming, None), "Downloading");
+    assert_eq!(whole(State::Coming, None), "Downloading, 4 of 12 here");
+    assert_eq!(line(What::Album(album()), State::Coming, None, 0, 0), "Downloading");
+    assert!(one(State::Check, Some(Why::NeedsReview)).starts_with("Found something that may not be it."));
+    assert_eq!(whole(State::NotOut, None), "Not released yet. It's looked for once it's out");
+    assert_eq!(whole(State::Part, None), "4 of 12 here. The rest is looked for again every day");
+    assert!(whole(State::Part, Some(Why::SourceFailed)).ends_with("Tell its admin"));
+    for why in [None, Some(Why::NotFound)] {
+        assert_eq!(one(State::Failed, why), "Nobody had it. It's looked for again every day");
+    }
+    assert_eq!(one(State::Failed, Some(Why::SourceFailed)), "The server has nowhere to download from. Tell its admin");
+    assert_eq!(one(State::Failed, Some(Why::NotAllowed)), "You can't ask for this");
+    assert!(whole(State::Failed, Some(Why::Unclear)).ends_with("Ask for its songs one by one"));
+    assert!(!one(State::Failed, Some(Why::Unclear)).contains("album"));
+    assert_eq!(one(State::Failed, Some(Why::Gone)), "The server lost track of it");
+    assert_eq!(one(State::Here, None), "In your library, on \u{201c}Cartography of Rain\u{201d}");
+    assert_eq!(line(What::Song(Song { album: None, ..song() }), State::Here, None, 1, 1), "In your library");
+    assert_eq!(whole(State::Here, None), "In your library");
+}
+
+#[test]
+fn what_would_only_fail_again_is_not_offered_again() {
+    let buttons = |state, why| {
+        let row = Row { why, ..row(7, state) }.with_buttons();
+        (row.may_take_back, row.may_try_again)
+    };
+    for why in [None, Some(Why::NotFound), Some(Why::SourceFailed), Some(Why::Gone)] {
+        assert_eq!(buttons(State::Failed, why), (true, true), "{why:?}");
+    }
+    for why in [Why::NotAllowed, Why::Unclear] {
+        assert_eq!(buttons(State::Failed, Some(why)), (true, false), "{why:?}");
+    }
+    assert_eq!(buttons(State::Here, None), (false, false));
+    assert_eq!(OPEN_PER_PERSON, 500, "it is in the sentence of TooManyOpen");
 }
