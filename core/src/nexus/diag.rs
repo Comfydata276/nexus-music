@@ -319,6 +319,7 @@ source_files! {
     ControllerDecember => "src/controller/december.rs", "controller_december.rs";
     Habits => "src/controller/habits.rs", "habits.rs";
     ControllerJam => "src/controller/jam.rs", "controller_jam.rs";
+    Sounds => "src/controller/sounds.rs", "sounds.rs";
     PastJams => "src/controller/jam/past.rs", "past.rs";
     ControllerJamGuest => "src/controller/jam_guest.rs", "controller_jam_guest.rs";
     JamGuestScreen => "src/controller/jam_guest/screen.rs", "screen.rs";
