@@ -1,12 +1,8 @@
 //! The Nexus server's component: this app's side of the backend of our own that sits beside
 //! the music server, under `/nexus/` at the music server's own origin (design 4, 5 and 6).
 //!
-//! **Off unless the app is started with `NEXUS_MUSIC_NEXUS=1`** (as linking is with
-//! `NEXUS_MUSIC_LINK=1`), and kept off for everyone until the checks that only a real
-//! Windows PC can run have been run there (README, "Known, and accepted"). Off, nothing of it
-//! is made: no timer, no thread, no process, no request, no row, and the window does not
-//! track the account for it; and `--nexus-probe` is not obeyed (the app starts as it would
-//! with any argument it does not know).
+//! Always there: `main` makes it once the controller is made ([`install`]), and nothing that
+//! plays names it but by the few seams listed in this module's tests.
 //!
 //! An account's Settings row refreshes its origin on the account machine's check
 //! schedule. The window only requests a check. Its result is posted to the window
