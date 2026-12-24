@@ -22,24 +22,31 @@ const ARRIVING: [&str; 2] = ["fetch", "adopt"];
 #[derive(Clone)]
 pub struct SongCache {
     dir: PathBuf,
+    /// The person chose this folder: only what is this cache's by name is ever counted or
+    /// removed (`own_files`).
+    chosen: bool,
     /// The names of the files kept, and when the folder was last read for them.
     listed: Arc<Mutex<Option<(Instant, HashSet<std::ffi::OsString>)>>>,
 }
 
 impl SongCache {
+    /// The cache in the app's own folder.
     pub fn new(dir: PathBuf) -> SongCache {
-        // Whatever was half-fetched when the app last closed is no use.
-        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
-            if is_arriving(&entry.path()) {
-                let _ = fs::remove_file(entry.path());
-            }
-        }
-        SongCache { dir, listed: Arc::default() }
+        SongCache::at(dir, false)
     }
 
     /// The cache in a folder the person chose, which may hold files of their own.
     pub fn chosen(dir: PathBuf) -> SongCache {
-        SongCache::new(dir)
+        SongCache::at(dir, true)
+    }
+
+    fn at(dir: PathBuf, chosen: bool) -> SongCache {
+        let cache = SongCache { dir, chosen, listed: Arc::default() };
+        // Whatever was half-fetched when the app last closed is no use.
+        for (_, path) in cache.own_files().filter(|(_, path)| is_arriving(path)) {
+            let _ = fs::remove_file(path);
+        }
+        cache
     }
 
     /// Whether a song is kept, going by a list of the folder that's at most two seconds old.
@@ -70,26 +77,36 @@ impl SongCache {
 
     /// Bytes kept.
     pub fn size(&self) -> u64 {
-        crate::config::dir_size(&self.dir)
+        self.own_files().map(|(meta, _)| meta.len()).sum()
+    }
+
+    /// The files in the folder that are this cache's, by their names. The folder may hold the
+    /// person's own music, or the app's downloads: **nothing else in it is ever counted or
+    /// removed.**
+    fn own_files(&self) -> impl Iterator<Item = (fs::Metadata, PathBuf)> {
+        let chosen = self.chosen;
+        fs::read_dir(&self.dir).into_iter().flatten().flatten().filter_map(move |entry| {
+            if !entry.file_name().to_str().is_some_and(|name| is_own_name(name, chosen)) {
+                return None;
+            }
+            let meta = entry.metadata().ok()?;
+            meta.is_file().then(|| (meta, entry.path()))
+        })
     }
 
     pub fn clear(&self) {
-        for entry in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
-            let _ = fs::remove_file(entry.path());
+        for (_, path) in self.own_files() {
+            let _ = fs::remove_file(path);
         }
     }
 
     /// Makes room: removes the songs played longest ago until what's kept fits in `limit`
     /// bytes. Those in `keep` (playing now, or about to) are left alone.
     pub fn trim(&self, limit: u64, keep: &HashSet<PathBuf>) {
-        let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = fs::read_dir(&self.dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|entry| {
-                let meta = entry.metadata().ok()?;
-                (meta.is_file() && !is_arriving(&entry.path())).then(|| (meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len(), entry.path()))
-            })
+        let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = self
+            .own_files()
+            .filter(|(_, path)| !is_arriving(path))
+            .map(|(meta, path)| (meta.modified().unwrap_or(std::time::UNIX_EPOCH), meta.len(), path))
             .collect();
         let mut total: u64 = files.iter().map(|(_, size, _)| size).sum();
         files.sort();
@@ -102,6 +119,28 @@ impl SongCache {
             }
         }
     }
+}
+
+/// Whether `name` is as [`SongCache::file`] makes them: the song's id, the form and the kind of
+/// file. `song.320.mp3` could be anybody's, so in a folder the person chose the id must be one
+/// Navidrome gives (22 letters and digits, or 32 digits of a hash), and a song converted to a bit
+/// rate an MP3, as it always is. (A download has no form: `id.mp3`.)
+fn is_own_name(name: &str, chosen: bool) -> bool {
+    let mut parts = name.splitn(3, '.');
+    let (Some(id), Some(form), Some(kind)) = (parts.next(), parts.next(), parts.next()) else { return false };
+    let navidromes = match id.len() {
+        22 => id.bytes().all(|byte| byte.is_ascii_alphanumeric()),
+        32 => id.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+        _ => false,
+    };
+    let converted = !form.is_empty() && form.bytes().all(|byte| byte.is_ascii_digit());
+    if chosen {
+        return navidromes && ((form == "raw" && !kind.is_empty()) || (converted && (kind == "mp3" || ARRIVING.contains(&kind))));
+    }
+    !kind.is_empty()
+        && (form == "raw" || converted)
+        && !id.is_empty()
+        && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_".contains(&byte))
 }
 
 fn is_arriving(path: &Path) -> bool {
@@ -290,9 +329,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nexus-songcache-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("half.fetch"), b"xx").unwrap();
+        fs::write(dir.join("half.raw.fetch"), b"xx").unwrap();
         let cache = SongCache::new(dir.clone());
-        assert!(!dir.join("half.fetch").exists());
+        assert!(!dir.join("half.raw.fetch").exists());
 
         let (a, b, c) = (cache.file("song/a", 0, "flac"), cache.file("song-b", 320, "mp3"), cache.file("c", 0, ""));
         assert_eq!(a.file_name().unwrap(), "song_a.raw.flac");

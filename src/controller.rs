@@ -620,19 +620,15 @@ impl Controller {
             search_whole: RefCell::new(None),
             search_filter: Cell::new(0),
             search_filter_query: RefCell::default(),
-            song_cache: crate::songcache::SongCache::new({
-                // Somewhere of your choosing, if you've chosen. Then what was kept in the
-                // app's own folder is of no more use, and is cleared.
-                if settings_songs_dir.is_empty() {
-                    paths.songs.clone()
-                } else {
-                    for stale in std::fs::read_dir(&paths.songs).into_iter().flatten().flatten() {
-                        let _ = std::fs::remove_file(stale.path());
-                    }
-                    let _ = std::fs::create_dir_all(&settings_songs_dir);
-                    PathBuf::from(&settings_songs_dir)
-                }
-            }),
+            // Somewhere of your choosing, if you've chosen. Then what was kept in the app's own
+            // folder is of no more use, and is cleared.
+            song_cache: if settings_songs_dir.is_empty() {
+                crate::songcache::SongCache::new(paths.songs.clone())
+            } else {
+                crate::songcache::SongCache::new(paths.songs.clone()).clear();
+                let _ = std::fs::create_dir_all(&settings_songs_dir);
+                crate::songcache::SongCache::chosen(PathBuf::from(&settings_songs_dir))
+            },
             fetch_ahead: crate::songcache::Ahead::new(),
             keep_ticks: Cell::new(0),
             keep_rounds: Cell::new(0),
