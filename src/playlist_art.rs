@@ -34,13 +34,26 @@ pub fn places(found: usize) -> [usize; PLACES] {
     }
 }
 
-/// How many songs the server says a playlist has, and how long they are together.
-pub type Listed = (u32, u32);
+/// What the server says of a playlist's songs, in its list of playlists as in the playlist itself:
+/// how many, how long together, and when it was last changed.
+#[derive(Clone, Default, PartialEq)]
+pub struct Figures {
+    songs: u32,
+    length: u32,
+    changed: String,
+}
 
-/// Whether the covers chosen from `known` songs are still the playlist's own, now that the server
-/// lists it as `now` and listed it as `before`. If not, its songs are to be read again.
-pub fn still_so(before: Listed, now: Listed, known: usize) -> bool {
-    before == now || (before.0 != now.0 && now.0 as usize == known)
+impl Figures {
+    pub fn of(playlist: &Playlist) -> Self {
+        Self { songs: playlist.song_count, length: playlist.duration, changed: playlist.changed.clone() }
+    }
+
+    /// Whether the songs read with these figures are still the playlist's, now that they are
+    /// `now`. All three are needed: another order is only a later change, and a file that is gone
+    /// only another number. (From a server that doesn't say when it changed, the other two decide.)
+    pub fn still(&self, now: &Self) -> bool {
+        self == now
+    }
 }
 
 /// `tiles` as one picture, `edge` pixels a side.
@@ -60,10 +73,11 @@ pub fn drawn(tiles: &[DynamicImage], edge: u32) -> DynamicImage {
 #[derive(Clone, Default)]
 pub struct Own {
     pub id: String,
-    listed: Listed,
-    /// The covers to draw from, and of how many songs they were chosen.
+    /// As the server last listed it.
+    listed: Figures,
+    /// The covers to draw from, and the figures that came with the songs they were chosen of.
     pub covers: Vec<String>,
-    known: Option<usize>,
+    read: Figures,
     /// Those are the playlist's songs now, as far as anybody has said.
     pub sure: bool,
     /// Counts the changes of `covers`: a picture drawn from others is drawn again.
@@ -77,13 +91,13 @@ impl Own {
         self.none_at.is_some_and(|at| at.elapsed() < rest)
     }
 
-    fn choose(&mut self, songs: &[crate::subsonic::Song]) {
+    fn choose(&mut self, read: Figures, songs: &[crate::subsonic::Song]) {
         let covers = covers(songs.iter().map(|song| song.cover_art.as_str()));
         if covers != self.covers {
             self.covers = covers;
             self.turn += 1;
         }
-        self.known = Some(songs.len());
+        self.read = read;
     }
 }
 
@@ -115,13 +129,16 @@ impl Playlists {
         let mut before: HashMap<String, (String, Own)> = all.drain().map(|(cover, own)| (own.id.clone(), (cover, own))).collect();
         let (mut new, mut changed) = (Vec::new(), false);
         for playlist in playlists.iter().filter(|playlist| !playlist.cover_art.is_empty()) {
-            let now = (playlist.song_count, playlist.duration);
+            let now = Figures::of(playlist);
             let own = match before.remove(&playlist.id) {
                 Some((cover, mut own)) => {
-                    if !still_so(own.listed, now, own.known.unwrap_or(usize::MAX)) {
-                        own.sure = false;
-                        own.turn += 1;
-                        changed = true;
+                    // (Listed as before: what was changed here meanwhile stands.)
+                    if !own.listed.still(&now) {
+                        own.sure = own.read.still(&now);
+                        if !own.sure {
+                            own.turn += 1;
+                            changed = true;
+                        }
                     }
                     if cover != playlist.cover_art {
                         own.none_at = None;
@@ -138,28 +155,28 @@ impl Playlists {
         (new, changed)
     }
 
-    /// The songs of the playlist `id`: as the server has them now (`fresh`), or as this PC kept
-    /// them. Kept ones are only sure while their number is right, and never for a playlist that
-    /// Aurral fills by itself. Returns whether its picture is to be drawn again.
-    pub fn songs(&self, id: &str, songs: &[crate::subsonic::Song], fresh: bool) -> bool {
+    /// The `songs` of `playlist`: as the server has them now (`fresh`), or as this PC kept them,
+    /// which are only sure if the server lists it with the same figures. Returns whether its
+    /// picture is to be drawn again.
+    pub fn songs(&self, playlist: &Playlist, songs: &[crate::subsonic::Song], fresh: bool) -> bool {
         let mut all = self.all();
-        let Some(own) = all.values_mut().find(|own| own.id == id) else { return false };
+        let Some(own) = all.values_mut().find(|own| own.id == playlist.id) else { return false };
         if own.sure && !fresh {
             return false;
         }
         let before = own.turn;
-        own.choose(songs);
-        own.sure = fresh || (own.listed.0 as usize == songs.len() && !nexus_core::playlists::read_only(id));
+        own.choose(Figures::of(playlist), songs);
+        own.sure = fresh || own.read.still(&own.listed);
         own.turn != before
     }
 
-    /// As `songs`, by a thread that read them for the picture as it stood at `turn`: what came
-    /// from elsewhere meanwhile is newer. Returns how the playlist stands now.
-    pub fn read(&self, cover: &str, turn: u64, songs: &[crate::subsonic::Song]) -> Option<Own> {
+    /// As `songs`, by a thread that read the playlist for the picture as it stood at `turn`: what
+    /// came from elsewhere meanwhile is newer. Returns how the playlist stands now.
+    pub fn read(&self, cover: &str, turn: u64, playlist: &Playlist) -> Option<Own> {
         let mut all = self.all();
         let own = all.get_mut(cover)?;
         if own.turn == turn && !own.sure {
-            own.choose(songs);
+            own.choose(Figures::of(playlist), &playlist.songs);
             own.sure = true;
         }
         Some(own.clone())
@@ -182,8 +199,8 @@ mod tests {
         covers.iter().map(|cover| Song { cover_art: (*cover).into(), ..Default::default() }).collect()
     }
 
-    fn playlist(id: &str, cover: &str, songs: u32, length: u32) -> Playlist {
-        Playlist { id: id.into(), cover_art: cover.into(), song_count: songs, duration: length, ..Default::default() }
+    fn playlist(id: &str, cover: &str, songs: u32, length: u32, changed: &str) -> Playlist {
+        Playlist { id: id.into(), cover_art: cover.into(), song_count: songs, duration: length, changed: changed.into(), ..Default::default() }
     }
 
     #[test]
@@ -205,45 +222,64 @@ mod tests {
         assert_eq!([(0, 0), (63, 0), (0, 63), (63, 63), (31, 31), (32, 31)].map(|(x, y)| whole.get_pixel(x, y).0[0]), [10, 20, 30, 10, 10, 20]);
     }
 
+    /// The figures of the recorded answers (Aurral 3.5.2).
     #[test]
-    fn the_songs_are_read_again_when_the_list_of_playlists_says_so() {
-        assert!(still_so((10, 1000), (10, 1000), 9), "said before, and read since");
-        assert!(still_so((10, 1000), (11, 1100), 11), "the song was added here");
-        assert!(!still_so((10, 1000), (11, 1100), 10), "added on another device");
-        assert!(!still_so((10, 1000), (10, 1040), 10), "one changed for another");
+    fn the_songs_are_read_again_when_any_of_the_three_figures_moved() {
+        let of = |songs, length, changed: &str| Figures { songs, length, changed: changed.into() };
+        let read = of(5, 275, "24.964Z");
+        assert!(read.still(&read.clone()));
+        assert!(!read.still(&of(5, 275, "24.980Z")), "another order");
+        assert!(!read.still(&of(4, 203, "24.964Z")), "a file has gone");
+        assert!(!read.still(&of(5, 203, "24.964Z")), "another file of a song");
+        assert!(of(5, 275, "").still(&of(5, 275, "")), "not said: number and length decide, and it is not read at every list");
+        assert!(!of(5, 275, "").still(&read), "kept before it was noted");
     }
 
     #[test]
-    fn songs_as_kept_are_used_while_they_are_likely_right() {
+    fn songs_as_kept_are_used_while_they_are_right() {
         let known = Playlists::default();
-        assert_eq!(known.listed(&[playlist("shared:1", "c1", 2, 0), playlist("flow:1", "c2", 2, 0), playlist("shared:2", "", 2, 0)]), (vec!["shared:1".into(), "flow:1".into()], false));
-        for id in ["shared:1", "flow:1"] {
-            assert!(known.songs(id, &songs(&["a", "b"]), false));
-        }
+        let (mine, flow) = (playlist("shared:1", "c1", 2, 90, "a"), playlist("flow:1", "c2", 2, 90, "b"));
+        assert_eq!(known.listed(&[mine.clone(), flow.clone(), playlist("shared:2", "", 2, 90, "a")]), (vec!["shared:1".into(), "flow:1".into()], false));
+        assert!(known.songs(&mine, &songs(&["a", "b"]), false));
         assert!(known.get("c1").unwrap().sure);
-        // Aurral fills this one again by itself, with as many songs.
+        // Kept before Aurral filled it again, with as many songs.
+        assert!(known.songs(&playlist("flow:1", "c2", 2, 90, "a"), &songs(&["a", "b"]), false));
         assert!(!known.get("c2").unwrap().sure);
         assert_eq!(known.get("c2").unwrap().covers, ["a", "b"], "still good while the server is away");
         // Read, and changed here meanwhile: the change stands.
         let turn = known.turn("c2").unwrap();
-        assert!(known.songs("flow:1", &songs(&["x"]), true));
-        assert_eq!(known.read("c2", turn, &songs(&["old"])).unwrap().covers, ["x"]);
+        assert!(known.songs(&flow, &songs(&["x"]), true));
+        assert_eq!(known.read("c2", turn, &Playlist { songs: songs(&["old"]), ..flow.clone() }).unwrap().covers, ["x"]);
         // A kept copy that comes late changes nothing, and nor does the same again.
-        assert!(!known.songs("flow:1", &songs(&["a", "b"]), false));
-        assert!(!known.songs("flow:1", &songs(&["x", "x"]), true));
+        assert!(!known.songs(&flow, &songs(&["a", "b"]), false));
+        assert!(!known.songs(&flow, &songs(&["x", "x"]), true));
         assert_eq!(known.get("c2").unwrap().covers, ["x"]);
 
         // The next list: one has changed elsewhere, and one has been given a picture.
         known.none("c1");
         let rest = Duration::from_secs(60);
         assert!(known.get("c1").unwrap().server_has_none(rest));
-        assert_eq!(known.listed(&[playlist("shared:1", "c3", 2, 0), playlist("flow:1", "c2", 5, 0)]), (vec![], true));
+        let given = playlist("shared:1", "c3", 2, 90, "a");
+        let filled = playlist("flow:1", "c2", 2, 90, "c");
+        assert_eq!(known.listed(&[given.clone(), filled.clone()]), (vec![], true));
         assert!(known.get("c1").is_none());
-        let given = known.get("c3").unwrap();
-        assert!(given.sure && !given.server_has_none(rest));
+        let own = known.get("c3").unwrap();
+        assert!(own.sure && !own.server_has_none(rest));
         assert!(!known.get("c2").unwrap().sure && known.turn("c2").unwrap() > turn);
-        // Fewer songs than are listed, but as the server gives them: not read at every list.
-        known.songs("flow:1", &songs(&["x"]), true);
-        assert!(!known.listed(&[playlist("shared:1", "c3", 2, 0), playlist("flow:1", "c2", 5, 0)]).1);
+        // Read again; the next lists say the same, and it is not read at each of them.
+        known.songs(&filled, &songs(&["x"]), true);
+        for _ in 0..2 {
+            assert!(!known.listed(&[given.clone(), filled.clone()]).1);
+        }
+        assert!(known.get("c2").unwrap().sure);
+
+        // Changed here: it stands while the server lists it as before, and is read once after.
+        assert!(known.songs(&playlist("shared:1", "c3", 1, 40, "a"), &songs(&["b"]), true));
+        assert!(!known.listed(&[given, filled.clone()]).1);
+        assert_eq!(known.get("c3").unwrap().covers, ["b"]);
+        let taken = playlist("shared:1", "c3", 1, 40, "d");
+        assert!(known.listed(&[taken.clone(), filled.clone()]).1);
+        known.read("c3", known.turn("c3").unwrap(), &Playlist { songs: songs(&["b"]), ..taken.clone() });
+        assert!(!known.listed(&[taken, filled]).1);
     }
 }

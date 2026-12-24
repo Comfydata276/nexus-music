@@ -1340,10 +1340,10 @@ impl Controller {
     /// Where Aurral has no picture of a playlist it is drawn from its songs' covers: they are those
     /// of the copy in memory, as the server has it now (`fresh`) or as it was kept on disk.
     pub(crate) fn playlist_picture(&self, key: &str, fresh: bool) {
-        if let Some(id) = key.strip_prefix("playlist:")
-            && let Some((_, page)) = self.cache.borrow().get(key)
+        if let Some((_, page)) = self.cache.borrow().get(key)
+            && let Some(playlist) = &page.playlist
         {
-            self.covers.playlist_songs(self, id, &page.songs, fresh);
+            self.covers.playlist_songs(self, playlist, &page.songs, fresh);
         }
     }
 

@@ -232,9 +232,9 @@ impl Covers {
         new
     }
 
-    /// The songs of the playlist `id`, as the server has them now (`fresh`) or as they were kept.
-    pub fn playlist_songs(&self, ctl: &Controller, id: &str, songs: &[crate::subsonic::Song], fresh: bool) {
-        if self.playlists.songs(id, songs, fresh) {
+    /// The `songs` of `playlist`, as the server has them now (`fresh`) or as they were kept.
+    pub fn playlist_songs(&self, ctl: &Controller, playlist: &crate::subsonic::Playlist, songs: &[crate::subsonic::Song], fresh: bool) {
+        if self.playlists.songs(playlist, songs, fresh) {
             self.redraw(ctl);
         }
     }
@@ -410,7 +410,7 @@ fn load_any(client: &Client, dir: &Path, id: &str, size: CoverSize, playlists: &
             break;
         }
         match client.playlist(&own.id) {
-            Ok(playlist) => own = playlists.read(id, own.turn, &playlist.songs).unwrap_or(own),
+            Ok(playlist) => own = playlists.read(id, own.turn, &playlist).unwrap_or(own),
             Err(ApiError::Server { code: 70, .. }) => return (Some(own.turn), Err(Miss::NoPicture)),
             Err(_) => later = true,
         }
@@ -733,9 +733,14 @@ mod tests {
         })
     }
 
+    /// The playlist `mine` as it is listed, and as it is read with the other figures.
+    fn mine(cover: &str, songs: u32, changed: &str) -> crate::subsonic::Playlist {
+        crate::subsonic::Playlist { id: "mine".into(), cover_art: cover.into(), song_count: songs, changed: changed.into(), ..Default::default() }
+    }
+
     fn listed(cover: &str, songs: u32) -> Playlists {
         let playlists = Playlists::default();
-        playlists.listed(&[crate::subsonic::Playlist { id: "mine".into(), cover_art: cover.into(), song_count: songs, ..Default::default() }]);
+        playlists.listed(&[mine(cover, songs, "first")]);
         playlists
     }
 
@@ -772,7 +777,7 @@ mod tests {
         // With the server gone it is drawn from those; and asked for again once it is back.
         let gone = Client::new("http://127.0.0.1:9", "someone", "secret");
         let kept = listed("mine", 9);
-        kept.songs("mine", &client.playlist("mine").unwrap().songs, false);
+        kept.songs(&mine("mine", 9, "first"), &client.playlist("mine").unwrap().songs, false);
         let (_, away) = load_any(&gone, &dir, "mine", CoverSize::new(64, 48), &kept);
         let away = away.unwrap();
         assert!(away.made && away.upgrade_pending && away.edge == 0);
@@ -786,7 +791,7 @@ mod tests {
         let old: Vec<_> = ["red", "green"].map(|cover| crate::subsonic::Song { cover_art: cover.into(), ..Default::default() }).into();
         let playlists = listed("mine", 1);
         let (known, kept) = (playlists.clone(), old.clone());
-        let (client, dir, asked) = with_playlist_while(&["blue"], move || { known.songs("mine", &kept, false); });
+        let (client, dir, asked) = with_playlist_while(&["blue"], move || { known.songs(&mine("mine", 2, "before"), &kept, false); });
         let (turn, drawn) = load_any(&client, &dir, "mine", CoverSize::new(64, 48), &playlists);
         let drawn = drawn.unwrap();
         assert_eq!(corners(&drawn), [colour("blue").unwrap(); 4]);
@@ -796,12 +801,12 @@ mod tests {
 
         // Another change each time it is asked: what is known is drawn, and asked for again soon.
         let playlists = listed("mine", 1);
-        playlists.songs("mine", &old, false);
+        playlists.songs(&mine("mine", 2, "before"), &old, false);
         let (known, songs) = (playlists.clone(), Mutex::new(1));
         let (client, dir, asked) = with_playlist_while(&["blue"], move || {
             let mut songs = songs.lock().unwrap();
             *songs += 2;
-            known.listed(&[crate::subsonic::Playlist { id: "mine".into(), cover_art: "mine".into(), song_count: *songs, ..Default::default() }]);
+            known.listed(&[mine("mine", *songs, "first")]);
         });
         let (_, drawn) = load_any(&client, &dir, "mine", CoverSize::new(64, 48), &playlists);
         let drawn = drawn.unwrap();

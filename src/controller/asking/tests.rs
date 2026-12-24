@@ -1443,6 +1443,10 @@ fn playlists_have_a_picture_of_their_first_covers() {
         "art-playlist" => Some([120, 40, 140]),
         _ => None,
     };
+    // A flow put in another order on another device, with as many songs of the same length.
+    let moved = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let read = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (now_moved, seen) = (moved.clone(), read.clone());
     let songs = |id: &str| match id {
         "shared:winter" => &["red", "red", "green", "blue", "sand", "red"][..],
         "flow:new" => &["green", "sand"][..],
@@ -1454,8 +1458,13 @@ fn playlists_have_a_picture_of_their_first_covers() {
     let music = fake::server(move |target, _, stream| {
         let id = target.split(['?', '&']).find_map(|part| part.strip_prefix("id=")).unwrap_or_default().replace("%3A", ":");
         if target.starts_with("/rest/getPlaylist?") {
-            let entries = entries(&id);
-            return fake::ok(stream, &format!(r#""playlist":{{"id":"{id}","name":"Winter","coverArt":"{id}","songCount":{},"entry":[{}]}}"#, entries.len(), entries.join(",")));
+            let (mut entries, mut changed) = (entries(&id), "first");
+            if id == "flow:new" && now_moved.load(std::sync::atomic::Ordering::SeqCst) {
+                entries.reverse();
+                changed = "second";
+            }
+            seen.lock().unwrap().push(id.clone());
+            return fake::ok(stream, &format!(r#""playlist":{{"id":"{id}","name":"Winter","coverArt":"{id}","changed":"{changed}","songCount":{},"entry":[{}]}}"#, entries.len(), entries.join(",")));
         }
         match colour(&id) {
             Some(colour) if target.starts_with("/rest/getCoverArt") => fake::picture(stream, colour),
@@ -1465,7 +1474,7 @@ fn playlists_have_a_picture_of_their_first_covers() {
     ctl.set_test_client(crate::subsonic::Client::new(&music, "fixture", "fixture"));
     ctl.ui.global::<ui::Covers>().on_get(|id, edge, old, _| crate::controller::with(|ctl| ctl.covers.get(ctl, &id, edge, old)).unwrap_or_default());
     let list = |given: &str| [("shared:winter", "Winter", "shared:winter"), ("flow:new", "New for you", "flow:new"), ("shared:one", "One album", "shared:one"), ("shared:none", "Nothing yet", "shared:none"), ("shared:given", "Given one", given)]
-        .map(|(id, name, cover)| Playlist { id: id.into(), name: name.into(), cover_art: cover.into(), song_count: songs(id).len() as u32, ..Default::default() }).to_vec();
+        .map(|(id, name, cover)| Playlist { id: id.into(), name: name.into(), cover_art: cover.into(), song_count: songs(id).len() as u32, changed: "first".into(), ..Default::default() }).to_vec();
     ctl.playlists_arrived(list("art-playlist"));
     // The colours in the four places, or nothing for the plain sign.
     let shown = |id: &str| {
@@ -1499,6 +1508,19 @@ fn playlists_have_a_picture_of_their_first_covers() {
         while let Ok(job) = events.jobs.recv_timeout(Duration::from_millis(150)) { job(); }
     }
     page.picture("playlist-pictures");
+
+    // Another order, as the next list of playlists tells: only that one is read again.
+    let before = read.lock().unwrap().iter().filter(|id| *id == "shared:one").count();
+    moved.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut listed = list("art-playlist");
+    listed[1].changed = "second".into();
+    ctl.playlists_arrived(listed.clone());
+    run("another order made elsewhere", &|| shown("flow:new") == expected(["sand", "green", "green", "sand"]) && shown("shared:one").is_some());
+    let reads = read.lock().unwrap().iter().filter(|id| *id == "flow:new").count();
+    ctl.playlists_arrived(listed);
+    while let Ok(job) = events.jobs.recv_timeout(Duration::from_millis(150)) { job(); shown("flow:new"); shown("shared:one"); }
+    let of = |wanted: &str| read.lock().unwrap().iter().filter(|id| *id == wanted).count();
+    assert_eq!((of("flow:new"), of("shared:one")), (reads, before), "and none again that is as it was");
 
     // The songs that had the first cover are taken out here: it is drawn again, without a gap.
     let red = [0, 1, 5].map(|n| (format!("song:{n}"), 0)).to_vec();
