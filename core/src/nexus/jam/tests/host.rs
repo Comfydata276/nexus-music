@@ -1061,6 +1061,22 @@ fn a_song_on_two_albums_is_one_song_to_the_guests() {
     assert_eq!(party.take(&mut jo, found[0].found[0].handle), Outcome::AlreadyWaiting);
 }
 
+/// A guest asks for it from one album, and the host then presses it on the other's page.
+#[test]
+fn a_request_played_from_its_other_album_plays_once() {
+    use crate::ids::samples::{SONG, SONG_COPY};
+    let mut party = Party::playing();
+    let mut jo = party.join("Jo");
+    let on = |id: &str| Track { id: id.into(), ..track("Low tide") };
+    party.library = vec![on(SONG), track("D")];
+    for title in ["Low tide", "D"] {
+        assert_eq!(party.add(&mut jo, title), Outcome::Added);
+    }
+    party.put(vec![on(SONG_COPY), track("X1")]);
+    assert_eq!(party.deck.entries.iter().map(|song| song.id.as_str()).collect::<Vec<_>>(), [SONG_COPY, "id-D", "id-X1"]);
+    assert_eq!(party.board(&jo), "Low tide(Jo): D(Jo)");
+}
+
 /// Ten titles of the longest, of the characters that take most to write, are still one answer.
 #[test]
 fn an_answer_is_never_over_its_size() {

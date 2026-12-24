@@ -215,11 +215,12 @@ impl Requests {
     }
 
     /// What goes with a queue that begins with `first`. If that is itself a waiting request it
-    /// is that request, once: the one the host pressed, or the earliest for that very song.
+    /// is that request, once: the one the host pressed, or the earliest for that
+    /// song, on whichever of its albums.
     pub(super) fn carry(&self, queue: &Queue, silent: bool, first: &Song) -> Carry {
         let waiting: Vec<&Request> = self.waiting(queue, silent).collect();
         let pressed = waiting.iter().find(|request| request.mark == first.request);
-        let same = || waiting.iter().find(|request| first.radio_url.is_empty() && !first.id.is_empty() && request.song.id == first.id);
+        let same = || waiting.iter().find(|request| first.radio_url.is_empty() && !first.id.is_empty() && crate::ids::same(&request.song.id, &first.id));
         let first = pressed.or_else(same).map_or(0, |request| request.mark);
         Carry { first, songs: waiting.iter().filter(|request| request.mark != first).map(|request| request.song.clone()).collect() }
     }
