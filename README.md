@@ -277,7 +277,8 @@ running it the first time: choose **More info**, then **Run anyway**.
 
 Installed copies update themselves from Settings, About. The portable `.exe` on the same
 page needs no installation; it tells you when a new version is out and opens the download page.
-Settings, About also has the update channel: Stable (the default) or Beta, which offers
+Settings, About also has the update channel: Stable (the default; a copy first installed as a
+pre-release starts on Beta) or Beta, which offers
 pre-releases as well when they are newer. Going back to Stable never goes down a version.
 
 The app needs the Microsoft Visual C++ runtime, which most PCs already have. If Windows

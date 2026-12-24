@@ -28,6 +28,21 @@ pub fn inside(chosen: &Path) -> PathBuf {
     if chosen.components().any(|part| part.as_os_str() == INSIDE) { chosen.to_path_buf() } else { chosen.join(INSIDE) }
 }
 
+/// What [`starts_fresh`] answers: found out as the folders are first made in this run.
+static STARTS_FRESH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Whether this is 1.x's first run on a PC that had 0.x, as its sign-in screen then says (the
+/// whole run through, and in no later one, as on the phone).
+pub fn starts_fresh() -> bool {
+    STARTS_FRESH.get().copied().unwrap_or(false)
+}
+
+/// The app's settings folder is there before 1.x has made its own in it, so an older version made
+/// it. Nothing the old one kept is looked at for this, not even whether it is there.
+fn first_over_an_older(config: &Path) -> bool {
+    config.is_dir() && !config.join(OWN).exists()
+}
+
 #[derive(Clone)]
 pub struct Paths {
     /// The settings; each person's own files (`person_folder`) are beside it.
@@ -66,6 +81,8 @@ impl Paths {
             ),
             None => (config, cache, data),
         };
+        // (Before its own folders are made. This is asked for more than once in a run.)
+        STARTS_FRESH.get_or_init(|| first_over_an_older(&config));
         let paths = Paths::own(&config, &cache, &data);
         let config = paths.settings.parent().unwrap_or(&config);
         for dir in [config, &paths.covers, &paths.pages, &paths.buffers, &paths.songs] {
@@ -212,7 +229,8 @@ pub struct Settings {
     pub close_to_tray: bool,
     pub check_updates: bool,
     /// "stable" (GitHub's latest release) or "beta" (its pre-releases too). Kept on this PC
-    /// only. Anything else, of any type, reads as stable and never makes the file unreadable.
+    /// only. Empty until there is one: then the build's own (`settle_channel`). Anything else,
+    /// of any type, reads as empty and never makes the file unreadable.
     #[serde(deserialize_with = "read_channel")]
     pub update_channel: String,
     /// The newest version the user has already been told about.
@@ -273,7 +291,7 @@ impl Default for Settings {
             ui_scale: 1.0,
             close_to_tray: true,
             check_updates: true,
-            update_channel: UPDATE_CHANNELS[0].into(),
+            update_channel: String::new(),
             update_notified: String::new(),
             said_no_links: false,
             sign_in_address: String::new(),
@@ -404,12 +422,11 @@ pub const LEVEL_MODES: [&str; 3] = ["Auto", "Song", "Album"];
 /// The update channels as kept in the settings file, in the order Settings shows them.
 pub const UPDATE_CHANNELS: [&str; 2] = ["stable", "beta"];
 
-/// Only the exact string "beta" is Beta; any other value (null, a number, an unknown word)
-/// is Stable, so a damaged channel can't send the file to its backup, which may say Beta.
+/// Only the two exact words are a channel; any other value (null, a number, an unknown word) is
+/// none, so a damaged channel can't send the file to its backup, which may say Beta.
 fn read_channel<'de, D: serde::Deserializer<'de>>(from: D) -> Result<String, D::Error> {
     let value = serde_json::Value::deserialize(from)?;
-    let beta = value.as_str() == Some(UPDATE_CHANNELS[1]);
-    Ok(UPDATE_CHANNELS[beta as usize].into())
+    Ok(UPDATE_CHANNELS.iter().find(|name| value.as_str() == Some(**name)).copied().unwrap_or_default().into())
 }
 
 /// Equaliser presets: name and the gain in dB for each of the six bands.
@@ -430,6 +447,16 @@ impl Settings {
     /// Whether the updater looks at betas as well as releases.
     pub fn beta_channel(&self) -> bool {
         self.update_channel == UPDATE_CHANNELS[1]
+    }
+
+    /// With no channel kept, a build made as a beta puts this PC on Beta (else no later beta, the
+    /// repair of this one say, would ever be offered), and it stays there when a release follows
+    /// the beta. A build made as a release keeps nothing: no channel is Stable. One that was
+    /// chosen is never changed.
+    pub fn settle_channel(&mut self, built_as_beta: bool) {
+        if built_as_beta && self.update_channel.is_empty() {
+            self.update_channel = UPDATE_CHANNELS[1].into();
+        }
     }
 
     /// Reads the settings, for a look at one of them. See `load_checked`.
@@ -1189,6 +1216,46 @@ mod tests {
         assert_eq!(serde_json::to_value(&beta).unwrap()["update_channel"], "beta");
         // Kept on this PC: not among the choices shared with other devices.
         assert!(!serde_json::to_string(&beta.choices).unwrap().contains("beta"));
+    }
+
+    /// Everybody starts 1.x with no channel kept. A PC whose first 1.x was a beta is offered the
+    /// next one, also after a release in between; what a person chose is theirs.
+    #[test]
+    fn with_no_channel_kept_a_beta_build_is_on_beta_and_stays_there() {
+        let dir = std::env::temp_dir().join(temp_for(Path::new("nexus-channel-settles")));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        // The first start of a beta build, its settings kept, then a release build over it.
+        let mut settings = Settings::load_checked(&path).0;
+        settings.settle_channel(true);
+        assert!(settings.beta_channel());
+        settings.save(&path);
+        let mut later = Settings::load_checked(&path).0;
+        later.settle_channel(false);
+        assert!(later.beta_channel(), "the release after the beta took this PC off Beta");
+        // A release build: Stable, and nothing kept, so a beta installed by hand later starts on Beta.
+        let mut stable = Settings::default();
+        stable.settle_channel(false);
+        assert!(!stable.beta_channel());
+        stable.save(&path);
+        let mut by_hand = Settings::load_checked(&path).0;
+        by_hand.settle_channel(true);
+        assert!(by_hand.beta_channel());
+        // Chosen: Stable stays Stable on a beta build, and Beta stays Beta on a release build.
+        for (chosen, built_as_beta) in [("stable", true), ("beta", false)] {
+            let mut settings = Settings { update_channel: chosen.into(), ..Default::default() };
+            settings.save(&path);
+            settings = Settings::load_checked(&path).0;
+            settings.settle_channel(built_as_beta);
+            assert_eq!(settings.update_channel, chosen);
+        }
+        // What isn't a channel is none kept.
+        for odd in ["null", "7", "\"Beta\"", "\"\""] {
+            let mut settings: Settings = serde_json::from_str(&format!(r#"{{"update_channel":{odd}}}"#)).unwrap();
+            settings.settle_channel(true);
+            assert!(settings.beta_channel(), "{odd}");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

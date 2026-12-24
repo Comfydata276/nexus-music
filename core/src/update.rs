@@ -783,6 +783,21 @@ mod tests {
         assert_eq!(choose(&WINDOWS, &[bare("v0.41.6", false)], "0.41.5", true), None);
     }
 
+    /// The move from 0.x to 1.x is an ordinary update; nothing of 0.x is ever offered to 1.x, and
+    /// the same number twice is no update.
+    #[test]
+    fn the_1x_series_is_above_all_of_0x_and_nothing_goes_back() {
+        for (tag, beta) in [("v1.0.0", true), ("v1.0.0", false), ("v1.0.1", false)] {
+            assert_eq!(picked(&[good("v0.41.40", false), good(tag, beta)], "0.41.40", true), Some((1, version(tag).unwrap(), beta)), "{tag}");
+        }
+        assert_eq!(picked(&[good("v1.0.0", true), good("v0.41.40", false)], "0.41.40", false), None, "a beta is for the Beta channel");
+        for channel in [false, true] {
+            assert_eq!(picked(&[good("v0.41.41", false), good("v0.99.99", false), good("v1.0.0", false)], "1.0.0", channel), None);
+            // Gone back to 0.41.40 by hand: 1.x is on offer once more.
+            assert_eq!(picked(&[good("v1.0.0", false), good("v0.41.40", false)], "0.41.40", channel), Some((0, (1, 0, 0), false)));
+        }
+    }
+
     #[test]
     fn a_newer_beta_is_offered_only_on_the_beta_channel() {
         let list = [good("v0.41.6", true), good("v0.41.5", false)];
