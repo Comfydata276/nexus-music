@@ -15,17 +15,15 @@ use std::sync::{Arc, Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
 use crate::pages::CardData;
-use crate::subsonic::{ApiResult, Client, ScanStatus, Song};
+use crate::subsonic::{ApiResult, Client, Song};
+use nexus_core::library::{Look, Stamp};
 
 /// How many of each kind to ask the server for at a time.
 const PAGE: u32 = 500;
 /// Bound the up-front allocation based on the server's advisory count.
 const TRACK_RESERVE_LIMIT: usize = 64 * 1024 * 1024 / std::mem::size_of::<Song>();
-/// A scan that didn't change the number of songs may still have changed tags, but isn't
-/// worth fetching everything again for more often than this (seconds).
-const RESCAN_AFTER: i64 = 15 * 60;
-/// The copy is fetched afresh this often regardless (seconds), to keep play counts current.
-const REFRESH_AFTER: i64 = 24 * 3600;
+/// No library has this many pages: a server that keeps answering with the same one is left.
+const MOST_PAGES: u32 = 2000;
 
 // The Windows app has one instance. Its workers take the same turn for cleanup and writes.
 static LIBRARY_WRITE: Mutex<()> = Mutex::new(());
@@ -34,9 +32,8 @@ static LIBRARY_WRITE: Mutex<()> = Mutex::new(());
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Library {
-    /// The server's song count and last scan when this was fetched, and when that was.
-    pub count: u64,
-    pub last_scan: String,
+    /// What the server said of its library when this was fetched, and when that was.
+    pub stamp: Stamp,
     pub fetched: i64,
     pub songs: Vec<Song>,
     pub albums: Vec<CardData>,
@@ -44,36 +41,23 @@ pub struct Library {
 }
 
 impl Library {
-    /// Whether the server's library has changed since this copy was fetched.
-    pub fn is_stale(&self, status: &ScanStatus, now: i64) -> bool {
-        if status.scanning {
-            // Wait for it to finish; half a library is no use.
-            return false;
-        }
-        status.count != self.count
-            || (status.last_scan != self.last_scan && now - self.fetched > RESCAN_AFTER)
-            // How often songs have been played moves on without any scan.
-            || now - self.fetched > REFRESH_AFTER
-    }
-
-    /// Fetches the whole library, a page at a time. The pages go by position, so a song added
+    /// Fetches the whole library, which the server stamped `stamp` just before, a page at a
+    /// time and to the first empty one (one in the middle can be short). The pages go by position, so a song added
     /// or removed while they arrive shifts the rest along: one can fall between two pages, or
     /// come twice. So the server is asked about its library again at the end. The copy is
-    /// used either way, but if the server says its library changed meanwhile, or it's
-    /// scanning, the copy is stamped with a song count no server has, so `is_stale` sees it
-    /// as out of date and it's fetched again at the next look. If the server can't say, the
-    /// copy is stamped as it was found at the start.
-    pub fn fetch(client: &Client) -> ApiResult<Library> {
-        let status = client.scan_status()?;
+    /// used either way, but if the server has more or fewer songs by then, or it's scanning,
+    /// the copy gets a stamp no server gives (`Stamp::unsure`) and is fetched again at the next
+    /// look. If only the time of its last change moved (a heart does that too), or the server
+    /// can't say, the copy keeps the stamp from before: the next looks see the difference.
+    pub fn fetch(client: &Client, stamp: Stamp) -> ApiResult<Library> {
         let mut library = Library {
-            count: status.count,
-            last_scan: status.last_scan.clone(),
+            stamp,
             fetched: chrono::Utc::now().timestamp(),
             ..Default::default()
         };
         let (mut artists, mut albums, mut songs) = (true, true, true);
         let mut page = 0;
-        while artists || albums || songs {
+        while (artists || albums || songs) && page < MOST_PAGES {
             let offset = page * PAGE;
             let found = client.library_page(
                 if artists { PAGE } else { 0 },
@@ -81,13 +65,13 @@ impl Library {
                 if songs { PAGE } else { 0 },
                 offset,
             )?;
-            artists = artists && found.artists.len() as u32 == PAGE;
-            albums = albums && found.albums.len() as u32 == PAGE;
-            songs = songs && found.songs.len() as u32 == PAGE;
+            artists = artists && !found.artists.is_empty();
+            albums = albums && !found.albums.is_empty();
+            songs = songs && !found.songs.is_empty();
             library.artists.extend(found.artists.iter().map(CardData::artist));
             library.albums.extend(found.albums.iter().map(CardData::album));
             if page == 0 && songs {
-                let expected = status.count.min(TRACK_RESERVE_LIMIT as u64) as usize;
+                let expected = stamp.count.min(TRACK_RESERVE_LIMIT as u64) as usize;
                 let _ = library.songs.try_reserve_exact(expected);
             }
             library.songs.extend(found.songs);
@@ -96,9 +80,9 @@ impl Library {
         // A slow answer doesn't hold up a copy that's ready.
         let changed = client
             .scan_status_within(std::time::Duration::from_secs(5))
-            .is_ok_and(|after| after.scanning || after != status);
+            .is_ok_and(|after| after.scanning || after.count != stamp.count);
         if changed {
-            library.count = u64::MAX;
+            library.stamp = Stamp::unsure();
         }
         library.compact();
         Ok(library)
@@ -144,13 +128,13 @@ impl Library {
 /// Looks at the server's library, and fetches a new copy if `current`, the one in use, is out
 /// of date, or there is none. Not while the server is scanning: half a library is no use.
 pub fn renew(client: &Client, current: Option<&Library>) -> Option<Library> {
-    let status = client.scan_status().ok()?;
-    let now = chrono::Utc::now().timestamp();
-    let stale = match current {
-        Some(library) => library.is_stale(&status, now),
-        None => !status.scanning,
+    let (stamp, scanning) = client.library_stamp().ok()?;
+    let look = match current {
+        Some(library) => library.stamp.look(stamp, scanning, chrono::Utc::now().timestamp() - library.fetched),
+        None if scanning => Look::Wait,
+        None => Look::Fetch,
     };
-    stale.then(|| Library::fetch(client).ok()).flatten()
+    (look == Look::Fetch).then(|| Library::fetch(client, stamp).ok()).flatten()
 }
 
 /// The words of a song, as positions in the index's word list.
@@ -169,6 +153,8 @@ pub struct Index {
     /// Each album's name and artist.
     albums: Vec<(Vec<u32>, Vec<u32>)>,
     artists: Vec<Vec<u32>>,
+    /// How many recordings the songs are: what the server counts.
+    pub recordings: usize,
 }
 
 #[derive(Default)]
@@ -208,7 +194,8 @@ impl Index {
             .collect();
         let albums = library.albums.iter().map(|album| (split(&album.title), split(&album.subtitle))).collect();
         let artists = library.artists.iter().map(|artist| split(&artist.title)).collect();
-        Index { library, words, songs, albums, artists }
+        let recordings = library.songs.iter().map(|song| crate::ids::recording(&song.id)).collect::<HashSet<_>>().len();
+        Index { library, words, songs, albums, artists, recordings }
     }
 
     /// Finds what matches `query`, best first. `liked` says whether a song is liked: those
@@ -236,7 +223,9 @@ impl Index {
             let liked = if liked(&self.library.songs[index]) { 0.25 } else { 0.0 };
             found.push((rated.score + liked, index));
         }
-        let song_results = best(found, songs, |index| self.library.songs[index].clone());
+        // One of each recording, where the best of its albums' copies matched.
+        let every = best(found, usize::MAX, |index| &self.library.songs[index]);
+        let song_results = crate::ids::one_of_each(every, |song| &song.id).into_iter().take(songs).cloned().collect();
 
         let mut top_artist = 0.0f32;
         let mut found = Vec::new();
@@ -268,7 +257,7 @@ impl Index {
 static CURRENT: RwLock<Option<Arc<Index>>> = RwLock::new(None);
 /// How many copies there have been: which one [`CURRENT`] is, moved under its lock.
 static NUMBER: AtomicU64 = AtomicU64::new(0);
-/// Songs that are liked: the library's own word on it goes out of date as hearts are clicked.
+/// Recordings that are liked (`ids::recording`): the library's own word on it goes out of date as hearts are clicked.
 static LIKED: RwLock<Option<HashSet<String>>> = RwLock::new(None);
 
 /// The library as the requests pages ask it (see `nexus_core::requests::Library`), over the
@@ -287,8 +276,8 @@ impl nexus_core::requests::Library for Index {
     }
 
     fn has_songs(&self, ids: &[String]) -> Vec<bool> {
-        let has: HashSet<&str> = self.library.songs.iter().map(|song| song.id.as_str()).collect();
-        ids.iter().map(|id| has.contains(id.as_str())).collect()
+        let has: HashSet<_> = self.library.songs.iter().map(|song| crate::ids::recording(&song.id)).collect();
+        ids.iter().map(|id| has.contains(&crate::ids::recording(id))).collect()
     }
 }
 
@@ -320,7 +309,7 @@ pub fn set_current(index: Option<Index>) {
 
 pub fn set_liked(ids: HashSet<String>) {
     if let Ok(mut liked) = LIKED.write() {
-        *liked = Some(ids);
+        *liked = Some(ids.into_iter().map(|id| crate::ids::recording(&id).into_owned()).collect());
     }
 }
 
@@ -329,9 +318,9 @@ pub fn note_liked(id: &str, liked: bool) {
     if let Ok(mut all) = LIKED.write() {
         if let Some(all) = all.as_mut() {
             if liked {
-                all.insert(id.to_string());
+                all.insert(crate::ids::recording(id).into_owned());
             } else {
-                all.remove(id);
+                all.remove(&*crate::ids::recording(id));
             }
         }
     }
@@ -339,7 +328,7 @@ pub fn note_liked(id: &str, liked: bool) {
 
 pub fn is_liked(song: &Song) -> bool {
     match LIKED.read().ok().as_ref().and_then(|liked| liked.as_ref()) {
-        Some(liked) => liked.contains(&song.id),
+        Some(liked) => liked.contains(&*crate::ids::recording(&song.id)),
         None => song.starred.is_some(),
     }
 }
@@ -349,11 +338,11 @@ mod tests {
     use super::*;
     use crate::pages::Kind;
 
-    /// A pretend server's library: its songs, scan stamp and whether it's scanning; whether
+    /// A pretend server's library: its songs, when it last changed and whether it's scanning; whether
     /// it fails to say how its library is; and where each page of songs asked for started.
     struct Shelf {
         songs: Vec<String>,
-        last_scan: String,
+        changed: u64,
         scanning: bool,
         silent: bool,
         pages: Vec<u32>,
@@ -364,7 +353,7 @@ mod tests {
     fn library_server(songs: usize, meanwhile: impl Fn(&mut Shelf, u32) + Send + Sync + 'static) -> (Client, Arc<std::sync::Mutex<Shelf>>) {
         use crate::subsonic::fake;
         let songs = (0..songs).map(|n| format!("s{n}")).collect();
-        let shelf = Arc::new(std::sync::Mutex::new(Shelf { songs, last_scan: "1".into(), scanning: false, silent: false, pages: Vec::new() }));
+        let shelf = Arc::new(std::sync::Mutex::new(Shelf { songs, changed: 1, scanning: false, silent: false, pages: Vec::new() }));
         let served = shelf.clone();
         let address = fake::server(move |target, _, stream| {
             let number = |name: &str| {
@@ -375,8 +364,10 @@ mod tests {
             if target.starts_with("/rest/getScanStatus") && shelf.silent {
                 let _ = std::io::Write::write_all(stream, b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             } else if target.starts_with("/rest/getScanStatus") {
-                let status = format!(r#""scanStatus":{{"scanning":{},"count":{},"lastScan":"{}"}}"#, shelf.scanning, shelf.songs.len(), shelf.last_scan);
-                fake::ok(stream, &status);
+                fake::ok(stream, &format!(r#""scanStatus":{{"scanning":{},"count":{}}}"#, shelf.scanning, shelf.songs.len()));
+            } else if target.starts_with("/rest/getIndexes") {
+                assert!(target.contains("ifModifiedSince=253402300799999"), "the artists left out: {target}");
+                fake::ok(stream, &format!(r#""indexes":{{"ignoredArticles":"The","lastModified":{}}}"#, shelf.changed));
             } else if target.starts_with("/rest/search3") {
                 let (offset, count) = (number("songOffset"), number("songCount"));
                 let page: Vec<String> = shelf.songs.iter().skip(offset).take(count).map(|id| format!(r#"{{"id":"{id}","title":"Song {id}"}}"#)).collect();
@@ -398,39 +389,48 @@ mod tests {
 
     #[test]
     fn a_copy_taken_while_the_library_changed_is_used_and_fetched_again_at_the_next_look() {
-        // After the first page, a scan adds a song at the start and finds one at the end gone:
-        // the same number of songs, but everything moves along one, so the last song of the
-        // first page comes again on the second and the new one is missed.
+        // After the first page, a scan adds a song at the start: everything moves along one, so
+        // the last song of the first page comes again on the second and the new one is missed.
         let (client, shelf) = library_server(700, |shelf, offset| {
-            if offset == 0 && shelf.last_scan == "1" {
+            if offset == 0 && shelf.changed == 1 {
                 shelf.songs.insert(0, "new".into());
-                shelf.songs.pop();
-                shelf.last_scan = "2".into();
+                shelf.changed = 2;
             }
         });
-        let now = chrono::Utc::now().timestamp();
         let first = renew(&client, None).expect("the copy is used");
-        assert_eq!(first.songs.len(), 700);
-        assert!(first.is_stale(&client.scan_status().unwrap(), now), "marked as out of date");
+        assert_eq!(first.songs.len(), 701);
+        assert_eq!(first.stamp, Stamp::unsure(), "marked as out of date");
         // The next look fetches it again, and that copy holds.
         let second = renew(&client, Some(&first)).expect("fetched again");
         assert_eq!(ids(&second), shelf.lock().unwrap().songs);
-        assert_eq!((second.count, second.last_scan.as_str()), (700, "2"));
+        assert_eq!(second.stamp, Stamp { count: 701, changed_ms: 2 });
         assert!(renew(&client, Some(&second)).is_none());
-        assert_eq!(shelf.lock().unwrap().pages, [0, 500, 0, 500]);
+        assert_eq!(shelf.lock().unwrap().pages, [0, 500, 1000, 0, 500, 1000]);
     }
 
     #[test]
     fn a_copy_the_server_cant_say_about_afterwards_is_stamped_as_usual() {
         // Once the songs are sent, the server stops answering how its library is.
-        let (client, shelf) = library_server(700, |shelf, offset| shelf.silent = offset == 500);
+        let (client, shelf) = library_server(700, |shelf, offset| shelf.silent = offset == 1000);
         let library = renew(&client, None).expect("the copy is used");
         assert_eq!(ids(&library), shelf.lock().unwrap().songs);
-        assert_eq!((library.count, library.last_scan.as_str()), (700, "1"));
+        assert_eq!(library.stamp, Stamp { count: 700, changed_ms: 1 });
         // It answers again, and the copy isn't fetched again.
         shelf.lock().unwrap().silent = false;
         assert!(renew(&client, Some(&library)).is_none());
-        assert_eq!(shelf.lock().unwrap().pages, [0, 500]);
+        assert_eq!(shelf.lock().unwrap().pages, [0, 500, 1000]);
+    }
+
+    /// A heart pressed while the copy arrives moves the time and nothing else: the copy keeps the
+    /// stamp from before, is not fetched again at once, and is once it's an hour old.
+    #[test]
+    fn a_heart_while_the_copy_arrives_does_not_fetch_it_again_at_once() {
+        let (client, _) = library_server(700, |shelf, offset| if offset == 0 { shelf.changed = 9 });
+        let mut library = renew(&client, None).expect("fetched");
+        assert_eq!(library.stamp, Stamp { count: 700, changed_ms: 1 });
+        assert!(renew(&client, Some(&library)).is_none());
+        library.fetched -= nexus_core::library::SETTLE_S;
+        assert_eq!(renew(&client, Some(&library)).expect("fetched again").stamp, Stamp { count: 700, changed_ms: 9 });
     }
 
     #[test]
@@ -438,17 +438,17 @@ mod tests {
         let (client, shelf) = library_server(700, |_, _| {});
         let library = renew(&client, None).expect("fetched");
         assert_eq!(ids(&library), shelf.lock().unwrap().songs);
-        assert_eq!((library.count, library.last_scan.as_str()), (700, "1"));
+        assert_eq!(library.stamp, Stamp { count: 700, changed_ms: 1 });
         assert_eq!(library.songs.capacity(), 700);
         assert!(renew(&client, Some(&library)).is_none());
-        assert_eq!(shelf.lock().unwrap().pages, [0, 500]);
+        assert_eq!(shelf.lock().unwrap().pages, [0, 500, 1000]);
     }
 
     #[test]
     fn nothing_is_fetched_during_a_scan() {
         let (client, shelf) = library_server(10, |_, _| {});
         shelf.lock().unwrap().scanning = true;
-        let out_of_date = Library { count: u64::MAX, ..Default::default() };
+        let out_of_date = Library { stamp: Stamp::unsure(), ..Default::default() };
         assert!(renew(&client, None).is_none());
         assert!(renew(&client, Some(&out_of_date)).is_none());
         assert!(shelf.lock().unwrap().pages.is_empty());
@@ -624,7 +624,7 @@ mod library {
         let abandoned = dir.join("library.json.123.4.tmp");
         let unrelated = dir.join("playlist.json.123.4.tmp");
         std::fs::write(&unrelated, b"other data").unwrap();
-        let library = Library { count: 3, ..Default::default() };
+        let library = Library { stamp: Stamp { count: 3, changed_ms: 0 }, ..Default::default() };
         library.save(&path);
         let whole = std::fs::read(&path).unwrap();
 
@@ -635,8 +635,8 @@ mod library {
                 Library::clear_stale_parts(&path);
                 assert_eq!(std::fs::read(&path).unwrap(), whole);
             } else {
-                Library { count: 4, ..Default::default() }.save(&path);
-                assert_eq!(Library::load(&path).unwrap().count, 4);
+                Library { stamp: Stamp { count: 4, changed_ms: 0 }, ..Default::default() }.save(&path);
+                assert_eq!(Library::load(&path).unwrap().stamp.count, 4);
             }
             assert!(!previous.exists() && !abandoned.exists());
             assert_eq!(std::fs::read(&unrelated).unwrap(), b"other data");
@@ -645,11 +645,10 @@ mod library {
     }
 
     #[test]
-    fn streaming_and_0415_library_files_are_interchangeable() {
+    fn a_library_file_is_the_same_however_it_is_written() {
         let path = std::env::temp_dir().join(format!("nexus-library-compat-{}.json", std::process::id()));
         let library = Library {
-            count: 1,
-            last_scan: "2026-11-30".into(),
+            stamp: Stamp { count: 1, changed_ms: 1_766_540_000_000 },
             fetched: 42,
             songs: vec![Song {
                 id: "s1".into(),
@@ -661,7 +660,6 @@ mod library {
             albums: vec![CardData { kind: Kind::Album, id: "a1".into(), title: "The album".into(), subtitle: "Beyoncé".into(), cover: "al-a1".into() }],
             artists: vec![CardData { kind: Kind::Artist, id: "ar1".into(), title: "Beyoncé".into(), subtitle: String::new(), cover: String::new() }],
         };
-        // These are the file writer and reader used by 0.41.5.
         let old_bytes = serde_json::to_vec(&library).unwrap();
         std::fs::write(&path, &old_bytes).unwrap();
         let loaded = Library::load(&path).unwrap();
@@ -686,12 +684,12 @@ mod library {
         let title = "Álbum with a \"quote\" and a newline\n".repeat(500);
         let track = Song { id: "s1".into(), title: title.clone(), ..Default::default() };
         let song = serde_json::to_string(&track).unwrap();
-        fs::write(&path, format!(" {{\"songs\":[{song}],\"fetched\":42,\"count\":1}} \n")).unwrap();
+        fs::write(&path, format!(" {{\"songs\":[{song}],\"fetched\":42,\"stamp\":{{\"count\":1,\"changed_ms\":7}}}} \n")).unwrap();
 
         let index = Index::new(Library::load(&path).unwrap());
         assert_eq!(index.library.songs[0].title, title);
         assert_eq!(index.library.songs.capacity(), 1);
-        assert_eq!(index.library.count, 1);
+        assert_eq!(index.library.stamp, Stamp { count: 1, changed_ms: 7 });
         assert_eq!(index.library.fetched, 42);
         fs::remove_file(&path).unwrap();
     }

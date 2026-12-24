@@ -4585,7 +4585,7 @@ impl Controller {
                     !rows.is_empty()
                 });
                 for (at, row) in rows.iter().enumerate() {
-                    let place = places.entry(row.id.to_string()).or_default();
+                    let place = places.entry(crate::ids::recording(&row.id).into_owned()).or_default();
                     place.push(first + at);
                     place.sort_unstable();
                 }

@@ -264,8 +264,7 @@ mod tests {
             local_estimated: false,
         };
         let library = Library {
-            count: 1,
-            last_scan: String::new(),
+            stamp: nexus_core::library::Stamp { count: 1, changed_ms: 0 },
             fetched: 0,
             songs: Vec::new(),
             artists: vec![

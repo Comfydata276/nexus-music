@@ -3010,11 +3010,11 @@ export component SettingsPage inherits Rectangle {
                         }
 
                         SettingRow {
-                            title: "Report plays to Navidrome";
-                            detail: "Keeps play counts and Recently played up to date, and feeds Last.fm or ListenBrainz if you linked them in Navidrome.";
+                            title: "Report plays to your music server";
+                            detail: "Keeps play counts and Recently played up to date.";
                             Toggle {
                                 on: Settings.scrobble;
-                                label: "Report plays to Navidrome";
+                                label: "Report plays to your music server";
                                 toggled(on) => { Settings.set-scrobble(on); }
                             }
                         }
@@ -3507,7 +3507,7 @@ export component SettingsPage inherits Rectangle {
                             spacing: 16px;
 
                             Text {
-                                text: "A native player for Navidrome. Fonts: Bricolage Grotesque and Hanken Grotesk (SIL Open Font License). Icons: Lucide (ISC License).";
+                                text: "A native player for your own music server. Fonts: Bricolage Grotesque and Hanken Grotesk (SIL Open Font License). Icons: Lucide (ISC License).";
                                 color: Theme.muted;
                                 font-size: 13px;
                                 wrap: word-wrap;

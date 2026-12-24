@@ -11,10 +11,12 @@ const QUIET: Duration = Duration::from_millis(250);
 const LIMIT: Duration = Duration::from_millis(lyrics::WITHIN_MS);
 static WORKER: LazyLock<Pool> = LazyLock::new(|| Pool::new("lyric-search", 1, true));
 
-fn eligible(library: &crate::search::Library, words: &str) -> bool {
-    !library.songs.is_empty() && library.count == library.songs.len() as u64 && lyrics::query_words(words).is_some()
+fn eligible(index: &crate::search::Index, words: &str) -> bool {
+    index.recordings > 0 && index.library.stamp.count == index.recordings as u64 && lyrics::query_words(words).is_some()
 }
 
+/// Every song here goes by its recording: the index names one of its copies, and the page or the
+/// library may show another.
 struct Matches {
     answer: Answer,
     songs: HashMap<String, Song>,
@@ -22,13 +24,17 @@ struct Matches {
 
 impl Matches {
     // Resolve on the worker, keeping only the few songs named by the answer.
-    fn resolve(library: &crate::search::Library, answer: Answer) -> Self {
+    fn resolve(library: &crate::search::Library, mut answer: Answer) -> Self {
+        for hit in &mut answer.hits {
+            hit.id = crate::ids::recording(&hit.id).into_owned();
+        }
         let wanted: HashSet<_> = answer.hits.iter().map(|hit| hit.id.as_str()).collect();
-        let songs = library.songs.iter().filter(|s| wanted.contains(s.id.as_str()))
+        let found = library.songs.iter().filter(|s| wanted.contains(&*crate::ids::recording(&s.id))).collect();
+        let songs = crate::ids::one_of_each(found, |s: &&Song| &s.id).into_iter()
             .map(|s| {
                 let mut song = s.clone();
                 song.starred = crate::search::is_liked(s).then(|| s.starred.clone().unwrap_or_default());
-                (s.id.clone(), song)
+                (crate::ids::recording(&s.id).into_owned(), song)
             }).collect();
         Self { answer, songs }
     }
@@ -39,21 +45,19 @@ impl Matches {
             1 => View::Songs,
             _ => return,
         };
-        let rows = |view| merge(view, whole.songs.iter().map(|s| s.id.as_str()), &self.answer.hits, |id| self.songs.contains_key(id));
+        let listed: Vec<_> = whole.songs.iter().map(|s| crate::ids::recording(&s.id)).collect();
+        let rows = |view| merge(view, listed.iter().map(|id| &**id), &self.answer.hits, |id| self.songs.contains_key(id));
         let chosen = rows(view);
         if filter == 0 && rows(View::Songs).len() > chosen.len() {
             shown.tracks_route = "filter:1".into();
         }
-        let by_id: HashMap<_, _> = whole.songs.iter().map(|s| (s.id.as_str(), s)).collect();
+        let by_id: HashMap<_, _> = listed.iter().map(|id| &**id).zip(&whole.songs).rev().collect();
         shown.songs = chosen.into_iter().map(|row| {
+            let song = if matches!(row.source, Source::Lyrics(_)) { &self.songs[row.id] } else { by_id[row.id] };
             if let Source::Both(line) | Source::Lyrics(line) = row.source {
-                shown.lyric_matches.insert(row.id.to_owned(), line.unwrap_or_default().to_owned());
+                shown.lyric_matches.insert(song.id.clone(), line.unwrap_or_default().to_owned());
             }
-            if matches!(row.source, Source::Lyrics(_)) {
-                self.songs[row.id].clone()
-            } else {
-                by_id[row.id].clone()
-            }
+            song.clone()
         }).collect();
         if !shown.songs.is_empty() {
             shown.empty.clear();
@@ -66,9 +70,9 @@ impl Matches {
         let Some(rows) = items.as_any().downcast_ref::<VecModel<ui::Suggestion>>() else { return };
         let mut list = ctl.suggestions.borrow_mut();
         let spare = places.saturating_sub(list.len());
-        let ids = list.iter().filter_map(|s| match s { Suggestion::Song(song) => Some(song.id.as_str()), _ => None });
+        let ids: Vec<_> = list.iter().filter_map(|s| match s { Suggestion::Song(song) => Some(crate::ids::recording(&song.id).into_owned()), _ => None }).collect();
         let mut extra = Vec::new();
-        for row in merge(View::Preview { spare }, ids, &self.answer.hits, |id| self.songs.contains_key(id)) {
+        for row in merge(View::Preview { spare }, ids.iter().map(String::as_str), &self.answer.hits, |id| self.songs.contains_key(id)) {
             let (Source::Lyrics(line) | Source::Both(line)) = row.source else { continue };
             let song = &self.songs[row.id];
             let mut label = format!("Lyrics match • {}", song.artist_label());
@@ -76,7 +80,7 @@ impl Matches {
                 label.push_str(" • ");
                 label.push_str(line);
             }
-            if let Some(i) = list.iter().position(|s| matches!(s, Suggestion::Song(s) if s.id == row.id)) {
+            if let Some(i) = list.iter().position(|s| matches!(s, Suggestion::Song(s) if crate::ids::same(&s.id, row.id))) {
                 if let Some(mut item) = rows.row_data(i) {
                     item.subtitle = label.into();
                     rows.set_row_data(i, item);
@@ -173,7 +177,7 @@ impl Lookup {
         if !crate::nexus::lyrics_enabled() { return None; }
         let who = app_nexus_calls::current().filter(|c| c.verified && !c.offline)?;
         let (number, index) = crate::search::numbered()?;
-        if !eligible(&index.library, words) { return None; }
+        if !eligible(&index, words) { return None; }
         let ticket = Arc::new(Ticket { words: words.into(), who, number, cancelled: Arc::new(AtomicBool::new(false)) });
         // Avoid retaining a large copy during debounce. A replaced copy cancels us.
         let work = ticket.clone();

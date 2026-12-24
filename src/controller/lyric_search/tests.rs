@@ -8,7 +8,7 @@ fn song(id: &str) -> Song {
 }
 
 fn library() -> Library {
-    Library { count: 6, songs: ["a", "b", "c", "d", "e", "f"].map(song).to_vec(), ..Default::default() }
+    Library { stamp: nexus_core::library::Stamp { count: 6, changed_ms: 1 }, songs: ["a", "b", "c", "d", "e", "f"].map(song).to_vec(), ..Default::default() }
 }
 
 fn found() -> Matches {
@@ -20,15 +20,15 @@ fn found() -> Matches {
 
 #[test]
 fn lyric_search_only_runs_on_an_eligible_copy() {
-    let mut source = library();
+    let mut source = crate::search::Index::new(library());
     assert!(eligible(&source, "blue lantern"));
     assert!(!eligible(&source, "blue"));
     assert!(!eligible(&source, "a b"));
-    source.count = u64::MAX;
+    source.library.stamp = nexus_core::library::Stamp::unsure();
     assert!(!eligible(&source, "blue lantern"));
-    source.count = 9;
+    source.library.stamp.count = 9;
     assert!(!eligible(&source, "blue lantern"));
-    assert!(!eligible(&Library::default(), "blue lantern"));
+    assert!(!eligible(&crate::search::Index::new(Library::default()), "blue lantern"));
 }
 
 #[test]

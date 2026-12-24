@@ -17,7 +17,7 @@ use nexus_core::moving::{self, Asked, Decision, Found, GivingUp, Look, Moving, R
 use crate::diagnostics::{self, FaultPlace, FaultShape, Line, Note};
 use crate::controller::{Controller, Route, post};
 use crate::pages::{PageData, PlaySource};
-use crate::playback::NATIVE_SUFFIXES;
+use crate::playback::{NATIVE_SUFFIXES, as_stored, least_bytes};
 use crate::subsonic::{Client, Song};
 use crate::ui;
 
@@ -601,7 +601,7 @@ fn size_label(bytes: u64) -> String {
 fn expected_bytes(song: &Song, quality: u32) -> u64 {
     let suffix = song.suffix.to_lowercase();
     let playable = NATIVE_SUFFIXES.contains(&suffix.as_str());
-    let original = playable && (quality == 0 || (suffix == "mp3" && song.bit_rate > 0 && song.bit_rate <= quality));
+    let original = as_stored(playable, quality, song.bit_rate);
     if original { song.size } else { song.duration as u64 * if quality == 0 { 320 } else { quality } as u64 * 125 }
 }
 
@@ -947,29 +947,32 @@ fn fetch(
 ) -> Result<Fetched, FetchFailure> {
     let suffix = song.suffix.to_lowercase();
     let playable = NATIVE_SUFFIXES.contains(&suffix.as_str());
-    // The original is kept when lossless is asked for, or when it's already an MP3 within the
+    // The original is kept when lossless is asked for, or when it's already within the
     // limit. Otherwise the server converts it, as it would for streaming. (Formats the app
     // can't decode itself are always converted.)
-    let original = playable && (quality == 0 || (suffix == "mp3" && song.bit_rate > 0 && song.bit_rate <= quality));
+    let original = as_stored(playable, quality, song.bit_rate);
     let rate = if quality == 0 { 320 } else { quality };
     let (url, extension, expected) = if original {
         (client.stream_url(&song.id, 0, 0), suffix, song.size)
     } else {
         (client.stream_url(&song.id, rate, 0), "mp3".to_string(), song.duration as u64 * rate as u64 * 125)
     };
-    let stem: String = song.id.chars().filter(|c| c.is_ascii_alphanumeric() || "-_".contains(*c)).collect();
-    if stem.is_empty() {
+    if song.id.is_empty() {
         return Err(FetchFailure::failed(FaultShape::UnexpectedAnswer, "unexpected song id"));
     }
+    let stem = crate::ids::file_key(&song.id);
     // Only an original has a known size. Never replace a file of the person's. If the
     // usual name holds a short file, a whole copy can land beside it and survive a restart.
     let known = if original { song.size } else { 0 };
+    // A conversion has none, and the server can cut one short without saying so: one far too
+    // short for its length in time isn't the song.
+    let least = if original { 0 } else { least_bytes(song, rate) };
     // A recovered copy may have arrived just before closing, and the short file gone since.
     // Remember the first free name, but look for a usable copy at both before starting a stream.
     let mut free = None;
     for file in [format!("{stem}.{extension}"), format!("{stem}.recovered.{extension}")] {
         match fs::metadata(dir.join(&file)) {
-            Ok(meta) if meta.is_file() && whole(meta.len(), known) => {
+            Ok(meta) if meta.is_file() && whole(meta.len(), known) && meta.len() >= least => {
                 return Ok(Fetched { entry: Entry { song: song.clone(), file, bytes: meta.len(), at: chrono::Utc::now().timestamp() }, created: false });
             }
             Ok(_) => {}
@@ -1019,6 +1022,7 @@ fn fetch(
         0 => Err(FetchFailure::failed(FaultShape::UnexpectedAnswer, "The server sent nothing.")),
         // A song can be retagged on the server while it waits. Prefer this response's length.
         _ if !whole(bytes, length.unwrap_or(known)) => Err(FetchFailure::failed(FaultShape::Read, "The song didn't match the size reported by the server.")),
+        _ if bytes < least => Err(FetchFailure::failed(FaultShape::Read, DROPPED)),
         // Cancelled as the last of it arrived: it isn't wanted, whole or not.
         _ if cancel.load(Ordering::Relaxed) => Err(FetchFailure::Cancelled),
         _ => Ok(()),
@@ -2338,6 +2342,11 @@ mod tests {
         dir
     }
 
+    /// The name a song's download gets.
+    fn named(id: &str, extension: &str) -> String {
+        format!("{}.{extension}", crate::ids::file_key(id))
+    }
+
     fn entry(id: &str, file: &str, bytes: u64) -> Entry {
         Entry { song: Song { id: id.into(), title: id.to_uppercase(), suffix: "flac".into(), duration: 100, ..Default::default() }, file: file.into(), bytes, at: 5 }
     }
@@ -3125,7 +3134,7 @@ mod tests {
         // And the next: back for good. "three" had arrived as the app closed, unlisted: it is
         // taken as it is, not fetched again.
         state.lock().unwrap().1 = How::Play;
-        fs::write(dir_of_songs.join("three.mp3"), [7u8; 1000]).unwrap();
+        fs::write(dir_of_songs.join(named("three", "mp3")), [7u8; 1000]).unwrap();
         let ctl = start();
         ctl.came_online();
         ctl.came_online();
@@ -3182,7 +3191,7 @@ mod tests {
         ctl.came_online();
         finish(&ctl);
         assert_eq!(calls.load(Ordering::Relaxed), 1);
-        assert_eq!(fs::read(songs.join("one.flac")).unwrap(), b"audio");
+        assert_eq!(fs::read(songs.join(named("one", "flac"))).unwrap(), b"audio");
         assert!(ctl.downloads.borrow().waiting().is_empty());
         ctl.release_test_window();
         let _ = fs::remove_dir_all(dir);
@@ -3287,7 +3296,7 @@ mod tests {
         }
         let downloads = ctl.downloads.borrow();
         assert!(!downloads.has("cut"));
-        assert!(!downloads.dir.join("cut.flac").exists());
+        assert!(!downloads.dir.join(named("cut", "flac")).exists());
         assert!(downloads.to_come("cut"));
         assert!(downloads.has("whole"));
         assert_eq!(fs::read(downloads.path_of("whole").unwrap()).unwrap(), [7; 1000]);
@@ -3312,9 +3321,9 @@ mod tests {
         ctl.set_test_client(Client::new(&address, "walker", "p"));
         ctl.load_account();
         let folder = ctl.downloads.borrow().dir.clone();
-        let original = folder.join("one.flac");
-        let occupied = folder.join("one.recovered.flac");
-        let recovered = folder.join("two.recovered.flac");
+        let original = folder.join(named("one", "flac"));
+        let occupied = folder.join(named("one", "recovered.flac"));
+        let recovered = folder.join(named("two", "recovered.flac"));
         fs::write(&original, "old").unwrap();
         fs::write(&occupied, "cut").unwrap();
         fs::write(&recovered, "whole").unwrap();
@@ -3328,7 +3337,7 @@ mod tests {
         finish();
         assert_eq!(calls.load(Ordering::Relaxed), 0);
         assert_eq!(ctl.downloads.borrow().path_of("two"), Some(recovered));
-        assert!(!folder.join("two.flac").exists());
+        assert!(!folder.join(named("two", "flac")).exists());
         assert!(ctl.downloads.borrow().to_come("one"));
         assert_eq!(ctl.downloads.borrow().trouble(), "Both download names are taken.");
         assert_eq!(ctl.ui.global::<ui::Toast>().get_text(), "1 song downloaded. 1 failed. See Downloads.");
@@ -3367,7 +3376,7 @@ mod tests {
             fetch(&client, &dir, &song, quality, &AtomicU32::default(), &AtomicBool::default())
         };
         for (id, short) in [("short", "ab"), ("empty", "")] {
-            let name = dir.join(format!("{id}.flac"));
+            let name = dir.join(named(id, "flac"));
             fs::write(&name, short).unwrap();
             let good = get(id, 5, 0).ok().unwrap();
             assert_eq!(fs::read(dir.join(&good.entry.file)).unwrap(), b"audio");
@@ -3375,12 +3384,17 @@ mod tests {
             assert!(!get(id, 5, 0).ok().unwrap().created, "another start before the list was saved");
         }
         assert!(get("bad", 5, 0).is_err());
-        assert!(!dir.join("bad.flac").exists());
-        fs::write(dir.join("unknown.flac"), "some").unwrap();
-        fs::write(dir.join("converted.mp3"), "some").unwrap();
+        assert!(!dir.join(named("bad", "flac")).exists());
+        fs::write(dir.join(named("unknown", "flac")), "some").unwrap();
+        // 100 s at 128 kbps: 1.6 MB.
+        fs::write(dir.join(named("converted", "mp3")), vec![7; 1_500_000]).unwrap();
         assert!(!get("unknown", 0, 0).ok().unwrap().created);
         assert!(!get("converted", 500, 128).ok().unwrap().created);
         assert_eq!(calls.load(Ordering::Relaxed), 3);
+        // The server's conversion stopped early, and it said nothing of it.
+        assert!(get("half", 500, 128).is_err());
+        assert!(!dir.join(named("half", "mp3")).exists());
+        assert_eq!(calls.load(Ordering::Relaxed), 4);
         let _ = fs::remove_dir_all(dir);
     }
 

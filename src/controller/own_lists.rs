@@ -236,8 +236,8 @@ fn edit_liked(page: &mut PageData, id: &str, liked: bool, song: Option<&Song>) -
 /// places (highest first).
 fn edit_liked_at(page: &mut PageData, id: &str, liked: bool, song: Option<&Song>) -> Option<Edit> {
     let edit = {
-        let ids: Vec<&str> = page.songs.iter().map(|song| song.id.as_str()).collect();
-        rule::like_edit(&ids, id, liked)
+        let ids: Vec<_> = page.songs.iter().map(|song| crate::ids::recording(&song.id)).collect();
+        rule::like_edit(&ids, &crate::ids::recording(id), liked)
     };
     match &edit {
         Edit::Nothing => return None,
@@ -1436,7 +1436,7 @@ impl Controller {
     /// songs: on screen, and in the copies kept in memory and on disk. `song` is the song, to
     /// put in.
     pub(crate) fn liked_here(self: &Rc<Self>, id: &str, liked: bool, song: Option<&Song>) {
-        let song = song.filter(|song| song.id == id).map(liked_song);
+        let song = song.filter(|song| crate::ids::same(&song.id, id)).map(liked_song);
         let on_screen = self.current_route() == Some(Route::Liked) && self.page.borrow().liked_songs;
         if on_screen {
             // (Changed where it is, not copied: a copy of a long list costs a frame: B6.)

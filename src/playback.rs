@@ -903,8 +903,8 @@ impl Controller {
             };
         }
         // A copy kept from an earlier play, or fetched ahead, plays from disk too.
-        let (bitrate, kept_as) = stream_form(native, cap, &suffix);
-        let kept = (settings.cache_limit_mb > 0).then(|| self.song_cache.file(&song.id, bitrate, kept_as));
+        let (bitrate, kept_as) = stream_form(native, cap, song);
+        let kept = (settings.cache_limit_mb > 0).then(|| self.song_cache.file(&song.id, bitrate, &kept_as));
         if let Some(path) = kept.as_ref().filter(|path| crate::songcache::ready(path)) {
             journal::source(token, Sound::KeptCopy, token == pb.current_token);
             crate::songcache::touch(path);
@@ -916,7 +916,7 @@ impl Controller {
                 url: String::new(),
                 ranged: true,
                 size: 0,
-                suffix: kept_as.to_string(),
+                suffix: kept_as,
                 gain,
                 start_secs: at,
                 base_secs: 0.0,
@@ -926,7 +926,7 @@ impl Controller {
             };
         }
         journal::source(token, Sound::Streamed, token == pb.current_token);
-        if native && cap == 0 {
+        if bitrate == 0 {
             TrackRequest {
                 token,
                 local: None,
@@ -953,7 +953,7 @@ impl Controller {
                 // Only a conversion that starts at the beginning is the whole song.
                 keep: kept.filter(|_| offset == 0.0).map(|path| (path, least_bytes(song, bitrate))),
                 live: false,
-                url: client.stream_url(&song.id, if cap == 0 { 320 } else { cap }, offset as u32),
+                url: client.stream_url(&song.id, bitrate, offset as u32),
                 ranged: false,
                 // The server may send the file as it is instead: see `TrackRequest::size`.
                 size: song.size,
@@ -973,8 +973,8 @@ impl Controller {
     fn kept_file(&self, pb: &Playback, song: &Song) -> (PathBuf, u32) {
         let suffix = song.suffix.to_lowercase();
         let native = NATIVE_SUFFIXES.contains(&suffix.as_str()) && !pb.needs_transcode.contains(&song.id);
-        let (bitrate, kept_as) = stream_form(native, self.settings.borrow().max_bitrate(), &suffix);
-        (self.song_cache.file(&song.id, bitrate, kept_as), bitrate)
+        let (bitrate, kept_as) = stream_form(native, self.settings.borrow().max_bitrate(), song);
+        (self.song_cache.file(&song.id, bitrate, &kept_as), bitrate)
     }
 
     /// Whether a song can play without the server: it's downloaded, or a copy has been kept.
@@ -986,11 +986,10 @@ impl Controller {
         if settings.cache_limit_mb == 0 || song.id.is_empty() {
             return false;
         }
-        let suffix = song.suffix.to_lowercase();
         let cap = settings.max_bitrate();
         [true, false].into_iter().any(|native| {
-            let (bitrate, kept_as) = stream_form(native, cap, &suffix);
-            self.song_cache.holds(&self.song_cache.file(&song.id, bitrate, kept_as))
+            let (bitrate, kept_as) = stream_form(native, cap, song);
+            self.song_cache.holds(&self.song_cache.file(&song.id, bitrate, &kept_as))
         })
     }
 
@@ -2434,7 +2433,7 @@ impl Controller {
                     && (saved.is_some() || !self.playback.borrow().needs_transcode.contains(&song.id));
                 let title = &song.title;
                 // The short form shown under the song in the player bar.
-                let as_stored = native && (cap == 0 || (suffix == "mp3" && song.bit_rate <= cap));
+                let as_stored = converted.is_none() && as_stored(native, cap, song.bit_rate);
                 let lossless = as_stored
                     && (LOSSLESS_SUFFIXES.contains(&suffix.as_str()) || song.bit_depth > 0);
                 let label = if as_stored {
@@ -2453,19 +2452,16 @@ impl Controller {
                 let player = self.ui.global::<ui::Player>();
                 player.set_format(label.into());
                 player.set_lossless(lossless);
-                if cap > 0 && suffix == "mp3" && song.bit_rate <= cap {
-                    // Already an MP3 within the limit: the server sends it untouched.
+                if as_stored {
                     format!("“{title}” is playing as stored: {source}.")
                 } else if converted.is_some() {
                     format!("“{title}” is {source}. The copy downloaded to this PC is a {cap} kbps MP3, and that is what's playing.")
                 } else if cap > 0 {
                     format!("“{title}” is {source}, converted to {cap} kbps MP3 for streaming.")
-                } else if !native {
+                } else {
                     format!(
                         "“{title}” is {source}. Nexus Music can't decode that format itself, so the server converts it to 320 kbps MP3."
                     )
-                } else {
-                    format!("“{title}” is playing as stored: {source}.")
                 }
             }
             None => {
@@ -2714,9 +2710,19 @@ impl Controller {
 
     /// Does `change` to every row showing this song: in the queue, Recently played and the
     /// song list on screen. `change` returns whether it altered the row.
-    pub fn each_row_of(&self, id: &str, mut change: impl FnMut(&mut ui::Track) -> bool) {
+    pub fn each_row_of(&self, id: &str, change: impl FnMut(&mut ui::Track) -> bool) {
+        self.each_row(id, |track| track == id, change);
+    }
+
+    /// `each_row_of`, for every row showing the same recording, whichever album it is there on:
+    /// they share one heart.
+    pub fn each_row_like(&self, id: &str, change: impl FnMut(&mut ui::Track) -> bool) {
+        self.each_row(id, |track| crate::ids::same(track, id), change);
+    }
+
+    fn each_row(&self, id: &str, wanted: impl Fn(&str) -> bool, mut change: impl FnMut(&mut ui::Track) -> bool) {
         let mut apply = |model: &VecModel<ui::Track>, row: usize| {
-            if let Some(mut track) = model.row_data(row).filter(|track| track.id == id) {
+            if let Some(mut track) = model.row_data(row).filter(|track| wanted(&track.id)) {
                 if change(&mut track) {
                     model.set_row_data(row, track);
                 }
@@ -2728,15 +2734,15 @@ impl Controller {
                 apply(model, row);
             }
         }
-        // The list on screen can be thousands of rows, so where each song is in it is noted
+        // The list on screen can be thousands of rows, so where each recording is in it is noted
         // the first time it's needed.
         let mut places = self.track_places.borrow_mut();
         if places.is_empty() && self.tracks_model.row_count() > 0 {
             for (row, track) in self.tracks_model.iter().enumerate() {
-                places.entry(track.id.to_string()).or_default().push(row);
+                places.entry(crate::ids::recording(&track.id).into_owned()).or_default().push(row);
             }
         }
-        for &row in places.get(id).into_iter().flatten() {
+        for &row in places.get(&*crate::ids::recording(id)).into_iter().flatten() {
             apply(&self.tracks_model, row);
         }
     }
@@ -2744,14 +2750,14 @@ impl Controller {
     /// Applies a like or unlike to every copy of the song the player is showing.
     pub fn song_star_changed(self: &Rc<Self>, id: &str, starred: bool) {
         let player = self.ui.global::<ui::Player>();
-        if player.get_track_id() == id {
+        if crate::ids::same(&player.get_track_id(), id) {
             let mut track = player.get_track();
             track.starred = starred;
             player.set_track(track);
             // The like button on the taskbar thumbnail follows too.
             self.sync_tray();
         }
-        self.each_row_of(id, |track| std::mem::replace(&mut track.starred, starred) != starred);
+        self.each_row_like(id, |track| std::mem::replace(&mut track.starred, starred) != starred);
         self.suggestion_hearts(Some(id));
     }
 
@@ -2760,13 +2766,13 @@ impl Controller {
     pub fn song_like_sign(self: &Rc<Self>, id: &str) {
         let pending = self.like_pending(id);
         let player = self.ui.global::<ui::Player>();
-        if player.get_track_id() == id {
+        if crate::ids::same(&player.get_track_id(), id) {
             let mut track = player.get_track();
             if std::mem::replace(&mut track.star_pending, pending) != pending {
                 player.set_track(track);
             }
         }
-        self.each_row_of(id, |track| std::mem::replace(&mut track.star_pending, pending) != pending);
+        self.each_row_like(id, |track| std::mem::replace(&mut track.star_pending, pending) != pending);
         self.sync_mini();
     }
 
@@ -3642,7 +3648,7 @@ impl Controller {
 /// The fewest bytes a whole converted song can come to: most of what its length works out at,
 /// at the bit rate asked for or the file's own if that's lower. A conversion doesn't say how
 /// long it will be, so one that ends well short of this was cut off, and isn't kept.
-fn least_bytes(song: &Song, bitrate: u32) -> u64 {
+pub fn least_bytes(song: &Song, bitrate: u32) -> u64 {
     let rate = if song.bit_rate > 0 { bitrate.min(song.bit_rate) } else { bitrate };
     song.duration as u64 * rate as u64 * 125 * 4 / 5
 }
@@ -3652,11 +3658,21 @@ fn nearest_rate(kbps: u32) -> u32 {
     [96u32, 128, 160, 192, 256, 320].into_iter().min_by_key(|rate| rate.abs_diff(kbps)).unwrap_or(320)
 }
 
+/// Whether a song is asked for as the server has it: `native` (the app can play the file as it
+/// is), and no limit, or a bit rate that is known and within it. Anything else is asked for as
+/// an MP3 (the contract, 2.3; one rule for playing and downloading).
+pub fn as_stored(native: bool, cap: u32, bit_rate: u32) -> bool {
+    native && (cap == 0 || (bit_rate > 0 && bit_rate <= cap))
+}
+
 /// The form a song is streamed in: the bit rate to ask for (0 for the file as it is) and
-/// the kind of file that comes back. `native` is whether the app can play the file as it is;
-/// `cap` is the bit rate limit in Settings, 0 for none.
-fn stream_form(native: bool, cap: u32, suffix: &str) -> (u32, &str) {
-    if native && cap == 0 { (0, suffix) } else { (if cap == 0 { 320 } else { cap }, "mp3") }
+/// the kind of file that comes back. `cap` is the bit rate limit in Settings, 0 for none.
+fn stream_form(native: bool, cap: u32, song: &Song) -> (u32, String) {
+    if as_stored(native, cap, song.bit_rate) {
+        (0, song.suffix.to_lowercase())
+    } else {
+        (if cap == 0 { 320 } else { cap }, "mp3".into())
+    }
 }
 
 /// The gain to apply to a song so it lands at the chosen loudness, from its ReplayGain tags.
@@ -3737,6 +3753,27 @@ mod tests {
 
     fn named(id: &str) -> Song {
         Song { id: id.to_string(), ..Default::default() }
+    }
+
+    /// One rule for playing and downloading (the contract, 2.3): the file itself whenever its bit
+    /// rate is known to be within the limit, whatever kind it is; else an MP3 at the limit.
+    #[test]
+    fn a_song_within_the_limit_is_asked_for_as_it_is() {
+        let song = |suffix: &str, bit_rate| Song { suffix: suffix.into(), bit_rate, ..Song::default() };
+        for (native, cap, suffix, bit_rate, form) in [
+            (true, 0, "FLAC", 900, (0, "flac")),
+            (true, 0, "flac", 0, (0, "flac")),
+            (true, 320, "flac", 900, (320, "mp3")),
+            (true, 320, "m4a", 256, (0, "m4a")),
+            (true, 320, "mp3", 320, (0, "mp3")),
+            (true, 192, "mp3", 320, (192, "mp3")),
+            (true, 192, "mp3", 0, (192, "mp3")),
+            (false, 0, "wma", 128, (320, "mp3")),
+            (false, 192, "wma", 128, (192, "mp3")),
+        ] {
+            let (rate, kept_as) = stream_form(native, cap, &song(suffix, bit_rate));
+            assert_eq!((rate, kept_as.as_str()), form, "{suffix} at {bit_rate}, limit {cap}");
+        }
     }
 
     /// J6 round 2, finding 4: when more music was asked for at the end of the queue and none

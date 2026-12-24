@@ -69,7 +69,9 @@ impl Controller {
         let offline = self.is_offline();
         let mut acts = Vec::new();
         for song in songs {
-            let id = song.id.clone();
+            // (One heart for a recording, whichever of its albums it was pressed on: the ledger,
+            // the presses and what is written down all go by that.)
+            let id = crate::ids::recording(&song.id).into_owned();
             let held = self.likes.presses.borrow().get(&id).is_some_and(|press| press.held);
             self.likes.presses.borrow_mut().insert(id.clone(), Press {
                 change: Pending::star("id", id.clone(), liked),
@@ -147,6 +149,7 @@ impl Controller {
     /// there, and checked against it then. Its heart shows it meanwhile.
     pub(crate) fn restore_like(&self, change: Pending) {
         let Pending::Star { id, starred, .. } = &change else { return };
+        let id = &crate::ids::recording(id).into_owned();
         self.likes.likes.borrow_mut().restore(id, *starred);
         self.stars.borrow_mut().insert(id.clone(), *starred);
         self.likes.presses.borrow_mut().insert(id.clone(), Press { change: change.clone(), song: None, held: true });
@@ -324,7 +327,7 @@ impl Controller {
     /// songs was taken, else Liked songs as last taken; else (Liked songs not known yet) a press
     /// made here this session. None: only the song's own word is left.
     pub(crate) fn heart_known(&self, id: &str) -> Option<bool> {
-        self.likes.likes.borrow().liked_known(id).or_else(|| self.stars.borrow().get(id).copied())
+        self.likes.likes.borrow().liked_known(id).or_else(|| self.stars.borrow().get(&*crate::ids::recording(id)).copied())
     }
 
     /// A reading of Liked songs was taken (as the server sent it): every heart follows it
@@ -350,13 +353,13 @@ impl Controller {
         let player = self.ui.global::<ui::Player>();
         for id in ids {
             let Some(liked) = self.heart_known(id) else { continue };
-            if player.get_track_id() == id.as_str() {
+            if crate::ids::same(&player.get_track_id(), id) {
                 let mut track = player.get_track();
                 if std::mem::replace(&mut track.starred, liked) != liked {
                     player.set_track(track);
                 }
             }
-            self.each_row_of(id, |track| std::mem::replace(&mut track.starred, liked) != liked);
+            self.each_row_like(id, |track| std::mem::replace(&mut track.starred, liked) != liked);
             self.suggestion_hearts(Some(id));
         }
         self.sync_mini();
@@ -370,7 +373,7 @@ impl Controller {
         let items = self.ui.global::<ui::Search>().get_items();
         for (row, suggestion) in self.suggestions.borrow().iter().enumerate() {
             let super::Suggestion::Song(song) = suggestion else { continue };
-            if only.is_some_and(|id| id != song.id) {
+            if only.is_some_and(|id| !crate::ids::same(id, &song.id)) {
                 continue;
             }
             let Some(liked) = self.heart_known(&song.id) else { continue };

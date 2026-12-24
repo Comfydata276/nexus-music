@@ -472,7 +472,7 @@ fn match_published_artist(disk: bool) {
             r#""scanStatus":{"scanning":true,"count":0}"#
         } else if scan {
             r#""scanStatus":{"scanning":false,"count":1}"#
-        } else if target.starts_with("/rest/search3") {
+        } else if target.starts_with("/rest/search3") && target.contains("artistOffset=0&") {
             r#""searchResult3":{"artist":[{"id":"pine","name":"Pine"}]}"#
         } else {
             r#""starred2":{}"#

@@ -961,7 +961,7 @@ fn home(client: &Client) -> ApiResult<PageData> {
     .flatten()
     .collect();
     let empty = if shelves.is_empty() {
-        "Your library is empty. Add music to Navidrome and it will show up here.".into()
+        "Your library is empty. Add music to your music server and it will show up here.".into()
     } else {
         String::new()
     };

@@ -78,6 +78,7 @@ pub struct Timed<T> {
 // whatever is worked out from a song or a playlist is worked out the same by every app.
 #[cfg(test)]
 pub use nexus_core::model::ReplayGain;
+use nexus_core::library::Stamp;
 pub use nexus_core::model::{Album, AlbumList, Artist, ArtistInfo, Credit, Found, Genre, LyricLine, Lyrics, PlayQueue, Playlist, ScanStatus, ServerInfo, Song};
 use nexus_core::model::shifted;
 pub use nexus_core::step::Stated;
@@ -1305,7 +1306,9 @@ impl Client {
     }
 
     pub fn starred(&self) -> ApiResult<Found> {
-        self.call("getStarred2", &[], Some("starred2"))
+        let mut found: Found = self.call("getStarred2", &[], Some("starred2"))?;
+        found.songs = nexus_core::ids::one_of_each(found.songs, |song| &song.id);
+        Ok(found)
     }
 
     /// Stars or unstars a song, album or artist. `kind` is the parameter name the API expects:
@@ -1398,7 +1401,16 @@ impl Client {
         )
     }
 
-    /// How many songs the server has, and when it last looked through its folders.
+    /// What tells whether the library changed (`nexus_core::library`), and whether the server is
+    /// looking through its files now.
+    pub fn library_stamp(&self) -> ApiResult<(Stamp, bool)> {
+        let status = self.scan_status()?;
+        let never = nexus_core::library::NEVER_SINCE_MS.to_string();
+        let indexes: nexus_core::library::Indexes = self.call("getIndexes", &[("ifModifiedSince", &never)], Some("indexes"))?;
+        Ok((Stamp { count: status.count, changed_ms: indexes.last_modified }, status.scanning))
+    }
+
+    /// How many songs the server has, and whether it's looking through its files.
     pub fn scan_status(&self) -> ApiResult<ScanStatus> {
         self.call("getScanStatus", &[], Some("scanStatus"))
     }
@@ -1560,6 +1572,10 @@ impl Client {
             .call()
             .map_err(|e| ApiError::Network(network_hint(&e)))?;
         let status = response.status().as_u16();
+        // A song whose file is gone, in Aurral's way (no Subsonic error, and not JSON).
+        if status == 404 {
+            return Err(ApiError::Server { code: 70, message: "stream unavailable".into() });
+        }
         if !response.status().is_success() {
             return Err(ApiError::Network(format!("HTTP status {status}.")));
         }
@@ -1680,7 +1696,7 @@ fn network_hint(err: &ureq::Error) -> String {
     if lower.contains("dns") || lower.contains("resolve") || lower.contains("lookup") {
         "The server name couldn't be found. Check the address.".into()
     } else if lower.contains("refused") {
-        "The connection was refused. Check the port and that Navidrome is running.".into()
+        "The connection was refused. Check the port and that the music server is running.".into()
     } else if lower.contains("timeout") || lower.contains("timed out") {
         "The connection timed out. Check the address and your network.".into()
     } else if lower.contains("certificate") || lower.contains("tls") {
@@ -1797,7 +1813,7 @@ mod tests {
             let client = Client::new(&address, "walker", &fastrand::u64(..).to_string());
             let error = client.album("a").err().unwrap().to_string();
             if status == 404 {
-                assert_eq!(error, "That address didn't answer like a Navidrome server. Check the address (HTTP status 404).");
+                assert_eq!(error, "That address didn't answer like a music server. Check the address (HTTP status 404).");
             } else {
                 assert_eq!(error, format!("Your music server isn't answering (HTTP status {status})."));
             }

@@ -1844,7 +1844,7 @@ impl Controller {
     /// `seed`, and then the songs like it.
     pub(crate) fn play_radio_of(self: &Rc<Self>, seed: Song, similar: Vec<Song>) {
         if similar.is_empty() {
-            self.toast("No similar songs found. Radio needs Last.fm set up in Navidrome.");
+            self.toast("No similar songs found.");
             return;
         }
         let context = format!("{} radio", seed.title);
@@ -1951,7 +1951,7 @@ impl Controller {
     }
 
     pub(crate) fn apply_star(self: &Rc<Self>, kind: &str, id: &str, starred: bool) {
-        self.stars.borrow_mut().insert(id.to_string(), starred);
+        self.stars.borrow_mut().insert(crate::ids::recording(id).into_owned(), starred);
         if kind == "id" {
             crate::search::note_liked(id, starred);
             self.song_star_changed(id, starred);
