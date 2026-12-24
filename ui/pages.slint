@@ -594,6 +594,7 @@ component OfferRow inherits Rectangle {
     in property <Offer> offer;
     callback activated;
     callback request;
+    callback menu(x: length, y: length);
     // Offered for a playlist from the library, not from beyond it.
     property <bool> own: self.offer.song != "";
     property <bool> settled: self.own ? self.offer.requested : self.offer.mark == Offered.requested || self.offer.mark == Offered.here;
@@ -602,7 +603,7 @@ component OfferRow inherits Rectangle {
 
     height: 56px;
     border-radius: 6px;
-    background: touch.has-hover || add.has-hover ? Theme.hover : transparent;
+    background: touch.has-hover || add.has-hover || root.offer.marked ? Theme.hover : transparent;
     animate background { duration: 120ms; }
 
     accessible-role: list-item;
@@ -612,6 +613,11 @@ component OfferRow inherits Rectangle {
     touch := TouchArea {
         mouse-cursor: pointer;
         clicked => { root.activated(); }
+        pointer-event(event) => {
+            if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
+                root.menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
     }
 
     HorizontalLayout {
@@ -988,6 +994,7 @@ component OffersBlock inherits VerticalLayout {
             offer: offer;
             activated => { View.offer-activated(index); }
             request => { View.offer-request(index); }
+            menu(x, y) => { View.offer-menu(index, x, y); }
         }
     }
 
@@ -1786,6 +1793,7 @@ export component TrackListPage inherits Rectangle {
                     offer: offer;
                     activated => { View.offer-activated(index); }
                     request => { View.offer-request(index); }
+                    menu(x, y) => { View.offer-menu(index, x, y); }
                 }
             }
         }

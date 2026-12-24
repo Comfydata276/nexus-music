@@ -41,6 +41,9 @@ pub enum Target {
     Playlist { id: String, name: String },
     /// A row of the Requests page, drawn under this connection.
     Request { connection: u64, asked: Box<crate::pages::beyond::Asked> },
+    /// Something that is not in the library, found under this connection, and the page to open
+    /// for it.
+    Outside { connection: u64, what: Box<nexus_core::nexus::asks::What>, page: Option<Route> },
 }
 
 impl Target {
@@ -514,12 +517,16 @@ impl Controller {
             self.entry("add-queue", "Add to queue", icons.get_list_end()),
         ];
         match &target {
-            Target::Album { .. } => {
+            Target::Album { id, .. } => {
                 entries.push(self.separator());
                 let mut add = self.entry("add-to", "Add to playlist", icons.get_list_plus());
                 add.submenu = true;
                 entries.push(add);
                 entries.push(self.entry("download", "Download", icons.get_download()));
+                // (Nothing is asked of the server until it is pressed.)
+                if crate::ids::release_group(id).is_some() && crate::requests::current().is_some() {
+                    entries.push(self.entry("find-rest", "Find the rest of this album", icons.get_search()));
+                }
             }
             Target::Playlist { id, .. } => {
                 entries.push(self.separator());
@@ -553,7 +560,8 @@ impl Controller {
             ui::CardKind::Artist => {
                 self.collection_menu(Target::Artist { id, name: title.clone() }, &title, x, y)
             }
-            ui::CardKind::Genre | ui::CardKind::Mix | ui::CardKind::Request | ui::CardKind::OutsideArtist => {}
+            ui::CardKind::Request => self.open_outside_card_menu(&id, x, y),
+            ui::CardKind::Genre | ui::CardKind::Mix | ui::CardKind::OutsideArtist => {}
         }
     }
 
@@ -716,7 +724,7 @@ impl Controller {
             finish(ctl, result, then, otherwise)
         };
         match target {
-            Target::None | Target::Request { .. } => otherwise(self),
+            Target::None | Target::Request { .. } | Target::Outside { .. } => otherwise(self),
             Target::Song { song, .. } => then(self, vec![song]),
             Target::Songs { songs, .. } => finish(self, Ok(songs), then, otherwise),
             Target::Album { id, .. } => self.request(
@@ -946,6 +954,7 @@ impl Controller {
             Target::Album { title, .. } => title.clone(),
             Target::Artist { name, .. } | Target::Playlist { name, .. } => name.clone(),
             Target::Request { connection, asked } => return self.request_menu_chosen(id, *connection, asked),
+            Target::Outside { connection, what, page } => return self.outside_menu_chosen(id, *connection, what, page.as_ref()),
             Target::None => return,
         };
         match (id, &target) {
@@ -981,6 +990,12 @@ impl Controller {
             ("export", Target::Playlist { id, name }) => self.export_playlist(id.clone(), name.clone()),
             ("star", Target::Song { song, .. }) | ("unstar", Target::Song { song, .. }) => {
                 self.toggle_song_star(song)
+            }
+            ("find-rest", Target::Album { id, title }) => {
+                if let Some(group) = crate::ids::release_group(id) {
+                    let hint = crate::pages::hint(crate::pages::Kind::Request, title, "", "");
+                    self.navigate_with(Route::OutsideAlbum(group.as_str().into()), hint);
+                }
             }
             ("go-album", Target::Song { song, .. }) => self.navigate(Route::Album(song.album_id.clone())),
             ("details", Target::Song { song, .. }) => self.show_song_details(song),

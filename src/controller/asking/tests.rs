@@ -211,7 +211,7 @@ fn each_row_has_the_buttons_of_its_state_and_what_it_says_is_drawn() {
     // No Play before this PC's copy has it.
     assert_eq!(buttons()[4..6], [is("Song 5", false, false, false), is("Song 2", true, false, false)]);
     let row = page.ctl.tracks_model.row_data(6).unwrap();
-    assert_eq!((row.artist.as_str(), row.standing.as_str(), row.added.as_str()), ("Brindle Hollow", State::Coming.words(), ""));
+    assert_eq!((row.artist.as_str(), row.standing.as_str(), row.added.as_str()), ("Brindle Hollow", "Downloading", ""));
     crate::search::set_current(None);
 }
 
@@ -292,4 +292,61 @@ fn a_song_is_asked_for_at_once_and_its_arrival_is_told_once() {
     ctl.library_looked();
     assert_eq!(page.note(), Default::default(), "told once");
     events.finish();
+}
+
+/// What a song or an album that is not in the library offers on a right-click, by how it
+/// stands; and its album's page has the song it was opened for marked, until it is left.
+#[test]
+fn a_menu_offers_what_can_be_asked_for_and_the_album_opened_shows_the_song() {
+    let _loop = test_loop::take();
+    let page = Page::new("nexus-asks-menu");
+    let ctl = &page.ctl;
+    page.read(vec![asked(2, State::Failed), asked(1, State::Coming)]);
+    page.leave();
+    let song = |n: u64| FoundSong { song: song(n, &format!("Song {n}")), have: false, year: None, picture: None };
+    let go = |route: Route, data: PageData| {
+        ctl.nav.borrow_mut().history[0].route = route;
+        ctl.apply_page(data, 0.0);
+    };
+    let menu = || ctl.ui.global::<ui::Menu>().get_entries().iter().map(|entry| entry.label.to_string()).collect::<Vec<_>>();
+    let of = |row: usize| {
+        let offer = ctl.page.borrow().offers[row].clone();
+        ctl.open_offer_menu(offer, 0.0, 0.0);
+        menu()
+    };
+    let found = crate::asks::Found { looked: true, songs: vec![song(1), song(2), song(3)], albums: vec![scene::album(9, "Rain")], ..Default::default() };
+    go(Route::Search("Song".into()), beyond::searched(&PageData::default(), ON, Ok(found), None));
+    let rest = ["Request the whole album", "Open album", "Go to artist"];
+    for (row, first) in ["Go to Requests", "Try again", "Request song"].into_iter().enumerate() {
+        assert_eq!(of(row), [&[first], &rest[..]].concat());
+    }
+    ctl.open_outside_card_menu(scene::mbid(9).as_str(), 0.0, 0.0);
+    assert_eq!(menu(), ["Request album", "Open album", "Go to artist"]);
+
+    let there = Route::OutsideAlbum(scene::mbid(100).as_str().into());
+    let shown = || {
+        let album = scene::album(100, "Cartography of Rain");
+        go(there.clone(), beyond::album(ON, album, &[song(1), song(2), song(3)], None));
+        ctl.ui.global::<ui::View>().get_offers().iter().map(|offer| offer.marked).collect::<Vec<_>>()
+    };
+    ctl.seek(&there, &What::Song(song(2).song));
+    assert_eq!(shown(), [false, true, false]);
+    assert_eq!(of(2), ["Request song", "Request the whole album", "Go to artist"], "the page is open already");
+    ctl.asked_changed();
+    assert_eq!(shown(), [false, true, false], "also when the marks change");
+    page.leave();
+    assert_eq!(shown(), [false; 3]);
+
+    // The library's own album: the song has the keyboard's place.
+    scene::library_songs(&[song(1).song, song(2).song]);
+    let own = PageData { songs: crate::search::current().unwrap().library.songs.clone(), ..Default::default() };
+    ctl.seek(&Route::Album("own".into()), &What::Song(song(2).song));
+    go(Route::Album("own".into()), PageData::default());
+    assert_eq!(page.on(), (String::new(), vec![]), "nothing is there yet");
+    ctl.apply_page(own.clone(), 0.0);
+    assert_eq!(page.on(), one("Song 2"));
+    ctl.set_selection([].into());
+    ctl.apply_page(own, 0.0);
+    assert_eq!(page.on().1, Vec::<String>::new(), "once");
+    crate::search::set_current(None);
 }

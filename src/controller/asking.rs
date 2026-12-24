@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use nexus_core::nexus::account::RequestId;
 use nexus_core::nexus::asks::{self, Arrivals, Refusal, Row, RowId, State, What};
 use nexus_core::requests::{Chosen, Place};
-use slint::ComponentHandle;
+use slint::{ComponentHandle, Model};
 
 use super::{Controller, Route, post};
 use crate::app_nexus_calls::{self as calls, Context};
@@ -53,6 +53,8 @@ pub(super) struct Asking {
     all_arrived: Cell<bool>,
     /// Songs are being put into the playlists that waited for them.
     filling: Cell<bool>,
+    /// The page last opened for one song, and that song.
+    sought: RefCell<Option<(Route, What)>>,
 }
 
 impl Asking {
@@ -83,6 +85,20 @@ pub(super) enum RowPress {
 enum Change {
     TakeBack,
     Again,
+}
+
+/// The album a song is on, as something to ask for: only where everything that takes is known.
+fn album_of(what: &What) -> Option<What> {
+    let What::Song(song) = what else { return None };
+    Some(What::Album(asks::Album { album_id: song.album_id.clone()?, artist_id: song.artist_id.clone()?, title: song.album.clone()?, artist: song.artist.clone() }))
+}
+
+fn artist_page(what: &What) -> Option<Route> {
+    let artist = match what {
+        What::Song(song) => song.artist_id.as_ref()?,
+        What::Album(album) => &album.artist_id,
+    };
+    Some(Route::OutsideArtist(artist.as_str().into()))
 }
 
 impl Controller {
@@ -185,6 +201,12 @@ impl Controller {
     /// Every page is drawn with the marks of the moment, also one that was kept.
     pub(super) fn with_marks(&self, page: &mut PageData) {
         beyond::mark(page, &self.asking.known.borrow());
+        // And the song that an album's page was opened for, for as long as it is open.
+        let sought = self.asking.sought.borrow();
+        let here = sought.as_ref().filter(|(route, _)| self.current_route().as_ref() == Some(route));
+        for offer in &mut page.offers {
+            offer.marked = here.is_some_and(|(_, sought)| offer.what.as_ref().is_some_and(|what| what.same(sought)));
+        }
     }
 
     /// The page is opened, with what is known at once.
@@ -244,19 +266,109 @@ impl Controller {
         }
     }
 
-    /// The song itself: the library's own album, or the one it is on.
-    pub(super) fn open_offer(self: &Rc<Self>, offer: &pages::OfferData) {
+    /// Where a song is shown: the library's own album, or the one it is on. None: it is not
+    /// known, or that is the page here.
+    fn page_of(&self, offer: &pages::OfferData) -> Option<(Route, Option<PageData>)> {
         let own = offer.own.as_deref().filter(|id| !id.is_empty()).and_then(|id| crate::search::current()?.song(id).cloned());
         if let Some(song) = own.filter(|song| !song.album_id.is_empty()) {
             let hint = pages::hint(Kind::Album, &song.album, &song.artist, &song.cover_art);
-            return self.navigate_with(Route::Album(song.album_id), hint);
+            return Some((Route::Album(song.album_id), hint));
         }
-        // (Its own page is where it is shown already.)
         let there = Route::OutsideAlbum(offer.album.clone());
-        if offer.album.is_empty() || self.current_route().as_ref() == Some(&there) {
-            return;
+        (!offer.album.is_empty() && self.current_route().as_ref() != Some(&there))
+            .then(|| (there, pages::hint(Kind::Request, &offer.album_title, &offer.artist, &offer.cover)))
+    }
+
+    /// The song itself was pressed: the album it is on, with the song marked there.
+    pub(super) fn open_offer(self: &Rc<Self>, offer: &pages::OfferData) {
+        let (Some((route, hint)), Some(what)) = (self.page_of(offer), &offer.what) else { return };
+        self.seek(&route, what);
+        self.navigate_with(route, hint);
+    }
+
+    /// The page about to be opened is opened for this song.
+    fn seek(&self, route: &Route, what: &What) {
+        let song = matches!(what, What::Song(_)).then(|| (route.clone(), what.clone()));
+        self.asking.sought.replace(song);
+    }
+
+    /// The song that the library's own album was opened for has the keyboard's place there, and
+    /// is scrolled to. Once, when its rows are drawn: after that the place is the person's.
+    pub(super) fn mark_song_sought(&self) {
+        let own = {
+            let sought = self.asking.sought.borrow();
+            let Some((route, what)) = sought.as_ref() else { return };
+            if self.current_route().as_ref() != Some(route) { None } else {
+                if !matches!(route, Route::Album(_)) || self.page.borrow().songs.is_empty() { return; }
+                self.library_ids(what).pop()
+            }
+        };
+        self.asking.sought.take();
+        let Some(own) = own else { return };
+        let row = self.tracks_model.iter().position(|track| crate::ids::same(&track.id, &own));
+        if let Some(row) = row {
+            self.selection_anchor.set(Some(row));
+            self.set_selection([row].into());
+            self.set_cursor_row(Some(row), true);
         }
-        self.navigate_with(there, pages::hint(Kind::Request, &offer.album_title, &offer.artist, &offer.cover));
+    }
+
+    // ---- menus -----------------------------------------------------------------------------------
+
+    /// The menu of a song that is not in the library. (One of the library's own, suggested for
+    /// a playlist, has none.)
+    pub(super) fn open_offer_menu(self: &Rc<Self>, offer: pages::OfferData, x: f32, y: f32) {
+        let Some(what) = offer.what.clone() else { return };
+        self.outside_menu(what, offer.mark, self.page_of(&offer).map(|(route, _)| route), false, x, y);
+    }
+
+    pub(crate) fn open_outside_card_menu(self: &Rc<Self>, id: &str, x: f32, y: f32) {
+        let (what, mark, part) = {
+            let page = self.page.borrow();
+            let Some((beyond, album)) = page.beyond.as_ref().and_then(|found| Some((found, found.album(id)?))) else { return };
+            (What::Album(album.album.clone()), beyond.offered(id), beyond::in_part(album))
+        };
+        self.outside_menu(what, mark, Some(Route::OutsideAlbum(id.into())), part, x, y);
+    }
+
+    fn outside_menu(self: &Rc<Self>, what: What, mark: Offered, page: Option<Route>, part: bool, x: f32, y: f32) {
+        let icons = self.ui.global::<ui::Icons>();
+        let mut entries = Vec::new();
+        let song = matches!(what, What::Song(_));
+        match mark {
+            Offered::Free => entries.push(self.entry("ask", if song { "Request song" } else if part { "Request the rest" } else { "Request album" }, icons.get_plus())),
+            Offered::Again => entries.push(self.entry("ask", "Try again", icons.get_refresh_cw())),
+            Offered::Requested => entries.push(self.entry("requests", "Go to Requests", icons.get_circle_arrow_down())),
+            Offered::Asking | Offered::Here => {}
+        }
+        // (The library's own album is asked for the rest of from its own menu.)
+        let own = matches!(page, Some(Route::Album(_)));
+        if !own && let Some(album) = album_of(&what) && Offered::from(self.asking.known.borrow().mark(&album)) == Offered::Free {
+            entries.push(self.entry("ask-album", "Request the whole album", icons.get_disc_3()));
+        }
+        if page.is_some() { entries.push(self.entry("open", if own { "Go to album" } else { "Open album" }, icons.get_disc_album())); }
+        if artist_page(&what).is_some_and(|there| self.current_route() != Some(there)) {
+            entries.push(self.entry("artist", "Go to artist", icons.get_user_round()));
+        }
+        if entries.is_empty() { return; }
+        let (title, connection) = (what.title().to_owned(), self.page.borrow().request_connection);
+        self.open_menu(crate::actions::Target::Outside { connection, what: Box::new(what), page }, &title, entries, x, y);
+    }
+
+    pub(crate) fn outside_menu_chosen(self: &Rc<Self>, id: &str, connection: u64, what: &What, page: Option<&Route>) {
+        // The menu of a page drawn for another account asks for nothing.
+        let asks = self.asking.known.borrow().connection() == connection;
+        match id {
+            "ask" if asks => self.ask_for(what.clone()),
+            "ask-album" if asks => if let Some(album) = album_of(what) { self.ask_for(album) },
+            "requests" => self.navigate(Route::Requests),
+            "open" => if let Some(route) = page {
+                self.seek(route, what);
+                self.navigate(route.clone());
+            },
+            "artist" => if let Some(route) = artist_page(what) { self.navigate(route) },
+            _ => {}
+        }
     }
 
     pub(crate) fn ask_for_album_card(self: &Rc<Self>, id: &str) {
@@ -324,10 +436,10 @@ impl Controller {
             What::Album(album) => Some(&album.album_id),
             What::Song(song) => song.album_id.as_ref(),
         };
-        if let Some(own) = own.filter(|id| !id.is_empty()) {
-            self.navigate(Route::Album(own));
-        } else if let Some(id) = outside {
-            self.navigate(Route::OutsideAlbum(id.as_str().into()));
+        let route = own.filter(|id| !id.is_empty()).map(Route::Album).or_else(|| outside.map(|id| Route::OutsideAlbum(id.as_str().into())));
+        if let Some(route) = route {
+            self.seek(&route, &asked.what);
+            self.navigate(route);
         }
     }
 

@@ -186,6 +186,9 @@ pub struct OfferData {
     /// Its place on the album whose page this is.
     #[serde(skip)]
     pub(crate) number: String,
+    /// It is the song that the page was opened for.
+    #[serde(skip)]
+    pub(crate) marked: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -584,7 +587,10 @@ fn search_extras(query: &str, page: &PageData, wanted: &crate::requests::Wanted)
         let wanted = wanted.clone();
         std::sync::Arc::new(move || wanted() && connection.still_selected())
     };
-    let words = nexus_core::nexus::asks::Words::new(query)?;
+    let words = match nexus_core::nexus::asks::link(query) {
+        Some(link) => link.ok()?,
+        None => nexus_core::nexus::asks::Words::new(query)?,
+    };
     let found = crate::asks::Client::for_search(connection.context, live.clone()).find(words, nexus_core::nexus::asks::Kinds::All);
     if !live() {
         return None;
@@ -724,6 +730,14 @@ fn search(client: &Client, query: &str) -> ApiResult<PageData> {
             vec![ShelfData { title: "Browse by genre".into(), route: String::new(), wrap: true, cards }]
         };
         return Ok(PageData { title: "Search".into(), shelves, ..Default::default() });
+    }
+    if let Some((connection, link)) = crate::requests::link(query) {
+        let mut page = PageData { context: "that link".into(), ..Default::default() };
+        match link {
+            Ok(_) => beyond::looking(&mut page, connection.number),
+            Err(refusal) => page.empty = refusal.sentence().into(),
+        }
+        return Ok(page);
     }
     // The app's own copy of the library forgives typing mistakes; the server doesn't, and
     // is only asked while that copy hasn't arrived yet.
@@ -1758,6 +1772,32 @@ mod outside_search_tests {
         searches.started(key, 3);
         searches.finished(key, 3);
         assert!(searches.expire(key, 3, Some(&page)).is_none());
+    }
+
+    /// A pasted link is looked up by the server alone, without what a service adds to follow it.
+    #[test]
+    fn a_pasted_link_is_not_looked_for_in_the_library() {
+        let _loop = crate::controller::test_loop::take();
+        let link = "https://tidal.com/browse/track/7?u=somebody";
+        let nobody = Client::new("http://127.0.0.1:9", "someone", "secret");
+        let _scene = scene::server(|call| match call {
+            nexus_core::nexus::asks::Call::Find { words, .. } => {
+                assert_eq!(words.as_str(), "https://tidal.com/browse/track/7");
+                let song = nexus_core::nexus::asks::FoundSong { song: scene::song(1, "Low Tide"), have: false, year: None, picture: None };
+                nexus_core::nexus::asks::Answer::Found { looked: true, songs: vec![song], albums: Vec::new(), artists: Vec::new() }
+            }
+            other => panic!("{other:?}"),
+        });
+        // (Neither the copy of the library nor the music server is asked: this one is not there.)
+        let page = search(&nobody, link).unwrap();
+        assert!(page.offers_note.starts_with("Looking") && page.empty.is_empty());
+        let wanted: crate::requests::Wanted = std::sync::Arc::new(|| true);
+        let whole = search_extras(link, &page, &wanted).unwrap();
+        assert_eq!((whole.offers.len(), whole.offers[0].title.as_str()), (1, "Low Tide"));
+
+        let never = search(&nobody, "https://tidal.com:8080/browse").unwrap();
+        assert_eq!(never.empty, nexus_core::nexus::asks::Refusal::LinkNotKnown.sentence());
+        assert!(never.beyond.is_none() && search_extras("https://tidal.com:8080/browse", &never, &wanted).is_none());
     }
 
     #[test]

@@ -81,6 +81,8 @@ export struct Offer {
     // and artist ids are then the library's, and `requested` says whether it's been added.
     song: string,
     requested: bool,
+    // The song this album's page was opened for.
+    marked: bool,
 }
 
 // A figure at the top of a page, e.g. "312" over "hours listened".
@@ -483,6 +485,7 @@ export global View {
     in property <[Shelf]> tail;
     callback offer-activated(index: int);
     callback offer-request(index: int);
+    callback offer-menu(index: int, x: length, y: length);
     // The buttons of a row on the Requests page.
     callback play-asked(index: int);
     callback try-now(index: int);

@@ -2833,7 +2833,8 @@ impl Controller {
         let count = self.preview_count.get() + 1;
         self.preview_count.set(count);
         self.preview_latest.store(count, std::sync::atomic::Ordering::Relaxed);
-        if query.is_empty() {
+        // (Nothing is looked for in the library by a link.)
+        if query.is_empty() || crate::requests::link(&query).is_some() {
             self.cancel_preview();
             return self.close_preview();
         }
@@ -3984,6 +3985,7 @@ impl Controller {
                     song: offer.song.as_str().into(),
                     mark: offer.mark.to_ui(),
                     number: offer.number.as_str().into(),
+                    marked: offer.marked,
                 })
                 .collect::<Vec<_>>();
             if !anchored || !update_slots(&view.get_offers(), &offers) {
@@ -4049,6 +4051,7 @@ impl Controller {
         if !anchored {
             view.set_scroll_y(scroll);
         }
+        self.mark_song_sought();
     }
 
     /// Rebuilds the song rows from the page's songs, as filtered and sorted.
@@ -5268,7 +5271,8 @@ impl Controller {
                 // Clearing the box while browsing elsewhere shouldn't yank you to Search.
                 let on_search = matches!(ctl.current_route(), Some(Route::Search(_)));
                 if !query.is_empty() {
-                    if crate::journal::recording() {
+                    // (A pasted link is not a search for words, and is written down nowhere.)
+                    if crate::journal::recording() && nexus_core::nexus::asks::link(&query).is_none() {
                         crate::journal::begin_search(&query, crate::requests::current().is_some());
                     }
                     if matches!(ctl.current_route(), Some(Route::Search(ref current)) if *current == query) {
@@ -5614,6 +5618,12 @@ impl Controller {
                     return ctl.add_suggestion(index as usize);
                 }
                 ctl.press_offer(offer);
+            });
+        });
+        view.on_offer_menu(|index, x, y| {
+            with(|ctl| {
+                let Some(offer) = ctl.page.borrow().offers.get(index as usize).cloned() else { return };
+                ctl.open_offer_menu(offer, x, y);
             });
         });
         settings.on_import_spotify(|| {
