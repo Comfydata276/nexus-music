@@ -219,14 +219,6 @@ pub struct Seek {
     pub to_ms: u32,
 }
 
-/// Song identity key: recording MusicBrainz ID when tagged, otherwise the song ID, the same
-/// one whichever of its albums it was played from.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub enum SongKey<'a> {
-    RecordingMbid(&'a str),
-    SongId(std::borrow::Cow<'a, str>),
-}
-
 /// One listening play assembled from its Start and any matching Stops, Pauses, Resumes, and Seeks.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Play {
@@ -288,14 +280,6 @@ impl fmt::Debug for Play {
 }
 
 impl Play {
-    /// Merge key for counting songs: recording MusicBrainz ID when present, else song ID.
-    pub fn song_key(&self) -> SongKey<'_> {
-        match self.recording_mbid.as_deref() {
-            Some(mbid) => SongKey::RecordingMbid(mbid),
-            None => SongKey::SongId(crate::ids::recording(&self.song_id)),
-        }
-    }
-
     /// The play's own local start moment when recorded, otherwise computed from a
     /// caller-supplied fallback offset without mutating the play.
     pub fn local_with_fallback(&self, fallback_offset_min: i16) -> Option<LocalMoment> {
@@ -1467,10 +1451,6 @@ mod tests {
             p.album_mbid.as_deref(),
             Some("99999999-8888-7777-6666-555555555555")
         );
-        assert_eq!(
-            p.song_key(),
-            SongKey::RecordingMbid("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
-        );
         assert_eq!(p.started_at_ms, start_ms);
         assert_eq!(
             p.started_local,
@@ -2139,7 +2119,7 @@ mod tests {
             assert!(p.album_artists.is_empty());
             assert_eq!(p.album_artists_total, None);
             assert_eq!(p.album_id, None);
-            assert_eq!(p.song_key(), SongKey::SongId("song-nocred".into()));
+            assert_eq!(p.song_id, "song-nocred");
         }
     }
 

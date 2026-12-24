@@ -14,7 +14,6 @@
 //! with a `playlistId`). So a change is always sent as [`sending`] works it out, and a whole
 //! list never.
 
-use crate::model::Playlist;
 use std::collections::{HashMap, HashSet};
 
 /// A song a playlist asks for, in a file it is read from.
@@ -237,18 +236,6 @@ fn steps(now: &[String], next: &[String], known: &HashSet<String>) -> Vec<Step> 
         close(&mut places, &mut add);
     }
     steps
-}
-
-/// Whether the server holds songs in this playlist that its answer leaves out. **Aurral's
-/// answers never show it** (its list of playlists leaves them out of the count too), and with
-/// [`sending`] it no longer matters: here only until the Windows app stops asking. Navidrome keeps
-/// an entry whose song has gone missing from the library (its file gone, or a disk offline
-/// during a scan) and still counts it when told to remove the song at a position, but leaves
-/// it out of the playlist's own answer, and out of that answer's count. The list of playlists
-/// still counts it. So a playlist whose count in that list is more than the songs its own
-/// answer lists is hiding some; so is one the list doesn't hold at all.
-pub fn hides_songs(playlist: &Playlist, all: &[Playlist]) -> bool {
-    all.iter().find(|other| other.id == playlist.id).is_none_or(|listed| listed.song_count as usize > playlist.songs.len())
 }
 
 /// One song's place in a list where the same song can appear more than once: the song, and
@@ -615,32 +602,5 @@ mod tests {
         assert_eq!(apply(&list("a x d"), &undo), list("a b c x d e"));
         // The first song of the list, put back first.
         assert_eq!(apply(&list("b"), &restoring(&list("a b"), &[0])), list("a b"));
-    }
-
-    #[test]
-    fn a_playlist_hides_songs_when_the_list_of_playlists_counts_more_than_it_shows() {
-        // As Navidrome 0.64.2 answered for the stored [X, A, B, C] with X's file gone: the
-        // playlist's own answer lists three and counts three, the list of playlists counts four.
-        let shown: Playlist = serde_json::from_str(
-            r#"{"id":"p1","name":"exp1 read","songCount":3,"duration":155,"owner":"tester","readonly":false,
-                "entry":[{"id":"a","title":"Side B"},{"id":"b","title":"Rust Thunder"},{"id":"c","title":"Under Engine"}]}"#,
-        )
-        .unwrap();
-        let listed: Vec<Playlist> = serde_json::from_str(
-            r#"[{"id":"p0","name":"Other","songCount":1},{"id":"p1","name":"exp1 read","songCount":4,"duration":215,"owner":"tester"}]"#,
-        )
-        .unwrap();
-        assert!(hides_songs(&shown, &listed));
-        // Once X is back, or an administrator has removed it, the two agree.
-        let mut agreed = listed.clone();
-        agreed[1].song_count = 3;
-        assert!(!hides_songs(&shown, &agreed));
-        // A song taken out elsewhere between the two reads makes the list count fewer: that's
-        // not hiding, and the change goes ahead as any other would.
-        agreed[1].song_count = 2;
-        assert!(!hides_songs(&shown, &agreed));
-        // Not in the list at all: nothing to go by, so it's taken to hide songs.
-        assert!(hides_songs(&shown, &listed[..1]));
-        assert!(hides_songs(&shown, &[]));
     }
 }

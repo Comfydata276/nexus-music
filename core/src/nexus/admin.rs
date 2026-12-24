@@ -56,7 +56,6 @@ pub const REPLY_MAX_BYTES: usize = account::SMALL_REPLY_MAX_BYTES;
 pub const LIST_REPLY_MAX_BYTES: usize = account::LIST_REPLY_MAX_BYTES;
 pub const ACCOUNTS_PER_PAGE: usize = 500;
 pub const DEVICES_PER_PAGE: usize = 500;
-pub const REQUESTS_DEFAULT_ENABLED: bool = true;
 pub const DIAGNOSTICS_DEFAULT_ENABLED: bool = true;
 pub const PAGE_SESSION_IDLE_MS: u64 = 30 * 60 * 1000;
 

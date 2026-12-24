@@ -23,7 +23,6 @@ pub fn operation(name: &str) -> Operation {
         | "getCoverArt"
         | "getGenres"
         | "getIndexes"
-        | "getInternetRadioStations"
         | "getLyricsBySongId"
         | "getPlayQueue"
         | "getPlaylist"
@@ -31,7 +30,6 @@ pub fn operation(name: &str) -> Operation {
         | "getRandomSongs"
         | "getScanStatus"
         | "getSimilarSongs"
-        | "getSimilarSongs2"
         | "getSong"
         | "getStarred2"
         | "getTopSongs"
@@ -449,7 +447,6 @@ mod tests {
             "getCoverArt",
             "getGenres",
             "getIndexes",
-            "getInternetRadioStations",
             "getLyricsBySongId",
             "getPlayQueue",
             "getPlaylist",
@@ -457,7 +454,6 @@ mod tests {
             "getRandomSongs",
             "getScanStatus",
             "getSimilarSongs",
-            "getSimilarSongs2",
             "getSong",
             "getStarred2",
             "getTopSongs",

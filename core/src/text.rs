@@ -78,12 +78,6 @@ pub fn version(title: &str) -> Vec<&'static str> {
     ["live", "remix", "acoustic", "instrumental", "demo", "karaoke"].into_iter().filter(|kind| words.contains(kind)).collect()
 }
 
-/// Whether two artist credits name the same artist, or one is among the other's.
-pub fn same_artist(a: &str, b: &str) -> bool {
-    let (a, b) = (words(a), words(b));
-    !a.is_empty() && !b.is_empty() && (a.iter().all(|word| b.contains(word)) || b.iter().all(|word| a.contains(word)))
-}
-
 /// What joins two artists in one credit: these marks, and these words between two names
 /// ("Amber & The Kites", "Amber feat. Rook", "Rook, Amber", "Rook x Amber"). The one list in
 /// core (S19j); a word here counts only with a name on each side ("Malcolm X" is one name).
@@ -120,8 +114,8 @@ fn names(credit: &str) -> Vec<Vec<String>> {
 /// the other's whole names ("Amber"
 /// is among "Amber & The Kites"; "Queen" is not among "Queen Latifah"). "The", case and
 /// accents aside. What "in the library" means for an album asked for (`Library::same_album`,
-/// `came_in`); song matching keeps the looser `same_artist`. A credit whose own name holds a
-/// joiner ("Salt & Vinegar Club") reads as two names, so "Salt" alone is taken as among it.
+/// `came_in`). A credit whose own name holds a joiner ("Salt & Vinegar Club") reads as two
+/// names, so "Salt" alone is taken as among it.
 pub fn same_credit(a: &str, b: &str) -> bool {
     let (whole_a, whole_b) = (words(a), words(b));
     if whole_a.is_empty() || whole_b.is_empty() {
@@ -176,8 +170,6 @@ mod tests {
             ("Amber & Rook", "Amber & The Kites"), ("Various Artists", "Various"), ("", "Amber"), ("Amber", "&")] {
             assert!(!same_credit(a, b) && !same_credit(b, a), "{a} / {b}");
         }
-        // The looser rule song matching keeps.
-        assert!(same_artist("Queen", "Queen Latifah"));
     }
 
     #[test]

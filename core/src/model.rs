@@ -172,8 +172,6 @@ pub struct ArtistInfo {
     pub biography: String,
     /// MusicBrainz's name for the artist, where the server knows it.
     pub music_brainz_id: String,
-    #[serde(rename = "similarArtist")]
-    pub similar: Vec<Artist>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
@@ -209,9 +207,6 @@ pub struct ScanStatus {
     /// The recordings in the library. Its listing can be longer: a recording is in it once
     /// for each album it is on.
     pub count: u64,
-    /// Always empty from Aurral, which does not send it: use [`crate::library::Stamp`]. Here
-    /// only until the Windows app and the server do.
-    pub last_scan: String,
 }
 
 /// A play queue saved on the server.
