@@ -594,6 +594,66 @@ mod tests {
         let _ = fs::remove_dir_all(&rig.dir);
     }
 
+    /// Another kept list has the song as it leaves the flow: from then on it is that list's, and stays
+    /// when it leaves that, as all that list's songs do.
+    #[test]
+    fn a_song_that_left_the_flow_while_another_kept_list_had_it_is_that_lists() {
+        let rig = Rig::new("flow-then-liked");
+        let ctl = rig.start();
+        let first = [picked("one"), picked("liked")];
+        rig.has(FLOW, &first);
+        rig.download_page(&ctl, &first);
+        ctl.keep_downloaded(LIKED, true);
+        rig.has(LIKED, &[picked("liked")]);
+        rig.look(&ctl);
+        assert!(ctl.downloads.borrow().flows.songs.contains_key(&picked("liked")), "still in the flow, and here for it");
+        rig.has(FLOW, &[picked("new")]);
+        rig.look(&ctl);
+        assert_eq!(here(&ctl), ["liked", "new"]);
+        rig.has(LIKED, &[]);
+        rig.look(&ctl);
+        assert_eq!(here(&ctl), ["liked", "new"]);
+        rig.close(ctl);
+        let _ = fs::remove_dir_all(&rig.dir);
+    }
+
+    /// Put into another kept list by the person, after that list had answered in the look that
+    /// finds the song gone from the flow: it isn't taken away to be fetched again.
+    #[test]
+    fn a_song_put_into_a_kept_list_during_the_look_stays() {
+        let rig = Rig::new("flow-added");
+        let ctl = rig.start();
+        let first = [picked("one"), picked("added")];
+        ctl.keep_downloaded("ferry", true);
+        rig.has(FLOW, &first);
+        rig.download_page(&ctl, &first);
+        rig.has(FLOW, &[picked("new")]);
+        // (The other list answers as it was before the press.)
+        assert!(ctl.adding_to_kept("ferry", &[song(&picked("added"))]));
+        rig.look(&ctl);
+        assert_eq!(here(&ctl), ["added", "new"]);
+        rig.close(ctl);
+        let _ = fs::remove_dir_all(&rig.dir);
+    }
+
+    /// Asked for by itself, and it failed for good. That a flow then brings it doesn't make it the
+    /// flow's.
+    #[test]
+    fn a_song_that_had_failed_when_asked_for_by_itself_stays() {
+        let rig = Rig::new("flow-failed");
+        let ctl = rig.start();
+        ctl.downloads.borrow_mut().failed.push((song(&picked("asked")), "No".into()));
+        let first = [picked("one"), picked("asked")];
+        rig.has(FLOW, &first);
+        rig.download_page(&ctl, &first);
+        assert_eq!(here(&ctl), ["asked", "one"]);
+        rig.has(FLOW, &[picked("new")]);
+        rig.look(&ctl);
+        assert_eq!(here(&ctl), ["asked", "new"]);
+        rig.close(ctl);
+        let _ = fs::remove_dir_all(&rig.dir);
+    }
+
     /// Left while still to come: it is not asked for any more, nor said to have failed; and what
     /// the queue held back goes, once the flow is no longer downloaded, all the same.
     #[test]

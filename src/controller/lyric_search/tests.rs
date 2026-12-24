@@ -464,6 +464,7 @@ fn lyrics_nobody_could_ask_for_are_not_said_to_be_missing_and_are_asked_for_agai
     let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
     let address = fake::server(|path, _, stream| {
         let has = r#""lyricsList":{"structuredLyrics":[{"synced":false,"line":[{"value":"a made-up marmalade lighthouse"}]}]}"#;
+        if path.contains("id=gone") { return fake::failed(stream, 70); }
         // (Any other call: nothing of it.)
         fake::ok(stream, if !path.contains("getLyricsBySongId") { "" } else if path.contains("id=none") { r#""lyricsList":{}"# } else { has });
     });
@@ -514,6 +515,10 @@ fn lyrics_nobody_could_ask_for_are_not_said_to_be_missing_and_are_asked_for_agai
     plays("none");
     ctl.load_lyrics();
     assert_eq!(says("none"), "Your music server doesn't have any for it.");
+    // Nor does it for a song it no longer knows, a flow's of last week: it was asked, and answered.
+    plays("gone");
+    ctl.load_lyrics();
+    assert_eq!(says("gone"), "Your music server doesn't have any for it.");
     events.finish();
     ctl.release_test_window();
     let _ = std::fs::remove_dir_all(&dir);

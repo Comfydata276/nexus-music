@@ -219,8 +219,9 @@ mod guard_callers {
             (".apply_cache_limit(", &[("src/controller.rs", 2)]),
             (".remove_all_downloads(", &[("src/downloads.rs", 1)]),
             // Of downloads.rs's three of each, one is a test (C87: not fetched at the next start).
-            // (playback.rs's is a test: the other album's copy goes, and the song is dim again.)
-            (".remove_downloads(", &[("src/actions.rs", 1), ("src/downloads.rs", 3), ("src/downloads/new_ids_tests.rs", 3), ("src/playback.rs", 1)]),
+            // (playback.rs's are tests: with no server, a song is dim once its download has gone, or that of
+            // another album, unless it has a kept copy.)
+            (".remove_downloads(", &[("src/actions.rs", 1), ("src/downloads.rs", 3), ("src/downloads/new_ids_tests.rs", 4), ("src/playback.rs", 2)]),
             (".cancel_downloads(", &[("src/actions.rs", 1), ("src/downloads.rs", 3)]),
             // The part of a cancel that asks nobody: after a cancel, and where songs that have left a
             // downloaded flow are taken off this PC (`Controller::let_go`, the only removal of

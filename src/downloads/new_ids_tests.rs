@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::controller::test_loop;
+use slint::Model;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -31,6 +32,9 @@ struct Server {
     /// Songs come in all the time: each time it is asked, it has one more by its count.
     growing: bool,
     more: usize,
+    /// Once the library has been read, it doesn't say how it is any more.
+    mute: bool,
+    muted: bool,
     lists: HashMap<&'static str, Vec<Song>>,
     /// What is sent for an id that has another file than the library says: its kind and its bytes.
     sends: HashMap<&'static str, (&'static str, usize)>,
@@ -69,6 +73,7 @@ impl Rig {
             let rows = |songs: &[Song]| serde_json::to_string(songs).unwrap();
             let mut server = served.lock().unwrap();
             match path {
+                "/rest/getScanStatus" if server.muted => crate::subsonic::fake::failed(stream, 0),
                 "/rest/getScanStatus" => {
                     if server.growing { server.more += 1; }
                     ok(stream, &format!(r#""scanStatus":{{"scanning":{},"count":{}}}"#, server.scanning, server.library.len() + server.more));
@@ -77,6 +82,7 @@ impl Rig {
                 "/rest/search3" => {
                     let first = of("songOffset") == "0";
                     if first { server.reads += 1; }
+                    server.muted = server.mute;
                     ok(stream, &format!(r#""searchResult3":{{"song":{}}}"#, rows(if first { &server.library[..] } else { &[] })));
                 }
                 "/rest/getPlaylist" => {
@@ -468,5 +474,86 @@ fn the_note_of_a_flows_song_goes_along() {
     ctl.playback.borrow_mut().queue.clear();
     rig.look(&ctl);
     assert_eq!(here(&ctl), is(&[(NINE, 5), (high, 6)]));
+    rig.close(ctl);
+}
+
+/// The library was read, but the server didn't say afterwards whether it had changed meanwhile: the
+/// copy is used, and no download gets another id by it until a look finds it unchanged.
+#[test]
+fn a_copy_the_server_said_nothing_of_afterwards_gives_no_ids_yet() {
+    let rig = Rig::new("ids-mute");
+    rig.holds(&[song(UNTAGGED, 5)]);
+    let ctl = rig.start();
+    rig.download(&ctl, &[song(UNTAGGED, 5)]);
+    rig.holds(&[song(PLAIN, 5)]);
+    rig.server.lock().unwrap().mute = true;
+    rig.read_library(&ctl);
+    assert!(crate::search::current().unwrap().song(PLAIN).is_some());
+    assert_eq!(here(&ctl), is(&[(UNTAGGED, 5)]));
+    let reads = {
+        let mut server = rig.server.lock().unwrap();
+        (server.mute, server.muted) = (false, false);
+        server.reads
+    };
+    ctl.load_library();
+    rig.settle(&ctl);
+    assert_eq!((here(&ctl), rig.server.lock().unwrap().reads), (is(&[(PLAIN, 5)]), reads), "without reading it again");
+    rig.close(ctl);
+}
+
+/// Asked for from a page that still had the old id, it comes when the downloads have had their ids by
+/// this copy of the library. It gets its own too, before a list has the song fetched a second time.
+#[test]
+fn a_song_that_came_under_an_id_the_library_no_longer_has_gets_the_new_one() {
+    let rig = Rig::new("ids-late");
+    rig.holds(&[song(PLAIN, 5)]);
+    rig.lists(LIST, &[song(PLAIN, 5)]);
+    let ctl = rig.start();
+    rig.download(&ctl, &[song(UNTAGGED, 5)]);
+    assert_eq!(here(&ctl), is(&[(UNTAGGED, 5)]));
+    ctl.keep_downloaded(LIST, true);
+    rig.look(&ctl);
+    assert_eq!((here(&ctl), rig.streams()), (is(&[(PLAIN, 5)]), vec![UNTAGGED.to_string()]));
+    rig.close(ctl);
+}
+
+/// The connection goes just as the downloads get their ids, so the kept lists aren't read again.
+/// What a flow said before was said of the old id: an answer that still comes takes no song away.
+#[test]
+fn what_a_flow_said_of_the_old_ids_takes_nothing_away() {
+    let rig = Rig::new("ids-said");
+    rig.holds(&[song(UNTAGGED, 5)]);
+    rig.lists(FLOW, &[song(UNTAGGED, 5)]);
+    let ctl = rig.start();
+    ctl.keep_downloaded(FLOW, true);
+    ctl.keep_downloaded(LIST, true);
+    rig.look(&ctl);
+    rig.look(&ctl);
+    ctl.settings.borrow_mut().offline = true;
+    crate::search::set_current(Some(crate::search::Index::new(crate::search::Library { songs: vec![song(PLAIN, 5)], ..Default::default() })));
+    ctl.downloads_after_library(true, &[]);
+    assert_eq!(here(&ctl), is(&[(PLAIN, 5)]));
+    ctl.list_heard(LIST.into(), Some(HashSet::new()));
+    assert_eq!(here(&ctl), is(&[(PLAIN, 5)]));
+    rig.close(ctl);
+}
+
+/// A row still has the id the download had before. The download is removed by it: no row says it is
+/// here any more.
+#[test]
+fn a_row_with_the_old_id_shows_that_the_download_is_removed() {
+    let rig = Rig::new("ids-row");
+    rig.holds(&[song(UNTAGGED, 5)]);
+    let ctl = rig.start();
+    rig.download(&ctl, &[song(UNTAGGED, 5)]);
+    rig.holds(&[song(PLAIN, 5)]);
+    rig.read_library(&ctl);
+    for id in [UNTAGGED, PLAIN] {
+        ctl.tracks_model.push(ctl.track_row(&song(id, 5)));
+    }
+    let shown = || [0, 1].map(|row| ctl.tracks_model.row_data(row).unwrap().downloaded);
+    assert_eq!(shown(), [true, true]);
+    assert!(ctl.remove_downloads(&[UNTAGGED.into()]));
+    assert_eq!((here(&ctl), shown()), (is(&[]), [false, false]));
     rig.close(ctl);
 }

@@ -4039,6 +4039,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Its download is removed with no server: the row is dim only if no copy is kept either.
+    #[test]
+    fn a_row_isnt_dimmed_with_its_download_while_a_kept_copy_plays() {
+        let _event_loop = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-kept-row")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.settings.borrow_mut().offline = true;
+        let low = Song { suffix: "flac".into(), duration: 200, ..named("song:recording:low") };
+        let (kept, _) = ctl.kept_file(&ctl.playback.borrow(), &low);
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        std::fs::write(&kept, b"music").unwrap();
+        ctl.page.borrow_mut().songs.push(low.clone());
+        ctl.tracks_model.push(ctl.track_row(&low));
+        let removed = || {
+            ctl.downloads.borrow_mut().add(crate::downloads::Entry { song: low.clone(), file: "low.flac".into(), bytes: 5, at: 1 });
+            assert!(ctl.remove_downloads(std::slice::from_ref(&low.id)));
+            let row = ctl.tracks_model.row_data(0).unwrap();
+            (row.downloaded, row.unavailable)
+        };
+        assert_eq!(removed(), (false, false));
+        ctl.settings.borrow_mut().cache_limit_mb = 0;
+        assert_eq!(removed(), (false, true));
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The same, the server going away as a song is streamed: it goes on from the download of
     /// another album. One with nothing on this PC waits for the server, as ever.
     #[test]
