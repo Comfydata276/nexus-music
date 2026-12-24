@@ -983,19 +983,15 @@ impl Controller {
             lyric_search: lyric_search::State::default(),
             search_filter: Cell::new(0),
             search_filter_query: RefCell::default(),
-            song_cache: crate::songcache::SongCache::new({
-                // Somewhere of your choosing, if you've chosen. Then what was kept in the
-                // app's own folder is of no more use, and is cleared.
-                if settings_songs_dir.is_empty() {
-                    paths.songs.clone()
-                } else {
-                    for stale in std::fs::read_dir(&paths.songs).into_iter().flatten().flatten() {
-                        let _ = std::fs::remove_file(stale.path());
-                    }
-                    let _ = std::fs::create_dir_all(&settings_songs_dir);
-                    PathBuf::from(&settings_songs_dir)
-                }
-            }),
+            // Somewhere of your choosing, if you've chosen. Then what was kept in the
+            // app's own folder is of no more use, and is cleared.
+            song_cache: if settings_songs_dir.is_empty() {
+                crate::songcache::SongCache::new(paths.songs.clone())
+            } else {
+                crate::songcache::SongCache::new(paths.songs.clone()).clear();
+                let _ = std::fs::create_dir_all(&settings_songs_dir);
+                crate::songcache::SongCache::chosen(PathBuf::from(&settings_songs_dir))
+            },
             fetch_ahead: crate::songcache::Ahead::new(),
             keep_ticks: Cell::new(0),
             keep_rounds: Cell::new(0),
@@ -6470,6 +6466,53 @@ mod tests {
         assert!(!super::chips_differ(&stats, &crate::pages::STATS_PERIODS));
         // The same count is not the same chips.
         assert!(super::chips_differ(&model(&["All", "Songs", "Artists", "Albums", "Lists"]), &crate::pages::SEARCH_FILTERS));
+    }
+
+    /// "Kept songs folder" set to a folder with a person's own files: a start, "Clear the cache"
+    /// and the limit set to none leave every one of them, and a limit is not asked about for them.
+    #[test]
+    fn a_chosen_folder_for_kept_songs_keeps_the_files_that_were_in_it() {
+        let _event_loop = super::test_loop::take();
+        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-chosen-songs")));
+        let (paths, chosen) = (crate::config::Paths::in_dir(&dir), dir.join("Music"));
+        std::fs::create_dir_all(&chosen).unwrap();
+        std::fs::create_dir_all(&paths.songs).unwrap();
+        // What was kept in the app's own folder is of no more use.
+        let before = paths.songs.join("0123456789ab-song-a.raw.flac");
+        std::fs::write(&before, b"kept before").unwrap();
+        let theirs = [chosen.join("My song.flac"), chosen.join("01 - Track.320.mp3"), chosen.join("notes.fetch")];
+        for file in &theirs {
+            std::fs::write(file, b"mine").unwrap();
+        }
+        crate::config::Settings { songs_dir: chosen.display().to_string(), cache_limit_mb: 2048, ..Default::default() }.save(&paths.settings);
+        let ctl = super::Controller::test_window(paths);
+        let gone = || theirs.iter().filter(|file| !file.exists()).collect::<Vec<_>>();
+        assert!(gone().is_empty(), "at the start: {:?}", gone());
+        assert!(!before.exists());
+        ctl.song_cache.scope("nexus-7-ab");
+        let kept = ctl.song_cache.file("song-a", 0, "flac");
+        let keep = || std::fs::write(&kept, b"kept").unwrap();
+
+        keep();
+        ctl.confirm_clear_cache();
+        ctl.prompt_confirmed("");
+        assert!(gone().is_empty(), "cleared: {:?}", gone());
+        assert!(!kept.exists());
+
+        keep();
+        ctl.select_cache_limit(0);
+        ctl.prompt_confirmed("");
+        assert!(gone().is_empty(), "limit set to none: {:?}", gone());
+        assert!(!kept.exists());
+        assert_eq!(ctl.settings.borrow().cache_limit_mb, 0);
+
+        // Nothing kept: nothing is asked, whatever else is in the folder.
+        ctl.select_cache_limit(2048);
+        ctl.select_cache_limit(0);
+        assert!(ctl.prompt.borrow().is_none(), "asked about files that aren't kept songs");
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
