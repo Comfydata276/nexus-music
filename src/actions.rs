@@ -12,6 +12,11 @@ use crate::ui;
 /// Said for a playlist the server makes by itself: its songs are not a person's to change.
 pub(crate) const READ_ONLY: &str = "Your music server makes this playlist itself, so it can't be changed.";
 
+/// What an add to a playlist did, and that some of the songs chosen were left out of it.
+fn and_left_out(did: String, left_out: bool) -> String {
+    if left_out { format!("{did}. {}", crate::ids::LEFT_OUT) } else { did }
+}
+
 /// What a context menu was opened on.
 #[derive(Clone, Default)]
 pub enum Target {
@@ -621,6 +626,9 @@ impl Controller {
 
     /// Saves a song's rating on the server; 0 clears it.
     fn rate_song(self: &Rc<Self>, song: &Song, rating: u8) {
+        if !crate::ids::may_like_or_add(song) {
+            return self.toast(crate::ids::NOT_YOURS);
+        }
         let previous = self.rating_of(song);
         let undo = crate::ids::recording(&song.id).into_owned();
         self.ratings.borrow_mut().insert(undo.clone(), rating);
@@ -721,7 +729,8 @@ impl Controller {
         };
         // Whatever is asked of them, entries with no song of the library behind them are left out;
         // but for a playlist to be played, whose rows are counted with them (`play_songs` passes
-        // over them, and says so when there is nothing else).
+        // over them, and says so when there is nothing else), and for songs to go in a playlist,
+        // where it is said that some were left out.
         let then: Then = Box::new(then);
         let otherwise: Otherwise = Box::new(otherwise);
         let finish = move |ctl: &Rc<Controller>, result: crate::subsonic::ApiResult<Vec<Song>>, then: Then, otherwise: Otherwise| {
@@ -995,7 +1004,7 @@ impl Controller {
                     move |ctl| { ctl.link_choice_done(choice); },
                 )
             }
-            ("pl-new", _) => self.with_songs(target, |ctl, songs| ctl.prompt_new_playlist(songs)),
+            ("pl-new", _) => self.with_songs_of(target, true, |ctl, songs| ctl.prompt_new_playlist(songs), |_| {}),
             ("save-playlist", Target::Songs { songs, .. }) => self.prompt_new_playlist(songs.clone()),
             ("export", Target::Playlist { id, name }) => self.export_playlist(id.clone(), name.clone()),
             ("star", Target::Song { song, .. }) | ("unstar", Target::Song { song, .. }) => {
@@ -1084,7 +1093,7 @@ impl Controller {
             (other, _) => {
                 if let Some(playlist_id) = other.strip_prefix("pl:") {
                     let playlist_id = playlist_id.to_string();
-                    self.with_songs(target, move |ctl, songs| ctl.add_to_playlist(playlist_id, songs));
+                    self.with_songs_of(target, true, move |ctl, songs| ctl.add_to_playlist(playlist_id, songs), |_| {});
                 }
             }
         }
@@ -1436,13 +1445,12 @@ impl Controller {
     }
 
     pub fn prompt_new_playlist(self: &Rc<Self>, songs: Vec<Song>) {
-        let asked = !songs.is_empty();
-        let songs: Vec<Song> = songs.into_iter().filter(crate::ids::may_like_or_add).collect();
-        if asked && songs.is_empty() {
-            return self.toast(crate::ids::NOT_YOURS);
-        }
+        let (songs, left_out) = match crate::ids::for_a_playlist(songs) {
+            Ok(songs) => songs,
+            Err(why) => return self.toast(why),
+        };
         *self.prompt.borrow_mut() = Some(PromptAction::CreatePlaylist(songs));
-        self.open_prompt("Name your playlist", "", "Create playlist", Some(""), false);
+        self.open_prompt("Name your playlist", if left_out { crate::ids::LEFT_OUT } else { "" }, "Create playlist", Some(""), false);
     }
 
     /// Closing the popup returns the keyboard to the item that opened it.
@@ -1626,10 +1634,10 @@ impl Controller {
         if nexus_core::playlists::read_only(&playlist_id) {
             return self.toast(READ_ONLY);
         }
-        let songs: Vec<Song> = songs.into_iter().filter(crate::ids::may_like_or_add).collect();
-        if songs.is_empty() {
-            return self.toast(crate::ids::NOT_YOURS);
-        }
+        let (songs, left_out) = match crate::ids::for_a_playlist(songs) {
+            Ok(songs) => songs,
+            Err(why) => return self.toast(why),
+        };
         let id = playlist_id.clone();
         // The add ends in words by the limit from this press, check and add together (C66).
         let name = self.listening_playlist_name(&playlist_id).unwrap_or_else(|| "playlist".into());
@@ -1643,28 +1651,29 @@ impl Controller {
                 }
                 // If the playlist can't be read, add without the check: the add reads it
                 // itself, and will report whatever is wrong.
-                let Ok(playlist) = result else { return ctl.add_songs_to_playlist(playlist_id, songs, None, Some(number)) };
+                let Ok(playlist) = result else { return ctl.add_songs_to_playlist(playlist_id, songs, left_out, None, Some(number)) };
                 // Note what's in it now, so the songs about to be added can be told apart.
                 ctl.notice_added(&playlist_id, &playlist.songs);
                 let now: Vec<String> = playlist.songs.iter().map(|song| song.id.clone()).collect();
                 let mut fresh = crate::playlists::not_in(&now, songs.iter().map(|song| song.id.as_str()));
                 if fresh.is_empty() {
                     ctl.edit_answered(number, &format!("playlist:{playlist_id}"));
-                    return ctl.toast(crate::playlists::ALREADY);
+                    return ctl.toast(and_left_out(crate::playlists::ALREADY.into(), left_out));
                 }
                 let mut new = songs;
                 // (Each once, where it is chosen first.)
                 new.retain(|song| fresh.iter().position(|id| *id == song.id).map(|at| fresh.remove(at)).is_some());
-                ctl.add_songs_to_playlist(playlist_id, new, Some(now), Some(number));
+                ctl.add_songs_to_playlist(playlist_id, new, left_out, Some(now), Some(number));
             },
         );
     }
 
     /// The songs go in at once, wherever the playlist is shown, and the server is told (B2).
+    /// `left_out`: others were chosen with them that no playlist takes, which is said.
     /// `read`: what the playlist holds, if that was just read; else songs may be in it already.
     /// Not answered by the limit (`limit`, begun at the press, or now), they come out again with
     /// words (C66).
-    fn add_songs_to_playlist(self: &Rc<Self>, playlist_id: String, songs: Vec<Song>, read: Option<Vec<String>>, limit: Option<u64>) {
+    fn add_songs_to_playlist(self: &Rc<Self>, playlist_id: String, songs: Vec<Song>, left_out: bool, read: Option<Vec<String>>, limit: Option<u64>) {
         if self.refuse_playlist_edit_offline() {
             if let Some(number) = limit {
                 self.edit_answered(number, &format!("playlist:{playlist_id}"));
@@ -1727,7 +1736,8 @@ impl Controller {
                         ctl.playlist_edited_here(&hinted, crate::controller::own_lists::ListEdit::Unappend(there));
                     }
                     ctl.list_changed(&key);
-                    ctl.toast(if nothing { crate::playlists::ALREADY.into() } else { format!("Added to “{name}”") });
+                    let said = if nothing { crate::playlists::ALREADY.into() } else { format!("Added to “{name}”") };
+                    ctl.toast(and_left_out(said, left_out));
                     // The playlist as kept (with the songs in) stays, and is asked for again:
                     // on screen, what else changed is taken in without a jump (C59).
                     ctl.list_outdated(&key);
@@ -2126,7 +2136,7 @@ mod recap_tests {
         *ctl.prompt.borrow_mut() = Some(PromptAction::RenamePlaylist("p".into()));
         ctl.prompt_confirmed("Renamed");
         assert_eq!(kinds(take(1)), ["playlist_renamed"]);
-        ctl.add_songs_to_playlist("p".into(), vec![song("added")], None, None);
+        ctl.add_songs_to_playlist("p".into(), vec![song("added")], false, None, None);
         assert_eq!(take(1)[0]["song_ids"], serde_json::json!(["added"]));
         let expected = vec!["present".into()];
         ctl.edit_playlist("p".into(), expected.clone(),
@@ -2304,8 +2314,22 @@ mod flow_tests {
             press();
             assert_eq!(said(), crate::ids::NOT_YOURS);
         }
-        assert!(!ctl.is_starred(&flow) && !ctl.ui.global::<ui::Prompt>().get_open());
+        ctl.rate_song(&flow, 5);
+        assert!(!ctl.is_starred(&flow) && ctl.rating_of(&flow) == 0 && !ctl.ui.global::<ui::Prompt>().get_open());
         assert!(!asked.lock().unwrap().iter().any(|path| path.contains("laylist")), "{asked:?}");
+
+        // Left out of a mix, or missing from one: the question for the new playlist's name says so.
+        let missing = song("shared-song:81c0a9f8:12", 0);
+        ctl.prompt_new_playlist(vec![missing.clone()]);
+        assert_eq!((said().as_str(), ctl.ui.global::<ui::Prompt>().get_open()), (crate::ids::NOT_IN_LIBRARY, false));
+        for (songs, words) in [(vec![own.clone(), flow.clone()], crate::ids::LEFT_OUT), (vec![missing, own.clone()], crate::ids::LEFT_OUT), (vec![own.clone()], ""), (vec![], "")] {
+            let kept = usize::from(!songs.is_empty());
+            ctl.songs_menu(songs.clone(), None, 0., 0.);
+            if songs.is_empty() { ctl.prompt_new_playlist(songs) } else { ctl.menu_activated("pl-new") }
+            assert_eq!(ctl.ui.global::<ui::Prompt>().get_message(), words);
+            assert!(matches!(&*ctl.prompt.borrow(), Some(PromptAction::CreatePlaylist(songs)) if songs.len() == kept));
+            ctl.dismiss_prompt();
+        }
         ctl.release_test_window();
         drop(ctl);
         let _ = std::fs::remove_dir_all(&folder);

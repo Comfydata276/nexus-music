@@ -4249,20 +4249,21 @@ impl Controller {
         };
         let songs: Vec<Song> = self.songs_on(&self.rows_for(row)).into_iter().map(|(_, song)| song).collect();
         let songs: Vec<Song> = songs.into_iter().filter(|s| !s.id.is_empty()).collect();
-        let picked = !songs.is_empty();
+        if songs.is_empty() {
+            return;
+        }
+        if let Some(id) = target.strip_prefix("playlist:") {
+            // (It says itself which it leaves out.)
+            return self.add_to_playlist(id.to_string(), songs);
+        }
         let songs = crate::ids::in_library(songs);
         if songs.is_empty() {
-            if picked {
-                self.toast(crate::ids::NOT_IN_LIBRARY);
-            }
-            return;
+            return self.toast(crate::ids::NOT_IN_LIBRARY);
         }
         if target == "queue" {
             let count = songs.len();
             self.enqueue(songs, false);
             self.toast(if count == 1 { "Added to queue".to_string() } else { format!("{count} songs added to queue") });
-        } else if let Some(id) = target.strip_prefix("playlist:") {
-            self.add_to_playlist(id.to_string(), songs);
         }
     }
 

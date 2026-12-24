@@ -23,6 +23,23 @@ pub fn may_like_or_add(song: &crate::subsonic::Song) -> bool {
 /// Said at a press for such a song that gets there all the same.
 pub const NOT_YOURS: &str = "Songs your music server picks by itself can't be liked or added to a playlist";
 
+/// Those of `songs` that may go in a playlist, and whether any had to be left out; or, of songs of
+/// which none may, why not.
+pub fn for_a_playlist(songs: Vec<crate::subsonic::Song>) -> Result<(Vec<crate::subsonic::Song>, bool), &'static str> {
+    let asked = songs.len();
+    let missing = asked > 0 && songs.iter().all(not_in_library);
+    let songs: Vec<_> = songs.into_iter().filter(may_like_or_add).collect();
+    if asked > 0 && songs.is_empty() {
+        return Err(if missing { NOT_IN_LIBRARY } else { NOT_YOURS });
+    }
+    let left_out = songs.len() < asked;
+    Ok((songs, left_out))
+}
+
+/// Said of a new playlist, or beside "Added to ...", when some of the songs were left out: the
+/// phone's words.
+pub const LEFT_OUT: &str = "Songs that aren't in your library are left out.";
+
 /// `songs` without the entries that stand for no song of the library.
 pub fn in_library(mut songs: Vec<crate::subsonic::Song>) -> Vec<crate::subsonic::Song> {
     songs.retain(|song| !not_in_library(song));

@@ -2204,6 +2204,15 @@ fn an_add_leaves_out_what_the_playlist_has() {
     rig.settle();
     assert_eq!(rig.lib().playlist, ids(&["alder", "birch", "cedar"]));
     assert_eq!(rig.shown(), ids(&["alder", "birch", "cedar"]));
+    assert!(!rig.toast().contains(crate::ids::LEFT_OUT));
+
+    // With them, one that Aurral picked for a playlist of its own: left out, and that is said.
+    ctl.add_to_playlist("p".into(), vec![song("flow-song:6f0d2f2e:1"), song("elder")]);
+    rig.until("told", |_| rig.toast().starts_with("Added to") && rig.toast().ends_with(crate::ids::LEFT_OUT));
+    rig.settle();
+    assert_eq!(rig.lib().playlist, ids(&["alder", "birch", "cedar", "elder"]));
+    ctl.add_to_playlist("p".into(), vec![song("elder"), song("flow-song:6f0d2f2e:1")]);
+    rig.until("told", |_| rig.toast() == format!("Already in this playlist. {}", crate::ids::LEFT_OUT));
 
     rig.hold("/rest/updatePlaylist", 1);
     ctl.add_to_playlist("p".into(), vec![song("dogwood")]);
