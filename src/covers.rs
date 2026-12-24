@@ -404,13 +404,18 @@ fn load_any(client: &Client, dir: &Path, id: &str, size: CoverSize, playlists: &
     }
     // (The copy of its songs kept on this PC may have been read meanwhile.)
     own = playlists.get(id).unwrap_or(own);
-    if !later && !own.sure {
+    // Once more if it changed, or its kept copy was read, while the server was asked.
+    for _ in 0..2 {
+        if later || own.sure {
+            break;
+        }
         match client.playlist(&own.id) {
             Ok(playlist) => own = playlists.read(id, own.turn, &playlist.songs).unwrap_or(own),
             Err(ApiError::Server { code: 70, .. }) => return (Some(own.turn), Err(Miss::NoPicture)),
             Err(_) => later = true,
         }
     }
+    later |= !own.sure;
     let (mut tiles, mut first) = (Vec::new(), "");
     for cover in &own.covers {
         match decode(client, dir, cover, MEDIUM) {
@@ -691,6 +696,11 @@ mod tests {
     /// A music server with a playlist `mine` of songs with these covers, each a colour, and no
     /// picture under any other name; and all it was asked.
     fn with_playlist(covers: &'static [&'static str]) -> (Client, PathBuf, std::sync::Arc<Mutex<Vec<String>>>) {
+        with_playlist_while(covers, || ())
+    }
+
+    /// As `with_playlist`; `meanwhile` happens each time the server is being asked for the songs.
+    fn with_playlist_while(covers: &'static [&'static str], meanwhile: impl Fn() + Send + Sync + 'static) -> (Client, PathBuf, std::sync::Arc<Mutex<Vec<String>>>) {
         use crate::subsonic::fake;
         let asked = std::sync::Arc::new(Mutex::new(Vec::new()));
         let seen = asked.clone();
@@ -698,6 +708,7 @@ mod tests {
             let id = target.split(['?', '&']).find_map(|part| part.strip_prefix("id=")).unwrap_or_default().to_string();
             seen.lock().unwrap().push(format!("{} {id}", target.split(['/', '?']).nth(2).unwrap_or_default()));
             if target.starts_with("/rest/getPlaylist?") {
+                meanwhile();
                 let songs: Vec<String> = covers.iter().enumerate().map(|(n, cover)| format!(r#"{{"id":"s{n}","title":"T","coverArt":"{cover}"}}"#)).collect();
                 return fake::ok(stream, &format!(r#""playlist":{{"id":"mine","name":"Mine","songCount":{},"entry":[{}]}}"#, songs.len(), songs.join(",")));
             }
@@ -766,6 +777,37 @@ mod tests {
         let away = away.unwrap();
         assert!(away.made && away.upgrade_pending && away.edge == 0);
         assert_eq!(corners(&away), corners(&drawn));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// At a start the copy of a playlist kept here is read from disk while the server is asked.
+    #[test]
+    fn a_kept_copy_read_while_the_server_is_asked_is_not_drawn_as_the_playlist_of_now() {
+        let old: Vec<_> = ["red", "green"].map(|cover| crate::subsonic::Song { cover_art: cover.into(), ..Default::default() }).into();
+        let playlists = listed("mine", 1);
+        let (known, kept) = (playlists.clone(), old.clone());
+        let (client, dir, asked) = with_playlist_while(&["blue"], move || { known.songs("mine", &kept, false); });
+        let (turn, drawn) = load_any(&client, &dir, "mine", CoverSize::new(64, 48), &playlists);
+        let drawn = drawn.unwrap();
+        assert_eq!(corners(&drawn), [colour("blue").unwrap(); 4]);
+        assert!(!drawn.upgrade_pending && turn == playlists.turn("mine"));
+        assert_eq!(asked.lock().unwrap().iter().filter(|call| *call == "getPlaylist mine").count(), 2);
+        let _ = fs::remove_dir_all(&dir);
+
+        // Another change each time it is asked: what is known is drawn, and asked for again soon.
+        let playlists = listed("mine", 1);
+        playlists.songs("mine", &old, false);
+        let (known, songs) = (playlists.clone(), Mutex::new(1));
+        let (client, dir, asked) = with_playlist_while(&["blue"], move || {
+            let mut songs = songs.lock().unwrap();
+            *songs += 2;
+            known.listed(&[crate::subsonic::Playlist { id: "mine".into(), cover_art: "mine".into(), song_count: *songs, ..Default::default() }]);
+        });
+        let (_, drawn) = load_any(&client, &dir, "mine", CoverSize::new(64, 48), &playlists);
+        let drawn = drawn.unwrap();
+        assert!(drawn.made && drawn.upgrade_pending && drawn.edge == 0);
+        assert_eq!(corners(&drawn), ["red", "green", "green", "red"].map(|name| colour(name).unwrap()));
+        assert_eq!(asked.lock().unwrap().iter().filter(|call| *call == "getPlaylist mine").count(), 2);
         let _ = fs::remove_dir_all(&dir);
     }
 
