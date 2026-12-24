@@ -809,12 +809,23 @@ fn taking_the_data_as_it_is_cut_at_any_point_ends_up_taken_once() {
     fs::remove_file(apart::place(&setup.state())).unwrap();
     at_every_point("take-as-is", &setup, |root, cut| {
         let now = T0 + 20 * MINUTE;
+        // The number the taking that was cut had given, if it had got as far as the store.
+        let given = match apart::read(&root.state()) {
+            apart::Reading::Found(store) => Some(store.restore),
+            _ => None,
+        };
         if let Err(why) = unlocked(|| Keeper::open(&root.state(), &root.data(), now)) {
             assert!(why.0.contains("take-as-is"), "at {}: {why}", cut.at);
             unlocked(|| keeper::take_as_is(&root.state(), &root.data(), now)).unwrap();
         }
-        let (mut keeper, _) = settled(root, now);
-        assert_eq!(keeper.restore(), 1, "at {}", cut.at);
+        // One new number, given once: carrying on takes no second one, and it stays.
+        let (keeper, _) = settled(root, now);
+        let restore = keeper.restore();
+        keeper.close();
+        assert!(restore > 0 && given.is_none_or(|given| given == restore), "at {}: {given:?}, then {restore}", cut.at);
+        assert!(given.is_some() || !cut.whole(), "at {}: no number in the store", cut.at);
+        let (mut keeper, _) = settled(root, now + MINUTE);
+        assert_eq!((keeper.restore(), keeper.data().meta().unwrap().restore), (restore, restore), "at {}", cut.at);
         assert_eq!(readers(&mut keeper, &ids, now), Vec::<u8>::new(), "at {}", cut.at);
         // With the store lost nothing says which passwords changed since: every account
         // waits for a new one-time code (12.4), and no verifier of the data's is left.
@@ -1511,13 +1522,15 @@ fn with_the_store_lost_no_old_password_or_code_works_after_taking_the_data() {
 /// 8.1, 12.3: a number is never given again. With the store lost and an older copy of the data
 /// taken as it is, what was made after that copy is known to nobody: its account, device and
 /// session numbers must not go to somebody else, however often the same copy is taken. (On a
-/// PC two people share, the next person would find the other's choices.)
+/// PC two people share, the next person would find the other's choices.) Nor may the restore
+/// number come again or go back: an app that holds a later one refuses to carry its waiting
+/// choices over to an earlier.
 #[test]
 fn with_the_store_lost_an_older_copy_taken_gives_no_number_a_second_time() {
     let root = Root::new("numbers-once");
     world(&root);
     let copy = snapshot(&root, &["nexus.db"]);
-    let (mut accounts, mut devices, mut sessions) = (vec![ROOT, ALICE, BOB], vec![], vec![]);
+    let (mut accounts, mut devices, mut sessions, mut restores) = (vec![ROOT, ALICE, BOB], vec![], vec![], vec![]);
     for (round, person) in ["carol", "dave", "erin"].into_iter().enumerate() {
         let now = T0 + (round as u64 + 1) * 10 * MINUTE;
         if round > 0 {
@@ -1526,6 +1539,7 @@ fn with_the_store_lost_an_older_copy_taken_gives_no_number_a_second_time() {
             unlocked(|| keeper::take_as_is(&root.state(), &root.data(), now)).unwrap();
         }
         let (mut keeper, _) = settled(&root, now);
+        restores.push(keeper.restore());
         for n in 0..3 {
             accounts.push(keeper.make_account(&format!("{person}{n}@example.org"), "A made-up name", false, None, now).unwrap());
             devices.push(keeper.vacant_device());
@@ -1537,7 +1551,8 @@ fn with_the_store_lost_an_older_copy_taken_gives_no_number_a_second_time() {
         accounts.push(keeper.make_account(&format!("{person}@example.org"), "A made-up name", false, None, now + MINUTE).unwrap());
         keeper.close();
     }
-    let twice = [("account", accounts), ("device", devices), ("session", sessions)];
+    assert!(restores.is_sorted(), "a restore number went back: {restores:?}");
+    let twice = [("account", accounts), ("device", devices), ("session", sessions), ("restore", restores)];
     let twice: Vec<_> = twice.into_iter().filter(|(_, given)| given.iter().collect::<std::collections::BTreeSet<_>>().len() < given.len()).collect();
     assert!(twice.is_empty(), "numbers given twice: {twice:?}");
 }
