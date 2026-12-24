@@ -77,7 +77,9 @@ impl Downloads {
         if wanted.is_empty() || self.entries.is_empty() {
             return (wanted, false);
         }
-        let index = crate::search::current();
+        // A copy the downloads were not given their ids by (it was read while the library changed, or
+        // the list waits for a move) may have this very file under its new id: it counts for none.
+        let index = crate::search::numbered().filter(|(number, _)| *number == self.followed).map(|(_, index)| index);
         let known = |id: &str| index.as_ref()?.library.songs.iter().find(|song| song.id == id);
         // (Core goes through all the downloads for each song: only for those as large as one.)
         let sizes: HashSet<u64> = self.entries.iter().map(|entry| entry.song.size).collect();
