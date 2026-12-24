@@ -20,7 +20,7 @@ use super::{
     setup::random,
 };
 use crate::{
-    music::aurral::{self as native, Native},
+    music::aurral::{self as native, Login, Native},
     store::{keeper::Keeper, aurral::{self, Admin, Work, WorkKind}},
 };
 
@@ -116,6 +116,11 @@ fn saved_admin(keeper: &Keeper, internal: &str) -> Result<KnownAdmin, MusicProbl
     let admin = Admin::saved(keeper).map_err(|_| SaveFailed)?.filter(|admin| admin.internal == internal).ok_or(NeedsAdmin)?;
     let password = admin.open(keeper, settings.revision).ok_or(NeedsAdmin)?;
     Ok((settings.revision, admin.name.clone(), password))
+}
+
+/// Whether an admin sign-in is saved that can be used at this address.
+pub(crate) fn has_admin(keeper: &Keeper, internal: &str) -> bool {
+    saved_admin(keeper, internal).is_ok()
 }
 
 pub(super) fn password() -> Result<Zeroizing<String>, MusicProblem> {
@@ -243,6 +248,19 @@ enum Plan {
 }
 
 impl Accounts {
+    /// The admin, signed in at Aurral: the sign-in there is, while it lasts.
+    pub(crate) async fn aurral_admin(&self) -> Result<Login, MusicProblem> {
+        let internal = self.music.internal.clone();
+        let (revision, name, password) = self.desk.ask(move |keeper| saved_admin(keeper, &internal)).await.map_err(|_| Busy)??;
+        let api = Native { client: &self.music.client, address: &self.music.internal };
+        self.music.managed.lock().await.admin(&api, revision, &name, &password).await.cloned()
+    }
+
+    /// Aurral did not take this sign-in: the next one signs in anew.
+    pub(crate) async fn aurral_admin_ended(&self, login: &Login) {
+        self.music.managed.lock().await.ended(login);
+    }
+
     pub async fn get_aurral(&self, session: account::Session, request: admin::GetMusicAdmin, passive: bool) -> Answer {
         let internal = self.music.internal.clone();
         let now = (self.clock)();

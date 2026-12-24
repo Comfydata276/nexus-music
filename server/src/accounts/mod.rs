@@ -11,7 +11,7 @@
 //! - [`rows`]: what they read from the data.
 
 mod admin;
-mod aurral;
+pub(crate) mod aurral;
 pub mod admit;
 pub mod check;
 pub mod desk;
@@ -24,7 +24,7 @@ pub mod session;
 pub mod setup;
 
 #[cfg(test)]
-mod bench;
+pub(crate) mod bench;
 #[cfg(test)]
 mod tests;
 

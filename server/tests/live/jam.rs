@@ -315,7 +315,7 @@ async fn on_a_line_that_did_not_ask_sees_nothing_new() {
 }
 
 #[tokio::test]
-async fn todays_apps_read_the_new_hello_and_pass_the_word_over() {
+async fn an_app_of_0_41_reads_the_new_hello_and_is_told_to_update() {
     let rig = Rig::with_jams("jam-hello", &[1]).await;
     let mut wire = Wire::connect(rig.at, None).await;
     let head = wire.request(&format!("GET {} HTTP/1.1\r\nHost: fixture.invalid\r\nX-Nexus-Scheme: https\r\nConnection: close\r\n\r\n", proto::HELLO)).await;
@@ -325,7 +325,7 @@ async fn todays_apps_read_the_new_hello_and_pass_the_word_over() {
     let said = String::from_utf8_lossy(&body);
     assert!(said.contains(r#""jams3""#) && !said.contains(r#""jams""#) && !said.contains(r#""jams2""#));
     let v0_41_28::Found::Backend(hello) = v0_41_28::classify(head.status, body.as_slice()) else { panic!("an app of today refuses it") };
-    assert!(hello.does("accounts") && hello.does("live"), "and signs in and links as before");
+    assert!(!hello.speaks.meets(&v0_41_28::SPEAKS), "it speaks nothing that app does, and that app has words for it");
 }
 
 #[tokio::test]

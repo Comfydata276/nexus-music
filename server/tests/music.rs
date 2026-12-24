@@ -1,12 +1,11 @@
 //! The music login, typed in by an admin, end to end (slice S9; design 9.3 to 9.5): the
 //! program itself on this machine's loopback, spoken to as the proxy speaks to it, against the
-//! TEST Aurral on this machine (never a real one; no request leaves the machine). Its
-//! address is `NEXUS_TEST_AURRAL` (e.g. `http://127.0.0.1:3001`, the test kit's
-//! `scripts/server --instance s9 start`), with its made-up user `tester` / `tester-pass-1`.
+//! TEST Aurral (never a real one), at `NEXUS_TEST_AURRAL`: an address of this machine or of a
+//! container network on it. `NEXUS_TEST_AURRAL_USER` and `NEXUS_TEST_AURRAL_PASSWORD` are an
+//! ordinary user's of it, made up for the tests.
 //!
-//! Run by hand, one at a time (Aurral refuses a name after five wrong tries in twenty
-//! seconds):
-//! `NEXUS_TEST_AURRAL=http://127.0.0.1:3001 cargo test --manifest-path server/Cargo.toml --test music -- --ignored --test-threads 1`
+//! Run by hand, one at a time:
+//! `NEXUS_TEST_AURRAL=http://aurral.test:3001 cargo test --manifest-path server/Cargo.toml --test music -- --ignored --test-threads 1`
 //!
 //! Between the backend and Aurral, in this process: a **forwarder** standing for the
 //! container's own address (`NEXUS_MUSIC_SERVER`, plain HTTP), which the test can switch to
@@ -57,10 +56,20 @@ fn page_headers() -> String {
 }
 
 fn aurral() -> (String, u16) {
-    let address = std::env::var("NEXUS_TEST_AURRAL").expect("NEXUS_TEST_AURRAL: the test Aurral's address, e.g. http://127.0.0.1:3001");
+    let address = std::env::var("NEXUS_TEST_AURRAL").expect("NEXUS_TEST_AURRAL: the test Aurral's address, e.g. http://aurral.test:3001");
     let url = url::Url::parse(&address).unwrap();
-    assert!(matches!(url.host_str(), Some("127.0.0.1" | "localhost")), "the test Aurral is on this machine only");
+    let near = match url.host() {
+        Some(url::Host::Ipv4(at)) => at.is_loopback() || at.octets()[0] == 10,
+        host => host == Some(url::Host::Domain("localhost")),
+    };
+    assert!(near, "the test Aurral is on this machine only");
     (url.host_str().unwrap().to_string(), url.port().unwrap())
+}
+
+/// The test Aurral's ordinary user.
+fn person() -> (String, String) {
+    let given = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not given"));
+    (given("NEXUS_TEST_AURRAL_USER"), given("NEXUS_TEST_AURRAL_PASSWORD"))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -455,7 +464,7 @@ fn plays(between: &Between, handed: &MusicLogin) {
     let text = String::from_utf8_lossy(&songs).to_string();
     let at = text.find(r#""id":""#).expect("a song") + r#""id":""#.len();
     let id: String = text[at..].chars().take_while(|c| *c != '"').collect();
-    let (status, kind, first) = between.device_get(handed, "stream", &format!("&id={id}"), 4_096);
+    let (status, kind, first) = between.device_get(handed, "stream", &format!("&id={}", nexus_core::text::encode(&id)), 4_096);
     assert_eq!(status, 200, "stream");
     assert!(kind.starts_with("audio/"), "stream's type: {kind}");
     assert_eq!(first.len(), 4_096, "the stream's first bytes");
@@ -474,8 +483,9 @@ fn refused<T: std::fmt::Debug>(reply: admin::Reply<T>) -> admin::Refusal {
 /// the salt and token in the answer. A wrong password, the music server down, and the music
 /// server answering a redirect each keep nothing and leave the working login as it was.
 #[test]
-#[ignore = "needs the test Aurral: NEXUS_TEST_AURRAL=http://127.0.0.1:3001"]
+#[ignore = "needs the test Aurral: see the top of the file"]
 fn an_admin_sets_a_music_login_and_the_person_plays_and_no_failure_touches_it() {
+    let (music_user, music_password) = person();
     let folders = Folders::new("milestone");
     let between = Between::start(&folders.root);
     let (_lease, at) = loopback::child();
@@ -495,7 +505,7 @@ fn an_admin_sets_a_music_login_and_the_person_plays_and_no_failure_touches_it() 
     // The login set: the container's address asked, two questions; the address people use
     // never connected to (the lead's ruling of 15:38).
     let asked_before = between.taken.load(Ordering::SeqCst);
-    let (status, reply) = admin.set_music_login(person.person.id, MUSIC_USER, MUSIC_PASSWORD);
+    let (status, reply) = admin.set_music_login(person.person.id, &music_user, &music_password);
     assert_eq!(status, 200, "{reply:?}");
     assert_eq!(between.taken.load(Ordering::SeqCst) - asked_before, 2, "ping and getUser at the container's address");
     assert_eq!(between.fronted.load(Ordering::SeqCst), 0, "the backend connected to the address people use");
@@ -503,7 +513,7 @@ fn an_admin_sets_a_music_login_and_the_person_plays_and_no_failure_touches_it() 
     // The person signs in from a second device: a salt and token in the answer, and it plays.
     let mut phone = sign_in(&backend, with_password(PERSON, PERSONS_PASSWORD), 3);
     let handed = login(std::mem::replace(&mut phone.music, MusicLoginResult::NoneSetYet));
-    assert_eq!((handed.address.as_str(), handed.name.as_str(), handed.count), (between.public().as_str(), MUSIC_USER, 1));
+    assert_eq!((handed.address.as_str(), handed.name.as_str(), handed.count), (between.public().as_str(), music_user.to_ascii_lowercase().as_str(), 1));
     plays(&between, &handed);
     // Asked again: the same login, with a salt of its own.
     let again = login(music_login(&backend, &phone));
@@ -512,7 +522,7 @@ fn an_admin_sets_a_music_login_and_the_person_plays_and_no_failure_touches_it() 
     plays(&between, &again);
 
     // A wrong music password: not kept; the answer says so; the login works on.
-    let (status, reply) = admin.set_music_login(person.person.id, MUSIC_USER, "not the music password");
+    let (status, reply) = admin.set_music_login(person.person.id, &music_user, "not the music password");
     assert_eq!((status, refused(reply)), (403, admin::Refusal::NotAllowed(Denial::MusicLoginRefused)));
     let still = login(music_login(&backend, &phone));
     assert_eq!(still.count, 1);
@@ -520,14 +530,14 @@ fn an_admin_sets_a_music_login_and_the_person_plays_and_no_failure_touches_it() 
 
     // The music server down: not kept; "could not reach it"; the login works on.
     between.set(DOWN);
-    let (status, reply) = admin.set_music_login(person.person.id, MUSIC_USER, MUSIC_PASSWORD);
+    let (status, reply) = admin.set_music_login(person.person.id, &music_user, &music_password);
     assert_eq!((status, refused(reply)), (503, admin::Refusal::NotDealtWith));
     between.set(FORWARD);
     assert_eq!(login(music_login(&backend, &phone)).count, 1);
 
     // The music server answering a redirect: not followed (the trap sees nobody), not kept.
     between.set(REDIRECT);
-    let (status, reply) = admin.set_music_login(person.person.id, MUSIC_USER, MUSIC_PASSWORD);
+    let (status, reply) = admin.set_music_login(person.person.id, &music_user, &music_password);
     assert_eq!((status, refused(reply)), (503, admin::Refusal::NotDealtWith));
     between.set(FORWARD);
     std::thread::sleep(Duration::from_millis(200));
@@ -536,7 +546,7 @@ fn an_admin_sets_a_music_login_and_the_person_plays_and_no_failure_touches_it() 
 
     // A grant is for one change: the login set with the grant of another account's is refused.
     let (request_id, grant) = admin.grant(Action::SetMusicLogin(admin.signed.person.id));
-    let change = TypedMusicLogin { account: person.person.id, name: Name::new(MUSIC_USER).unwrap(), password: MusicPassword::new(MUSIC_PASSWORD).unwrap() };
+    let change = TypedMusicLogin { account: person.person.id, name: Name::new(&music_user).unwrap(), password: MusicPassword::new(&music_password).unwrap() };
     let request = GrantedChange { head: head(admin.signed.restore), request_id, change, grant };
     let (status, _) = backend.post_page(admin::SET_MUSIC_LOGIN, Some(&admin.signed.session), admin::encode(&request).unwrap().bytes());
     assert_eq!(status, 403);
@@ -565,7 +575,7 @@ fn an_admin_sets_a_music_login_and_the_person_plays_and_no_failure_touches_it() 
 
     // The log holds no music password, token or salt.
     let written = backend.stop();
-    for secret in [MUSIC_PASSWORD, "not the music password", handed.token.expose_hex().as_str(), handed.salt.as_str()] {
+    for secret in [music_password.as_str(), "not the music password", handed.token.expose_hex().as_str(), handed.salt.as_str()] {
         assert!(!written.contains(secret), "the log has {secret:?}");
     }
 }
@@ -573,8 +583,9 @@ fn an_admin_sets_a_music_login_and_the_person_plays_and_no_failure_touches_it() 
 /// The sealed login moved or changed in the data does not open; an older copy of the data put
 /// back does not hand out the login it held; the admin typing it again makes it good again.
 #[test]
-#[ignore = "needs the test Aurral: NEXUS_TEST_AURRAL=http://127.0.0.1:3001"]
+#[ignore = "needs the test Aurral: see the top of the file"]
 fn a_sealed_login_tampered_moved_or_put_back_from_an_older_copy_is_not_handed_out() {
+    let (music_user, music_password) = person();
     let folders = Folders::new("sealed");
     let between = Between::start(&folders.root);
     let (_lease, at) = loopback::child();
@@ -590,8 +601,8 @@ fn a_sealed_login_tampered_moved_or_put_back_from_an_older_copy_is_not_handed_ou
     let admin_id = admin.signed.person.id;
     // Both accounts have the same music user's login (the test Aurral's one user), each
     // sealed for its own account.
-    assert_eq!(admin.set_music_login(person.person.id, MUSIC_USER, MUSIC_PASSWORD).0, 200);
-    assert_eq!(admin.set_music_login(admin_id, MUSIC_USER, MUSIC_PASSWORD).0, 200);
+    assert_eq!(admin.set_music_login(person.person.id, &music_user, &music_password).0, 200);
+    assert_eq!(admin.set_music_login(admin_id, &music_user, &music_password).0, 200);
     drop(admin);
     backend.stop();
     let data = folders.data().join("nexus.db");
@@ -620,7 +631,7 @@ fn a_sealed_login_tampered_moved_or_put_back_from_an_older_copy_is_not_handed_ou
     assert_eq!(sign_in(&backend, with_password(PERSON, PERSONS_PASSWORD), 3).music, MusicLoginResult::UnusableNow, "a changed seal opened");
     // The admin types both again: good again, under the next counts.
     let mut admin = Admin::at_the_page(&backend, 100);
-    assert_eq!(admin.set_music_login(person.person.id, MUSIC_USER, MUSIC_PASSWORD).0, 200);
+    assert_eq!(admin.set_music_login(person.person.id, &music_user, &music_password).0, 200);
     let handed = login(sign_in(&backend, with_password(PERSON, PERSONS_PASSWORD), 3).music);
     assert_eq!(handed.count, 2);
     plays(&between, &handed);
@@ -632,7 +643,7 @@ fn a_sealed_login_tampered_moved_or_put_back_from_an_older_copy_is_not_handed_ou
     let copy = nexus_music_server::store::copies::nightly(&folders.data(), now_ms()).unwrap();
     let backend = Serving::start(&settings, at);
     let mut admin = Admin::at_the_page(&backend, 200);
-    assert_eq!(admin.set_music_login(person.person.id, MUSIC_USER, MUSIC_PASSWORD).0, 200);
+    assert_eq!(admin.set_music_login(person.person.id, &music_user, &music_password).0, 200);
     assert_eq!(login(sign_in(&backend, with_password(PERSON, PERSONS_PASSWORD), 3).music).count, 3);
     drop(admin);
     drop(backend);
@@ -643,7 +654,7 @@ fn a_sealed_login_tampered_moved_or_put_back_from_an_older_copy_is_not_handed_ou
     assert_eq!(after.music, MusicLoginResult::UnusableNow, "the older copy's login was handed out");
     // Typed again: handed out again, at a count past every earlier one.
     let mut admin = Admin::at_the_page(&backend, 300);
-    assert_eq!(admin.set_music_login(person.person.id, MUSIC_USER, MUSIC_PASSWORD).0, 200);
+    assert_eq!(admin.set_music_login(person.person.id, &music_user, &music_password).0, 200);
     let handed = login(music_login(&backend, &after));
     assert_eq!(handed.count, 4);
     plays(&between, &handed);

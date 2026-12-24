@@ -12,25 +12,36 @@ use axum::http::header::AUTHORIZATION;
 use axum::routing::post;
 use axum::{Extension, Router};
 use nexus_core::nexus::account::{self, DeviceId, NotSignedIn, RequestHead, SessionId};
-use nexus_core::nexus::admin;
+use nexus_core::nexus::{admin, asks};
 use nexus_core::nexus::kept::{Account, Fingerprint, SessionKind};
 
 use crate::accounts::{admit::Caller, session::Accounts};
 
+mod aurral;
+mod calls;
 mod page;
+mod rows;
+mod work;
+#[cfg(test)]
+mod tests;
+
+pub(crate) use calls::ANSWER_WITHIN;
 
 pub(crate) struct Asks {
     accounts: Arc<Accounts>,
     origin: Option<Arc<str>>,
+    shared: Arc<work::Shared>,
 }
 
 impl Asks {
     pub(crate) fn new(accounts: Arc<Accounts>, origin: Option<Arc<str>>) -> Arc<Self> {
-        Arc::new(Self { accounts, origin })
+        Arc::new(Self { accounts, origin, shared: Default::default() })
     }
 
     pub(crate) fn router(self: &Arc<Self>, base: Router) -> Router {
         base.merge(Router::new()
+            .route(asks::PATH, post(calls::call))
+            .route(admin::asks::PATH, post(calls::everybodys))
             .route(admin::SET_REQUESTS_ENABLED, post(page::set_requests_enabled))
             .with_state(self.clone()))
     }

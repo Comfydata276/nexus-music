@@ -189,8 +189,26 @@ fn nothing_older(state: &Path, folder: &Path) -> Result<(), Refused> {
     if apart::is_older(state) {
         return Err(Refused(data::older(&format!("The store kept apart, {},", apart::place(state).display()))));
     }
+    // Copies alone: the nightly job would thin them out as its own.
+    let folder = copies::folder(folder);
+    let copies: Vec<PathBuf> = match fs::read_dir(&folder) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        read => read.and_then(|entries| entries.map(|entry| entry.map(|entry| entry.path())).collect())
+            .map_err(|error| Refused(format!("The folder of copies, {}, can't be read ({}). Nothing was changed.", folder.display(), error.kind())))?,
+    };
+    if let Some(copy) = copies.iter().find(|copy| data::is_older(copy)) {
+        return Err(Refused(data::older(&format!("The copy {}", copy.display()))));
+    }
+    if !copies.is_empty() && !there(&place) && !there(&apart::place(state)) {
+        return Err(Refused(format!(
+            "{} holds copies of a Nexus server's data, and neither that data nor its store kept apart is there. A new server would clear them away in time. Nothing was changed: give it two new, empty folders as NEXUS_DATA and NEXUS_STATE.",
+            folder.display()
+        )));
+    }
     Ok(())
 }
+
+fn there(place: &Path) -> bool { fs::symlink_metadata(place).is_ok() }
 
 /// Whose data is in `folder`, if there is a data file: read before anything of it is
 /// changed (the review's finding 9).

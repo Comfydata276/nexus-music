@@ -111,7 +111,7 @@ impl Reader {
             fake: Some(transport),
             client: MusicClient::trusting(tokio_rustls::rustls::RootCertStore::empty()),
             internal: String::new(), name: "reader".into(), password: Zeroizing::new(String::new()),
-            next: Instant::now(), clock, identity: "fixture".into(),
+            next: Instant::now(), clock, identity: "fixture".into(), uneven: None,
         }
     }
 }
@@ -119,13 +119,13 @@ impl Reader {
 type Rows = Box<dyn FnMut(usize, usize) -> Option<Vec<String>> + Send + Sync>;
 
 /// Aurral, holding what `shelves` says it does at each look in turn.
-fn aurral(mut shelves: Vec<(usize, u64)>, mut rows: Rows) -> Reader {
+fn aurral(mut shelves: Vec<(u64, u64)>, mut rows: Rows) -> Reader {
     shelves.reverse();
     Reader::fake(std::sync::Arc::new(|| 0), Box::new(move |path, extra| {
         let value = match path {
             "/rest/getScanStatus" => serde_json::json!({"status":"ok","scanStatus":{"scanning":false,"count":shelves.last().unwrap().0}}),
             "/rest/getIndexes" => {
-                assert_eq!(extra, "&ifModifiedSince=253402300799000");
+                assert_eq!(extra, "&ifModifiedSince=253402300799999");
                 serde_json::json!({"status":"ok","indexes":{"ignoredArticles":"The","lastModified":shelves.pop().unwrap().1}})
             }
             "/rest/search3" => {
@@ -150,7 +150,7 @@ async fn oversized_pages_retry_the_same_place_and_keep_the_smaller_size() {
         (place != 200 || size <= 50).then(|| (place..(place + size).min(251)).map(name).collect())
     }));
     let shelf = reader.shelf().await.unwrap();
-    assert_eq!(reader.list(&shelf).await.unwrap(), (0..251).map(name).collect());
+    assert_eq!(reader.list(shelf).await.unwrap(), (0..251).map(name).collect());
 }
 
 #[tokio::test(start_paused = true)]
@@ -159,7 +159,7 @@ async fn a_short_page_in_the_middle_does_not_end_the_listing() {
         Some((place..(place + size).min(400)).filter(|&i| i != 7).map(name).collect())));
     let shelf = reader.shelf().await.unwrap();
     // The library's time moved while it was read, and yet every recording was met.
-    assert_eq!(reader.list(&shelf).await.unwrap().len(), 399);
+    assert_eq!(reader.list(shelf).await.unwrap().len(), 399);
 }
 
 #[tokio::test(start_paused = true)]
@@ -168,7 +168,25 @@ async fn a_recording_not_met_is_never_taken_for_one_that_went() {
     for (after, said) in [((10, 5), Failure::Mismatch), ((10, 6), Failure::Scanning), ((9, 6), Failure::Scanning)] {
         let mut reader = aurral(vec![(10, 5), after], short());
         let shelf = reader.shelf().await.unwrap();
-        assert_eq!(reader.list(&shelf).await, Err(said));
+        assert_eq!(reader.list(shelf).await, Err(said));
+    }
+}
+
+/// Aurral may count a recording that it lists nowhere. Refusing the listing every time would
+/// leave every lyric out for one song.
+#[tokio::test(start_paused = true)]
+async fn the_same_difference_twice_with_nothing_changed_is_how_aurral_counts() {
+    let nine = || -> Rows { Box::new(|size, place| Some((place..(place + size).min(9)).map(name).collect())) };
+    let mut reader = aurral(vec![(10, 5); 4], nine());
+    let shelf = reader.shelf().await.unwrap();
+    assert_eq!(reader.list(shelf).await, Err(Failure::Mismatch));
+    let shelf = reader.shelf().await.unwrap();
+    assert_eq!(reader.list(shelf).await.unwrap().len(), 9);
+    // Another time of the library's is another library: it is asked twice again.
+    let mut reader = aurral(vec![(10, 5), (10, 5), (10, 6), (10, 6)], nine());
+    for _ in 0..2 {
+        let shelf = reader.shelf().await.unwrap();
+        assert_eq!(reader.list(shelf).await, Err(Failure::Mismatch));
     }
 }
 
@@ -176,7 +194,7 @@ async fn a_recording_not_met_is_never_taken_for_one_that_went() {
 async fn paging_that_goes_nowhere_stops() {
     let mut reader = aurral(vec![(10, 5)], Box::new(|_, _| Some((0..10).map(name).collect())));
     let shelf = reader.shelf().await.unwrap();
-    assert_eq!(reader.list(&shelf).await, Err(Failure::BadItem));
+    assert_eq!(reader.list(shelf).await, Err(Failure::BadItem));
 }
 
 #[tokio::test(start_paused = true)]
@@ -204,6 +222,6 @@ async fn a_single_huge_song_stops_at_one() {
     }));
     let shelf = reader.shelf().await.unwrap();
     let start = Instant::now();
-    assert_eq!(reader.list(&shelf).await, Err(Failure::Oversized));
+    assert_eq!(reader.list(shelf).await, Err(Failure::Oversized));
     assert!(start.elapsed() >= Duration::from_millis(7 * 250));
 }

@@ -15,7 +15,7 @@
 
 use axum::http::StatusCode;
 use nexus_core::nexus::jam::ids::{self, Target};
-use nexus_core::nexus::{account, admin, diag, events, proto};
+use nexus_core::nexus::{account, admin, asks, diag, events, proto};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::bounds::{BODY_MAX_BYTES, HEAD_MAX_BYTES, HEAD_MAX_HEADERS};
@@ -341,6 +341,8 @@ pub const ROUTES: &[Route] = &[
     Route::new(admin::REQUEST_GRANT, "POST", account::PASSWORD_REQUEST_MAX_BYTES),
     Route::new(admin::SET_MUSIC_LOGIN, "POST", account::PASSWORD_REQUEST_MAX_BYTES),
     Route::new(admin::SET_REQUESTS_ENABLED, "POST", account::GRANTED_CHANGE_MAX_BYTES),
+    Route::new(asks::PATH, "POST", asks::CALL_MAX_BYTES),
+    Route::new(admin::asks::PATH, "POST", account::SMALL_REQUEST_MAX_BYTES),
     Route::new(admin::SET_MUSIC_SERVER, "POST", account::GRANTED_CHANGE_MAX_BYTES),
     Route::new(admin::GET_MUSIC_SERVER, "POST", account::SMALL_REQUEST_MAX_BYTES),
     Route::new(admin::GET_MUSIC_ADMIN, "POST", account::SMALL_REQUEST_MAX_BYTES),

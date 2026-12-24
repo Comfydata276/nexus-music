@@ -104,7 +104,22 @@ fn an_older_servers_folders_are_refused_and_left_byte_for_byte() {
             let _ = fs::remove_file(store_only.data().join(file));
         }
         refused_and_untouched(&store_only, &format!("{what}, its store alone"));
+
+        // Its nightly copies alone: a new server would thin them out as its own.
+        let copies_only = Root::new(&format!("fresh-copies-{form}-{ahead}"));
+        fs::create_dir_all(copies::folder(&copies_only.data())).unwrap();
+        fs::copy(data::place(&both.data()), copies::folder(&copies_only.data()).join(format!("nightly-000007-{T0}.db"))).unwrap();
+        fs::copy(data::place(&ours.data()), copies_only.path.join("a-1.x-copy.db")).unwrap();
+        refused_and_untouched(&copies_only, &format!("{what}, its copies alone"));
     }
+    // A 1.x server's copies with nothing else: no new server is made among them either.
+    let left = Root::new("fresh-copies-ours");
+    fs::create_dir_all(copies::folder(&left.data())).unwrap();
+    fs::copy(data::place(&ours.data()), copies::folder(&left.data()).join(format!("nightly-000007-{T0}.db"))).unwrap();
+    let before = (everything(&left.data()), everything(&left.state()));
+    let why = unlocked(|| Keeper::open(&left.state(), &left.data(), FROM)).err().unwrap().0;
+    assert!(why.contains("holds copies") && why.contains("two new, empty folders"), "{why}");
+    assert!((everything(&left.data()), everything(&left.state())) == before);
 }
 
 /// An old copy given to a 1.x server: refused, the copy and the server's own data as they were.

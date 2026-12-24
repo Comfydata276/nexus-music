@@ -437,9 +437,9 @@ async fn malformed_slow_and_redirected_openings_are_refused_at_the_gate() {
         (good.replace("X-Nexus-Scheme:", "Cookie: example=fixture\r\nX-Nexus-Scheme:"), 400),
         (good.replace("X-Nexus-Scheme:", "Content-Length: 1\r\nX-Nexus-Scheme:"), 413),
         (good.replace("X-Nexus-Scheme:", "Transfer-Encoding: chunked\r\nX-Nexus-Scheme:"), 400),
-        (good.replace("X-Nexus-Scheme:", "X-Nexus-Speaks: 1,1\r\nX-Nexus-Scheme:"), 400),
+        (good.replace("X-Nexus-Scheme:", "X-Nexus-Speaks: 2,2\r\nX-Nexus-Scheme:"), 400),
         (good.replace("dGhlIHNhbXBsZSBub25jZQ==", "not-a-key"), 400),
-        (good.replace("X-Nexus-Speaks: 1,1", "X-Nexus-Speaks: 01,1"), 400),
+        (good.replace("X-Nexus-Speaks: 2,2", "X-Nexus-Speaks: 02,2"), 400),
         (format!("{good}x"), 400),
     ] {
         let mut socket = Wire::connect(rig.at, None).await;

@@ -538,7 +538,7 @@ fn overview_reads_two_devices_and_only_the_sessions_account() {
     assert_eq!(fixture.post(events::stats::PATH, None, ask.bytes()).0, 401);
     assert_eq!(fixture.post_with(events::stats::PATH, Some(&page), BROWSER, ask.bytes()).0, 403);
     assert_eq!(fixture.post(events::stats::PATH, Some(&first), br#"{
-        "head":{"speaks":[1,1],"restore":0},"span":{"from_ms":10,"before_ms":10}
+        "head":{"speaks":[2,2],"restore":0},"span":{"from_ms":10,"before_ms":10}
     }"#).0, 400);
 
     let latest = fixture.stats(&first, &stamp, None);
@@ -1176,14 +1176,14 @@ fn a_page_cannot_spend_a_grant_that_locks_out_its_own_administrator() {
     ].into_iter().enumerate() {
         let request_id = id + 1;
         let request = format!(
-            r#"{{"head":{{"speaks":[1,1],"restore":{restore}}},"change":{{"request_id":{request_id},"action":{{"{action}":{target}}}}},"password":"{PASSWORD}"}}"#,
+            r#"{{"head":{{"speaks":[2,2],"restore":{restore}}},"change":{{"request_id":{request_id},"action":{{"{action}":{target}}}}},"password":"{PASSWORD}"}}"#,
         );
         let (status, grant) = fixture.post_with(nexus_core::nexus::admin::REQUEST_GRANT, Some(&admin), BROWSER, request.as_bytes());
         assert_eq!(status, 200, "grant issued for the spend test");
         let grant = json::<String>(&grant, "$.done.grant");
         let path = format!("/nexus/api/admin/{}", action.replace('_', "-"));
         let request = format!(
-            r#"{{"head":{{"speaks":[1,1],"restore":{restore}}},"request_id":{request_id},"grant":"{grant}","change":{change}}}"#,
+            r#"{{"head":{{"speaks":[2,2],"restore":{restore}}},"request_id":{request_id},"grant":"{grant}","change":{change}}}"#,
         );
         let (status, refusal) = fixture.post_with(&path, Some(&admin), BROWSER, request.as_bytes());
         assert_eq!(status, 403);

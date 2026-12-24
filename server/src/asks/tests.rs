@@ -1,0 +1,816 @@
+//! Requests against a stand-in for Aurral 3.5.2, which keeps a library, jobs and albums as it
+//! does and answers in its words (from the answers recorded of the real one). Made-up names.
+
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, Mutex};
+
+use axum::body::{Body, Bytes};
+use axum::extract::State as Of;
+use axum::http::{HeaderMap, Method, Request, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::{Extension, Router};
+use base64::Engine;
+use nexus_core::nexus::account::{self, AccountId, SignedIn};
+use nexus_core::nexus::admin::{self, asks as listed};
+use nexus_core::nexus::asks::{self, Album, Answer, Call, Kinds, Mbid, Message, Refusal, Row, Song, State, Text, What, Which, Why, Words};
+use nexus_core::nexus::kept::{Fingerprint, SessionKind};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use super::Asks;
+use super::rows::Pace;
+use super::work::Sent;
+use crate::accounts::admit::Caller;
+use crate::accounts::bench::{self, Bench, Made};
+use crate::accounts::music::MusicSide;
+use crate::music::MusicClient;
+use crate::store::aurral::{Admin, Work, WorkKind, install};
+
+const MINUTE: u64 = 60_000;
+const DAY: u64 = 24 * 60 * MINUTE;
+const NEXUS_PASSWORD: &str = "a made-up password of the test's";
+const ORIGIN: &str = "https://nexus.example.test";
+const HOLLOW: &str = "35a1b8b2-8392-4f26-a8bc-f292658865a4";
+const ISOBAR: &str = "bc26c623-4555-44ca-ac53-ea8d9851c0d9";
+const SALT_LEDGER: &str = "84bd2cef-049f-43a8-ae25-2df8a6ea8a77";
+
+struct Job { id: String, status: &'static str, title: String, artist: String, by: String, alone: bool }
+
+struct Record { number: u64, songs: Vec<String>, unreleased: bool, watched: bool }
+
+#[derive(Default)]
+struct World {
+    /// In the library: (title, artist).
+    library: HashSet<(String, String)>,
+    jobs: Vec<Job>,
+    /// What the catalogue knows, by ID: albums that can be asked for.
+    albums: BTreeMap<String, Record>,
+    /// Every call but the admin's sign-in: who, how and where.
+    calls: Vec<(String, Method, String)>,
+    /// The next call to a place that starts so gets this instead.
+    refuse: Vec<(&'static str, u16, &'static str)>,
+    away: bool,
+    /// Hangs on to a question for the album or song asked for until told.
+    hold: Option<Arc<tokio::sync::Notify>>,
+    made: u64,
+}
+
+impl World {
+    fn job(&mut self, title: &str, artist: &str, by: &str, alone: bool) -> String {
+        if let Some(job) = self.jobs.iter_mut().find(|job| job.title == title && job.artist == artist) {
+            if matches!(job.status, "failed" | "cancelled") { job.status = "pending"; }
+            return job.id.clone();
+        }
+        self.made += 1;
+        let id = format!("0000{:04}-job", self.made);
+        self.jobs.push(Job { id: id.clone(), status: "pending", title: title.into(), artist: artist.into(), by: by.into(), alone });
+        id
+    }
+
+    fn set(&mut self, title: &str, status: &'static str) {
+        self.jobs.iter_mut().find(|job| job.title == title).expect("a job of that name").status = status;
+    }
+
+    /// The download has ended and the library has the song.
+    fn arrive(&mut self, title: &str) {
+        let job = self.jobs.iter_mut().find(|job| job.title == title).expect("a job of that name");
+        job.status = "done";
+        self.library.insert((job.title.clone(), job.artist.clone()));
+    }
+
+    fn status(&self, album: &Record) -> Value {
+        let mut counts = json!({"total": album.songs.len(), "available": 0, "missing": 0, "pending": 0, "downloading": 0, "done": 0,
+            "cancel_requested": 0, "cancelled": 0, "saved": 0, "blocked": 0, "failed": 0});
+        for title in &album.songs {
+            let word = if self.library.iter().any(|(known, _)| known == title) { "available" }
+                else { self.jobs.iter().find(|job| job.title == *title).map_or("missing", |job| job.status) };
+            counts[word] = json!(counts[word].as_u64().unwrap() + 1);
+        }
+        let some = |word: &str| counts[word].as_u64().unwrap() > 0;
+        let (status, code) = if album.unreleased { ("unreleased", None) }
+            else if counts["available"] == counts["total"] { ("complete", None) }
+            else if some("blocked") { ("blocked", Some("review_required")) }
+            else if some("downloading") { ("downloading", None) }
+            else if some("pending") { (if some("available") { "partial" } else { "queued" }, None) }
+            else if some("available") { ("partial", Some("source_failed")) }
+            else if some("failed") { ("failed", Some("source_failed")) }
+            else if some("cancelled") { ("cancelled", None) }
+            else { ("missing", None) };
+        json!({"libraryId": album.number.to_string(), "status": status, "counts": counts, "requestGroupId": "0a-group",
+            "recovery": code.map(|code| json!({"code": code, "message": "Soulseek: /downloads/secret-path"}))})
+    }
+}
+
+fn recorded() -> Value { serde_json::from_str(include_str!("../../tests/fixtures/aurral-3.5.2/catalogue.json")).unwrap() }
+
+fn say(status: u16, body: Value) -> Response { (StatusCode::from_u16(status).unwrap(), body.to_string()).into_response() }
+
+async fn aurral(Of(world): Of<Arc<Mutex<World>>>, method: Method, uri: Uri, headers: HeaderMap, bytes: Bytes) -> Response {
+    let path = uri.path().to_owned();
+    let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    if path == "/api/auth/login" {
+        if world.lock().unwrap().away { return say(502, Value::Null); }
+        return say(200, json!({"token": "0b".repeat(32), "expiresAt": 1_900_000_000_000u64, "user": {"id": 1, "username": "operator", "role": "admin", "permissions": {}}}));
+    }
+    let said = headers["authorization"].to_str().unwrap();
+    let who = match said.strip_prefix("Basic ") {
+        Some(pair) => String::from_utf8(base64::engine::general_purpose::STANDARD.decode(pair).unwrap()).unwrap().split_once(':').unwrap().0.to_owned(),
+        None => "admin".to_owned(),
+    };
+    let hold = if method == Method::POST { world.lock().unwrap().hold.clone() } else { None };
+    let mut world = world.lock().unwrap();
+    world.calls.push((who.clone(), method.clone(), path.clone()));
+    if world.away { return (StatusCode::BAD_GATEWAY, "<html>down</html>").into_response(); }
+    if let Some(at) = world.refuse.iter().position(|(start, _, _)| path.starts_with(start)) {
+        let (_, status, text) = world.refuse.remove(at);
+        return (StatusCode::from_u16(status).unwrap(), [("retry-after", "7")], text).into_response();
+    }
+    let asked: BTreeMap<String, String> = url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes()).into_owned().collect();
+    let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    match (method.as_str(), parts.as_slice()) {
+        ("GET", ["api", "health", "live"]) => say(200, json!({"status": "ok"})),
+        ("GET", ["api", "library", "downloads", "track"]) => {
+            let there = world.library.contains(&(asked["trackName"].clone(), asked["artistName"].clone()));
+            say(200, json!({"owned": there.then(|| json!({"id": "1", "title": asked["trackName"], "trackMbid": ISOBAR}))}))
+        }
+        ("POST", ["api", "library", "downloads", "track"]) => {
+            let (title, artist) = (body["trackName"].as_str().unwrap(), body["artistName"].as_str().unwrap());
+            if world.library.contains(&(title.into(), artist.into())) { return say(200, json!({"success": true, "alreadyOwned": true, "queued": false})); }
+            let id = world.job(title, artist, &who, true);
+            drop(world);
+            if let Some(hold) = hold { hold.notified().await; }
+            say(202, json!({"success": true, "queued": true, "jobId": id}))
+        }
+        ("POST", ["api", "library", "albums", "request"]) => {
+            let id = body["albumMbid"].as_str().unwrap().to_owned();
+            let Some(mut album) = world.albums.remove(&id) else {
+                return say(503, json!({"error": "Album metadata is unavailable; the request can be retried", "code": "metadata_unavailable"}));
+            };
+            album.watched = true;
+            let artist = body["artistName"].as_str().unwrap();
+            let wanted: Vec<String> = album.songs.iter().filter(|title| !world.library.iter().any(|(known, _)| known == *title)).cloned().collect();
+            let jobs: Vec<String> = if album.unreleased { Vec::new() } else { wanted.iter().map(|title| world.job(title, artist, &who, false)).collect() };
+            let status = world.status(&album);
+            let answer = json!({"success": true, "artist": {"id": "388"}, "album": {"id": album.number.to_string(), "jobIds": jobs,
+                "requestGroupId": "0a-group", "albumStatus": {"status": status["status"], "counts": status["counts"], "recovery": status["recovery"]}}});
+            world.albums.insert(id, album);
+            say(201, answer)
+        }
+        ("POST", ["api", "library", "albums", "lookup", "batch"]) => {
+            let mut rows = recorded()["lookup"].clone();
+            rows.as_object_mut().unwrap().retain(|id, _| body["mbids"].as_array().unwrap().iter().any(|asked| asked == id.as_str()));
+            say(200, rows)
+        }
+        ("POST", ["api", "library", "albums", number, "cancel"]) => {
+            let titles = world.albums.values().find(|album| album.number.to_string() == *number).unwrap().songs.clone();
+            let mut stopped = 0;
+            for job in &mut world.jobs {
+                if titles.contains(&job.title) && !matches!(job.status, "done" | "failed" | "cancelled") { job.status = "cancelled"; stopped += 1; }
+            }
+            if stopped == 0 { say(409, json!({"error": "Nothing to cancel"})) } else { say(200, json!({"cancelled": stopped})) }
+        }
+        ("PUT", ["api", "library", "albums", number]) => {
+            assert_eq!((who.as_str(), &body), ("admin", &json!({"monitored": false})));
+            world.albums.values_mut().find(|album| album.number.to_string() == *number).unwrap().watched = false;
+            say(200, json!({"id": number, "monitored": false}))
+        }
+        ("GET", ["api", "search", "link"]) => match recorded()["links"].get(&asked["url"]) {
+            Some(link) if link.get("code").is_some() => say(link["status"].as_u64().unwrap() as u16, json!({"error": "Failed to resolve link", "code": link["code"]})),
+            Some(link) => say(200, link.clone()),
+            None => say(400, json!({"error": "Failed to resolve link", "code": "LINK_UNSUPPORTED"})),
+        },
+        ("GET", ["api", "library", "downloads", "status"]) => {
+            let ids: HashSet<&str> = asked["albumIds"].split(',').collect();
+            say(200, Value::Object(world.albums.values().filter(|album| ids.contains(album.number.to_string().as_str()))
+                .map(|album| (album.number.to_string(), world.status(album))).collect()))
+        }
+        ("GET", ["api", "playlists", "jobs"]) => {
+            say(200, world.jobs.iter().filter(|job| asked.get("status").is_none_or(|status| job.status == status))
+                .map(|job| json!({"id": job.id, "status": job.status, "trackName": job.title, "artistName": job.artist, "error": "Soulseek: /downloads/secret-path"})).collect())
+        }
+        ("POST", ["api", "playlists", "jobs", id, what]) => {
+            let Some(job) = world.jobs.iter_mut().find(|job| job.id == *id) else { return say(404, json!({"error": "Track not found"})); };
+            if who != "admin" && job.by != who { return say(403, json!({"error": "Forbidden"})); }
+            if *what == "deny" {
+                if job.status != "blocked" { return say(404, json!({"error": "Blocked job not found"})); }
+                job.status = "pending";
+                return say(200, json!({"success": true}));
+            }
+            let ended = matches!(job.status, "done" | "cancelled" | "blocked") || (job.status == "failed" && !job.alone);
+            if *what == "cancel" && ended || job.status == "done" { return say(409, json!({"error": "Track download is already finished", "status": job.status})); }
+            job.status = if *what == "cancel" { "cancelled" } else { "pending" };
+            say(200, json!({"jobId": id, "status": job.status}))
+        }
+        ("GET", ["api", "search", "unified"]) => {
+            assert_eq!(asked["limit"], "30");
+            match recorded()["search"].get(asked["q"].to_lowercase()) {
+                Some(found) => say(200, found.clone()),
+                None => say(200, json!({"query": asked["q"], "status": "unavailable", "top": null, "artists": [], "albums": [], "tracks": [], "labels": []})),
+            }
+        }
+        ("GET", ["api", "artists", "release-group", id, rest @ ..]) => {
+            let kind = if rest.is_empty() { "groups" } else { "tracks" };
+            recorded()[kind].get(*id).map_or_else(|| say(404, json!({"error": "Release not found"})), |page| say(200, page.clone()))
+        }
+        ("GET", ["api", "artists", id]) => say(200, recorded()["artists"][*id].clone()),
+        _ => say(404, json!({"error": "Not Found"})),
+    }
+}
+
+struct Rig {
+    bench: Bench,
+    made: Vec<Made>,
+    asks: Arc<Asks>,
+    world: Arc<Mutex<World>>,
+    router: Router,
+    signed: Vec<SignedIn>,
+    away: usize,
+    last: u64,
+    number: u64,
+}
+
+impl Rig {
+    /// A server with an admin, Ana and Ben, who each have an Aurral login.
+    fn new(test: &str) -> Rig { Rig::with(test, true) }
+
+    fn with(test: &str, set_up: bool) -> Rig {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let music = MusicSide::new(MusicClient::trusting(tokio_rustls::rustls::RootCertStore::empty()), address.clone());
+        let people = [("operator@example.test", true), ("ana@example.test", false), ("ben@example.test", false)];
+        let (bench, made) = Bench::with_music(&format!("asks-{test}"), &people, music);
+        let world = Arc::new(Mutex::new(World::default()));
+        let app = Router::new().fallback(aurral).with_state(world.clone());
+        bench.runtime.spawn(async move { axum::serve(tokio::net::TcpListener::from_std(listener).unwrap(), app).await.unwrap() });
+        let signed = made.iter().enumerate()
+            .map(|(at, made)| bench::signed_in(&bench.sign_in(bench::with_code(&made.code, NEXUS_PASSWORD), at as u8 + 1))).collect();
+        if set_up {
+            let names: Vec<_> = made.iter().zip(["operator", "ana", "ben"]).map(|(made, name)| (made.number, name)).collect();
+            bench.runtime.block_on(bench.accounts.desk.ask(move |keeper| {
+                Admin::save(keeper, 1, &address, "operator", "a made-up password", bench::START).unwrap();
+                for (account, name) in names {
+                    let work = Work {
+                        account, restore: keeper.restore(), count: 0, internal: address.clone(), username: name.into(),
+                        cutoff: false, retain_user: false, failures: 0, due: 0, cutoff_since: None, last_problem: None,
+                        kind: WorkKind::Create { candidate: Vec::new(), user_id: Some(account.to_string()) },
+                    };
+                    install(keeper, &work, &account.to_string(), "a made-up password", bench::START).unwrap();
+                }
+            })).unwrap();
+        }
+        let asks = Asks::new(bench.accounts.clone(), Some(ORIGIN.into()));
+        let router = asks.router(Router::new());
+        Rig { bench, made, asks, world, router, signed, away: 0, last: 0, number: 0 }
+    }
+
+    fn world(&self) -> std::sync::MutexGuard<'_, World> { self.world.lock().unwrap() }
+
+    fn send(&self, path: &str, who: usize, session: &SignedIn, kind: SessionKind, page: bool, body: Vec<u8>) -> (u16, Vec<u8>) {
+        let hash = Fingerprint::of(session.session.expose_bytes());
+        let number = self.made[who].number;
+        let device = self.bench.runtime.block_on(self.bench.accounts.desk.ask(move |keeper| {
+            let account = keeper.load(number).unwrap();
+            account.rows().devices.iter().find(|(_, row)| row.session.as_ref().is_some_and(|session| session.hash == hash)).map(|(id, _)| *id).unwrap()
+        })).unwrap();
+        let caller = Caller { account: AccountId::new(number).unwrap(), device, session: session.session_id, kind };
+        let mut request = Request::post(path).header("authorization", session.session.authorization().as_str());
+        if page { request = request.header("origin", ORIGIN).header("x-nexus-admin", "1"); }
+        let router = self.router.clone().layer(Extension(caller));
+        self.bench.runtime.block_on(async move {
+            let answer = router.oneshot(request.body(Body::from(body)).unwrap()).await.unwrap();
+            (answer.status().as_u16(), axum::body::to_bytes(answer.into_body(), usize::MAX).await.unwrap().to_vec())
+        })
+    }
+
+    fn call(&self, who: usize, call: Call) -> Answer {
+        let session = &self.signed[who];
+        let body = serde_json::to_vec(&Message { head: bench::head(session.restore), call }).unwrap();
+        let (status, bytes) = self.send(asks::PATH, who, session, SessionKind::App, false, body);
+        assert!(!String::from_utf8_lossy(&bytes).contains("secret-path"), "Aurral's own words are not passed on");
+        match account::read_reply::<Answer>(status, &bytes).unwrap() {
+            account::Reply::Done { result, .. } => result,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn ask(&mut self, who: usize, what: What) -> Row {
+        self.number += 1;
+        match self.call(who, Call::Ask { request_id: account::RequestId::new(self.number).unwrap(), what }) {
+            Answer::Row { row } => row,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// As the loop does it: tells Aurral of everything that may be told now.
+    fn told(&mut self) -> std::time::Duration {
+        for _ in 0..2_100 {
+            match self.bench.runtime.block_on(self.asks.send_one(self.last, &mut self.away)) {
+                Sent::One(account) => self.last = account,
+                Sent::Wait(wait) => return wait,
+            }
+        }
+        panic!("it goes on telling Aurral");
+    }
+
+    fn look(&self) -> Pace { self.bench.runtime.block_on(self.asks.look(false)) }
+
+    fn mine(&self, who: usize) -> Vec<Row> {
+        match self.call(who, Call::Mine { before: None, which: Which::All }) { Answer::Mine { rows, .. } => rows, other => panic!("{other:?}") }
+    }
+
+    fn state(&self, who: usize) -> (State, Option<Why>) { let rows = self.mine(who); (rows[0].state, rows[0].why) }
+
+    fn page(&self) -> SignedIn {
+        bench::signed_in(&self.bench.sign_in_at_the_page(bench::with_password(self.made[0].email, NEXUS_PASSWORD), 9))
+    }
+
+    /// Who may ask, switched at the admin's page.
+    fn switch(&self, who: usize, enabled: bool) {
+        let page = self.page();
+        let request_id = account::RequestId::new(900).unwrap();
+        let change = admin::RequestsEnabled { account: AccountId::new(self.made[who].number).unwrap(), enabled };
+        let request = admin::RequestGrant {
+            head: bench::head(page.restore), change: admin::NamedChange { request_id, action: admin::Action::SetRequestsEnabled(change) },
+            password: account::Password::presented(NEXUS_PASSWORD).unwrap(),
+        };
+        let session = account::Session::from_bytes(*page.session.expose_bytes());
+        let granted = self.bench.runtime.block_on(self.bench.accounts.admin_grant(session, request));
+        let admin::Reply::Done(account::GrantIssued { grant }) = admin::read_reply(granted.status, granted.body.bytes()).unwrap() else { panic!("no grant") };
+        let body = admin::encode(&account::GrantedChange { head: bench::head(page.restore), request_id, grant, change }).unwrap();
+        assert_eq!(self.send(admin::SET_REQUESTS_ENABLED, 0, &page, SessionKind::AdminPage, true, body.bytes().to_vec()).0, 200);
+    }
+}
+
+fn text(text: &str) -> Text { Text::new(text).unwrap() }
+
+fn song(title: &str) -> What {
+    What::Song(Song {
+        title: text(title), artist: text("Brindle Hollow"), recording_id: None, artist_id: Mbid::new(HOLLOW), album: None, album_id: None,
+        length_ms: Some(42_000), track: None, disc: None,
+    })
+}
+
+fn album(title: &str, id: u8) -> What {
+    What::Album(Album { album_id: Mbid::new(&album_id(id)).unwrap(), artist_id: Mbid::new(HOLLOW).unwrap(), title: text(title), artist: text("Brindle Hollow") })
+}
+
+fn album_id(id: u8) -> String { format!("a1b00000-0000-4000-8000-0000000000{id:02x}") }
+
+fn known(world: &mut World, id: u8, songs: &[&str]) {
+    world.albums.insert(album_id(id), Record { number: 400 + u64::from(id), songs: songs.iter().map(|title| (*title).into()).collect(), unreleased: false, watched: false });
+}
+
+#[test]
+fn a_song_is_written_down_asked_for_as_the_person_and_here_only_when_the_library_has_it() {
+    let mut rig = Rig::new("song");
+    let row = rig.ask(1, song("Isobar"));
+    assert_eq!((row.state, row.of, row.may_take_back, row.may_try_again), (State::Asked, 1, true, false));
+    assert!(rig.world().calls.is_empty(), "nothing is asked of Aurral in the call itself");
+    rig.told();
+    let calls = rig.world().calls.clone();
+    assert!(calls.iter().all(|(who, _, _)| who == "ana"), "asked as the person: {calls:?}");
+    assert_eq!(calls.len(), 2, "is it there, and then the request: {calls:?}");
+    assert_eq!(rig.state(1).0, State::Waiting);
+
+    rig.world().set("Isobar", "downloading");
+    assert_eq!(rig.look(), Pace::Often);
+    assert_eq!(rig.state(1).0, State::Coming);
+    // The download has ended, and the library does not have it yet: not "here".
+    rig.world().set("Isobar", "done");
+    rig.look();
+    assert_eq!(rig.state(1).0, State::Coming);
+    rig.world().arrive("Isobar");
+    assert_eq!(rig.look(), Pace::Never);
+    let row = rig.mine(1).remove(0);
+    assert_eq!((row.state, row.here, row.may_take_back), (State::Here, 1, false));
+    let What::Song(found) = &row.what else { panic!() };
+    assert_eq!(found.recording_id, Mbid::new(ISOBAR), "asked for by its names, and found in the library by its ID");
+    rig.world().calls.clear();
+    rig.look();
+    assert!(rig.world().calls.is_empty(), "nothing is left to look at");
+}
+
+#[test]
+fn a_song_that_is_there_already_is_not_asked_for() {
+    let mut rig = Rig::new("there");
+    rig.world().library.insert(("Halfway Tram".into(), "Brindle Hollow".into()));
+    rig.ask(1, song("Halfway Tram"));
+    rig.told();
+    assert_eq!(rig.state(1).0, State::Here);
+    assert!(rig.world().jobs.is_empty());
+}
+
+#[test]
+fn the_same_press_twice_and_the_same_song_twice_are_one_row() {
+    let mut rig = Rig::new("twice");
+    let first = rig.ask(1, song("Isobar"));
+    let again = Call::Ask { request_id: account::RequestId::new(1).unwrap(), what: song("Isobar") };
+    assert_eq!(rig.call(1, again), Answer::Row { row: first.clone() });
+    assert_eq!(rig.ask(1, song("Isobar")).row, first.row);
+    assert_ne!(rig.ask(2, song("Isobar")).row, first.row, "somebody else's is their own");
+    assert_eq!(rig.mine(1).len(), 1);
+}
+
+#[test]
+fn two_people_share_a_job_and_one_taking_it_back_leaves_it_to_the_other() {
+    let mut rig = Rig::new("shared");
+    let ana = rig.ask(1, song("Isobar"));
+    let ben = rig.ask(2, song("Isobar"));
+    rig.told();
+    assert_eq!(rig.world().jobs.len(), 1);
+    let Answer::Row { row } = rig.call(1, Call::TakeBack { row: ana.row }) else { panic!() };
+    assert_eq!((row.state, row.may_try_again), (State::TakenBack, true));
+    assert_eq!(rig.world().jobs[0].status, "pending", "Ben still waits for it");
+    rig.look();
+    assert_eq!((rig.state(1).0, rig.state(2).0), (State::TakenBack, State::Waiting));
+    // The job is in Ana's name, so Ben could not stop it: the server does, as the admin.
+    rig.call(2, Call::TakeBack { row: ben.row });
+    assert_eq!(rig.world().jobs[0].status, "cancelled");
+    assert_eq!(rig.call(2, Call::TakeBack { row: ben.row }), Answer::Refused { reason: Refusal::NotNow });
+    assert_eq!(rig.call(2, Call::TakeBack { row: ana.row }), Answer::Refused { reason: Refusal::NoSuchRow }, "another's row is not there");
+}
+
+#[test]
+fn what_was_not_told_yet_is_taken_back_without_a_word_to_aurral() {
+    let mut rig = Rig::new("untold");
+    let row = rig.ask(1, song("Isobar"));
+    rig.call(1, Call::TakeBack { row: row.row });
+    rig.told();
+    assert!(rig.world().calls.is_empty());
+    assert_eq!(rig.state(1).0, State::TakenBack);
+}
+
+#[test]
+fn a_failed_song_is_looked_for_again_when_asked() {
+    let mut rig = Rig::new("again");
+    let row = rig.ask(1, song("Isobar"));
+    rig.told();
+    rig.world().set("Isobar", "failed");
+    assert_eq!(rig.look(), Pace::Seldom);
+    assert_eq!(rig.state(1), (State::Failed, Some(Why::NotFound)));
+    let Answer::Row { row } = rig.call(1, Call::Again { row: row.row }) else { panic!() };
+    assert_eq!((row.state, row.why), (State::Asked, None));
+    rig.told();
+    assert_eq!(rig.state(1).0, State::Waiting);
+    assert_eq!((rig.world().jobs.len(), rig.world().jobs[0].status), (1, "pending"), "the same job goes on");
+}
+
+#[test]
+fn a_failed_song_is_still_waited_for_and_comes_days_later() {
+    let mut rig = Rig::new("still");
+    rig.ask(1, song("Isobar"));
+    rig.told();
+    rig.world().set("Isobar", "failed");
+    rig.look();
+    let row = rig.mine(1).remove(0);
+    assert_eq!((row.state, row.may_take_back, row.may_try_again), (State::Failed, true, true));
+    // Not at every look: about once an hour.
+    rig.world().calls.clear();
+    assert_eq!(rig.look(), Pace::Seldom);
+    assert!(rig.world().calls.is_empty());
+    rig.bench.advance(40 * DAY);
+    rig.bench.runtime.block_on(rig.asks.look(true));
+    assert_eq!(rig.state(1), (State::Failed, Some(Why::NotFound)), "neither 30 days nor a look ends it");
+    // Aurral's own daily search has found it.
+    rig.world().arrive("Isobar");
+    assert_eq!(rig.look(), Pace::Seldom);
+    assert_eq!(rig.state(1).0, State::Failed);
+    rig.bench.advance(DAY / 24);
+    assert_eq!(rig.look(), Pace::Never);
+    assert_eq!((rig.state(1), rig.mine(1).len()), ((State::Here, None), 1));
+    rig.bench.advance(31 * DAY);
+    rig.bench.runtime.block_on(rig.asks.look(true));
+    assert!(rig.mine(1).is_empty(), "what is here is finished, and goes");
+}
+
+#[test]
+fn what_failed_is_asked_for_again_in_its_own_row_and_takes_no_room_meanwhile() {
+    let mut rig = Rig::new("same-row");
+    let first = rig.ask(1, song("Isobar"));
+    rig.told();
+    rig.world().set("Isobar", "failed");
+    rig.look();
+    let many = Call::AskMany { request_id: account::RequestId::new(700).unwrap(), what: (0..500).map(|at| song(&format!("Song {at}"))).collect() };
+    assert_eq!(rig.call(1, many), Answer::Taken { count: 500 }, "a failed one does not count");
+    let again = Call::Ask { request_id: account::RequestId::new(701).unwrap(), what: song("Isobar") };
+    assert_eq!(rig.call(1, again.clone()), Answer::Refused { reason: Refusal::Busy });
+    let rows = rig.mine(1);
+    rig.call(1, Call::TakeBack { row: rows[0].row });
+    let Answer::Row { row } = rig.call(1, again) else { panic!() };
+    assert_eq!((row.row, row.state), (first.row, State::Asked));
+}
+
+#[test]
+fn what_is_held_failed_or_partly_here_can_be_taken_off_and_aurral_stops_looking() {
+    let mut rig = Rig::new("off");
+    let held = rig.ask(1, song("Rubato Tax"));
+    let failed = rig.ask(1, song("Lost Invoice"));
+    known(&mut rig.world(), 1, &["One", "Two"]);
+    let part = rig.ask(1, album("Small Hours", 1));
+    rig.told();
+    rig.world().set("Rubato Tax", "blocked");
+    rig.world().set("Lost Invoice", "failed");
+    rig.world().arrive("One");
+    rig.world().set("Two", "failed");
+    rig.look();
+    let states: Vec<_> = rig.mine(1).iter().map(|row| (row.row, row.state, row.may_take_back)).collect();
+    assert_eq!(states, [(part.row, State::Part, true), (failed.row, State::Failed, true), (held.row, State::Check, true)]);
+    for row in [held.row, failed.row, part.row] {
+        let Answer::Row { row } = rig.call(1, Call::TakeBack { row }) else { panic!() };
+        assert_eq!(row.state, State::TakenBack);
+    }
+    let world = rig.world();
+    let left: Vec<_> = world.jobs.iter().map(|job| (job.title.as_str(), job.status)).collect();
+    assert_eq!(left, [("Rubato Tax", "cancelled"), ("Lost Invoice", "cancelled"), ("One", "done"), ("Two", "failed")]);
+    assert!(!world.albums[&album_id(1)].watched);
+    drop(world);
+    rig.bench.advance(DAY);
+    assert_eq!(rig.look(), Pace::Never);
+}
+
+#[test]
+fn a_failed_song_somebody_else_still_waits_for_is_left_to_be_looked_for() {
+    let mut rig = Rig::new("off-shared");
+    let ana = rig.ask(1, song("Isobar"));
+    let ben = rig.ask(2, song("Isobar"));
+    rig.told();
+    rig.world().set("Isobar", "failed");
+    rig.look();
+    rig.call(1, Call::TakeBack { row: ana.row });
+    assert_eq!((rig.world().jobs[0].status, rig.state(2).0), ("failed", State::Failed));
+    rig.call(2, Call::TakeBack { row: ben.row });
+    assert_eq!(rig.world().jobs[0].status, "cancelled");
+}
+
+#[test]
+fn a_link_finds_the_one_thing_it_is_of() {
+    let rig = Rig::new("link");
+    let find = |words: &str| match rig.call(1, Call::Find { words: Words::new(words).unwrap(), kinds: Kinds::Artists }) {
+        Answer::Found { looked, songs, albums, artists } => (looked, songs, albums, artists),
+        other => panic!("{other:?}"),
+    };
+    rig.world().library.insert(("Isobar".into(), "Brindle Hollow".into()));
+    let (looked, songs, albums, artists) = find("https://music.example.test/track/1");
+    assert_eq!((looked, songs.len(), albums.len(), artists.len()), (true, 1, 0, 0), "whichever kind was looked at");
+    assert_eq!((songs[0].song.title.as_str(), songs[0].have), ("Isobar", true));
+    let (_, _, albums, _) = find("https://music.example.test/album/1");
+    assert_eq!((albums[0].album.title.as_str(), albums[0].here, albums[0].of), ("Salt Ledger", Some(6), Some(8)));
+    // Without its ID it is looked for by its names.
+    let (_, _, _, artists) = find("https://music.example.test/artist/1");
+    assert_eq!((artists.len(), artists[0].name.as_str(), artists[0].about.is_some()), (1, "Tin Almanac", true));
+    assert_eq!(find("https://music.example.test/nothing"), (true, vec![], vec![], vec![]));
+    assert_eq!(find("https://music.example.test/away"), (false, vec![], vec![], vec![]), "the service did not answer");
+}
+
+#[test]
+fn a_song_aurral_no_longer_knows_is_said_to_be_gone_only_after_two_looks() {
+    let mut rig = Rig::new("gone");
+    rig.ask(1, song("Isobar"));
+    rig.told();
+    rig.world().jobs.clear();
+    rig.look();
+    assert_eq!(rig.state(1).0, State::Waiting);
+    rig.look();
+    assert_eq!(rig.state(1), (State::Failed, Some(Why::Gone)));
+}
+
+#[test]
+fn an_album_counts_its_songs_and_stays_partly_here_when_the_rest_fails() {
+    let mut rig = Rig::new("album");
+    known(&mut rig.world(), 1, &["One", "Two", "Three"]);
+    rig.ask(1, album("Small Hours", 1));
+    rig.told();
+    rig.look();
+    let row = rig.mine(1).remove(0);
+    assert_eq!((row.state, row.here, row.of), (State::Waiting, 0, 3));
+    rig.world().arrive("One");
+    rig.world().set("Two", "downloading");
+    rig.look();
+    let row = rig.mine(1).remove(0);
+    assert_eq!((row.state, row.here, row.of), (State::Coming, 1, 3));
+    rig.world().set("Two", "failed");
+    rig.world().set("Three", "failed");
+    rig.look();
+    let row = rig.mine(1).remove(0);
+    assert_eq!((row.state, row.why, row.here, row.may_try_again), (State::Part, Some(Why::NotFound), 1, true));
+    rig.call(1, Call::Again { row: row.row });
+    rig.told();
+    rig.world().arrive("Two");
+    rig.world().arrive("Three");
+    rig.look();
+    let row = rig.mine(1).remove(0);
+    assert_eq!((row.state, row.here, row.of), (State::Here, 3, 3));
+}
+
+#[test]
+fn an_album_taken_back_leaves_the_song_somebody_else_wants() {
+    let mut rig = Rig::new("album-shared");
+    known(&mut rig.world(), 1, &["One", "Two", "Three"]);
+    rig.ask(2, song("Two"));
+    rig.told();
+    let row = rig.ask(1, album("Small Hours", 1));
+    rig.told();
+    rig.call(1, Call::TakeBack { row: row.row });
+    let left: Vec<_> = rig.world().jobs.iter().map(|job| (job.title.clone(), job.status)).collect();
+    assert_eq!(left, [("Two".to_owned(), "pending"), ("One".to_owned(), "cancelled"), ("Three".to_owned(), "cancelled")]);
+    // One nobody shares goes in one call.
+    known(&mut rig.world(), 2, &["Four", "Five"]);
+    let row = rig.ask(1, album("Late Hours", 2));
+    rig.told();
+    rig.world().calls.clear();
+    rig.call(1, Call::TakeBack { row: row.row });
+    assert_eq!(rig.world().calls, [("admin".to_owned(), Method::POST, "/api/library/albums/402/cancel".to_owned())]);
+}
+
+#[test]
+fn an_album_without_details_is_asked_for_again_after_1_5_and_30_minutes_and_then_fails() {
+    let mut rig = Rig::new("no-details");
+    rig.ask(1, album("Unheard Of", 9));
+    let asked = |rig: &Rig| rig.world().calls.iter().filter(|(_, _, path)| path.ends_with("/request")).count();
+    rig.told();
+    for (tries, wait) in [(1, MINUTE), (2, 5 * MINUTE), (3, 30 * MINUTE)] {
+        assert_eq!((asked(&rig), rig.state(1).0), (tries, State::Asked));
+        rig.bench.advance(wait - 1);
+        rig.told();
+        assert_eq!(asked(&rig), tries, "not before its time");
+        rig.bench.advance(1);
+        rig.told();
+    }
+    assert_eq!((asked(&rig), rig.state(1)), (4, (State::Failed, Some(Why::NotFound))));
+}
+
+#[test]
+fn nothing_is_given_up_while_aurral_is_away() {
+    let mut rig = Rig::new("away");
+    rig.world().away = true;
+    rig.ask(1, song("Isobar"));
+    let waits: Vec<u64> = (0..5).map(|_| rig.told().as_secs()).collect();
+    assert_eq!(waits, [5, 15, 30, 60, 60]);
+    assert_eq!(rig.state(1), (State::Asked, Some(Why::Unreachable)));
+    rig.world().away = false;
+    rig.told();
+    assert_eq!(rig.state(1), (State::Waiting, None));
+    // Away again: a look changes nothing it had said.
+    rig.world().away = true;
+    rig.look();
+    rig.look();
+    assert_eq!(rig.state(1), (State::Waiting, None));
+}
+
+#[test]
+fn a_person_aurral_does_not_let_ask_is_told_so_and_one_with_too_many_calls_waits_alone() {
+    let mut rig = Rig::new("refused");
+    rig.world().refuse.push(("/api/library/downloads/track", 403, "{\"error\":\"Forbidden\"}"));
+    rig.ask(1, song("Isobar"));
+    rig.told();
+    assert_eq!(rig.state(1), (State::Failed, Some(Why::NotAllowed)));
+    rig.world().refuse.push(("/api/library/downloads/track", 429, "Too many requests"));
+    rig.last = 0;
+    rig.ask(1, song("Marsh Bell"));
+    rig.ask(2, song("Marsh Bell"));
+    rig.told();
+    assert_eq!((rig.state(1).0, rig.state(2).0), (State::Asked, State::Waiting));
+    rig.bench.advance(7_000);
+    rig.told();
+    assert_eq!(rig.state(1).0, State::Waiting);
+}
+
+#[test]
+fn our_own_switch_comes_before_everything() {
+    let mut rig = Rig::new("switch");
+    rig.ask(1, song("Isobar"));
+    rig.switch(1, false);
+    rig.told();
+    assert!(rig.world().calls.is_empty(), "Aurral is not told");
+    assert_eq!(rig.state(1), (State::Failed, Some(Why::NotAllowed)));
+    let asked = Call::Ask { request_id: account::RequestId::new(99).unwrap(), what: song("Marsh Bell") };
+    assert_eq!(rig.call(1, asked), Answer::Refused { reason: Refusal::SwitchedOff });
+    assert_eq!(rig.call(1, Call::Find { words: Words::new("isobar").unwrap(), kinds: Kinds::All }), Answer::Refused { reason: Refusal::SwitchedOff });
+    assert_eq!(rig.call(1, Call::Status), Answer::Status { on: false, reachable: true });
+}
+
+#[test]
+fn without_the_admin_sign_in_nobody_can_ask() {
+    let rig = Rig::with("not-set-up", false);
+    let asked = Call::Ask { request_id: account::RequestId::new(1).unwrap(), what: song("Isobar") };
+    assert_eq!(rig.call(1, asked), Answer::Refused { reason: Refusal::NotSetUp });
+    assert_eq!(rig.mine(1), []);
+}
+
+#[test]
+fn a_row_taken_back_while_aurral_is_told_leaves_no_job_behind() {
+    let mut rig = Rig::new("race");
+    let row = rig.ask(1, song("Isobar"));
+    let hold = Arc::new(tokio::sync::Notify::new());
+    rig.world().hold = Some(hold.clone());
+    let asks = rig.asks.clone();
+    let sending = rig.bench.runtime.spawn(async move { asks.send_one(0, &mut 0).await; });
+    while rig.world().jobs.is_empty() { std::thread::sleep(std::time::Duration::from_millis(5)); }
+    let id = row.row;
+    rig.bench.runtime.block_on(rig.asks.write(move |tx, now| {
+        super::rows::step(tx, id, State::Asked, State::TakenBack, None, now).map(|done| ((), done))
+    })).unwrap();
+    rig.world().hold = None;
+    hold.notify_one();
+    rig.bench.runtime.block_on(sending).unwrap();
+    assert_eq!(rig.world().jobs[0].status, "cancelled");
+    assert_eq!(rig.state(1).0, State::TakenBack);
+    rig.told();
+}
+
+#[test]
+fn songs_that_come_in_one_call_are_one_row_each_and_people_take_turns() {
+    let mut rig = Rig::new("many");
+    let what: Vec<What> = (0..40).map(|at| song(&format!("Song {at}"))).collect();
+    let id = account::RequestId::new(500).unwrap();
+    assert_eq!(rig.call(1, Call::AskMany { request_id: id, what: what.clone() }), Answer::Taken { count: 40 });
+    assert_eq!(rig.call(1, Call::AskMany { request_id: id, what }), Answer::Taken { count: 40 }, "the same press again");
+    assert_eq!(rig.mine(1).len(), 40);
+    rig.ask(2, song("Isobar"));
+    for _ in 0..2 {
+        let Sent::One(account) = rig.bench.runtime.block_on(rig.asks.send_one(rig.last, &mut 0)) else { panic!() };
+        rig.last = account;
+    }
+    assert_eq!(rig.state(2).0, State::Waiting, "Ben is not behind all of Ana's");
+}
+
+#[test]
+fn a_person_has_room_for_500_and_what_is_finished_is_forgotten_after_30_days() {
+    let mut rig = Rig::new("room");
+    let many = |from: u64| Call::AskMany { request_id: account::RequestId::new(from).unwrap(), what: (0..400).map(|at| song(&format!("Song {from} {at}"))).collect() };
+    assert_eq!(rig.call(1, many(1)), Answer::Taken { count: 400 });
+    assert_eq!(rig.call(1, many(2)), Answer::Taken { count: 100 });
+    assert_eq!(rig.call(1, many(3)), Answer::Refused { reason: Refusal::Busy });
+    let row = rig.ask(2, song("Isobar"));
+    rig.call(2, Call::TakeBack { row: row.row });
+    rig.bench.advance(30 * DAY);
+    rig.bench.runtime.block_on(rig.asks.look(true));
+    let count = |rig: &Rig, who: usize| {
+        let number = rig.made[who].number as i64;
+        rig.bench.runtime.block_on(rig.asks.read(move |db, _| db.query_row("SELECT count(*) FROM requests WHERE account = ?1", [number], |row| row.get::<_, i64>(0)))).unwrap()
+    };
+    assert_eq!(count(&rig, 2), 1, "a moment before");
+    rig.bench.advance(1);
+    rig.bench.runtime.block_on(rig.asks.look(true));
+    assert_eq!((count(&rig, 1), count(&rig, 2)), (500, 0), "what is open is never forgotten");
+}
+
+#[test]
+fn finding_goes_as_the_person_and_reads_aurrals_own_answers() {
+    let rig = Rig::new("find");
+    let find = |words: &str, kinds| rig.call(1, Call::Find { words: Words::new(words).unwrap(), kinds });
+    let Answer::Found { looked, songs, albums, artists } = find("Tin Almanac", Kinds::All) else { panic!() };
+    assert!(looked);
+    assert_eq!((songs.len(), albums.len(), artists.len()), (10, 2, 1));
+    assert_eq!(artists[0].about.as_ref().unwrap().as_str(), "the folk trio");
+    assert_eq!(albums[0].year, Some(2003));
+    assert!(albums.iter().all(|album| !album.have), "whether we have an album is the library's to say, not the search's");
+    let Answer::Found { songs, albums, .. } = find("isobar", Kinds::Songs) else { panic!() };
+    assert!(albums.is_empty());
+    let one = &songs[0].song;
+    assert_eq!((one.title.as_str(), one.artist.as_str(), one.album.as_ref().unwrap().as_str(), one.length_ms, songs[0].have),
+        ("Isobar", "Brindle Hollow", "Cartography of Rain", Some(42_000), false));
+    let Answer::Found { looked, songs, .. } = find("nobody knows this", Kinds::All) else { panic!() };
+    assert_eq!((looked, songs.len()), (false, 0), "the catalogue was away");
+
+    let Answer::Artist { artist, albums } = rig.call(1, Call::Artist { artist_id: Mbid::new(HOLLOW).unwrap() }) else { panic!() };
+    assert_eq!(artist.name.as_str(), "Brindle Hollow");
+    let seen: Vec<_> = albums.iter().map(|album| (album.album.title.as_str(), album.single, album.have, album.here, album.of)).collect();
+    assert_eq!(seen, [("Lanterns for the Low Tide", false, true, None, None), ("Halfway Tram", true, false, None, None),
+        ("Salt Ledger", false, false, Some(6), Some(8)), ("Cartography of Rain", false, false, None, None)]);
+
+    let Answer::Album { album, songs } = rig.call(1, Call::Album { album_id: Mbid::new(SALT_LEDGER).unwrap() }) else { panic!() };
+    assert_eq!((album.here, album.of, album.picture), (Some(6), Some(8), None), "a picture that needs Aurral's sign-in is left out");
+    assert_eq!((songs.len(), songs.iter().filter(|song| song.have).count()), (8, 6));
+    assert_eq!((songs[1].song.track, songs[1].song.disc), (Some(2), Some(1)));
+    assert!(rig.world().calls.iter().all(|(who, _, _)| who == "ana"));
+    let gone = rig.call(1, Call::Album { album_id: Mbid::new(&album_id(3)).unwrap() });
+    assert!(matches!(gone, Answer::Refused { .. }), "{gone:?}");
+}
+
+#[test]
+fn the_admins_page_sees_everybodys_and_can_take_back_and_try_again() {
+    let mut rig = Rig::new("page");
+    let ana = rig.ask(1, song("Isobar"));
+    rig.ask(2, song("Marsh Bell"));
+    rig.told();
+    let page = rig.page();
+    let ask = |rig: &Rig, call| {
+        let body = serde_json::to_vec(&listed::Asks { head: bench::head(page.restore), call }).unwrap();
+        let (status, bytes) = rig.send(listed::PATH, 0, &page, SessionKind::AdminPage, true, body);
+        match admin::read_reply::<listed::Answer>(status, &bytes).unwrap() { admin::Reply::Done(answer) => answer, admin::Reply::Refused(why) => panic!("{why:?}") }
+    };
+    let listed::Answer::List { rows, more } = ask(&rig, listed::Call::List { before: None, which: Which::All }) else { panic!() };
+    let titles: Vec<_> = rows.iter().map(|row| (row.account.get(), row.row.what.title().to_owned())).collect();
+    assert_eq!((titles, more), (vec![(rig.made[2].number, "Marsh Bell".to_owned()), (rig.made[1].number, "Isobar".to_owned())], false));
+    let listed::Answer::Row(row) = ask(&rig, listed::Call::TakeBack(ana.row)) else { panic!() };
+    assert_eq!((row.row.state, row.account.get()), (State::TakenBack, rig.made[1].number));
+    assert_eq!(rig.world().jobs[0].status, "cancelled");
+    let listed::Answer::Row(row) = ask(&rig, listed::Call::Again(ana.row)) else { panic!() };
+    assert_eq!(row.row.state, State::Asked);
+    rig.told();
+    assert_eq!(rig.world().jobs[0].status, "pending");
+    let listed::Answer::List { rows, .. } = ask(&rig, listed::Call::List { before: Some(ana.row), which: Which::Open }) else { panic!() };
+    assert!(rows.is_empty());
+}

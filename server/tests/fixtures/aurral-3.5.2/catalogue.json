@@ -1,0 +1,888 @@
+{
+ "note": "Aurral 3.5.2's own answers, recorded from a test server with an invented library (cut to what this server reads, and a little beside it).",
+ "search": {
+  "tin almanac": {
+   "query": "tin almanac",
+   "status": "ok",
+   "artists": [
+    {
+     "type": "artist",
+     "source": "metadata",
+     "id": "b7e201f8-4b2f-4476-a9df-7341ff962f87",
+     "key": "b7e201f8-4b2f-4476-a9df-7341ff962f87",
+     "name": "Tin Almanac",
+     "sortName": "Tin Almanac",
+     "image": "https://commons.wikimedia.org/lab/artist-b7e201f8-4b2f-4476-a9df-7341ff962f87.png",
+     "disambiguation": "the folk trio",
+     "inLibrary": true,
+     "hasMbid": true
+    }
+   ],
+   "albums": [
+    {
+     "type": "album",
+     "source": "metadata",
+     "id": "3221b81e-26e5-4947-afdd-8aa6f0df703b",
+     "key": "3221b81e-26e5-4947-afdd-8aa6f0df703b",
+     "title": "Tin Almanac",
+     "artistName": "Tin Almanac",
+     "artistMbid": "b7e201f8-4b2f-4476-a9df-7341ff962f87",
+     "primaryType": "Album",
+     "secondaryTypes": [],
+     "releaseDate": "2003-04-01",
+     "coverUrl": "https://coverartarchive.org/release-group/3221b81e-26e5-4947-afdd-8aa6f0df703b/front",
+     "inLibrary": true
+    },
+    {
+     "type": "album",
+     "source": "metadata",
+     "id": "faa32c69-430a-4a31-aa18-9c0f029c7fe4",
+     "key": "faa32c69-430a-4a31-aa18-9c0f029c7fe4",
+     "title": "Tin Almanac",
+     "artistName": "Tin Almanac",
+     "artistMbid": "ec0db5ac-f2b8-4ecc-aeaf-58612a00ffac",
+     "primaryType": "Album",
+     "secondaryTypes": [],
+     "releaseDate": "2019-04-01",
+     "coverUrl": null,
+     "inLibrary": true
+    }
+   ],
+   "tracks": [
+    {
+     "type": "track",
+     "source": "metadata",
+     "id": "1022825b-d915-4d2a-af10-d4ea844bfe9b",
+     "key": "1022825b-d915-4d2a-af10-d4ea844bfe9b",
+     "title": "Paper Gazebo",
+     "artistName": "Tin Almanac",
+     "albumTitle": "Tin Almanac",
+     "albumMbid": "3221b81e-26e5-4947-afdd-8aa6f0df703b",
+     "libraryAlbumId": "115",
+     "streamPath": "/library/stream/115/105",
+     "trackMbid": "1022825b-d915-4d2a-af10-d4ea844bfe9b",
+     "artistMbid": "b7e201f8-4b2f-4476-a9df-7341ff962f87",
+     "durationMs": 46000,
+     "coverUrl": "https://coverartarchive.org/release-group/3221b81e-26e5-4947-afdd-8aa6f0df703b/front",
+     "deezerAlbumId": null,
+     "inLibrary": true,
+     "libraryTrackId": "105",
+     "libraryArtistId": "102"
+    },
+    {
+     "type": "track",
+     "source": "metadata",
+     "id": "3e14c0f6-9771-4965-a518-e9639e65efa5",
+     "key": "3e14c0f6-9771-4965-a518-e9639e65efa5",
+     "title": "Drowsy Postcard",
+     "artistName": "Tin Almanac",
+     "albumTitle": "Tin Almanac",
+     "albumMbid": "3221b81e-26e5-4947-afdd-8aa6f0df703b",
+     "libraryAlbumId": "115",
+     "streamPath": "/library/stream/115/108",
+     "trackMbid": "3e14c0f6-9771-4965-a518-e9639e65efa5",
+     "artistMbid": "b7e201f8-4b2f-4476-a9df-7341ff962f87",
+     "durationMs": 48000,
+     "coverUrl": "https://coverartarchive.org/release-group/3221b81e-26e5-4947-afdd-8aa6f0df703b/front",
+     "deezerAlbumId": null,
+     "inLibrary": true,
+     "libraryTrackId": "108",
+     "libraryArtistId": "102"
+    },
+    {
+     "type": "track",
+     "source": "metadata",
+     "id": "575c589a-bb04-4483-a714-adc1749f2eb1",
+     "key": "575c589a-bb04-4483-a714-adc1749f2eb1",
+     "title": "Weathered Greenhouse",
+     "artistName": "Tin Almanac",
+     "albumTitle": "Tin Almanac",
+     "albumMbid": "faa32c69-430a-4a31-aa18-9c0f029c7fe4",
+     "libraryAlbumId": "109",
+     "streamPath": "/library/stream/109/102",
+     "trackMbid": "575c589a-bb04-4483-a714-adc1749f2eb1",
+     "artistMbid": "ec0db5ac-f2b8-4ecc-aeaf-58612a00ffac",
+     "durationMs": 40000,
+     "coverUrl": null,
+     "deezerAlbumId": null,
+     "inLibrary": true,
+     "libraryTrackId": "102",
+     "libraryArtistId": "97"
+    },
+    {
+     "type": "track",
+     "source": "metadata",
+     "id": "5a6307cf-12b9-4121-a63a-7c1e8b1acf6d",
+     "key": "5a6307cf-12b9-4121-a63a-7c1e8b1acf6d",
+     "title": "Borrowed Signal",
+     "artistName": "Tin Almanac",
+     "albumTitle": "Tin Almanac",
+     "albumMbid": "3221b81e-26e5-4947-afdd-8aa6f0df703b",
+     "libraryAlbumId": "115",
+     "streamPath": "/library/stream/115/104",
+     "trackMbid": "5a6307cf-12b9-4121-a63a-7c1e8b1acf6d",
+     "artistMbid": "b7e201f8-4b2f-4476-a9df-7341ff962f87",
+     "durationMs": 55000,
+     "coverUrl": "https://coverartarchive.org/release-group/3221b81e-26e5-4947-afdd-8aa6f0df703b/front",
+     "deezerAlbumId": null,
+     "inLibrary": true,
+     "libraryTrackId": "104",
+     "libraryArtistId": "102"
+    },
+    {
+     "type": "track",
+     "source": "metadata",
+     "id": "6f4999af-4839-4785-a350-b716460b22d7",
+     "key": "6f4999af-4839-4785-a350-b716460b22d7",
+     "title": "Northern Corridor",
+     "artistName": "Tin Almanac",
+     "albumTitle": "Tin Almanac",
+     "albumMbid": "3221b81e-26e5-4947-afdd-8aa6f0df703b",
+     "libraryAlbumId": "115",
+     "streamPath": "/library/stream/115/107",
+     "trackMbid": "6f4999af-4839-4785-a350-b716460b22d7",
+     "artistMbid": "b7e201f8-4b2f-4476-a9df-7341ff962f87",
+     "durationMs": 45000,
+     "coverUrl": "https://coverartarchive.org/release-group/3221b81e-26e5-4947-afdd-8aa6f0df703b/front",
+     "deezerAlbumId": null,
+     "inLibrary": true,
+     "libraryTrackId": "107",
+     "libraryArtistId": "102"
+    },
+    {
+     "type": "track",
+     "source": "metadata",
+     "id": "974be6a6-da16-4a6d-a7f0-a3f373534ec1",
+     "key": "974be6a6-da16-4a6d-a7f0-a3f373534ec1",
+     "title": "Crooked Ferry",
+     "artistName": "Tin Almanac",
+     "albumTitle": "Tin Almanac",
+     "albumMbid": "faa32c69-430a-4a31-aa18-9c0f029c7fe4",
+     "libraryAlbumId": "109",
+     "streamPath": "/library/stream/109/99",
+     "trackMbid": "974be6a6-da16-4a6d-a7f0-a3f373534ec1",
+     "artistMbid": "ec0db5ac-f2b8-4ecc-aeaf-58612a00ffac",
+     "durationMs": 47000,
+     "coverUrl": null,
+     "deezerAlbumId": null,
+     "inLibrary": true,
+     "libraryTrackId": "99",
+     "libraryArtistId": "97"
+    },
+    {
+     "type": "track",
+     "source": "metadata",
+     "id": "b0ad413b-081f-46e6-a2f1-777a3401020a",
+     "key": "b0ad413b-081f-46e6-a2f1-777a3401020a",
+     "title": "Painted Telegraph",
+     "artistName": "Tin Almanac",
+     "albumTitle": "Tin Almanac",
+     "albumMbid": "faa32c69-430a-4a31-aa18-9c0f029c7fe4",
+     "libraryAlbumId": "109",
+     "streamPath": "/library/stream/109/100",
+     "trackMbid": "b0ad413b-081f-46e6-a2f1-777a3401020a",
+     "artistMbid": "ec0db5ac-f2b8-4ecc-aeaf-58612a00ffac",
+     "durationMs": 65000,
+     "coverUrl": null,
+     "deezerAlbumId": null,
+     "inLibrary": true,
+     "libraryTrackId": "100",
+     "libraryArtistId": "97"
+    },
+    {
+     "type": "track",
+     "source": "metadata",
+     "id": "b1f42a56-cc57-4f49-a4cc-9acd182d7def",
+     "key": "b1f42a56-cc57-4f49-a4cc-9acd182d7def",
+     "title": "Hollow Thimble",
+     "artistName": "Tin Almanac",
+     "albumTitle": "Tin Almanac",
+     "albumMbid": "3221b81e-26e5-4947-afdd-8aa6f0df703b",
+     "libraryAlbumId": "115",
+     "streamPath": "/library/stream/115/103",
+     "trackMbid": "b1f42a56-cc57-4f49-a4cc-9acd182d7def",
+     "artistMbid": "b7e201f8-4b2f-4476-a9df-7341ff962f87",
+     "durationMs": 72000,
+     "coverUrl": "https://coverartarchive.org/release-group/3221b81e-26e5-4947-afdd-8aa6f0df703b/front",
+     "deezerAlbumId": null,
+     "inLibrary": true,
+     "libraryTrackId": "103",
+     "libraryArtistId": "102"
+    },
+    {
+     "type": "track",
+     "source": "metadata",
+     "id": "c264ffd5-824c-4b6f-a538-307f91a87395",
+     "key": "c264ffd5-824c-4b6f-a538-307f91a87395",
+     "title": "Velvet Harbour",
+     "artistName": "Tin Almanac",
+     "albumTitle": "Tin Almanac",
+     "albumMbid": "3221b81e-26e5-4947-afdd-8aa6f0df703b",
+     "libraryAlbumId": "115",
+     "streamPath": "/library/stream/115/106",
+     "trackMbid": "c264ffd5-824c-4b6f-a538-307f91a87395",
+     "artistMbid": "b7e201f8-4b2f-4476-a9df-7341ff962f87",
+     "durationMs": 40000,
+     "coverUrl": "https://coverartarchive.org/release-group/3221b81e-26e5-4947-afdd-8aa6f0df703b/front",
+     "deezerAlbumId": null,
+     "inLibrary": true,
+     "libraryTrackId": "106",
+     "libraryArtistId": "102"
+    },
+    {
+     "type": "track",
+     "source": "metadata",
+     "id": "d6d18a98-fbb1-4615-a64a-ca797102dd79",
+     "key": "d6d18a98-fbb1-4615-a64a-ca797102dd79",
+     "title": "Salted Lighthouse",
+     "artistName": "Tin Almanac",
+     "albumTitle": "Tin Almanac",
+     "albumMbid": "faa32c69-430a-4a31-aa18-9c0f029c7fe4",
+     "libraryAlbumId": "109",
+     "streamPath": "/library/stream/109/98",
+     "trackMbid": "d6d18a98-fbb1-4615-a64a-ca797102dd79",
+     "artistMbid": "ec0db5ac-f2b8-4ecc-aeaf-58612a00ffac",
+     "durationMs": 69000,
+     "coverUrl": null,
+     "deezerAlbumId": null,
+     "inLibrary": true,
+     "libraryTrackId": "98",
+     "libraryArtistId": "97"
+    }
+   ],
+   "labels": []
+  },
+  "isobar": {
+   "query": "isobar",
+   "status": "ok",
+   "artists": [],
+   "albums": [],
+   "tracks": [
+    {
+     "type": "track",
+     "source": "metadata",
+     "id": "bc26c623-4555-44ca-ac53-ea8d9851c0d9",
+     "key": "bc26c623-4555-44ca-ac53-ea8d9851c0d9",
+     "title": "Isobar",
+     "artistName": "Brindle Hollow",
+     "albumTitle": "Cartography of Rain",
+     "albumMbid": "bc2cc82b-0677-4b10-a1a6-49eedad1781a",
+     "libraryAlbumId": null,
+     "streamPath": null,
+     "trackMbid": "bc26c623-4555-44ca-ac53-ea8d9851c0d9",
+     "artistMbid": "35a1b8b2-8392-4f26-a8bc-f292658865a4",
+     "durationMs": 42000,
+     "coverUrl": "https://coverartarchive.org/release-group/bc2cc82b-0677-4b10-a1a6-49eedad1781a/front",
+     "deezerAlbumId": null,
+     "inLibrary": false
+    }
+   ],
+   "labels": []
+  },
+  "marsh bell": {
+   "query": "marsh bell",
+   "status": "ok",
+   "artists": [],
+   "albums": [],
+   "tracks": [
+    {
+     "type": "track",
+     "source": "metadata",
+     "id": "04d5a9a0-5f84-458d-aac2-a1a327b54a83",
+     "key": "04d5a9a0-5f84-458d-aac2-a1a327b54a83",
+     "title": "Marsh Bell",
+     "artistName": "Brindle Hollow",
+     "albumTitle": "Lanterns for the Low Tide",
+     "albumMbid": "b753d0e7-03fd-4ef8-a379-b0d4613e2c74",
+     "libraryAlbumId": "4",
+     "streamPath": "/library/stream/4/3",
+     "trackMbid": "04d5a9a0-5f84-458d-aac2-a1a327b54a83",
+     "artistMbid": "35a1b8b2-8392-4f26-a8bc-f292658865a4",
+     "durationMs": 48000,
+     "coverUrl": "https://coverartarchive.org/release-group/b753d0e7-03fd-4ef8-a379-b0d4613e2c74/front",
+     "deezerAlbumId": null,
+     "inLibrary": true,
+     "libraryTrackId": "3",
+     "libraryArtistId": "1"
+    }
+   ],
+   "labels": []
+  }
+ },
+ "artists": {
+  "35a1b8b2-8392-4f26-a8bc-f292658865a4": {
+   "id": "35a1b8b2-8392-4f26-a8bc-f292658865a4",
+   "name": "Brindle Hollow",
+   "disambiguation": "",
+   "type": "Group",
+   "bio": "Brindle Hollow is invented. This is the test catalogue's text about Brindle Hollow, with \"quotes\", an & and a <tag>.",
+   "release-groups": [
+    {
+     "id": "b753d0e7-03fd-4ef8-a379-b0d4613e2c74",
+     "title": "Lanterns for the Low Tide",
+     "first-release-date": "2014-03-10",
+     "primary-type": "Album",
+     "secondary-types": [],
+     "rating": {
+      "count": 500,
+      "value": 7
+     },
+     "listenerCount": 100000,
+     "coverUrl": "https://coverartarchive.org/release-group/b753d0e7-03fd-4ef8-a379-b0d4613e2c74/front",
+     "artist-credit": [
+      {
+       "name": "Brindle Hollow",
+       "artist": {
+        "id": "35a1b8b2-8392-4f26-a8bc-f292658865a4",
+        "name": "Brindle Hollow"
+       }
+      }
+     ]
+    },
+    {
+     "id": "408a817b-72df-4218-adbc-74d90cae4f51",
+     "title": "Halfway Tram",
+     "first-release-date": "2013-11-02",
+     "primary-type": "Single",
+     "secondary-types": [],
+     "rating": {
+      "count": 440,
+      "value": 7
+     },
+     "listenerCount": 100000,
+     "coverUrl": "https://coverartarchive.org/release-group/408a817b-72df-4218-adbc-74d90cae4f51/front",
+     "artist-credit": [
+      {
+       "name": "Brindle Hollow",
+       "artist": {
+        "id": "35a1b8b2-8392-4f26-a8bc-f292658865a4",
+        "name": "Brindle Hollow"
+       }
+      }
+     ]
+    },
+    {
+     "id": "84bd2cef-049f-43a8-ae25-2df8a6ea8a77",
+     "title": "Salt Ledger",
+     "first-release-date": "2018-09-21",
+     "primary-type": "Album",
+     "secondary-types": [],
+     "rating": {
+      "count": 380,
+      "value": 7
+     },
+     "listenerCount": 100000,
+     "coverUrl": "https://coverartarchive.org/release-group/84bd2cef-049f-43a8-ae25-2df8a6ea8a77/front",
+     "artist-credit": [
+      {
+       "name": "Brindle Hollow",
+       "artist": {
+        "id": "35a1b8b2-8392-4f26-a8bc-f292658865a4",
+        "name": "Brindle Hollow"
+       }
+      }
+     ]
+    },
+    {
+     "id": "bc2cc82b-0677-4b10-a1a6-49eedad1781a",
+     "title": "Cartography of Rain",
+     "first-release-date": "2023-04-14",
+     "primary-type": "Album",
+     "secondary-types": [],
+     "rating": {
+      "count": 320,
+      "value": 7
+     },
+     "listenerCount": 90000,
+     "coverUrl": "https://coverartarchive.org/release-group/bc2cc82b-0677-4b10-a1a6-49eedad1781a/front",
+     "artist-credit": [
+      {
+       "name": "Brindle Hollow",
+       "artist": {
+        "id": "35a1b8b2-8392-4f26-a8bc-f292658865a4",
+        "name": "Brindle Hollow"
+       }
+      }
+     ]
+    }
+   ]
+  },
+  "00000000-0000-4000-8000-000000000000": {
+   "id": "00000000-0000-4000-8000-000000000000",
+   "name": "Unknown Artist",
+   "sort-name": "Unknown Artist",
+   "disambiguation": "",
+   "type-id": null,
+   "type": null,
+   "country": null,
+   "life-span": {
+    "begin": null,
+    "end": null,
+    "ended": false
+   },
+   "genres": [],
+   "links": [],
+   "relations": [],
+   "rating": null,
+   "listeners": null,
+   "tags": [],
+   "images": [],
+   "similar": [],
+   "topTracks": [],
+   "release-groups": [],
+   "appears-on-release-groups": [],
+   "appears-on-has-more": false,
+   "release-group-count": 0,
+   "release-count": 0
+  }
+ },
+ "groups": {
+  "bc2cc82b-0677-4b10-a1a6-49eedad1781a": {
+   "id": "bc2cc82b-0677-4b10-a1a6-49eedad1781a",
+   "title": "Cartography of Rain",
+   "primary-type": "Album",
+   "secondary-types": [],
+   "first-release-date": "2023-04-14",
+   "rating": {
+    "count": 320,
+    "value": 7
+   },
+   "listenerCount": 90000,
+   "score": 0,
+   "artist-credit": [
+    {
+     "name": "Brindle Hollow",
+     "artist": {
+      "id": "35a1b8b2-8392-4f26-a8bc-f292658865a4",
+      "name": "Brindle Hollow"
+     }
+    }
+   ],
+   "releases": [
+    {
+     "id": "3f34deda-7535-42ed-ae4e-0afd01a7e5dd",
+     "status": "Official",
+     "date": "2023-04-14",
+     "title": "Cartography of Rain"
+    }
+   ],
+   "genres": [
+    "Indie Folk"
+   ],
+   "labels": [
+    {
+     "id": null,
+     "name": "Lab Label",
+     "catalogNumber": null
+    }
+   ],
+   "overview": "",
+   "coverUrl": "https://coverartarchive.org/release-group/bc2cc82b-0677-4b10-a1a6-49eedad1781a/front"
+  },
+  "84bd2cef-049f-43a8-ae25-2df8a6ea8a77": {
+   "id": "84bd2cef-049f-43a8-ae25-2df8a6ea8a77",
+   "title": "Salt Ledger",
+   "primary-type": "Album",
+   "secondary-types": [],
+   "first-release-date": "2023-04-14",
+   "rating": {
+    "count": 320,
+    "value": 7
+   },
+   "listenerCount": 90000,
+   "score": 0,
+   "artist-credit": [
+    {
+     "name": "Brindle Hollow",
+     "artist": {
+      "id": "35a1b8b2-8392-4f26-a8bc-f292658865a4",
+      "name": "Brindle Hollow"
+     }
+    }
+   ],
+   "releases": [
+    {
+     "id": "3f34deda-7535-42ed-ae4e-0afd01a7e5dd",
+     "status": "Official",
+     "date": "2023-04-14",
+     "title": "Cartography of Rain"
+    }
+   ],
+   "genres": [
+    "Indie Folk"
+   ],
+   "labels": [
+    {
+     "id": null,
+     "name": "Lab Label",
+     "catalogNumber": null
+    }
+   ],
+   "overview": "",
+   "coverUrl": "/api/image-proxy?src=x"
+  }
+ },
+ "tracks": {
+  "bc2cc82b-0677-4b10-a1a6-49eedad1781a": [
+   {
+    "id": "bc26c623-4555-44ca-ac53-ea8d9851c0d9",
+    "mbid": "bc26c623-4555-44ca-ac53-ea8d9851c0d9",
+    "title": "Isobar",
+    "trackName": "Isobar",
+    "trackNumber": 1,
+    "discNumber": 1,
+    "discTitle": null,
+    "position": 1,
+    "releaseMbid": "3f34deda-7535-42ed-ae4e-0afd01a7e5dd",
+    "length": 42000,
+    "popular": false,
+    "preview_url": "/api/deezer/preview?artist=Brindle+Hollow&track=Isobar&durationMs=42000&album=Cartography+of+Rain&position=1&disc=1",
+    "credits": [
+     {
+      "name": "Brindle Hollow",
+      "mbid": "35a1b8b2-8392-4f26-a8bc-f292658865a4",
+      "joinPhrase": ""
+     }
+    ]
+   },
+   {
+    "id": "208fc35f-b384-4b70-abd1-5695224242d7",
+    "mbid": "208fc35f-b384-4b70-abd1-5695224242d7",
+    "title": "Umbrella Season",
+    "trackName": "Umbrella Season",
+    "trackNumber": 2,
+    "discNumber": 1,
+    "discTitle": null,
+    "position": 2,
+    "releaseMbid": "3f34deda-7535-42ed-ae4e-0afd01a7e5dd",
+    "length": 60000,
+    "popular": false,
+    "preview_url": "/api/deezer/preview?artist=Brindle+Hollow&track=Umbrella+Season&durationMs=60000&album=Cartography+of+Rain&position=2&disc=1",
+    "credits": [
+     {
+      "name": "Brindle Hollow",
+      "mbid": "35a1b8b2-8392-4f26-a8bc-f292658865a4",
+      "joinPhrase": ""
+     }
+    ]
+   },
+   {
+    "id": "90e1c1ee-599c-4d61-ac05-7c3a9e3c8ca7",
+    "mbid": "90e1c1ee-599c-4d61-ac05-7c3a9e3c8ca7",
+    "title": "Gutter Music",
+    "trackName": "Gutter Music",
+    "trackNumber": 3,
+    "discNumber": 1,
+    "discTitle": null,
+    "position": 3,
+    "releaseMbid": "3f34deda-7535-42ed-ae4e-0afd01a7e5dd",
+    "length": 45000,
+    "popular": false,
+    "preview_url": "/api/deezer/preview?artist=Brindle+Hollow&track=Gutter+Music&durationMs=45000&album=Cartography+of+Rain&position=3&disc=1",
+    "credits": [
+     {
+      "name": "Brindle Hollow",
+      "mbid": "35a1b8b2-8392-4f26-a8bc-f292658865a4",
+      "joinPhrase": ""
+     }
+    ]
+   },
+   {
+    "id": "85745e0a-ba6e-4450-aaa8-e5f0b918ac81",
+    "mbid": "85745e0a-ba6e-4450-aaa8-e5f0b918ac81",
+    "title": "Cloud Survey",
+    "trackName": "Cloud Survey",
+    "trackNumber": 4,
+    "discNumber": 1,
+    "discTitle": null,
+    "position": 4,
+    "releaseMbid": "3f34deda-7535-42ed-ae4e-0afd01a7e5dd",
+    "length": 40000,
+    "popular": false,
+    "preview_url": "/api/deezer/preview?artist=Brindle+Hollow&track=Cloud+Survey&durationMs=40000&album=Cartography+of+Rain&position=4&disc=1",
+    "credits": [
+     {
+      "name": "Brindle Hollow",
+      "mbid": "35a1b8b2-8392-4f26-a8bc-f292658865a4",
+      "joinPhrase": ""
+     }
+    ]
+   }
+  ],
+  "84bd2cef-049f-43a8-ae25-2df8a6ea8a77": [
+   {
+    "id": "12a390fe-6733-4f12-a776-f0a42e93fdd0",
+    "mbid": "12a390fe-6733-4f12-a776-f0a42e93fdd0",
+    "title": "Drowsy Gazebo",
+    "trackName": "Drowsy Gazebo",
+    "trackNumber": 1,
+    "discNumber": 1,
+    "discTitle": null,
+    "position": 1,
+    "releaseMbid": "d6069f23-16a2-4e01-a889-67e3bb3412ad",
+    "length": 47000,
+    "popular": false,
+    "preview_url": "/api/deezer/preview?artist=Brindle+Hollow&track=Drowsy+Gazebo&durationMs=47000&album=Salt+Ledger&position=1&disc=1",
+    "credits": [
+     {
+      "name": "Brindle Hollow",
+      "mbid": "35a1b8b2-8392-4f26-a8bc-f292658865a4",
+      "joinPhrase": ""
+     }
+    ]
+   },
+   {
+    "id": "831002b2-6ad1-4359-a889-4268f16902af",
+    "mbid": "831002b2-6ad1-4359-a889-4268f16902af",
+    "title": "Salted Harbour",
+    "trackName": "Salted Harbour",
+    "trackNumber": 2,
+    "discNumber": 1,
+    "discTitle": null,
+    "position": 2,
+    "releaseMbid": "d6069f23-16a2-4e01-a889-67e3bb3412ad",
+    "length": 68000,
+    "popular": false,
+    "preview_url": "/api/deezer/preview?artist=Brindle+Hollow&track=Salted+Harbour&durationMs=68000&album=Salt+Ledger&position=2&disc=1",
+    "credits": [
+     {
+      "name": "Brindle Hollow",
+      "mbid": "35a1b8b2-8392-4f26-a8bc-f292658865a4",
+      "joinPhrase": ""
+     }
+    ]
+   },
+   {
+    "id": "d2d5398e-cf2f-4759-a60f-527746b06e85",
+    "mbid": "d2d5398e-cf2f-4759-a60f-527746b06e85",
+    "title": "Crooked Corridor",
+    "trackName": "Crooked Corridor",
+    "trackNumber": 3,
+    "discNumber": 1,
+    "discTitle": null,
+    "position": 3,
+    "releaseMbid": "d6069f23-16a2-4e01-a889-67e3bb3412ad",
+    "length": 49000,
+    "popular": false,
+    "preview_url": "/api/deezer/preview?artist=Brindle+Hollow&track=Crooked+Corridor&durationMs=49000&album=Salt+Ledger&position=3&disc=1",
+    "credits": [
+     {
+      "name": "Brindle Hollow",
+      "mbid": "35a1b8b2-8392-4f26-a8bc-f292658865a4",
+      "joinPhrase": ""
+     }
+    ]
+   },
+   {
+    "id": "78e1c03b-b0f3-4a61-a91d-6dc205a87d29",
+    "mbid": "78e1c03b-b0f3-4a61-a91d-6dc205a87d29",
+    "title": "Painted Postcard",
+    "trackName": "Painted Postcard",
+    "trackNumber": 4,
+    "discNumber": 1,
+    "discTitle": null,
+    "position": 4,
+    "releaseMbid": "d6069f23-16a2-4e01-a889-67e3bb3412ad",
+    "length": 61000,
+    "popular": false,
+    "preview_url": "/api/deezer/preview?artist=Brindle+Hollow&track=Painted+Postcard&durationMs=61000&album=Salt+Ledger&position=4&disc=1",
+    "credits": [
+     {
+      "name": "Brindle Hollow",
+      "mbid": "35a1b8b2-8392-4f26-a8bc-f292658865a4",
+      "joinPhrase": ""
+     }
+    ]
+   },
+   {
+    "id": "e0e2cd98-9036-45b2-a669-e2d8f0f8d8d9",
+    "mbid": "e0e2cd98-9036-45b2-a669-e2d8f0f8d8d9",
+    "title": "Second Lighthouse",
+    "trackName": "Second Lighthouse",
+    "trackNumber": 5,
+    "discNumber": 1,
+    "discTitle": null,
+    "position": 5,
+    "releaseMbid": "d6069f23-16a2-4e01-a889-67e3bb3412ad",
+    "length": 46000,
+    "popular": true,
+    "preview_url": "/api/deezer/preview?artist=Brindle+Hollow&track=Second+Lighthouse&durationMs=46000&album=Salt+Ledger&position=5&disc=1",
+    "credits": [
+     {
+      "name": "Brindle Hollow",
+      "mbid": "35a1b8b2-8392-4f26-a8bc-f292658865a4",
+      "joinPhrase": ""
+     }
+    ]
+   },
+   {
+    "id": "91e5c8cb-8e83-46a7-a184-34a225373169",
+    "mbid": "91e5c8cb-8e83-46a7-a184-34a225373169",
+    "title": "Weathered Ferry",
+    "trackName": "Weathered Ferry",
+    "trackNumber": 6,
+    "discNumber": 1,
+    "discTitle": null,
+    "position": 6,
+    "releaseMbid": "d6069f23-16a2-4e01-a889-67e3bb3412ad",
+    "length": 65000,
+    "popular": false,
+    "preview_url": "/api/deezer/preview?artist=Brindle+Hollow&track=Weathered+Ferry&durationMs=65000&album=Salt+Ledger&position=6&disc=1",
+    "credits": [
+     {
+      "name": "Brindle Hollow",
+      "mbid": "35a1b8b2-8392-4f26-a8bc-f292658865a4",
+      "joinPhrase": ""
+     }
+    ]
+   },
+   {
+    "id": "bba86c74-3040-47e3-a67e-8d0f3dfaa6e1",
+    "mbid": "bba86c74-3040-47e3-a67e-8d0f3dfaa6e1",
+    "title": "Ink and Herring",
+    "trackName": "Ink and Herring",
+    "trackNumber": 7,
+    "discNumber": 1,
+    "discTitle": null,
+    "position": 7,
+    "releaseMbid": "d6069f23-16a2-4e01-a889-67e3bb3412ad",
+    "length": 47000,
+    "popular": false,
+    "preview_url": "/api/deezer/preview?artist=Brindle+Hollow&track=Ink+and+Herring&durationMs=47000&album=Salt+Ledger&position=7&disc=1",
+    "credits": [
+     {
+      "name": "Brindle Hollow",
+      "mbid": "35a1b8b2-8392-4f26-a8bc-f292658865a4",
+      "joinPhrase": ""
+     }
+    ]
+   },
+   {
+    "id": "adbf2e23-a347-4242-a808-d2cf6b27c16f",
+    "mbid": "adbf2e23-a347-4242-a808-d2cf6b27c16f",
+    "title": "The Bookkeeper's Tide",
+    "trackName": "The Bookkeeper's Tide",
+    "trackNumber": 8,
+    "discNumber": 1,
+    "discTitle": null,
+    "position": 8,
+    "releaseMbid": "d6069f23-16a2-4e01-a889-67e3bb3412ad",
+    "length": 52000,
+    "popular": false,
+    "preview_url": "/api/deezer/preview?artist=Brindle+Hollow&track=The+Bookkeeper%27s+Tide&durationMs=52000&album=Salt+Ledger&position=8&disc=1",
+    "credits": [
+     {
+      "name": "Brindle Hollow",
+      "mbid": "35a1b8b2-8392-4f26-a8bc-f292658865a4",
+      "joinPhrase": ""
+     }
+    ]
+   }
+  ]
+ },
+ "lookup": {
+  "b753d0e7-03fd-4ef8-a379-b0d4613e2c74": {
+   "inLibrary": true,
+   "fromLibraryIndex": true,
+   "libraryAlbumId": "4",
+   "libraryArtistId": "1",
+   "status": "available",
+   "monitored": false,
+   "managed": true,
+   "trackListComplete": true,
+   "percentOfTracks": 100,
+   "sizeOnDisk": 10164332,
+   "trackCount": 12,
+   "trackFileCount": 12,
+   "ownedTrackMbids": [
+    "04d5a9a0-5f84-458d-aac2-a1a327b54a83",
+    "30ca25a5-9192-4e2d-a029-5ddcdaf242df",
+    "c9a412a3-226c-424a-a4f0-0b7e71705079",
+    "7897716e-2056-4133-a9f0-98efd31d1665",
+    "2dd53517-0fd7-4f5f-a1bf-97b81dcdf76e",
+    "a8af7d19-fa50-49aa-a5b8-54dfc7ecff6f",
+    "681897b7-115e-4959-a421-893c689be3f1",
+    "593e3645-e06c-4778-a49d-bf43d5688b78",
+    "4e621a96-66c0-49a8-a2e9-1a7b8fdbcdb8",
+    "58467b66-bc2b-4b5d-a1b4-535b46a0e3db",
+    "bd83d9b5-a859-4c08-ad6d-39d77ef8214d",
+    "e3f7e0ce-5e26-4961-a45b-9a59425c0aec"
+   ],
+   "albumName": "Lanterns for the Low Tide",
+   "releaseDate": "2014-03-10"
+  },
+  "84bd2cef-049f-43a8-ae25-2df8a6ea8a77": {
+   "inLibrary": true,
+   "fromLibraryIndex": true,
+   "libraryAlbumId": "17",
+   "libraryArtistId": "1",
+   "status": "partial",
+   "monitored": false,
+   "managed": true,
+   "trackListComplete": true,
+   "percentOfTracks": 75,
+   "sizeOnDisk": 5692090,
+   "trackCount": 8,
+   "trackFileCount": 6,
+   "ownedTrackMbids": [
+    "12a390fe-6733-4f12-a776-f0a42e93fdd0",
+    "831002b2-6ad1-4359-a889-4268f16902af",
+    "d2d5398e-cf2f-4759-a60f-527746b06e85",
+    "78e1c03b-b0f3-4a61-a91d-6dc205a87d29",
+    "e0e2cd98-9036-45b2-a669-e2d8f0f8d8d9",
+    "91e5c8cb-8e83-46a7-a184-34a225373169"
+   ],
+   "albumName": "Salt Ledger",
+   "releaseDate": "2018-09-21"
+  }
+ },
+ "links": {
+  "https://music.example.test/track/1": {
+   "kind": "track",
+   "artist": {
+    "name": "Brindle Hollow",
+    "mbid": "35a1b8b2-8392-4f26-a8bc-f292658865a4"
+   },
+   "album": {
+    "title": "Cartography of Rain",
+    "mbid": null
+   },
+   "track": {
+    "title": "Isobar",
+    "mbid": "bc26c623-4555-44ca-ac53-ea8d9851c0d9"
+   },
+   "source": "deezer"
+  },
+  "https://music.example.test/album/1": {
+   "kind": "album",
+   "artist": {
+    "name": "Brindle Hollow",
+    "mbid": "35a1b8b2-8392-4f26-a8bc-f292658865a4"
+   },
+   "album": {
+    "title": "Salt Ledger",
+    "mbid": "84bd2cef-049f-43a8-ae25-2df8a6ea8a77"
+   },
+   "track": null,
+   "source": "tidal"
+  },
+  "https://music.example.test/artist/1": {
+   "kind": "artist",
+   "artist": {
+    "name": "Tin Almanac",
+    "mbid": null
+   },
+   "album": null,
+   "track": null,
+   "source": "spotify"
+  },
+  "https://music.example.test/nothing": {
+   "status": 404,
+   "code": "LINK_NOT_FOUND"
+  },
+  "https://music.example.test/away": {
+   "status": 502,
+   "code": "LINK_SERVICE_UNAVAILABLE"
+  }
+ }
+}

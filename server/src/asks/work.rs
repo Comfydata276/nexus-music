@@ -1,0 +1,532 @@
+//! The part of requests that goes on by itself: telling Aurral what was written down, and
+//! looking how it is doing. One of each at a time, for everybody.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+use std::time::{Duration, Instant};
+
+use nexus_core::nexus::asks::{Refusal, RowId, State, What, Why};
+use nexus_core::nexus::kept::Account;
+use nexus_core::nexus::music::{OwnLogin, SealingKey, own_login};
+use tokio::sync::Notify;
+
+use super::Asks;
+use super::aurral::{Aurral, Doing, Told, Trouble, Who};
+use super::rows::{self, Cancel, Kept, Pace};
+use crate::accounts::rows as account_rows;
+use crate::music::aurral::Login;
+use crate::store::keeper::Keeper;
+
+const MINUTE: u64 = 60_000;
+const HOUR: u64 = 60 * MINUTE;
+/// Looks at Aurral: while somebody has Requests open, while anything is on its way, and else.
+const LOOK_WATCHED: Duration = Duration::from_secs(10);
+const LOOK_OFTEN: Duration = Duration::from_secs(60);
+const LOOK_SELDOM: Duration = Duration::from_secs(60 * 60);
+/// How long one question for the list counts as somebody having it open: a little over the
+/// pace at which an open page asks.
+const WATCHED_FOR: Duration = Duration::from_secs(15);
+/// After an answer that may be better next time; then it is given up.
+const AGAIN_AFTER: [u64; 3] = [MINUTE, 5 * MINUTE, 30 * MINUTE];
+/// While Aurral does not answer at all: nothing is given up for that.
+const AWAY: [u64; 4] = [5, 15, 30, 60];
+/// A song Aurral gave no job for is asked about this often.
+const NO_JOB_EVERY: u64 = 10 * MINUTE;
+/// How long Aurral may take to put a finished download in its library.
+const PUT_AWAY_WITHIN: Duration = Duration::from_secs(60 * 60);
+/// "Do we have it" is a call for each song: so many at one look, the rest at the next.
+const OWNED_AT_ONCE: usize = 40;
+/// A song may go from one of Aurral's lists to another between two of our questions, so only
+/// one that is in none of them twice running has gone.
+const GONE_AFTER: u32 = 2;
+
+pub(super) struct Shared {
+    send: Notify,
+    look: Notify,
+    watched: Mutex<Option<Instant>>,
+    /// Whether Aurral answered the last time it was asked anything.
+    answers: AtomicBool,
+    /// Held while Aurral is told something that depends on who else wants the same: a row that
+    /// is just being told may be about to share the job another gives up.
+    turn: tokio::sync::Mutex<()>,
+    seen: Mutex<Seen>,
+}
+
+/// What a look remembers of those before it. Lost with a restart, which only starts the
+/// counting again.
+#[derive(Default)]
+struct Seen {
+    missing: HashMap<RowId, u32>,
+    done: HashMap<RowId, Instant>,
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Self { send: Notify::new(), look: Notify::new(), watched: Mutex::default(), answers: AtomicBool::new(true), turn: Default::default(), seen: Mutex::default() }
+    }
+}
+
+impl Shared {
+    pub(super) fn wake(&self) { self.send.notify_one(); }
+
+    /// Somebody has the list open.
+    pub(super) fn watch(&self) {
+        let before = self.watched.lock().unwrap().replace(Instant::now() + WATCHED_FOR);
+        if before.is_none_or(|until| until < Instant::now()) { self.look.notify_one(); }
+    }
+
+    fn is_watched(&self) -> bool { self.watched.lock().unwrap().is_some_and(|until| until >= Instant::now()) }
+
+    pub(super) fn answers(&self) -> bool { self.answers.load(Ordering::Relaxed) }
+
+    pub(super) fn heard<T>(&self, result: &Result<T, Trouble>) {
+        self.answers.store(!matches!(result, Err(Trouble::Unreachable)), Ordering::Relaxed);
+    }
+}
+
+/// The person's own sign-in at Aurral, made for one call and let go after it. None: no login
+/// yet, one that cannot be used now, or an account that is off.
+pub(super) fn login_of(keeper: &Keeper, account: &Account, internal: &str) -> Option<OwnLogin> {
+    let state = account.state();
+    let install = account_rows::music_login(keeper.data().connection(), keeper.backend(), state.id.get()).ok()?;
+    own_login(state, install.as_ref(), &SealingKey::new(keeper.seal_key()), internal)
+}
+
+/// What the row to be told next needs, from the thread that writes.
+enum Next {
+    /// Nothing to do until then, if at all.
+    Wait(Option<u64>),
+    /// Settled without asking.
+    Settled(u64),
+    Tell { row: Box<Kept>, jobs: Vec<String>, login: OwnLogin },
+}
+
+pub(super) enum Sent {
+    /// One was told, or settled: there may be more.
+    One(u64),
+    Wait(Duration),
+}
+
+impl Asks {
+    /// Starts both loops. They hold the server only while they work, so that neither keeps it,
+    /// or the thread that writes, alive.
+    pub(crate) fn start(self: &Arc<Self>) {
+        let (asks, shared) = (Arc::downgrade(self), self.shared.clone());
+        tokio::spawn(async move {
+            let (mut after, mut away) = (0, 0);
+            loop {
+                let Some(asks) = asks.upgrade() else { break; };
+                let sent = asks.send_one(after, &mut away).await;
+                drop(asks);
+                match sent {
+                    Sent::One(account) => after = account,
+                    Sent::Wait(wait) => { let _ = tokio::time::timeout(wait, shared.send.notified()).await; }
+                }
+            }
+        });
+        let (asks, shared) = (Arc::downgrade(self), self.shared.clone());
+        tokio::spawn(async move {
+            let mut long: Option<Instant> = None;
+            loop {
+                let Some(asks) = asks.upgrade() else { break; };
+                let is_long = long.is_none_or(|at| at.elapsed() >= LOOK_SELDOM);
+                if is_long { long = Some(Instant::now()); }
+                let pace = asks.look(is_long).await;
+                drop(asks);
+                let looked = Instant::now();
+                loop {
+                    let wait = match pace {
+                        Pace::Often if shared.is_watched() => LOOK_WATCHED,
+                        Pace::Often => LOOK_OFTEN,
+                        Pace::Seldom | Pace::Never => LOOK_SELDOM,
+                    };
+                    let left = wait.saturating_sub(looked.elapsed());
+                    if left.is_zero() { break; }
+                    // Woken by a page that was opened, or by a row Aurral has just been told of.
+                    if tokio::time::timeout(left, shared.look.notified()).await.is_ok() && pace != Pace::Often {
+                        tokio::time::sleep(LOOK_WATCHED.saturating_sub(looked.elapsed())).await;
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
+    async fn write<T: Send + 'static>(
+        &self, step: impl FnOnce(&rusqlite::Transaction<'_>, u64) -> rusqlite::Result<(T, bool)> + Send + 'static,
+    ) -> Result<T, Refusal> {
+        let clock = self.accounts.clock.clone();
+        self.accounts.desk.ask(move |keeper| {
+            let now = clock();
+            keeper.write_data(now, |tx| step(tx, now)).map_err(|_| Refusal::NotDealtWith)
+        }).await.map_err(|_| Refusal::Busy)?
+    }
+
+    async fn read<T: Send + 'static>(
+        &self, step: impl FnOnce(&rusqlite::Connection, u64) -> rusqlite::Result<T> + Send + 'static,
+    ) -> Result<T, Refusal> {
+        let clock = self.accounts.clock.clone();
+        self.accounts.desk.ask(move |keeper| step(keeper.data().connection(), clock()).map_err(|_| Refusal::NotDealtWith))
+            .await.map_err(|_| Refusal::Busy)?
+    }
+
+    fn aurral(&self) -> Aurral<'_> {
+        Aurral { client: &self.accounts.music.client, address: &self.accounts.music.internal }
+    }
+
+    async fn admin(&self) -> Result<Login, Trouble> {
+        use nexus_core::nexus::admin::MusicProblem;
+        self.accounts.aurral_admin().await.map_err(|problem| match problem {
+            MusicProblem::Unreachable => Trouble::Unreachable,
+            MusicProblem::Busy => Trouble::TooMany(None),
+            _ => Trouble::Login,
+        })
+    }
+
+    /// Tells Aurral of one row, as the person who asked. `away` counts how often running it
+    /// has not answered.
+    pub(super) async fn send_one(&self, after: u64, away: &mut usize) -> Sent {
+        let turn = self.shared.turn.lock().await;
+        let next = {
+            let (clock, internal) = (self.accounts.clock.clone(), self.accounts.music.internal.clone());
+            self.accounts.desk.ask(move |keeper| next(keeper, after, &internal, clock())).await
+        };
+        // The thread that writes is busy, or the data could not be read or written.
+        let Ok(Ok(next)) = next else { return Sent::Wait(Duration::from_secs(5)); };
+        let (row, jobs, login) = match next {
+            Next::Wait(None) => return Sent::Wait(LOOK_SELDOM),
+            Next::Wait(Some(at)) => {
+                let wait = at.saturating_sub((self.accounts.clock)()).clamp(1_000, HOUR);
+                return Sent::Wait(Duration::from_millis(wait));
+            }
+            Next::Settled(account) => return Sent::One(account),
+            Next::Tell { row, jobs, login } => (row, jobs, login),
+        };
+        let told = self.tell(&row, &jobs, &login).await;
+        drop(login);
+        self.shared.heard(&told);
+        let account = row.account;
+        if told == Err(Trouble::Unreachable) {
+            let _ = self.write(|tx, _| Ok(((), rows::unreachable(tx)?))).await;
+            let wait = AWAY[(*away).min(AWAY.len() - 1)];
+            *away += 1;
+            return Sent::Wait(Duration::from_secs(wait));
+        }
+        *away = 0;
+        let result = told.clone();
+        let written = self.write(move |tx, now| {
+            let changed = match &result {
+                Ok(Told::Here(recording)) => {
+                    rows::learned(tx, &row, recording.clone())?;
+                    rows::told(tx, row.row, State::Here, &[], None, None, 0, now)?
+                }
+                Ok(Told::Under { jobs, album, group }) => {
+                    let next = if jobs.is_empty() && album.is_none() { now + NO_JOB_EVERY } else { 0 };
+                    rows::told(tx, row.row, State::Waiting, jobs, album.as_deref(), group.as_deref(), next, now)?
+                }
+                Err(Trouble::TooMany(wait)) => {
+                    let wait = wait.map_or(MINUTE, |wait| wait.as_millis() as u64);
+                    rows::hold(tx, row.account, now + wait)?
+                }
+                Err(trouble) => match after_trouble(*trouble, row.tries) {
+                    After::Failed(why) => rows::step(tx, row.row, State::Asked, State::Failed, Some(why), now)?,
+                    After::Again(wait) => rows::later(tx, row.row, None, row.tries + 1, now + wait)?,
+                },
+            };
+            Ok((changed, changed))
+        }).await;
+        match (written, told) {
+            // Taken back while Aurral was being told, or its answer could not be kept: what
+            // Aurral has now is wanted by nobody, unless another row follows it.
+            (Ok(false), Ok(Told::Under { jobs, album, .. })) => self.not_wanted(jobs, album).await,
+            // Kept as not told: the row is told again, which Aurral takes for the same.
+            (Err(_), _) => return Sent::Wait(Duration::from_secs(5)),
+            (Ok(true), Ok(Told::Under { .. })) => self.shared.look.notify_one(),
+            _ => {}
+        }
+        drop(turn);
+        Sent::One(account)
+    }
+
+    async fn tell(&self, row: &Kept, jobs: &[String], login: &OwnLogin) -> Result<Told, Trouble> {
+        let (aurral, own) = (self.aurral(), Who::Own(login));
+        let song = match &row.what {
+            What::Album(album) => return aurral.album(own, album).await,
+            What::Song(song) => song,
+        };
+        if let Some(owned) = aurral.owned(own, song).await? { return Ok(Told::Here(owned.recording)); }
+        // Asked for before, and it failed or was taken back: the same job goes on.
+        if let [job] = jobs {
+            let again = match aurral.retry_job(own, job).await {
+                Err(Trouble::NotAllowed) => aurral.retry_job(Who::Admin(&self.admin().await?), job).await,
+                other => other,
+            };
+            match again {
+                Ok(()) => return Ok(Told::Under { jobs: jobs.to_vec(), album: None, group: None }),
+                Err(trouble @ (Trouble::Unreachable | Trouble::TooMany(_) | Trouble::Login)) => return Err(trouble),
+                Err(_) => {}
+            }
+        }
+        aurral.song(own, song).await
+    }
+
+    async fn not_wanted(&self, jobs: Vec<String>, album: Option<String>) {
+        let (of, at) = (jobs.clone(), album.clone());
+        if self.read(move |db, _| rows::wanted(db, &of, at.as_deref())).await != Ok(false) { return; }
+        let cancel = match album { Some(album) => Cancel::Album(album), None => Cancel::Jobs(jobs) };
+        let _ = self.cancel(&cancel).await;
+    }
+
+    /// `Ok(false)`: it had finished already, and there was nothing to stop.
+    async fn cancel(&self, what: &Cancel) -> Result<bool, Trouble> {
+        if *what == Cancel::Nothing { return Ok(true); }
+        let login = self.admin().await?;
+        let stopped = self.stop(what, &login).await;
+        if stopped == Err(Trouble::Login) { self.accounts.aurral_admin_ended(&login).await; }
+        stopped
+    }
+
+    async fn stop(&self, what: &Cancel, login: &Login) -> Result<bool, Trouble> {
+        let (aurral, admin) = (self.aurral(), Who::Admin(login));
+        match what {
+            Cancel::Nothing => Ok(true),
+            Cancel::Album(album) => match aurral.cancel_album(admin, album).await {
+                Ok(()) | Err(Trouble::Missing) => Ok(true),
+                // None of its songs is being fetched: it is all here, or none was to be had.
+                Err(Trouble::TooLate) => {
+                    let doing = aurral.albums(admin, std::slice::from_ref(album)).await?;
+                    Ok(doing.get(album).is_none_or(|doing| doing.state != State::Here))
+                }
+                Err(trouble) => Err(trouble),
+            },
+            Cancel::Unwatch(album) => match aurral.unwatch_album(admin, album).await {
+                Ok(()) | Err(Trouble::Missing) => Ok(true),
+                Err(trouble) => Err(trouble),
+            },
+            Cancel::Jobs(jobs) => {
+                let mut stopped = false;
+                for job in jobs {
+                    let mut answer = aurral.cancel_job(admin, job).await;
+                    // One that is held for somebody to look at is not stopped as it is.
+                    if answer == Err(Trouble::TooLate) && aurral.deny_job(admin, job).await.is_ok() {
+                        answer = aurral.cancel_job(admin, job).await;
+                    }
+                    match answer {
+                        Ok(()) | Err(Trouble::Missing) => stopped = true,
+                        Err(Trouble::TooLate) => {}
+                        Err(trouble) => return Err(trouble),
+                    }
+                }
+                Ok(stopped)
+            }
+        }
+    }
+
+    /// Takes a row back: here, and in Aurral where nobody else wants it.
+    pub(super) async fn take_back(&self, row: Kept) -> Result<Kept, Refusal> {
+        let _turn = self.shared.turn.lock().await;
+        let id = row.row;
+        // As it is now, and what that means in Aurral.
+        let (row, cancel) = self.read(move |db, _| {
+            let Some(row) = rows::one(db, id)? else { return Ok(None); };
+            let cancel = rows::cancel_of(db, &row)?;
+            Ok(Some((row, cancel)))
+        }).await?.ok_or(Refusal::NoSuchRow)?;
+        if !row.may_take_back() { return Err(Refusal::NotNow); }
+        let stopped = self.cancel(&cancel).await;
+        self.shared.heard(&stopped);
+        // It is no news that nothing was being fetched for a row that had failed.
+        if !stopped.map_err(refused)? && row.under_way() {
+            self.shared.look.notify_one();
+            return Err(Refusal::NotNow);
+        }
+        self.write(move |tx, now| {
+            // A look may have written another state meanwhile: whichever it is, it is taken back.
+            let row = rows::one(tx, id)?.unwrap_or(row);
+            let done = row.may_take_back() && rows::step(tx, id, row.state, State::TakenBack, None, now)?;
+            Ok((rows::one(tx, id)?.filter(|_| done), done))
+        }).await?.ok_or(Refusal::NotNow)
+    }
+
+    /// One look at how everything is doing, for everybody.
+    pub(super) async fn look(&self, long: bool) -> Pace {
+        let followed = self.read(rows::followed).await;
+        if let Ok(followed) = followed && !followed.is_empty() {
+            let looked = self.look_at(followed).await;
+            self.shared.heard(&looked);
+        }
+        if long { let _ = self.write(|tx, now| Ok(((), rows::forget(tx, now)?))).await; }
+        self.read(rows::pace).await.unwrap_or(Pace::Often)
+    }
+
+    async fn look_at(&self, followed: Vec<(Kept, Vec<String>)>) -> Result<(), Trouble> {
+        let login = self.admin().await?;
+        let looked = self.look_as(&login, followed).await;
+        if looked == Err(Trouble::Login) { self.accounts.aurral_admin_ended(&login).await; }
+        looked
+    }
+
+    async fn look_as(&self, login: &Login, followed: Vec<(Kept, Vec<String>)>) -> Result<(), Trouble> {
+        let (aurral, admin) = (self.aurral(), Who::Admin(login));
+        let now = (self.accounts.clock)();
+        let still: Vec<RowId> = followed.iter().filter(|(row, _)| !row.state.open()).map(|(row, _)| row.row).collect();
+        let (mut songs, mut albums) = (Vec::new(), Vec::new());
+        for (row, jobs) in followed {
+            match (&row.what, &row.album) {
+                (What::Album(_), Some(_)) => albums.push(row),
+                (What::Album(_), None) => {}
+                (What::Song(_), _) => songs.push((row, jobs.into_iter().next())),
+            }
+        }
+        let mut changes: Vec<(Kept, Doing)> = Vec::new();
+        let mut arrived = Vec::new();
+
+        let ids: Vec<String> = albums.iter().filter_map(|row| row.album.clone()).collect::<HashSet<_>>().into_iter().collect();
+        if !ids.is_empty() {
+            let doing = aurral.albums(admin, &ids).await?;
+            for row in albums {
+                let known = row.album.as_ref().and_then(|album| doing.get(album)).copied();
+                if let Some(doing) = known.or_else(|| self.gone(&row)) { changes.push((row, doing)); }
+            }
+        }
+
+        // One of Aurral's states at a time, and no more of them than it takes to find all.
+        let mut left: HashSet<&str> = songs.iter().filter_map(|(_, job)| job.as_deref()).collect();
+        let mut doing = HashMap::new();
+        for status in ["pending", "downloading", "blocked", "saved", "cancel_requested", "failed", "cancelled"] {
+            if left.is_empty() { break; }
+            for (job, how) in aurral.jobs(admin, status).await? {
+                if left.remove(job.as_str()) { doing.insert(job, how); }
+            }
+        }
+        // In none of them: it is there, or about to be, or Aurral has forgotten it.
+        let mut finished = None;
+        let mut asked = 0;
+        for (row, job) in songs {
+            let how = job.as_ref().and_then(|job| doing.get(job)).copied();
+            // What failed may have come another way since: the library is asked first.
+            let open = row.state.open();
+            if let (true, Some(how)) = (open, how) {
+                self.known(row.row);
+                changes.push((row, how));
+                continue;
+            }
+            if open {
+                if (job.is_none() && row.next_ms > now) || asked == OWNED_AT_ONCE { continue; }
+                asked += 1;
+            }
+            let What::Song(song) = &row.what else { continue; };
+            if let Some(owned) = aurral.owned(admin, song).await? {
+                self.known(row.row);
+                arrived.push((row.clone(), owned.recording));
+                changes.push((row, Doing { state: State::Here, why: None, here: 1, of: 1 }));
+                continue;
+            }
+            if let Some(how) = how {
+                self.known(row.row);
+                changes.push((row, how));
+                continue;
+            }
+            let Some(job) = job else {
+                if !open { continue; }
+                let id = row.row;
+                let _ = self.write(move |tx, now| Ok(((), rows::later(tx, id, None, 0, now + NO_JOB_EVERY)?))).await;
+                continue;
+            };
+            if finished.is_none() { finished = Some(aurral.jobs(admin, "done").await?); }
+            let how = if finished.as_ref().is_some_and(|finished| finished.contains_key(&job)) {
+                Some(self.put_away(&row))
+            } else {
+                self.gone(&row)
+            };
+            if let Some(how) = how { changes.push((row, how)); }
+        }
+        let _ = self.write(move |tx, now| {
+            let mut any = false;
+            for (row, recording) in arrived { rows::learned(tx, &row, recording)?; }
+            for (row, how) in &changes { any |= rows::doing(tx, row, how, now)?; }
+            rows::looked_at(tx, &still, now)?;
+            Ok(((), any || !still.is_empty()))
+        }).await;
+        Ok(())
+    }
+
+    fn known(&self, row: RowId) {
+        let mut seen = self.shared.seen.lock().unwrap();
+        seen.missing.remove(&row);
+        seen.done.remove(&row);
+    }
+
+    /// Aurral has finished with it, and its library does not have it (yet).
+    fn put_away(&self, row: &Kept) -> Doing {
+        let mut seen = self.shared.seen.lock().unwrap();
+        seen.missing.remove(&row.row);
+        let late = seen.done.entry(row.row).or_insert_with(Instant::now).elapsed() >= PUT_AWAY_WITHIN;
+        if late { seen.done.remove(&row.row); }
+        if late || !row.state.open() { Doing { state: State::Failed, why: Some(Why::SourceFailed), here: 0, of: 1 } }
+        else { Doing { state: State::Coming, why: None, here: 0, of: 1 } }
+    }
+
+    /// Aurral does not know of it. Said only when it is so twice running.
+    fn gone(&self, row: &Kept) -> Option<Doing> {
+        let mut seen = self.shared.seen.lock().unwrap();
+        let times = seen.missing.entry(row.row).or_default();
+        *times += 1;
+        if *times < GONE_AFTER { return None; }
+        seen.missing.remove(&row.row);
+        seen.done.remove(&row.row);
+        Some(Doing { state: State::Failed, why: Some(Why::Gone), here: row.here, of: row.of })
+    }
+}
+
+fn next(keeper: &mut Keeper, after: u64, internal: &str, now: u64) -> Result<Next, ()> {
+    let (row, jobs) = {
+        let db = keeper.data().connection();
+        match rows::next_unsent(db, after, now).map_err(drop)? {
+            None => return rows::unsent_at(db).map(Next::Wait).map_err(drop),
+            Some(row) => { let jobs = rows::jobs(db, row.row).map_err(drop)?; (row, jobs) }
+        }
+    };
+    // Ours is asked first, and now: it may have been switched off since.
+    let allowed = keeper.requests_switch(row.account).map_err(drop)?.enabled;
+    let account = keeper.load(row.account).map_err(drop)?;
+    let login = if allowed { login_of(keeper, &account, internal) } else { None };
+    if let Some(login) = login { return Ok(Next::Tell { row: Box::new(row), jobs, login }); }
+    let owner = row.account;
+    keeper.write_data(now, |tx| {
+        // A login may be on its way back (a new password): that is worth waiting for.
+        let done = match after_trouble(Trouble::Login, row.tries) {
+            After::Again(wait) if allowed => rows::later(tx, row.row, None, row.tries + 1, now + wait)?,
+            _ => rows::step(tx, row.row, State::Asked, State::Failed, Some(Why::NotAllowed), now)?,
+        };
+        Ok(((), done))
+    }).map_err(drop)?;
+    Ok(Next::Settled(owner))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum After { Failed(Why), Again(u64) }
+
+/// What a refusal means for the row: some are Aurral's last word, others may pass.
+fn after_trouble(trouble: Trouble, tries: u32) -> After {
+    let last = match trouble {
+        Trouble::NotAllowed => return After::Failed(Why::NotAllowed),
+        Trouble::Unclear => return After::Failed(Why::Unclear),
+        Trouble::Missing => return After::Failed(Why::NotFound),
+        Trouble::NoCatalogue => Why::NotFound,
+        Trouble::Login => Why::NotAllowed,
+        _ => Why::SourceFailed,
+    };
+    AGAIN_AFTER.get(tries as usize).map_or(After::Failed(last), |wait| After::Again(*wait))
+}
+
+/// Why a call cannot be answered now, for the person who made it.
+pub(super) fn refused(trouble: Trouble) -> Refusal {
+    match trouble {
+        Trouble::Unreachable | Trouble::NoCatalogue => Refusal::Unreachable,
+        Trouble::TooMany(_) => Refusal::Busy,
+        Trouble::Login => Refusal::NotSetUp,
+        Trouble::TooLate => Refusal::NotNow,
+        _ => Refusal::NotDealtWith,
+    }
+}

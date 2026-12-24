@@ -10,7 +10,7 @@
 //!   words are the same, so one of them is read and indexed.
 use std::{collections::{BTreeMap, BTreeSet}, fs, io::Read, path::Path, time::Duration};
 
-use nexus_core::{nexus::{account::MusicSalt, lyrics, music::SaltedToken}, text::encode};
+use nexus_core::{ids, library::{NEVER_SINCE_MS, Stamp}, nexus::{account::MusicSalt, music::{SaltedToken, sign_in_refused}}, text::encode};
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -21,9 +21,6 @@ use crate::{accounts::{session::{Accounts, Clock}, setup::random}, music::MusicC
 use super::index::{MAX_BODY, MAX_SONGS};
 
 const PAGE: usize = 200;
-/// Later than any library's last change, so that `getIndexes` leaves the artists out
-/// (9999-12-31, in milliseconds).
-const FAR_FUTURE: u64 = 253_402_300_799_000;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Failure {
@@ -49,18 +46,6 @@ impl From<rusqlite::Error> for Failure {
     }
 }
 
-/// The library as it stood: how many recordings, and when anything in it last changed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Shelf {
-    pub count: usize,
-    pub changed: u64,
-}
-
-impl Shelf {
-    /// What the index keeps of the time, to be compared for being the same and nothing else.
-    pub fn stamp(&self) -> String { self.changed.to_string() }
-}
-
 /// What a listing has met so far.
 #[derive(Default)]
 struct Listed {
@@ -81,6 +66,9 @@ pub struct Reader {
     next: Instant,
     clock: Clock,
     pub identity: String,
+    /// The last listing that did not have as many recordings as were counted, if the library
+    /// was the same before and after it.
+    uneven: Option<(Stamp, usize)>,
 }
 
 async fn pace(next: &mut Instant) {
@@ -101,7 +89,7 @@ fn read_reply(status: u16, raw: Option<&[u8]>, retry: Option<&str>, now: u64) ->
     match reply["status"].as_str() {
         Some("ok") => Ok(reply),
         Some("failed") => match reply["error"]["code"].as_u64() {
-            Some(40 | 41 | 50) => Err(Failure::Denied),
+            Some(code) if code == 50 || sign_in_refused(code) => Err(Failure::Denied),
             Some(70) => Err(Failure::BadItem),
             _ => Err(Failure::Later(0)),
         },
@@ -119,14 +107,6 @@ fn verify_reply(reply: Result<Value, Failure>, name: &str) -> Result<(), Failure
     }
 }
 
-/// The recording a row is of, and whether the row is its first album's.
-fn recording(id: &str) -> (&str, bool) {
-    if let Some(key) = id.strip_prefix("song:") { return (key, true); }
-    let copy = id.strip_prefix("album-song:").and_then(|rest| rest.split_once(':'))
-        .filter(|(row, key)| !key.is_empty() && !row.is_empty() && row.bytes().all(|b| b.is_ascii_digit()));
-    copy.map_or((id, false), |(_, key)| (key, false))
-}
-
 impl Listed {
     /// How many rows the page had. An ID that cannot be used here still counts as a recording,
     /// so that one song with an odd name does not keep every other song out of the index.
@@ -139,9 +119,10 @@ impl Listed {
         for song in songs {
             let id = song["id"].as_str().filter(|id| !id.is_empty()).ok_or(Failure::BadItem)?;
             if !self.seen.insert(id.to_owned()) { continue; }
-            let (key, first) = recording(id);
-            let usable = lyrics::valid_id(id).then(|| id.to_owned());
-            let kept = self.recordings.entry(key.to_owned()).or_default();
+            let recording = ids::recording(id);
+            let first = recording == id;
+            let usable = ids::ok(id).then(|| id.to_owned());
+            let kept = self.recordings.entry(recording.into_owned()).or_default();
             if usable.is_some() && (first || kept.is_none()) { *kept = usable; }
         }
         if self.recordings.len() > MAX_SONGS || !songs.is_empty() && self.seen.len() == before {
@@ -216,7 +197,7 @@ impl Reader {
             #[cfg(test)]
             fake: None,
             client: accounts.music.client.clone(), internal, name, password, identity,
-            next: Instant::now(), clock: accounts.clock.clone(),
+            next: Instant::now(), clock: accounts.clock.clone(), uneven: None,
         }))
     }
 
@@ -245,20 +226,19 @@ impl Reader {
         verify_reply(reply, &self.name)
     }
 
-    pub async fn shelf(&mut self) -> Result<Shelf, Failure> {
+    pub async fn shelf(&mut self) -> Result<Stamp, Failure> {
         let scan = self.ask("/rest/getScanStatus", "", 16 * 1024).await?;
         let scan = &scan["scanStatus"];
         if scan["scanning"].as_bool().ok_or(Failure::BadItem)? { return Err(Failure::Scanning); }
-        let count = scan["count"].as_u64().and_then(|n| usize::try_from(n).ok())
-            .filter(|&n| n <= MAX_SONGS).ok_or(Failure::BadItem)?;
-        let indexes = self.ask("/rest/getIndexes", &format!("&ifModifiedSince={FAR_FUTURE}"), 16 * 1024).await?;
-        let changed = indexes["indexes"]["lastModified"].as_u64().ok_or(Failure::BadItem)?;
-        Ok(Shelf { count, changed })
+        let count = scan["count"].as_u64().filter(|&n| n <= MAX_SONGS as u64).ok_or(Failure::BadItem)?;
+        let indexes = self.ask("/rest/getIndexes", &format!("&ifModifiedSince={NEVER_SINCE_MS}"), 16 * 1024).await?;
+        let changed_ms = indexes["indexes"]["lastModified"].as_u64().ok_or(Failure::BadItem)?;
+        Ok(Stamp { count, changed_ms })
     }
 
     /// One ID for every recording. The rows are asked for by place, to the first empty page: a
     /// page may be short in the middle, where a row went as it was read.
-    pub async fn list(&mut self, before: &Shelf) -> Result<BTreeSet<String>, Failure> {
+    pub async fn list(&mut self, before: Stamp) -> Result<BTreeSet<String>, Failure> {
         let mut listed = Listed::default();
         let (mut size, mut place) = (PAGE, 0);
         loop {
@@ -278,8 +258,13 @@ impl Reader {
         // Every recording counted before and after was met, so nothing slipped between two
         // pages, whatever else about the library changed meanwhile (the next look sees that).
         let after = self.shelf().await?;
-        if after.count == before.count && listed.recordings.len() == before.count { return Ok(listed.ids()); }
-        Err(if &after == before { Failure::Mismatch } else { Failure::Scanning })
+        let met = listed.recordings.len();
+        if after.count == before.count && met as u64 == before.count { return Ok(listed.ids()); }
+        if after != before { return Err(Failure::Scanning); }
+        // The same difference twice, of a library that did not change: Aurral counts otherwise
+        // than it lists, and will go on doing so.
+        if self.uneven.replace((before, met)) == Some((before, met)) { return Ok(listed.ids()); }
+        Err(Failure::Mismatch)
     }
 
     pub async fn lyrics(&mut self, id: &str) -> Result<Option<String>, Failure> {

@@ -6,7 +6,7 @@ use nexus_core::nexus::lyrics;
 use rusqlite::{Connection, Error, OpenFlags, OptionalExtension, Result, params};
 
 use crate::store::{data, private};
-use super::source::Shelf;
+use nexus_core::library::Stamp;
 
 const FILE: &str = "lyrics-index.db";
 const MARK: i64 = 0x4e584c59; // NXLY
@@ -113,15 +113,17 @@ impl Index {
         Ok(Self(db))
     }
 
-    /// The library's own time as last listed, when that was, and how many recordings it counted
-    /// (more than there are songs here, where one's ID could not be used).
-    pub fn stamp(&self) -> Result<(String, u64, u64)> {
-        self.0.query_row("SELECT stamp,checked,counted FROM library", [],
-            |r| Ok((r.get(0)?, number(r, 1)?, number(r, 2)?)))
+    /// The library as it was last listed, and when that was. It may count more recordings than
+    /// there are songs here, where one's ID could not be used.
+    pub fn stamp(&self) -> Result<(Stamp, u64)> {
+        self.0.query_row("SELECT counted,stamp,checked FROM library", [], |r| {
+            let changed_ms = r.get::<_, String>(1)?.parse().unwrap_or(0);
+            Ok((Stamp { count: number(r, 0)?, changed_ms }, number(r, 2)?))
+        })
     }
 
     /// The caller has met every recording `shelf` counts before this point.
-    pub fn reconcile(&mut self, ids: &BTreeSet<String>, shelf: &Shelf, now: u64) -> Result<()> {
+    pub fn reconcile(&mut self, ids: &BTreeSet<String>, shelf: Stamp, now: u64) -> Result<()> {
         let now = sql_time(now)?;
         let tx = self.0.transaction()?;
         let known = tx.prepare("SELECT id FROM songs")?
@@ -136,7 +138,7 @@ impl Index {
             let mut add = tx.prepare("INSERT INTO songs VALUES(?1,NULL,?2,0,'pending')")?;
             for id in ids.difference(&known) { add.execute(params![id, now])?; }
         }
-        tx.execute("UPDATE library SET stamp=?1,counted=?2,checked=?3", params![shelf.stamp(), shelf.count as i64, now])?;
+        tx.execute("UPDATE library SET stamp=?1,counted=?2,checked=?3", params![shelf.changed_ms.to_string(), shelf.count as i64, now])?;
         tx.commit()
     }
 

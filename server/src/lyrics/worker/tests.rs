@@ -21,10 +21,12 @@ fn maintenance_and_backfill_windows_use_brisbane_seconds() {
 
 #[test]
 fn rescan_only_when_due_and_never_faster_after_an_outage() {
-    assert!(refresh_needed("same", 42, 1, "same", 42, 2));
-    assert!(!refresh_needed("same", 42, 1, "new", 42, 1));
-    assert!(refresh_needed("same", 42, 1, "new", 3642, 1));
-    assert!(refresh_needed("same", 42, 1, "same", 42 + DAY, 1));
+    let (listed, more, moved) = (Stamp { count: 1, changed_ms: 5 }, Stamp { count: 2, changed_ms: 5 }, Stamp { count: 1, changed_ms: 4 });
+    assert!(list_again(Stamp::default(), 0, Stamp::default(), 42));
+    assert!(list_again(listed, 42, more, 42));
+    assert!(list_again(listed, 42, moved, 42), "earlier or later, it is another library");
+    assert!(!list_again(listed, 42, listed, 42 + 90 * DAY), "age alone changes nothing");
+    assert!(list_again(listed, 42, listed, 41));
     assert_eq!(delay(0, 0), 30);
     assert_eq!(delay(2, 0), 120);
     assert_eq!(delay(50, 0), 900);

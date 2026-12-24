@@ -5,6 +5,7 @@ use std::{
     time::Duration,
 };
 
+use nexus_core::library::{Look, Stamp};
 use serde::Serialize;
 use tokio::sync::Notify;
 
@@ -114,9 +115,11 @@ fn missing_due(now: u64, added: u64) -> u64 {
     now + (next - local)
 }
 
-fn refresh_needed(saved: &str, checked: u64, counted: u64, stamp: &str, now: u64, total: usize) -> bool {
-    let age = now.saturating_sub(checked);
-    checked == 0 || checked > now || counted != total as u64 || age >= DAY || (saved != stamp && age >= 3600)
+/// Whether the library is to be listed again: never listed, a clock that went back, or another
+/// library than was listed. A library that only moved its time has its list read again, and no
+/// lyric is asked for again because of it.
+fn list_again(listed: Stamp, checked: u64, shelf: Stamp, now: u64) -> bool {
+    checked == 0 || checked > now || listed.look_index(shelf, false) == Look::Fetch
 }
 
 fn delay(failures: u32, requested: u64) -> u64 {
@@ -201,10 +204,10 @@ impl Worker {
             }
             if now >= check {
                 let shelf = self.reader.shelf().await?;
-                let (saved, checked, counted) = index.stamp()?;
-                if refresh_needed(&saved, checked, counted, &shelf.stamp(), now, shelf.count) {
-                    let ids = self.reader.list(&shelf).await?;
-                    index.reconcile(&ids, &shelf, self.now())?;
+                let (listed, checked) = index.stamp()?;
+                if list_again(listed, checked, shelf, now) {
+                    let ids = self.reader.list(shelf).await?;
+                    index.reconcile(&ids, shelf, self.now())?;
                 }
                 self.shared.ready.store(true, Ordering::Release);
                 check = self.now() + POLL;
@@ -214,7 +217,7 @@ impl Worker {
             if due.is_none() || processed % 32 == 0 {
                 let counts = index.counts()?;
                 let bytes = super::index::bytes(&self.dir);
-                let (_, last_list, _) = index.stamp()?;
+                let (_, last_list) = index.stamp()?;
                 let mut status = self.shared.status.lock().unwrap_or_else(|e| e.into_inner());
                 status.state = if due.is_some() { "filling" } else { "current" };
                 status.counts = counts;

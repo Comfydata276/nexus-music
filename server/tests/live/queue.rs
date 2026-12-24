@@ -535,7 +535,7 @@ async fn bounds_strict_reading_and_stamps() {
     let (head, bytes) = rig.post(READ, Some(&rig.devices[0].bearer), &stale_report).await;
     assert!(matches!(account::read_reply::<ReadAnswer>(head.status, &bytes).unwrap(), Reply::Done { .. }));
     for malformed in [
-        br#"{"head":{"speaks":[1,1],"restore":0},"clock":null,"clock":null}"#.as_slice(),
+        br#"{"head":{"speaks":[2,2],"restore":0},"clock":null,"clock":null}"#.as_slice(),
         b"\xff",
     ] {
         let (head, bytes) = rig.post(READ, Some(&rig.devices[0].bearer), malformed).await;

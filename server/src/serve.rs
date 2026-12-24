@@ -64,7 +64,7 @@ use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper_util::rt::{TokioIo, TokioTimer};
-use nexus_core::nexus::account;
+use nexus_core::nexus::{account, admin, asks};
 use nexus_core::nexus::kept::Fingerprint;
 use nexus_core::nexus::line;
 use nexus_core::nexus::proto::{self, Hello};
@@ -134,7 +134,7 @@ pub enum Refusal {
     Guests,
 }
 
-/// Requests calls answered at once, every account together (S13b): a slow Lidarr then
+/// Requests calls answered at once, every account together (S13b): a slow Aurral then
 /// holds at most these, never the slots kept for sign-in and the rest. Sign-in, the live
 /// line, statistics and the admin page's other calls do not take one.
 pub(crate) const REQUEST_ANSWERS: usize = 8;
@@ -381,6 +381,7 @@ pub fn listen(address: std::net::SocketAddr) -> io::Result<TcpListener> {
 /// Accepts and serves connections on `listener` for as long as the program runs. With `log`,
 /// it writes the counts of refusals every [`COUNTS_EVERY`] that there were any.
 pub async fn serve(listener: TcpListener, shell: Arc<Shell>, log: bool) {
+    if let Some(asks) = &shell.asks { asks.start(); }
     if log {
         let shell = shell.clone();
         tokio::spawn(async move {
@@ -781,9 +782,17 @@ async fn answer(request: Request<Incoming>, length: usize, admitted: Admitted, c
     if queue_save && let Some(admit) = &shell.admit {
         parts.extensions.insert(crate::queue::ReceivedAt(admit.sharing_now()));
     }
+    // A search waits for the catalogue behind Aurral, longer than the rest: those answers have
+    // their own places, so that they never fill the ones kept for signing in.
+    let requests = shell.asks.is_some() && [asks::PATH, admin::asks::PATH].contains(&parts.uri.path());
+    let _place = match requests.then(|| shell.request_answers.try_acquire()).transpose() {
+        Ok(place) => place,
+        Err(_) => return Ok(session_response(crate::accounts::session::refused(crate::events::busy()))),
+    };
+    let deadline = if requests { crate::asks::ANSWER_WITHIN } else { ANSWER_DEADLINE };
     let request = Request::from_parts(parts, Body::from(bytes));
     let mut task = tokio::spawn(ADMITTED.scope(admitted, shell.router.clone().oneshot(request)));
-    let mut response = match tokio::time::timeout(ANSWER_DEADLINE, &mut task).await {
+    let mut response = match tokio::time::timeout(deadline, &mut task).await {
         Err(_) => {
             task.abort();
             shell.count(Refusal::Slow);

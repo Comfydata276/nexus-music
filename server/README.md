@@ -117,13 +117,19 @@ People ask for a song or an album in the apps, and Aurral looks for it. Requests
 
 A person asks with their own Aurral account: Nexus makes that login for the one call and does not
 keep it. If their account in Aurral may not ask, the request says so. The admin sign-in is used only
-to see how the requests stand, for one look that serves everybody: every 10 seconds while somebody
-has Requests open, every minute while anything is unfinished, and otherwise not at all.
+to see how the requests stand and to cancel or retry them, for one look that serves everybody: every
+10 seconds while somebody has Requests open, every minute while anything is unfinished, and
+otherwise not at all.
 
 Nexus keeps its own list of what was asked for. **Something is "In the library" only when Aurral's
 library has it**, not when a download has ended. An album Aurral has no details for yet is asked for
 again after 1, 5 and 30 minutes, and then has failed. A person can have 500 unfinished requests, and
 everybody together 2,000. A finished one stays on the list for 30 days.
+
+A song that could not be had, or an album that is only partly here, isn't finished: Aurral looks
+again about once a day. Nexus asks about those once an hour, and they stay on the list until they
+are here or taken off (the newest 500 of each person). Taking one off ends Aurral's own search too,
+unless somebody else still waits for it.
 
 The admin page's **What has been asked for** shows everybody's requests with who asked, and can
 cancel one or try it again. Aurral does one job for two people who ask for the same thing, so

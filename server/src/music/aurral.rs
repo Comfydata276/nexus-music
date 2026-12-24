@@ -102,6 +102,10 @@ impl SessionCache {
         result
     }
 
+    pub fn ended(&mut self, login: &Login) {
+        self.signed_in.take_if(|(_, _, known)| known.token == login.token);
+    }
+
     pub async fn admin(
         &mut self, api: &Native<'_>, revision: u64, name: &str, password: &str,
     ) -> Result<&Login, MusicProblem> {

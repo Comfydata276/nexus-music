@@ -15,6 +15,7 @@ use serde::{Serialize, Serializer};
 use serde_json::value::RawValue;
 use zeroize::Zeroizing;
 
+pub mod asks;
 pub mod listening;
 
 pub const PAGE: &str = "/nexus/admin/";
@@ -45,7 +46,7 @@ pub const POST_PATHS: &[&str] = &[
     RESET_PASSWORD, GET_MUSIC_SERVER, SET_MUSIC_SERVER, SET_MUSIC_LOGIN, LIST_DEVICES,
     FORCE_OUT, GET_DIAGNOSTICS_DEFAULT, SET_DIAGNOSTICS_DEFAULT, SET_REQUESTS_ENABLED,
     REQUEST_GRANT, listening::PATH,
-    GET_MUSIC_ADMIN, CHANGE_MUSIC_ADMIN, CHECK_MUSIC_SERVER,
+    GET_MUSIC_ADMIN, CHANGE_MUSIC_ADMIN, CHECK_MUSIC_SERVER, asks::PATH,
 ];
 
 // §7.2 bounds password-bearing calls at 4 KiB. Use that ceiling for all admin
