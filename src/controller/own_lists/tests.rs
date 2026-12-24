@@ -1068,7 +1068,7 @@ fn too_much_asked_for_at_once_is_waited_out_and_is_not_out_of_reach() {
     assert!(!app.get_offline());
 
     // The song playing: said as what it is, at once, and it waits where it is.
-    ctl.play_songs(vec![song("alder")], 0, "", crate::playback::Asked::Song);
+    ctl.play_songs(vec![song("alder")], 0, "", crate::jam_guest::aims::Asked::Song);
     let token = ctl.playback.borrow().current_token;
     ctl.on_engine_event(crate::audio::engine::Event::Failed {
         token, message: "HTTP status 429.".into(), unsupported: false, network: true, silent: false, shape: crate::diagnostics::FaultShape::Connection,
