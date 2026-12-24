@@ -10,6 +10,8 @@
 //! MP3 of 320 kbps from an Opus file of 128 if it is asked to.
 use std::io::{Read, Seek, SeekFrom};
 
+use crate::model::Song;
+
 /// The file of a song at the music server. 0: not known, as the `size` of a flow's songs always is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct File {
@@ -86,6 +88,42 @@ impl Asked {
             Came::Whole
         }
     }
+
+    /// The song to save with a download that came whole. `bytes`: how many came, all of the file;
+    /// `content_type`: what the answer said it is.
+    ///
+    /// A file as it is may be another than the song's at the library: written again since, or of
+    /// another album whose file the server gives in its place. Its size and kind are then what came,
+    /// so that [`crate::renamed`] knows the file for what it is. A conversion says nothing of the
+    /// file it was made from: the song stays as it is.
+    pub fn to_save(self, song: &Song, bytes: u64, content_type: &str) -> Song {
+        let mut song = song.clone();
+        if matches!(self, Self::AsItIs { .. }) {
+            song.size = bytes;
+            if let Some(kinds) = kinds(content_type).filter(|kinds| !kinds.iter().any(|kind| song.suffix.eq_ignore_ascii_case(kind))) {
+                song.suffix = kinds[0].to_owned();
+            }
+        }
+        song
+    }
+}
+
+/// The endings of the files that the music server sends under a `Content-Type`, the usual one
+/// first. None: a type that says nothing, and the song's own ending stands.
+fn kinds(content_type: &str) -> Option<&'static [&'static str]> {
+    let kind = content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    Some(match kind.as_str() {
+        "audio/flac" | "audio/x-flac" => &["flac"],
+        "audio/mpeg" | "audio/mp3" => &["mp3"],
+        "audio/mp4" | "audio/m4a" | "audio/x-m4a" => &["m4a", "mp4", "m4b"],
+        "audio/aac" => &["aac"],
+        "audio/ogg" => &["ogg", "opus", "oga"],
+        "audio/wav" | "audio/x-wav" => &["wav"],
+        "audio/aiff" | "audio/x-aiff" => &["aiff", "aif"],
+        "audio/webm" => &["webm"],
+        "audio/x-ms-wma" => &["wma"],
+        _ => return None,
+    })
 }
 
 /// How far into an MP3's sound is looked for its first two frames: the longest has 1441 bytes, and
@@ -191,6 +229,32 @@ mod tests {
         assert_eq!((came(0, 648_003, Some(648_003)), came(0, 324_001, Some(648_003))), (Came::Whole, Came::OtherSize));
         assert_eq!(came(5_000_000, 0, Some(0)), Came::Nothing);
         assert_eq!(came(0, 0, None), Came::Nothing);
+    }
+
+    #[test]
+    fn a_download_is_saved_with_the_size_and_the_kind_that_came() {
+        let song = |size, suffix: &str| Song { id: "album-song:32:x".into(), title: "Low tide".into(), size, suffix: suffix.into(), ..Song::default() };
+        let as_it_is = |suffix, bytes, kind| {
+            let saved = Asked::AsItIs { size: 900 }.to_save(&song(900, suffix), bytes, kind);
+            assert_eq!(saved, Song { size: saved.size, suffix: saved.suffix.clone(), ..song(0, "") }, "nothing else changes");
+            (saved.size, saved.suffix)
+        };
+        for (suffix, bytes, kind, size, saved) in [
+            ("flac", 900, "audio/flac", 900, "flac"),
+            ("flac", 880, "audio/flac", 880, "flac"),
+            ("flac", 400, "audio/mpeg", 400, "mp3"),
+            ("mp3", 880, "Audio/FLAC; charset=binary", 880, "flac"),
+            // One type for several endings: the song's own is as good as any of them.
+            ("opus", 880, "audio/ogg", 880, "opus"),
+            ("M4B", 880, "audio/mp4", 880, "M4B"),
+            ("flac", 880, "audio/ogg", 880, "ogg"),
+            ("flac", 880, "application/octet-stream", 880, "flac"),
+            ("flac", 880, "", 880, "flac"),
+        ] {
+            assert_eq!(as_it_is(suffix, bytes, kind), (size, saved.to_owned()), "{suffix} {kind}");
+        }
+        let made = Asked::Converted { seconds: 200, kbps: 320 };
+        assert_eq!(made.to_save(&song(900, "flac"), 400, "audio/mpeg"), song(900, "flac"));
     }
 
     /// The beginning of an MP3 whose rate changes says nothing of the rest: 320 kbps here, and

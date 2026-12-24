@@ -173,6 +173,16 @@ pub fn may_be_here<'a, 'b>(
     !copy_is_newer && !known() && downloads.into_iter().any(|had| same_file(had, song))
 }
 
+/// Whether a new copy may be fetched for a download whose file **still plays**: to have it in
+/// another quality, or as it was written again. `had`: the song as it was saved; `now`: what the
+/// library has under its id. Only for the same file or for one on the same album: an id that has
+/// passed to another album, or whose album has gone, still gives a file, and it would be that other
+/// album's. (A download whose own file is lost or damaged is fetched again without asking.)
+pub fn may_fetch_afresh(had: &Song, now: Option<&Song>) -> bool {
+    let same_album = |now: &Song| !had.album_id.is_empty() && had.album_id == now.album_id;
+    now.is_some_and(|now| as_large(had, now) || same_album(now))
+}
+
 /// The id an album downloaded whole has now, if the library no longer has its own. `songs`: all that
 /// the album had, each as it was saved, with what the library has under the id it has after
 /// [`renamed`]. Only a song that is still the same file says anything: more than half of them must be,
@@ -363,6 +373,23 @@ mod tests {
         assert_eq!(named(&["5f.mp3", "6a.flac"]).as_deref(), Some("5f.flac"));
         assert_eq!(named(&["5f.flac"]).as_deref(), Some("5f.2.flac"));
         assert_eq!(named(&["5f.2.flac", "5f.flac"]).as_deref(), Some("5f.3.flac"));
+    }
+
+    #[test]
+    fn a_download_that_plays_is_never_replaced_by_another_albums_file() {
+        let had = song(SONG, 900, "Low tide", 4);
+        let on = |album: &str, size| Song { album_id: album.into(), ..song(SONG, size, "Low tide", 4) };
+        for (what, now, may) in [
+            ("as it was", Some(on("album:a", 900)), true),
+            ("written again", Some(on("album:a", 912)), true),
+            ("the same file, its album has another id now", Some(on("album:b", 900)), true),
+            ("its id has passed to another album", Some(on("album:b", 880)), false),
+            ("the library has the id no more", None, false),
+        ] {
+            assert_eq!(may_fetch_afresh(&had, now.as_ref()), may, "{what}");
+        }
+        // No album known on either side: that is not the same one.
+        assert!(!may_fetch_afresh(&Song { album_id: String::new(), ..had }, Some(&on("", 880))));
     }
 
     #[test]
