@@ -1,0 +1,87 @@
+//! The Requests page, as it is known at the moment.
+
+use super::{Known, Refusal, Row, State, Trouble};
+use serde::Serialize;
+
+/// How many of what has arrived are listed before "Show all".
+pub const ARRIVED_LISTED: usize = 4;
+
+const NOTHING_ASKED: &str = "You haven't asked for any music yet. Search for something that isn't in your library.";
+const RETRYING: &str = "Requests can't be reached right now. Nexus Music will retry.";
+
+/// What the page shows. Nothing on it moves when it is drawn again but what has changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Page<'a> {
+    /// Nothing is known yet: the page is grey rows.
+    pub opening: bool,
+    /// The parts there are, in their order.
+    pub sections: Vec<Section<'a>>,
+    /// "Show all" stands under what has arrived.
+    pub more_arrived: bool,
+    /// In place of the list if there is none, else above it: why what is shown may be old.
+    pub words: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Part {
+    Arrived,
+    OnTheirWay,
+    CouldNotGet,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Section<'a> {
+    pub part: Part,
+    pub title: String,
+    pub rows: Vec<Shown<'a>>,
+}
+
+/// A row with its sentence and its buttons.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Shown<'a> {
+    pub row: &'a Row,
+    pub line: String,
+    /// "Take off".
+    pub may_take_back: bool,
+    /// "Try now".
+    pub may_try_again: bool,
+    /// Where it can be played as soon as the app's own copy of the library has it: until then
+    /// there is no Play button.
+    pub here: bool,
+}
+
+impl Known {
+    /// `now_ms`: the time of day. `all`: somebody pressed "Show all" under what has arrived.
+    pub fn page(&self, now_ms: u64, all: bool) -> Page<'_> {
+        let parts = self.parts(now_ms);
+        let listed = if all { parts.arrived.len() } else { ARRIVED_LISTED.min(parts.arrived.len()) };
+        let sections = [
+            (Part::Arrived, "Arrived".to_owned(), &parts.arrived[..listed]),
+            (Part::OnTheirWay, format!("On their way ({})", parts.coming.len()), &parts.coming[..]),
+            (Part::CouldNotGet, format!("Couldn't get ({})", parts.missing.len()), &parts.missing[..]),
+        ];
+        let sections: Vec<Section<'_>> = sections.into_iter().filter(|(_, _, rows)| !rows.is_empty())
+            .map(|(part, title, rows)| Section { part, title, rows: rows.iter().map(|row| self.shown(row)).collect() }).collect();
+        let words = match self.trouble() {
+            Some(Trouble::Refused { reason: reason @ (Refusal::SwitchedOff | Refusal::NotSetUp) }) => Some(reason.sentence()),
+            Some(_) => Some(RETRYING),
+            None if self.ready() && sections.is_empty() => Some(NOTHING_ASKED),
+            None => None,
+        };
+        Page { opening: words.is_none() && sections.is_empty(), more_arrived: listed < parts.arrived.len(), sections, words }
+    }
+
+    fn shown<'a>(&self, row: &'a Row) -> Shown<'a> {
+        let still = !self.changing(row.row);
+        Shown { row, line: row.line(), may_take_back: row.may_take_back && still, may_try_again: row.may_try_again && still, here: row.state == State::Here }
+    }
+}
+
+/// The way to the page: "Requests (3)" while something is on its way.
+pub fn entry(on_their_way: usize) -> String {
+    if on_their_way == 0 { "Requests".into() } else { format!("Requests ({on_their_way})") }
+}
+
+#[cfg(test)]
+mod tests;

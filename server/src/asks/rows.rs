@@ -90,7 +90,7 @@ impl Kept {
             What::Album(album) => (false, Some(&album.album_id)),
         };
         Row {
-            row: self.row, what: self.what.clone(), picture: album.and_then(cover), asked_ms: self.asked_ms,
+            row: self.row, what: self.what.clone(), picture: album.and_then(cover), asked_ms: self.asked_ms, arrived_ms: None,
             state: self.state, why: self.why,
             here: if song { u32::from(self.state == State::Here) } else { self.here },
             of: if song { 1 } else { self.of },

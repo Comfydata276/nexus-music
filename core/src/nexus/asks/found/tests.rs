@@ -1,0 +1,145 @@
+use super::*;
+use crate::nexus::asks::{Mbid, RowId, Text};
+
+/// The app's copy has "Isobar" (1), "Halfway Tram" (2), two songs called "Untitled", and the
+/// album 101.
+struct Copy;
+
+impl Own for Copy {
+    fn song(&self, id: &str) -> Option<String> {
+        [recording(1), recording(2)].into_iter().find(|own| crate::ids::same(own, id))
+    }
+    fn named(&self, title: &str, artist: &str) -> Vec<String> {
+        assert_eq!(artist, "Brindle Hollow");
+        match title {
+            "Isobar" => vec![recording(1), format!("album-song:7:{}", recording(1).strip_prefix("song:").unwrap())],
+            "Untitled" => vec![recording(3), recording(4)],
+            _ => Vec::new(),
+        }
+    }
+    fn album(&self, id: &str) -> bool {
+        id == release_group(101)
+    }
+}
+
+fn text(text: &str) -> Text {
+    Text::new(text).unwrap()
+}
+
+fn mbid(n: u64) -> Mbid {
+    Mbid::new(&format!("a5000000-0000-4000-a000-{n:012}")).unwrap()
+}
+
+fn recording(n: u64) -> String {
+    format!("song:recording:{}", mbid(n).as_str())
+}
+
+fn release_group(n: u64) -> String {
+    format!("album:release-group:{}", mbid(n).as_str())
+}
+
+fn song(n: u64, title: &str) -> FoundSong {
+    let song = Song { recording_id: Some(mbid(n)), album: Some(text("Cartography of Rain")), ..Song::named(text(title), text("Brindle Hollow")) };
+    FoundSong { song, have: false, year: Some(1998), picture: None }
+}
+
+fn album(n: u64, title: &str) -> FoundAlbum {
+    let album = Album { album_id: mbid(n), artist_id: mbid(1), title: text(title), artist: text("Brindle Hollow") };
+    FoundAlbum { album, single: false, have: false, here: None, of: None, year: Some(1998), picture: None }
+}
+
+fn part(n: u64, title: &str) -> FoundAlbum {
+    FoundAlbum { here: Some(4), of: Some(12), ..album(n, title) }
+}
+
+fn artist(n: u64) -> FoundArtist {
+    FoundArtist { artist_id: mbid(n), name: text("Saffron Pylon"), about: Some(text("the folk trio")), picture: None }
+}
+
+fn row() -> RowId {
+    RowId(1.try_into().unwrap())
+}
+
+/// "Couldn't look" is never shown as "nothing there".
+#[test]
+fn a_search_that_could_not_look_says_so_and_offers_to_try_again() {
+    let said = |found| {
+        let under = under(found, &Copy, |_| false);
+        (under.words, under.try_again)
+    };
+    assert_eq!(said(Ok(Found::default())), (COULD_NOT_LOOK, true));
+    let refused = |reason| Err(Trouble::Refused { reason });
+    for trouble in [Err(Trouble::NoAnswer), Err(Trouble::Busy { wait_ms: 1 }), refused(Refusal::Unreachable), refused(Refusal::Busy)] {
+        assert_eq!(said(trouble), (COULD_NOT_LOOK, true));
+    }
+    assert_eq!(said(refused(Refusal::SwitchedOff)), (Refusal::SwitchedOff.sentence(), false));
+    assert_eq!(said(refused(Refusal::LinkNotReached)), (Refusal::LinkNotReached.sentence(), true));
+    assert_eq!(said(refused(Refusal::LinkNotFound)), (Refusal::LinkNotFound.sentence(), false));
+    assert_eq!(said(Ok(Found { looked: true, ..Found::default() })), ("", false), "it looked, and there is nothing");
+    let had = Found { songs: vec![song(8, "Slow Rain")], ..Found::default() };
+    assert_eq!(said(Ok(had)), (COULD_NOT_LOOK, true), "what it had to hand is shown all the same");
+}
+
+#[test]
+fn what_the_results_above_show_is_not_offered_again() {
+    let whole = FoundAlbum { have: true, ..album(101, "Lanterns") };
+    let found = || Found {
+        looked: true,
+        songs: vec![song(1, "Isobar"), song(2, "Halfway Tram"), FoundSong { have: true, ..song(9, "Untagged") }, song(8, "Slow Rain")],
+        albums: vec![whole.clone(), album(100, "Cartography of Rain")],
+        artists: vec![artist(1), artist(5)],
+    };
+    let above = [recording(1), release_group(101), format!("artist:mbid:{}", mbid(1).as_str())];
+    let laid = under(Ok(found()), &Copy, |id| above.iter().any(|shown| shown == id));
+    assert_eq!((laid.words, laid.try_again), (REQUEST, false));
+    // What the library has and the results do not show stays, with a tick.
+    let songs = laid.songs.iter().map(|song| (song.found.song.title.as_str(), song.found.have, song.own.clone())).collect::<Vec<_>>();
+    assert_eq!(songs, [("Halfway Tram", true, Some(recording(2))), ("Untagged", true, None), ("Slow Rain", false, None)]);
+    assert_eq!(laid.albums, [UnderAlbum { found: album(100, "Cartography of Rain"), own: None }]);
+    assert_eq!(laid.artists, [artist(5)]);
+    let laid = under(Ok(found()), &Copy, |_| false);
+    assert_eq!(laid.albums[0].own, Some(release_group(101)), "not shown above: it opens as the library's own");
+    let only = Found { looked: true, songs: vec![song(1, "Isobar")], ..Found::default() };
+    assert_eq!(under(Ok(only), &Copy, |id| id == recording(1)), Under::default(), "nothing is left to offer, and nothing is said");
+}
+
+#[test]
+fn a_song_without_an_id_is_found_by_its_names_if_only_one_has_them() {
+    let own = |title: &str| Song::named(text(title), text("Brindle Hollow")).own(&Copy);
+    assert_eq!(own("Isobar"), Some(recording(1)), "one recording on two albums");
+    assert_eq!(own("Untitled"), None);
+    assert_eq!(own("Slow Rain"), None);
+    assert_eq!(song(8, "Isobar").song.own(&Copy), None, "another recording of it is another song");
+}
+
+#[test]
+fn an_album_says_how_it_stands_last() {
+    let (one, some) = (album(100, "Tides"), part(102, "Tides"));
+    for (mark, line, part_line, button, part_button) in [
+        (Mark::Free, "Brindle Hollow • 1998", "Brindle Hollow • 4 of 12 here", Some("Request album"), Some("Request the rest (8)")),
+        (Mark::Asking, "Brindle Hollow • Asking…", "Brindle Hollow • Asking…", Some("Asking…"), Some("Asking…")),
+        (Mark::Requested(row()), "Brindle Hollow • Requested", "Brindle Hollow • Requested", Some("Requested"), Some("Requested")),
+        (Mark::TryAgain(row()), "Brindle Hollow • Couldn't get it", "Brindle Hollow • 4 of 12 here", Some("Try again"), Some("Request the rest (8)")),
+        (Mark::Here, "Brindle Hollow • In your library", "Brindle Hollow • In your library", None, None),
+    ] {
+        assert_eq!((one.line(mark, false).as_str(), one.button(mark).as_deref()), (line, button));
+        assert_eq!((some.line(mark, false).as_str(), some.button(mark).as_deref()), (part_line, part_button));
+    }
+    assert_eq!((one.line(Mark::Free, true), some.line(Mark::Free, true)), ("1998".into(), "1998 • 4 of 12 here".into()));
+    assert_eq!((one.page_line(), some.page_line()), ("1998 • Not in your library".into(), "1998 • 4 of 12 here".into()));
+    assert_eq!((one.plus(), some.plus()), ("Request “Tides”".into(), "Request the rest of “Tides”".into()));
+    assert_eq!(song(8, "Slow Rain").about(), "Cartography of Rain • 1998");
+    // All of it, or none of it, is not a part.
+    for (here, of) in [(0, 12), (12, 12)] {
+        assert_eq!(FoundAlbum { here: Some(here), of: Some(of), ..album(1, "Tides") }.in_part(), None);
+    }
+}
+
+#[test]
+fn the_shelf_of_an_artist_holds_what_the_page_does_not_list() {
+    let single = FoundAlbum { single: true, ..album(3, "Isobar") };
+    let whole = FoundAlbum { have: true, ..album(4, "Lanterns") };
+    let left = not_shown(vec![album(1, "Tides"), part(2, "Marsh Bell"), single, whole, album(5, "Marsh Bell")], |title| title == "Marsh Bell");
+    assert_eq!(left, [album(1, "Tides"), part(2, "Marsh Bell")]);
+    assert_eq!((all_albums(9).as_deref(), all_albums(1)), (Some("Request all 9 albums"), None));
+}

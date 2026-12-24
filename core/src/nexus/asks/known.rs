@@ -1,0 +1,432 @@
+//! What a device knows of a person's requests: the rows the server last gave, and the presses
+//! still out. Everything that draws a request (the page, a mark in a search, the number beside
+//! "Requests") draws from here, so that they agree.
+//!
+//! It knows of no window, thread, file or connection. The app makes the calls, and says when
+//! they ended, `at_ms` on a clock that only goes on (also while the device sleeps); this says
+//! what to send, when to look again, and what is shown meanwhile. (`now_ms` is the time of day.)
+
+use super::many::Many;
+use super::{FoundAlbum, FoundSong, Refusal, Row, RowId, State, Trouble, What};
+use crate::nexus::account::RequestId;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// What has arrived is shown on the page for this long.
+pub const ARRIVED_SHOWN_MS: u64 = 14 * 24 * 60 * 60 * 1000;
+/// Between two looks while the page is in front, for each page of the list the last one read:
+/// a list with hundreds that couldn't be had is read less often.
+pub const LOOK_MS: u64 = 10_000;
+/// Between two looks while anything else is in front.
+pub const LOOK_ELSEWHERE_MS: u64 = 5 * 60 * 1000;
+
+/// How one thing that is not in the library stands with the person.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(tag = "mark", content = "row", rename_all = "snake_case")]
+pub enum Mark {
+    /// Not asked for: it can be.
+    #[default]
+    Free,
+    /// Pressed, and not answered yet: no button.
+    Asking,
+    /// A tick that leads to the Requests page.
+    Requested(RowId),
+    /// It couldn't be had, or not all of it: pressing tries the same request again.
+    TryAgain(RowId),
+    /// It is in the library, or came while the app was open; the search that shows it may have
+    /// been made before that.
+    Here,
+}
+
+/// What a press sends.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Go {
+    Ask(RequestId, What),
+    Again(RowId),
+}
+
+#[derive(Debug, Clone)]
+struct Held {
+    row: Row,
+    /// The read or the press it was last heard in: an older one does not change it.
+    turn: u64,
+    /// It was seen here before it had arrived.
+    awaited: bool,
+}
+
+#[derive(Debug)]
+struct Press {
+    what: What,
+    id: RequestId,
+    out: bool,
+}
+
+/// One look at the list, page by page: `mine` with this `before`, and [`super::Which::All`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Look {
+    connection: u64,
+    turn: u64,
+    pub before: Option<RowId>,
+    pages: u32,
+}
+
+/// The parts of the page, each with the newest first.
+#[derive(Debug, Default, PartialEq)]
+pub struct Parts<'a> {
+    pub arrived: Vec<&'a Row>,
+    pub coming: Vec<&'a Row>,
+    pub missing: Vec<&'a Row>,
+}
+
+#[derive(Debug, Default)]
+pub struct Known {
+    connection: u64,
+    turn: u64,
+    /// The look that is out. An older one's answer is not taken.
+    looking: Option<u64>,
+    rows: BTreeMap<RowId, Held>,
+    /// The end of the list has been seen: from then on a look goes only as far as it must.
+    whole: bool,
+    /// The newest row of the last look that was finished: a look that has not come down to it
+    /// may have left some out.
+    seen: Option<RowId>,
+    /// The newest row of the look that is out.
+    top: Option<RowId>,
+    /// Presses out, and those that got no answer: pressed again they go as they were.
+    presses: Vec<Press>,
+    /// What the server had already when it was asked for: no request was made.
+    had: Vec<What>,
+    /// Several asked for with one press.
+    many: Option<Many>,
+    /// Rows being taken off or tried again.
+    changing: BTreeSet<RowId>,
+    /// When the last look ended, and how many pages it read.
+    looked: Option<(u64, u32)>,
+    /// How many looks have had no answer since one had.
+    failures: u32,
+    trouble: Option<Trouble>,
+    /// The server said not to ask before this.
+    held_until: u64,
+}
+
+impl Known {
+    /// Nothing is carried from one connection (an account, or a server put back) to another.
+    pub fn select(&mut self, connection: u64) {
+        if self.connection != connection {
+            *self = Self { connection, ..Self::default() };
+        }
+    }
+
+    pub fn connection(&self) -> u64 {
+        self.connection
+    }
+
+    /// Whether the list has been read to its end, and so "nothing asked for" can be said.
+    pub fn ready(&self) -> bool {
+        self.whole
+    }
+
+    /// Why the last look had no answer. What is known may be old.
+    pub fn trouble(&self) -> Option<Trouble> {
+        self.trouble
+    }
+
+    // ---- reading ---------------------------------------------------------------------------------
+
+    /// A look at the list begins: the page is opened, somebody presses "Try again", or
+    /// [`Known::look_in`] says it is time. None: one is out, or the server said to wait.
+    pub fn look(&mut self, at_ms: u64) -> Option<Look> {
+        if self.connection == 0 || self.looking.is_some() || at_ms < self.held_until {
+            return None;
+        }
+        self.turn += 1;
+        self.looking = Some(self.turn);
+        self.top = None;
+        Some(Look { connection: self.connection, turn: self.turn, before: None, pages: 1 })
+    }
+
+    /// The look ended with no answer: what is known stays.
+    pub fn failed(&mut self, look: Look, trouble: Trouble, at_ms: u64) {
+        if !self.is_out(look) {
+            return;
+        }
+        self.looking = None;
+        self.looked = Some((at_ms, look.pages));
+        self.failures = self.failures.saturating_add(1);
+        self.trouble = Some(trouble).filter(|trouble| *trouble != Trouble::Stopped);
+        if let Trouble::Busy { wait_ms } = trouble {
+            self.held_until = at_ms.saturating_add(wait_ms);
+        }
+    }
+
+    /// One page of the list. Gives the next to read, if there is a reason to.
+    pub fn took(&mut self, look: Look, rows: Vec<Row>, more: bool, at_ms: u64) -> Option<Look> {
+        if !self.is_out(look) {
+            return None;
+        }
+        let first = rows.first().map(|row| row.row);
+        let last = rows.last().map(|row| row.row).filter(|_| more);
+        self.top = self.top.max(first);
+        // What stood in this stretch of the list and is not there now is gone; a row that was
+        // changed here after the look began is newer than the look.
+        let there: BTreeSet<RowId> = rows.iter().map(|row| row.row).collect();
+        self.rows.retain(|id, held| {
+            let covered = look.before.is_none_or(|before| *id < before) && last.is_none_or(|last| *id >= last);
+            !covered || held.turn > look.turn || there.contains(id)
+        });
+        for row in rows {
+            self.put(row, look.turn);
+        }
+        let further = last.filter(|last| look.before.is_none_or(|before| *last < before)).filter(|last| {
+            !self.whole || self.seen.is_none_or(|seen| *last > seen)
+                || self.rows.range(..*last).any(|(_, held)| held.row.state.open() || held.row.state.missing())
+        });
+        match further {
+            Some(last) => Some(Look { before: Some(last), pages: look.pages.saturating_add(1), ..look }),
+            None => {
+                self.whole |= !more;
+                self.seen = self.top;
+                self.looking = None;
+                self.looked = Some((at_ms, look.pages));
+                (self.failures, self.trouble) = (0, None);
+                // What was asked for with one press has its rows now.
+                if self.many.as_ref().is_some_and(|many| many.ended().is_some_and(|turn| turn < look.turn)) {
+                    self.many = None;
+                }
+                None
+            }
+        }
+    }
+
+    fn is_out(&self, look: Look) -> bool {
+        self.connection == look.connection && self.looking == Some(look.turn)
+    }
+
+    fn put(&mut self, row: Row, turn: u64) {
+        let before = self.rows.get(&row.row);
+        if before.is_some_and(|held| held.turn > turn) {
+            return;
+        }
+        let awaited = row.state != State::Here || before.is_some_and(|held| held.awaited);
+        self.rows.insert(row.row, Held { row, turn, awaited });
+    }
+
+    /// How long until it is time to look, 0 for now. None: not as things are; ask again when
+    /// something changes (a page opened or left, a press or a look answered).
+    ///
+    /// `in_front`: the Requests page is. `waiting`: [`super::Kept::waiting`].
+    ///
+    /// - Once after a start or a sign-in, for the number beside "Requests" and what came since.
+    /// - While the page is in front, every [`LOOK_MS`] for each page of the list read.
+    /// - Elsewhere every [`LOOK_ELSEWHERE_MS`], and only while something is waited for.
+    /// - With no answer: after 10 seconds, and twice as long each time up to 5 minutes.
+    /// - Never before the time the server said to wait.
+    pub fn look_in(&self, at_ms: u64, in_front: bool, waiting: bool) -> Option<u64> {
+        if self.connection == 0 || self.looking.is_some() {
+            return None;
+        }
+        let Some((ended, pages)) = self.looked else { return Some(self.held_until.saturating_sub(at_ms)) };
+        let every = if self.many.as_ref().is_some_and(|many| many.ended().is_some()) {
+            0
+        } else if in_front {
+            LOOK_MS.saturating_mul(pages.into())
+        } else if waiting || self.on_their_way() > 0 {
+            LOOK_ELSEWHERE_MS
+        } else if self.seen.is_none() && !self.whole {
+            0
+        } else {
+            return None;
+        };
+        let again = match self.failures {
+            0 => 0,
+            failures => LOOK_MS.saturating_mul(1 << (failures - 1).min(10)).min(LOOK_ELSEWHERE_MS),
+        };
+        Some(ended.saturating_add(every.max(again)).max(self.held_until).saturating_sub(at_ms))
+    }
+
+    // ---- drawing ---------------------------------------------------------------------------------
+
+    pub fn rows(&self) -> impl Iterator<Item = &Row> {
+        self.rows.values().rev().map(|held| &held.row)
+    }
+
+    pub fn row(&self, id: RowId) -> Option<&Row> {
+        self.rows.get(&id).map(|held| &held.row)
+    }
+
+    /// `now_ms`: the time of day, as in [`Row::arrived_ms`].
+    pub fn parts(&self, now_ms: u64) -> Parts<'_> {
+        let mut parts = Parts::default();
+        for row in self.rows() {
+            match row.state {
+                State::Here if now_ms.saturating_sub(row.came_ms()) <= ARRIVED_SHOWN_MS => parts.arrived.push(row),
+                State::Here | State::TakenBack => {}
+                state if state.missing() => parts.missing.push(row),
+                _ => parts.coming.push(row),
+            }
+        }
+        // (A song asked for last week can come after one of today's.)
+        parts.arrived.sort_by_key(|row| std::cmp::Reverse((row.came_ms(), row.row)));
+        parts
+    }
+
+    /// How many are on their way: the number beside "Requests".
+    pub fn on_their_way(&self) -> usize {
+        self.rows().filter(|row| row.state.open()).count()
+    }
+
+    pub fn mark(&self, what: &What) -> Mark {
+        let pressed = self.presses.iter().any(|press| press.out && press.what.same(what));
+        if pressed || self.many.as_ref().is_some_and(|many| many.asks_for(what)) {
+            return Mark::Asking;
+        }
+        // The newest request for it says how it stands.
+        let Some(held) = self.rows.values().rev().find(|held| held.row.what.same(what)) else { return self.mark_without(what) };
+        let id = held.row.row;
+        match held.row.state {
+            State::TakenBack if self.changing.contains(&id) => Mark::Asking,
+            State::Here if held.awaited => Mark::Here,
+            // Taken off; or here long ago, by the row, and yet the search says it is not.
+            State::TakenBack | State::Here => self.mark_without(what),
+            state if state.missing() => if self.changing.contains(&id) { Mark::Asking } else { Mark::TryAgain(id) },
+            _ => Mark::Requested(id),
+        }
+    }
+
+    fn mark_without(&self, what: &What) -> Mark {
+        if self.had.iter().any(|had| had.same(what)) { Mark::Here } else { Mark::Free }
+    }
+
+    /// The same for something a search or a page found: what is in the library is here whatever
+    /// was asked for.
+    pub fn mark_song(&self, found: &FoundSong) -> Mark {
+        if found.have { Mark::Here } else { self.mark(&What::Song(found.song.clone())) }
+    }
+
+    pub fn mark_album(&self, found: &FoundAlbum) -> Mark {
+        if found.have { Mark::Here } else { self.mark(&What::Album(found.album.clone())) }
+    }
+
+    /// What "Request all 9 albums" asks for: the albums, not the singles and EPs, that are
+    /// neither here nor asked for. It is offered where there are two or more.
+    pub fn to_ask(&self, albums: &[FoundAlbum]) -> Vec<What> {
+        albums.iter().filter(|album| !album.single && matches!(self.mark_album(album), Mark::Free | Mark::TryAgain(_)))
+            .map(|album| What::Album(album.album.clone())).collect()
+    }
+
+    // ---- pressing --------------------------------------------------------------------------------
+
+    /// The plus was pressed. None: it is asked for already, or that press is still out. A press
+    /// that got no answer goes again as it was, so that nothing is asked for twice.
+    pub fn press(&mut self, what: What, new_id: RequestId) -> Option<Go> {
+        match self.mark(&what) {
+            Mark::Asking | Mark::Requested(_) | Mark::Here => return None,
+            Mark::TryAgain(row) => return self.change(row).then_some(Go::Again(row)),
+            Mark::Free => {}
+        }
+        if let Some(press) = self.presses.iter_mut().find(|press| press.what.same(&what)) {
+            press.out = true;
+            return Some(Go::Ask(press.id, press.what.clone()));
+        }
+        self.presses.push(Press { what: what.clone(), id: new_id, out: true });
+        Some(Go::Ask(new_id, what))
+    }
+
+    /// The answer to a press: the row made for it. True: it is in the library already, and no
+    /// request was needed.
+    pub fn pressed(&mut self, connection: u64, id: RequestId, row: Row) -> bool {
+        if !self.answered(connection, id, true) {
+            return false;
+        }
+        let here = row.state == State::Here;
+        if here {
+            self.had.push(row.what);
+        } else {
+            self.turn += 1;
+            self.put(row, self.turn);
+        }
+        here
+    }
+
+    /// A press that was turned down, or that got no answer.
+    pub fn not_pressed(&mut self, connection: u64, id: RequestId, trouble: Trouble) {
+        self.answered(connection, id, !trouble.may_have_been_taken());
+    }
+
+    fn answered(&mut self, connection: u64, id: RequestId, for_good: bool) -> bool {
+        if self.connection != connection {
+            return false;
+        }
+        let Some(at) = self.presses.iter().position(|press| press.id == id) else { return false };
+        if for_good {
+            self.presses.remove(at);
+        } else {
+            self.presses[at].out = false;
+        }
+        true
+    }
+
+    /// A row is to be taken off or tried again. False: that is being done already.
+    pub fn change(&mut self, row: RowId) -> bool {
+        self.rows.contains_key(&row) && self.changing.insert(row)
+    }
+
+    pub fn changing(&self, row: RowId) -> bool {
+        self.changing.contains(&row)
+    }
+
+    /// The row as it is after the change; None: there was no answer, or no such change, and a
+    /// look shows how it is.
+    pub fn changed(&mut self, connection: u64, id: RowId, row: Option<Row>) {
+        if self.connection != connection || !self.changing.remove(&id) {
+            return;
+        }
+        if let Some(row) = row {
+            self.turn += 1;
+            self.put(row, self.turn);
+        }
+    }
+
+    // ---- several at once ---------------------------------------------------------------------------
+
+    /// All of an artist's albums, or a list of songs, asked for with one press. False: there is
+    /// nothing to ask for, or the press before is not done. Then send [`Known::many_call`],
+    /// and after each answer the next, until there is none.
+    pub fn press_many(&mut self, wants: Vec<What>, new_id: impl FnMut() -> Option<RequestId>) -> bool {
+        if self.many.is_some() {
+            return false;
+        }
+        self.many = Many::new(wants, new_id);
+        self.many.is_some()
+    }
+
+    /// The `ask_many` to send now.
+    pub fn many_call(&self) -> Option<(RequestId, Vec<What>)> {
+        self.many.as_ref()?.call()
+    }
+
+    /// The answer to it. Gives how it went once it has ended: say it ([`Went::note`]), and look
+    /// at the list. (What was asked for stays marked "Asking…" until its rows are read.)
+    pub fn many_answered(&mut self, connection: u64, id: RequestId, answer: Result<u32, Trouble>) -> Option<super::Went> {
+        if self.connection != connection {
+            return None;
+        }
+        let turn = self.turn;
+        let many = self.many.as_mut().filter(|many| many.call().is_some_and(|(sent, _)| sent == id))?;
+        let went = many.answered(answer, turn)?;
+        if went.taken == 0 {
+            self.many = None;
+        }
+        Some(went)
+    }
+
+    /// Whether the last refusal of a look says this person cannot ask at all: the app looks
+    /// again at who may.
+    pub fn turned_away(&self) -> bool {
+        matches!(self.trouble, Some(Trouble::Refused { reason: Refusal::SwitchedOff | Refusal::NotSetUp }))
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -30,7 +30,7 @@ fn number(n: u64) -> RowId {
 }
 fn row(n: u64, state: State) -> Row {
     Row {
-        row: number(n), what: What::Song(song()), picture: picture(), asked_ms: 1_798_077_868_285, state, why: None, here: 0, of: 1, percent: None,
+        row: number(n), what: What::Song(song()), picture: picture(), asked_ms: 1_798_077_868_285, arrived_ms: None, state, why: None, here: 0, of: 1, percent: None,
         may_take_back: false, may_try_again: false,
     }
     .with_buttons()
@@ -88,6 +88,9 @@ fn a_song_asked_for_is_written_so() {
             "album_id": RELEASE, "length_ms": 42_000, "track": 1, "disc": 1,
         }},
     }));
+    let here = Row { arrived_ms: Some(1_798_077_999_000), ..row(7, State::Here) };
+    assert_eq!(serde_json::to_value(&here).unwrap()["arrived_ms"], json!(1_798_077_999_000_u64));
+    assert_eq!((here.came_ms(), row(7, State::Here).came_ms()), (1_798_077_999_000, 1_798_077_868_285), "else when it was asked for");
 }
 
 #[test]
@@ -317,6 +320,7 @@ fn the_sentence_under_a_request() {
     assert_eq!(one(State::Failed, Some(Why::NotAllowed)), "You can't ask for this");
     assert!(whole(State::Failed, Some(Why::Unclear)).ends_with("Ask for its songs one by one"));
     assert!(!one(State::Failed, Some(Why::Unclear)).contains("album"));
+    assert_eq!(one(State::Failed, Some(Why::NotTaken)), "The service that gets music couldn't take this just now. Nobody is looking for it until you try again");
     assert_eq!(one(State::Failed, Some(Why::Gone)), "The server lost track of it");
     assert_eq!(one(State::Here, None), "In your library, on \u{201c}Cartography of Rain\u{201d}");
     assert_eq!(line(What::Song(Song { album: None, ..song() }), State::Here, None, 1, 1), "In your library");
@@ -329,7 +333,7 @@ fn what_would_only_fail_again_is_not_offered_again() {
         let row = Row { why, ..row(7, state) }.with_buttons();
         (row.may_take_back, row.may_try_again)
     };
-    for why in [None, Some(Why::NotFound), Some(Why::SourceFailed), Some(Why::Gone)] {
+    for why in [None, Some(Why::NotFound), Some(Why::SourceFailed), Some(Why::NotTaken), Some(Why::Gone)] {
         assert_eq!(buttons(State::Failed, why), (true, true), "{why:?}");
     }
     for why in [Why::NotAllowed, Why::Unclear] {

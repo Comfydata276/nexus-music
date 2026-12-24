@@ -10,6 +10,11 @@ impl Row {
         Self { may_take_back: self.state.may_take_back(), may_try_again: self.state.may_try_again() && !pointless, ..self }
     }
 
+    /// When it came. (A server that does not say: when it was asked for.)
+    pub fn came_ms(&self) -> u64 {
+        self.arrived_ms.unwrap_or(self.asked_ms)
+    }
+
     /// How it is with this request, in words for the person who made it.
     pub fn line(&self) -> String {
         let songs = || format!("{} of {} here", self.here, self.of);
@@ -28,6 +33,7 @@ impl Row {
             (State::Failed, Some(Why::NotAllowed)) => "You can't ask for this".into(),
             (State::Failed, Some(Why::Unclear)) if is_album => "This album can't be told apart from another. Ask for its songs one by one".into(),
             (State::Failed, Some(Why::Unclear)) => "This song can't be told apart from another".into(),
+            (State::Failed, Some(Why::NotTaken)) => "The service that gets music couldn't take this just now. Nobody is looking for it until you try again".into(),
             (State::Failed, Some(Why::Gone)) => "The server lost track of it".into(),
             (State::Failed, _) => "Nobody had it. It's looked for again every day".into(),
             (State::Here, _) => match &self.what {
