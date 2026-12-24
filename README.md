@@ -11,8 +11,9 @@ by the app itself.
 
 **This is the 1.x app, and it isn't published yet.** The
 [releases page](https://github.com/Comfydata276/nexus-music/releases) has 0.x only. That is the
-app for Navidrome, and its README is the one at its own tag there. The [roadmap](ROADMAP.md) is
-the history of 0.x.
+app for Navidrome, and its README is the one at its own tag there. What of 1.x has been tried in
+the whole app, and what is still to be, is at the top of the [roadmap](ROADMAP.md); the rest of
+that page is the history of 0.x.
 
 ## What it needs
 
@@ -47,8 +48,9 @@ time: each installer replaces the program.
 
 - pass plays on to Last.fm or ListenBrainz;
 - internet radio stations;
-- talk to Lidarr, or sign in through Authentik. With them went adding a whole artist, and the
-  setting for singles and EPs;
+- talk to Lidarr, or sign in through Authentik. You ask for songs and albums through the Nexus
+  server instead. What went with them is adding an artist, so that what they release later comes by
+  itself, and the setting for singles and EPs;
 - hold the same song twice in one playlist;
 - share between devices through a playlist on the music server. The Nexus server does it;
 - show lyrics from `.txt` files beside the music.
@@ -117,8 +119,16 @@ Other people's playlists aren't shown either: Aurral gives each person only thei
   (`NEXUS_JAMS`; [docs/JAMS.md](docs/JAMS.md)). What is known not to be perfect is in
   [docs/known-limits.md](docs/known-limits.md).
 
-**Coming in 1.0**, and not in the Windows app yet: asking for music that isn't in your library,
-which Aurral then fetches.
+**Asking for music that isn't in your library**
+
+- Search also looks beyond the library. Ask there for a song or a whole album, or on an artist's
+  page for all of their albums at once. A link to a song or an album can be pasted into the search
+  box.
+- Your request goes to the Nexus server, and Aurral looks for the music. **Requests** shows how
+  each one stands. There you can take one back or have it tried again. The app tells you when the
+  music is in your library.
+- The server's admin [sets this up](server/README.md#requests), and decides for each person whether
+  they can ask.
 
 ### Keyboard
 
