@@ -194,7 +194,11 @@ pub struct Playlist {
 #[serde(rename_all = "camelCase", default)]
 pub struct ScanStatus {
     pub scanning: bool,
+    /// The recordings in the library. Its listing can be longer: a recording is in it once
+    /// for each album it is on.
     pub count: u64,
+    /// Always empty from Aurral, which does not send it: use [`crate::library::Stamp`]. Here
+    /// only until the Windows app and the server do.
     pub last_scan: String,
 }
 

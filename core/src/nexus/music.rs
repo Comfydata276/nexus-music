@@ -114,18 +114,7 @@ pub fn hand_out(
     let Some(public) = public else {
         return MusicLoginResult::UnusableNow;
     };
-    let Some(login) = install.filter(|login| {
-        let binding = &login.binding;
-        state.status == Status::On
-            && state.music_recovery.is_none()
-            && binding.backend == state.backend
-            && binding.account == state.id
-            && binding.count == state.music_login
-            && binding.internal == internal
-    }) else {
-        return MusicLoginResult::UnusableNow;
-    };
-    let Some(password) = key.open(&login.binding, &login.sealed) else {
+    let Some((login, password)) = opened(state, install, key, internal) else {
         return MusicLoginResult::UnusableNow;
     };
     let SaltedToken { salt, token } = SaltedToken::from_password(&password, salt);
@@ -136,6 +125,81 @@ pub fn hand_out(
         token,
         count: state.music_login,
     })
+}
+
+/// The account's music login with its password, if it is the account's current one, for this
+/// very music server, and the account is on and not being recovered.
+fn opened<'a>(
+    state: &AccountState,
+    install: Option<&'a MusicInstallation>,
+    key: &SealingKey,
+    internal: &str,
+) -> Option<(&'a MusicInstallation, Zeroizing<Vec<u8>>)> {
+    let login = install.filter(|login| {
+        let binding = &login.binding;
+        state.status == Status::On
+            && state.music_recovery.is_none()
+            && state.music_login != 0
+            && binding.backend == state.backend
+            && binding.account == state.id
+            && binding.count == state.music_login
+            && binding.internal == internal
+    })?;
+    Some((login, key.open(&login.binding, &login.sealed)?))
+}
+
+/// The means to ask Aurral as one person, for the calls that take no salt and token (its
+/// `/api`: asking for music, and taking that back). It is as good as the person's password, so
+/// it is kept as narrow as its use:
+///
+/// * it is made for one call, from the account as it stands in the store now, by the same tests
+///   as [`hand_out`]: an account switched off, under recovery or with a newer login has none;
+/// * it gives one thing, the header, and only for the music server it was checked with;
+/// * it can be neither copied, nor written to a file or a message, nor printed, and what it
+///   holds is wiped when it goes.
+///
+/// Make it for the call, use it and let it go: never keep it in a table, a queue or a log.
+pub struct OwnLogin {
+    internal: String,
+    basic: Zeroizing<String>,
+}
+
+pub fn own_login(state: &AccountState, install: Option<&MusicInstallation>, key: &SealingKey, internal: &str) -> Option<OwnLogin> {
+    let (login, password) = opened(state, install, key, internal)?;
+    let name = login.binding.name.as_str();
+    // RFC 7617: the name ends at the first colon.
+    if name.contains(':') {
+        return None;
+    }
+    let mut pair = Zeroizing::new(Vec::with_capacity(name.len() + 1 + password.len()));
+    pair.extend_from_slice(name.as_bytes());
+    pair.push(b':');
+    pair.extend_from_slice(&password);
+    let plain = Zeroizing::new(crate::link::text::base64(&pair));
+    // The common alphabet, and filled up to whole fours.
+    let mut basic = Zeroizing::new(String::with_capacity(6 + plain.len() + 3));
+    basic.push_str("Basic ");
+    basic.extend(plain.chars().map(|c| match c {
+        '-' => '+',
+        '_' => '/',
+        c => c,
+    }));
+    basic.extend(std::iter::repeat_n('=', (4 - plain.len() % 4) % 4));
+    Some(OwnLogin { internal: internal.to_owned(), basic })
+}
+
+impl OwnLogin {
+    /// The `Authorization` header of a call to `address`, which is the configured address of
+    /// the music server and nothing else.
+    pub fn authorization(&self, address: &str) -> Option<&str> {
+        (address == self.internal).then_some(self.basic.as_str())
+    }
+}
+
+impl fmt::Debug for OwnLogin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("OwnLogin(..)")
+    }
 }
 
 /// The only input kept accepts to install a typed-in login. It requires a
@@ -183,7 +247,8 @@ impl Ping {
             backend: authorization.backend(),
             account: authorization.account(),
             internal,
-            name: input.name,
+            // Aurral keeps every name in small letters, and answers with it so.
+            name: Name::new(&input.name.as_str().to_lowercase()).ok_or(Outcome::Unusable)?,
             count: authorization.next_count(),
         };
         let sealed = key
@@ -260,8 +325,14 @@ fn internal_address(address: &str) -> Option<String> {
 // The design does not say which client label or protocol version to put in forms.
 // Use E3's measured protocol version and a fixed backend label.
 const FORM: &str = "v=1.16.1&c=nexus-music&f=json";
-const BAD_SIGN_IN: u64 = 40;
 const NOT_ALLOWED: u64 = 50;
+
+/// The codes that say the sign-in itself was refused. Aurral answers a wrong token with 41
+/// ("token authentication not supported" to other servers), a wrong password with 40 and a
+/// wrong API key with 44. A person whose sign-in was refused is told the same in each case.
+pub fn sign_in_refused(code: u64) -> bool {
+    matches!(code, 40 | 41 | 44)
+}
 
 fn login_post<'a>(address: &'a str, name: &str, pair: &SaltedToken, user: bool) -> Post<'a> {
     let name = crate::text::encode(name);
@@ -288,10 +359,18 @@ fn login_post<'a>(address: &'a str, name: &str, pair: &SaltedToken, user: bool) 
     }
 }
 
+/// How long to leave the music server alone, in seconds, if that is what this answer asks.
+/// Aurral takes 5,000 calls in 15 minutes from one account, songs and covers included and all
+/// of the person's devices together, and then says 429 with `Retry-After`. Whatever is not for
+/// the ear now (downloads, covers) waits this long and goes on: nothing of it has failed.
+pub fn wait_s(status: u16, retry_after: Option<&str>) -> Option<u64> {
+    (status == 429).then(|| retry_after.and_then(|text| text.trim().parse().ok()).unwrap_or(30).clamp(1, 15 * 60))
+}
+
 fn ping_answer(reply: Option<(u16, &[u8])>) -> Result<(), Outcome> {
     match read_reply(reply) {
         Some(Envelope::Ok(None)) => Ok(()),
-        Some(Envelope::Error(BAD_SIGN_IN)) => Err(Outcome::Refused),
+        Some(Envelope::Error(code)) if sign_in_refused(code) => Err(Outcome::Refused),
         _ => Err(Outcome::CouldNotAsk),
     }
 }
@@ -300,13 +379,12 @@ fn user_answer(reply: Option<(u16, &[u8])>, name: &str) -> Result<(), Outcome> {
     match read_reply(reply) {
         Some(Envelope::Ok(Some(found))) if found.as_str() == name => Ok(()),
         Some(Envelope::Ok(Some(_))) => Err(Outcome::NameDiffers),
-        // E3.4. Wrong credentials and the upstream limiter have the same envelope.
-        Some(Envelope::Error(BAD_SIGN_IN)) => Err(Outcome::Refused),
+        Some(Envelope::Error(code)) if sign_in_refused(code) => Err(Outcome::Refused),
         _ => Err(Outcome::CouldNotAsk),
     }
 }
 
-/// §6.3. Only a complete, bounded Navidrome envelope can mark a login refused.
+/// §6.3. Only a complete, bounded Subsonic envelope can mark a login refused.
 /// A caller can inspect the prefix of a stream without buffering its media.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum ReplyStart {
@@ -325,7 +403,7 @@ pub fn classify_start(status: u16, prefix: &[u8], complete: bool) -> ReplyStart 
         416 => ReplyStart::RangeUnavailable,
         429 | 503 => ReplyStart::Busy,
         200 if complete => match read_reply(Some((status, prefix))) {
-            Some(Envelope::Error(BAD_SIGN_IN)) => ReplyStart::Refused,
+            Some(Envelope::Error(code)) if sign_in_refused(code) => ReplyStart::Refused,
             Some(Envelope::Error(NOT_ALLOWED)) => ReplyStart::NotAllowed,
             _ => ReplyStart::Other,
         },

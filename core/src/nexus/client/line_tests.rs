@@ -208,10 +208,10 @@ fn opening_is_exact_and_the_bearer_is_released_once() {
     for (key, val) in open.headers {
         assert!(head.contains(&format!("{key}: {val}\n")));
     }
-    assert_eq!(line::read_head("1,1", "41"), Some(scope.head()));
+    assert_eq!(line::read_head("2,2", "41"), Some(scope.head()));
     assert!(client.waits_for_line(permit, 1).is_none());
     assert!(text(&mut client, permit.line, 2, READY).effects.is_empty(), "101 comes first");
-    for (speaks, restore) in [("1, 1", "41"), ("01,1", "41"), ("1,0", "41"), ("1,1", "+41"), ("1,1", "041")] {
+    for (speaks, restore) in [("2, 2", "41"), ("02,2", "41"), ("2,1", "41"), ("2,2", "+41"), ("2,2", "041")] {
         assert!(line::read_head(speaks, restore).is_none());
     }
 }
@@ -408,7 +408,7 @@ fn the_paced_writer_answers_one_or_two_controllers_within_their_slot_timeout() {
         let mut ready: Value = serde_json::from_slice(READY).unwrap();
         ready["ready"]["places"].as_array_mut().unwrap().push(json!({
             "place": PlaceId::from_bytes([8; 16]).to_hex(), "device": 8, "name": "Third PC",
-            "kind": "pc", "speaks": [1,1],
+            "kind": "pc", "speaks": [2,2],
         }));
         text(&mut client, open.line, 1, ready.to_string().as_bytes());
         let ClientFrame::Peer(ask) = ClientFrame::read(fixture!("peer-out.json")).unwrap() else { panic!("peer") };
@@ -1478,9 +1478,9 @@ fn c70_staging_half_full_of_state_notices_drops_like_quietly_and_writes_states_i
     let scope = start(&mut client, 10, true);
     let open = opening(&configure(&mut client, scope, false, u64::MAX));
     // Ready frame with self (1) plus 9 distinct peers (2..=10) so State notices to distinct peers do not coalesce.
-    let mut places = vec![json!({"place": "01010101010101010101010101010101", "device": 3, "name": "Self", "kind": "phone", "speaks": [1, 1]})];
+    let mut places = vec![json!({"place": "01010101010101010101010101010101", "device": 3, "name": "Self", "kind": "phone", "speaks": [2, 2]})];
     for p in 2u8..=10 {
-        places.push(json!({"place": format!("{p:02x}").repeat(16), "device": u64::from(p) + 10, "name": format!("Peer {p}"), "kind": "pc", "speaks": [1, 1]}));
+        places.push(json!({"place": format!("{p:02x}").repeat(16), "device": u64::from(p) + 10, "name": format!("Peer {p}"), "kind": "pc", "speaks": [2, 2]}));
     }
     let ready_json = json!({"ready": {"place": "01010101010101010101010101010101", "places": places, "revisions": {"record": 4, "queue": 2, "recent": 8}}});
     upgrade(&mut client, open, 1);
@@ -1605,9 +1605,9 @@ fn staging_drops_playlist_hint_silently_when_half_full() {
     let mut client = Client::default();
     let scope = start(&mut client, 10, true);
     let open = opening(&configure(&mut client, scope, false, u64::MAX));
-    let mut places = vec![json!({"place": "01010101010101010101010101010101", "device": 3, "name": "Self", "kind": "phone", "speaks": [1, 1]})];
+    let mut places = vec![json!({"place": "01010101010101010101010101010101", "device": 3, "name": "Self", "kind": "phone", "speaks": [2, 2]})];
     for p in 2u8..=10 {
-        places.push(json!({"place": format!("{p:02x}").repeat(16), "device": u64::from(p) + 10, "name": format!("Peer {p}"), "kind": "pc", "speaks": [1, 1]}));
+        places.push(json!({"place": format!("{p:02x}").repeat(16), "device": u64::from(p) + 10, "name": format!("Peer {p}"), "kind": "pc", "speaks": [2, 2]}));
     }
     let ready_json = json!({"ready": {"place": "01010101010101010101010101010101", "places": places, "revisions": {"record": 4, "queue": 2, "recent": 8}}});
     upgrade(&mut client, open, 1);

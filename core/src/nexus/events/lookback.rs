@@ -219,7 +219,7 @@ impl Value for Rank {
     fn read(raw: &RawValue) -> Result<Self, BadMessage> {
         let fields = Fields::read(raw)?;
         Ok(Self {
-            key: read_text_field(&fields, "key", TEXT_CHARS)?,
+            key: crate::ids::read_or_none(fields.0.get("key").ok_or(BadMessage::Form)?)?,
             name: read_text_field(&fields, "name", TEXT_CHARS)?,
             detail: read_text_field(&fields, "detail", TEXT_CHARS)?,
             album: read_text_field(&fields, "album", TEXT_CHARS)?,
@@ -257,7 +257,7 @@ impl Value for FirstPlay {
         let local_minute: u8 =
             wire::plain_json(fields.0.get("local_minute").ok_or(BadMessage::Form)?.get())?;
         let first = Self {
-            song_id: read_text_field(&fields, "song_id", TEXT_CHARS)?,
+            song_id: crate::ids::read(fields.0.get("song_id").ok_or(BadMessage::Form)?)?,
             title: read_text_field(&fields, "title", TEXT_CHARS)?,
             artist: read_text_field(&fields, "artist", TEXT_CHARS)?,
             album: read_text_field(&fields, "album", TEXT_CHARS)?,
@@ -272,7 +272,7 @@ impl Value for FirstPlay {
     }
 
     fn check(&self) -> Result<(), BadMessage> {
-        if self.song_id.trim().is_empty()
+        if !crate::ids::ok(&self.song_id)
             || self.started_at_ms > TIME_MAX_MS
             || self.local_hour >= 24
             || self.local_minute >= 60
@@ -643,7 +643,7 @@ pub fn tally(
         counted_plays.push((play, moment, local_date, estimated));
     }
 
-    let mut songs: HashMap<&str, Rank> = HashMap::new();
+    let mut songs: HashMap<std::borrow::Cow<'_, str>, Rank> = HashMap::new();
     let mut artists: HashMap<ArtistBucketKey<'_>, Rank> = HashMap::new();
     let mut albums: HashMap<AlbumBucketKey<'_>, Rank> = HashMap::new();
     let mut playlists: HashMap<&str, Rank> = HashMap::new();
@@ -690,7 +690,7 @@ pub fn tally(
             by_weekday_heard_ms[weekday] = by_weekday_heard_ms[weekday].saturating_add(play_heard);
         }
 
-        let song = songs.entry(play.song_id.as_str()).or_insert_with(|| Rank {
+        let song = songs.entry(crate::ids::recording(&play.song_id)).or_insert_with(|| Rank {
             key: play.song_id.clone(),
             name: play.title.clone(),
             detail: play.artist.clone(),

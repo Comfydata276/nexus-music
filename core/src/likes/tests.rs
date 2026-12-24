@@ -881,3 +881,31 @@ fn c70_read_song_outcome_distinguishes_stale_from_pending_and_no_change() {
     assert_eq!(likes.read_song_outcome("b", false, before_press), ReadSong::Same);
     assert_eq!(likes.liked_known("b"), Some(true));
 }
+
+#[test]
+fn a_song_on_two_albums_has_one_heart() {
+    use crate::ids::samples::{SONG, SONG_COPY};
+    let mut likes = Likes::new();
+    // Liked songs lists it once for each album; the heart is on wherever the song is drawn.
+    likes.took_list([SONG_COPY, SONG, "b"]);
+    assert_eq!([SONG, SONG_COPY, "b", "c"].map(|id| likes.liked(id, false)), [true, true, true, false]);
+    // Unliked on one album's page, and heard of as the one song.
+    let acts = likes.press(SONG_COPY, false, false);
+    let [Act::Send { id, write, liked: false }] = &acts[..] else { panic!("{acts:?}") };
+    assert_eq!(id, SONG);
+    assert_eq!((likes.shown(SONG), likes.shown(SONG_COPY), likes.pending(SONG_COPY)), (Some(false), Some(false), true));
+    // Pressed again from the other album: the same song's newest press, and no second write.
+    assert_eq!(likes.press(SONG, false, false), []);
+    assert_eq!(likes.result(SONG_COPY, *write, Outcome::Done), [Act::Settled { id: SONG.into(), liked: false }]);
+    assert_eq!([SONG, SONG_COPY].map(|id| likes.liked(id, true)), [false, false]);
+    // The next reading of the list says which heart changed, once.
+    likes.took_list([SONG_COPY, SONG, "b"]);
+    assert_eq!(likes.take_list(["b"]), Hearts::These(vec![SONG.into()]));
+    let mark = likes.mark();
+    assert!(likes.read_song(SONG_COPY, true, mark) && likes.liked(SONG, false));
+    // Another device is told of the one song.
+    let mut out = LikeOutbox::default();
+    out.note(SONG_COPY, 0);
+    out.note(SONG, 0);
+    assert_eq!(out.take(LIKE_COALESCE_MS, 1), Some(crate::link::message::LikeHint::Songs(vec![SONG.into()])));
+}

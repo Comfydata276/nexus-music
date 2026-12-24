@@ -1767,17 +1767,18 @@ fn the_largest_answer_fits() {
     let (text, quotes, name) = (clef.repeat(TEXT_CHARS), "\"".repeat(TEXT_CHARS), clef.repeat(32));
     for (text, name) in [(text, name), (quotes, "\"".repeat(128))] {
         let person = Name::new(&name).unwrap();
-        let own = OwnSong { song_id: text.clone(), title: text.clone(), artist: text.clone(), plays: u64::MAX };
+        let id = crate::ids::samples::longest;
+        let own = OwnSong { song_id: id(1), title: text.clone(), artist: text.clone(), plays: u64::MAX };
         let answer = Answer::Ready(Box::new(Cards {
             people: u64::MAX,
             share_percent: 99,
-            top_listener: Some(TopListener { artist: text.clone(), artist_id: Some(text.clone()) }),
+            top_listener: Some(TopListener { artist: text.clone(), artist_id: Some(id(2)) }),
             shared_artist: Some(SharedArtist {
                 person: person.clone(),
                 artist: text.clone(),
-                artist_id: Some(text.clone()),
+                artist_id: Some(id(3)),
             }),
-            server_song: Some(ServerSong { song_id: text.clone(), title: text.clone(), artist: text.clone() }),
+            server_song: Some(ServerSong { song_id: id(4), title: text.clone(), artist: text.clone() }),
             only_you: Some(OnlyYou { songs: u64::MAX, top: vec![own; ONLY_YOU_NAMED] }),
             closest: Some(Closest { person, percent: 99 }),
         }));
@@ -1788,11 +1789,11 @@ fn the_largest_answer_fits() {
     }
 }
 
-/// What the library gives as an id is not shown, so odd characters in it cost nobody the part.
+/// An id the library made from names holds them as `%E6…`, and is read back as it was.
 #[test]
-fn an_id_with_odd_characters_is_read() {
-    let odd = "\u{202e}\u{200f}id";
-    let copy = song("Any", &["X"]).id(odd).credited(odd, "X");
+fn an_id_made_from_names_is_read() {
+    let odd = crate::ids::samples::SONG_IN_JAPANESE;
+    let copy = song("Any", &["X"]).id(odd).credited(crate::ids::samples::ARTIST_BY_NAME, "X");
     let house = [robin().plays(50, &copy), sam().plays(6, &copy).own(50)];
     let text = written(&answer(&house, "Robin"));
     assert!(text.contains(odd));

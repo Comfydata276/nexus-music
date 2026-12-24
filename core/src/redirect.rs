@@ -1,5 +1,6 @@
 //! The music line's verdict on the response to a built request. All other signed
-//! lines follow nothing. Only `Follow` supplies a request for another dispatch.
+//! lines follow nothing. Only `Follow` supplies a request for another dispatch;
+//! `Picture` supplies a cover's address, to be asked with no sign-in at all.
 
 use crate::origin::{Address, Difference, MAX_ADDRESS_BYTES, MusicRequest, Origin};
 
@@ -21,6 +22,7 @@ pub fn operation(name: &str) -> Operation {
         | "getArtists"
         | "getCoverArt"
         | "getGenres"
+        | "getIndexes"
         | "getInternetRadioStations"
         | "getLyricsBySongId"
         | "getPlayQueue"
@@ -49,6 +51,12 @@ pub enum Verdict {
     /// A non-redirect response. The transport still checks its normal status and body rules.
     Answer,
     Follow(MusicRequest),
+    /// A cover's picture is at this address, which is not the music server's `/rest`: Aurral
+    /// answers `getCoverArt` with 302 to its own open `/api/image-proxy/…`, or to the Cover Art
+    /// Archive, which redirects once or twice more. Fetch it as any picture on the web, over
+    /// HTTPS at every step and with nothing of the sign-in (no query, no header, no cookie),
+    /// and take only a picture for an answer.
+    Picture(Address),
     Refuse(Refusal),
 }
 
@@ -149,6 +157,14 @@ impl Refusal {
     }
 }
 
+/// Whether a redirect's address repeats what signs the request in: something passing the whole
+/// request on, not a server saying where a picture is.
+fn carries_sign_in(from: &Address, target: &Address) -> bool {
+    let Some(asked) = target.query() else { return false };
+    let mut signed = from.query().unwrap_or_default().split('&').filter_map(|pair| pair.split_once('='));
+    signed.any(|(name, value)| matches!(name, "t" | "s" | "p" | "apiKey") && !value.is_empty() && asked.contains(value))
+}
+
 /// `previous` lists requests already dispatched *before* `from`, starting with the
 /// original. Its length is the number of redirects already followed. Pass every raw
 /// Location field separately, including non-text values. No body or clock is needed.
@@ -186,7 +202,17 @@ pub fn judge(
         return Verdict::Refuse(Refusal::new(Reason::Unreadable, None, form));
     };
     let refuse = |reason| Verdict::Refuse(Refusal::new(reason, Some(&target), form));
-    match from.with_added_slash(&target) {
+    let slash = from.with_added_slash(&target);
+    if matches!(slash, Err(Difference::Elsewhere | Difference::Path))
+        && from.operation() == "getCoverArt"
+        && !form
+        && !target.under_nexus()
+        && !target.path().contains("/rest/")
+        && !carries_sign_in(from.address(), &target)
+    {
+        return Verdict::Picture(target);
+    }
+    match slash {
         Err(Difference::Downgrade) => refuse(Reason::Downgrade),
         Err(Difference::Elsewhere) => refuse(Reason::Elsewhere),
         Err(Difference::Path) => {
@@ -318,6 +344,40 @@ mod tests {
     }
 
     #[test]
+    fn a_cover_may_be_a_picture_somewhere_else() {
+        let cover = built("getCoverArt", Some("u=mira&t=0123456789abcdef&s=salt9&id=album%3Aname%3Aa%2520b"));
+        let key = "ab".repeat(32);
+        for (location, wire) in [
+            (format!("/api/image-proxy/{key}"), format!("https://music.example.org/api/image-proxy/{key}")),
+            (format!("/api/image-proxy/{key}.webp?v=2"), format!("https://music.example.org/api/image-proxy/{key}.webp?v=2")),
+            ("https://coverartarchive.org/release-group/51e45f52-a810-41f5-a5b5-ddb5a50428c5/front".into(),
+                "https://coverartarchive.org/release-group/51e45f52-a810-41f5-a5b5-ddb5a50428c5/front".into()),
+        ] {
+            let Verdict::Picture(at) = judge(&cover, Method::Get, 302, &[location.as_bytes()], &[]) else {
+                panic!("{location}");
+            };
+            assert_eq!(at.wire(), wire);
+            // Nothing but a cover is fetched from anywhere else, and never in place of a form.
+            refusal(judge(&built("getAlbum", None), Method::Get, 302, &[location.as_bytes()], &[]),
+                if location.starts_with('/') { Reason::Changed } else { Reason::Elsewhere });
+            refusal(judge(&cover, Method::Form, 302, &[location.as_bytes()], &[]), Reason::Form);
+        }
+        // An added slash is still the same request, sign-in and all.
+        let slash = "getCoverArt/?u=mira&t=0123456789abcdef&s=salt9&id=album%3Aname%3Aa%2520b";
+        assert!(matches!(judge(&cover, Method::Get, 301, &[slash.as_bytes()], &[]), Verdict::Follow(_)));
+        for (location, why) in [
+            ("http://pictures.example.net/a.jpg", Reason::Downgrade),
+            ("https://else.example.net/x?t=0123456789abcdef", Reason::Elsewhere),
+            ("https://else.example.net/x?salt=salt9", Reason::Elsewhere),
+            ("https://else.example.net/rest/getCoverArt", Reason::Elsewhere),
+            ("/Nexus/rest/ping", Reason::Changed),
+            ("/api/../secret", Reason::Unreadable),
+        ] {
+            refusal(judge(&cover, Method::Get, 302, &[location.as_bytes()], &[]), why);
+        }
+    }
+
+    #[test]
     fn statuses_raw_location_count_and_chain_boundaries() {
         let source = built("ping", None);
         let one: &[&[u8]] = &[b"ping/"];
@@ -387,6 +447,7 @@ mod tests {
             "getArtists",
             "getCoverArt",
             "getGenres",
+            "getIndexes",
             "getInternetRadioStations",
             "getLyricsBySongId",
             "getPlayQueue",

@@ -12,7 +12,7 @@ use crate::nexus::account::{self, Reply, ReplyResult, RequestHead};
 use crate::nexus::wire::{self, BadMessage, Fields, Value};
 
 pub const PATH: &str = "/nexus/api/events/overview";
-pub const REPLY_BYTES: usize = 128 * 1024;
+pub const REPLY_BYTES: usize = 192 * 1024;
 pub const TOP_SONGS: usize = 25;
 pub const TOP_GROUPS: usize = 10;
 pub const START_LIMIT: u64 = 32_000;
@@ -199,7 +199,7 @@ impl Value for Rank {
             }).ok()
         };
         Ok(Self {
-            key: text("key").ok_or(BadMessage::Form)?,
+            key: crate::ids::read_or_none(fields.0.get("key").ok_or(BadMessage::Form)?)?,
             name: text("name").ok_or(BadMessage::Form)?,
             detail: text("detail").ok_or(BadMessage::Form)?,
             album: text("album").ok_or(BadMessage::Form)?,
@@ -328,7 +328,7 @@ impl Tally {
         self.heard_ms += u64::from(heard_ms.unwrap_or_default().min(PLAY_MAX_MS));
         let artist = clean_display_text(artist);
         let album = clean_display_text(album);
-        self.songs.entry(song_id.clone()).or_insert_with(|| Rank {
+        self.songs.entry(crate::ids::recording(song_id).into_owned()).or_insert_with(|| Rank {
             key: song_id.clone(), name: clean_display_text(title), detail: artist.clone(), album: album.clone(), starts: 0,
         }).starts += 1;
 
@@ -422,6 +422,21 @@ mod tests {
         assert_eq!(stats.artists[0].name, "Sample Artist");
         assert_eq!(stats.albums.len(), 2);
         assert_eq!(stats.playlists[0].starts, 2);
+    }
+
+    #[test]
+    fn a_song_played_from_two_albums_is_one_song_in_the_ranking() {
+        use crate::ids::samples::{SONG, SONG_COPY, SONG_IN_JAPANESE};
+        let mut tally = Tally::default();
+        for (id, song_id) in [(1, SONG_COPY), (2, SONG), (3, SONG_IN_JAPANESE), (4, SONG_COPY)] {
+            tally.observe(&Record::new(EventId::from_bytes([id; 16]), u64::from(id), Kind::Start {
+                genres: Vec::new(), song_id: song_id.into(), title: "Low tide".into(), artist: "The Salt Road".into(), album: "Lanterns".into(),
+                from: PlayedFrom::Queue, began: Began::PressedHere, sound: Sound::Streamed, position_ms: 0,
+            }).unwrap(), None);
+        }
+        let stats = tally.finish(None);
+        assert_eq!(stats.songs.iter().map(|song| song.starts).collect::<Vec<_>>(), [3, 1]);
+        assert_eq!(stats.unique_songs, 2);
     }
 
     #[test]

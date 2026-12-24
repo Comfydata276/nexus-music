@@ -124,7 +124,7 @@ fn credit(credit: Credit) -> Option<Value> {
 }
 
 fn opaque_id(id: String) -> Option<String> {
-    (!id.is_empty() && id.len() <= LABEL_BYTES && !id.chars().any(char::is_control)).then_some(id)
+    crate::ids::ok(&id).then_some(id)
 }
 
 fn label(raw: String, max_bytes: usize) -> Option<String> {

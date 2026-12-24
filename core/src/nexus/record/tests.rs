@@ -432,7 +432,7 @@ fn oversize_seed_is_reported_atomically_and_never_truncates_duplicate_dates() {
     local.added.entry("grove".into()).or_default().insert(
         "fern".into(),
         Note {
-            times: vec![1234567890; 150],
+            times: vec![1234567890; 450],
             at: 30,
         },
     );
@@ -444,7 +444,7 @@ fn oversize_seed_is_reported_atomically_and_never_truncates_duplicate_dates() {
         Err(SeedError::Invalid(BadMessage::TooLarge))
     );
     assert_eq!(before, b);
-    assert_eq!(local.added["grove"]["fern"].times.len(), 150);
+    assert_eq!(local.added["grove"]["fern"].times.len(), 450);
     let over = Shared {
         pins: (0..=MAX_ITEMS).map(|i| format!("sprig-{i}")).collect(),
         pins_at: 10,

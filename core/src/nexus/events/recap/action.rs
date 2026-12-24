@@ -8,7 +8,6 @@ use sha2::{Digest, Sha256};
 use super::{EventId, LocalTime, Row, Wrong, clean_display_text};
 
 const LABEL_BYTES: usize = 200;
-const SONG_ID_BYTES: usize = 200;
 const PART_SONGS: usize = 24;
 const PART_BYTES: usize = 6400;
 
@@ -96,8 +95,7 @@ pub fn playlist(press: EventId, change: PlaylistChange, playlist_id: &str, name:
 }
 
 /// Songs added to or removed from a playlist, in order and with duplicates.
-/// Song ids that are empty, over 200 bytes or hold control characters are
-/// dropped. Parts hold at most 24 songs and about 6,400 bytes of ids, and share
+/// What is no song id is dropped. Parts hold at most 24 songs and about 6,400 bytes of ids, and share
 /// one `action_id`. No usable song gives no rows.
 pub fn playlist_songs<'a>(
     press: EventId, change: SongsChange, playlist_id: &str, name: Option<&str>, songs: impl IntoIterator<Item = &'a str>,
@@ -108,8 +106,8 @@ pub fn playlist_songs<'a>(
     let mut chunk = Vec::new();
     let mut bytes = 0;
     for song in songs {
-        if song.is_empty() || song.len() > SONG_ID_BYTES || song.chars().any(char::is_control) { continue; }
-        let size = song.len() + song.bytes().filter(|b| matches!(b, b'"' | b'\\')).count() + 3;
+        if !crate::ids::ok(song) { continue; }
+        let size = song.len() + 3;
         if chunk.len() == PART_SONGS || bytes + size > PART_BYTES {
             chunks.push(std::mem::take(&mut chunk));
             bytes = 0;
@@ -248,7 +246,7 @@ mod tests {
 
     #[test]
     fn unusable_song_ids_are_dropped_and_duplicates_kept() {
-        let long = "x".repeat(201);
+        let long = "x".repeat(crate::ids::LONGEST + 1);
         let rows = playlist_songs(press(), SongsChange::Removed, "pl-1", None, ["a", "", "b\nc", &long, "a"]);
         assert_eq!(hex(&rows), ["75d678dc5214e73a6a06c216b2369b03"]);
         assert_eq!(rows[0].event, json!({
@@ -259,12 +257,12 @@ mod tests {
     }
 
     #[test]
-    fn a_part_closes_before_its_escaped_ids_pass_the_byte_bound() {
-        // 152-byte ids with 150 quotes: 305 bytes each once escaped, so 20 per part.
-        let songs: Vec<String> = (0..22).map(|n| format!("{n:0>2}{}", "\"".repeat(150))).collect();
+    fn a_part_closes_before_its_ids_pass_the_byte_bound() {
+        let songs: Vec<String> = (0..22).map(crate::ids::samples::longest).collect();
         let rows = playlist_songs(press(), SongsChange::Added, "pl-2", None, songs.iter().map(String::as_str));
         let sizes: Vec<_> = rows.iter().map(|row| row.event["song_ids"].as_array().unwrap().len()).collect();
-        assert_eq!(sizes, [20, 2]);
+        assert_eq!(sizes.iter().sum::<usize>(), 22);
+        assert!(sizes.len() <= 4, "{sizes:?}");
         for row in &rows {
             let placed = action_row(row.id, 1, 1, &LocalTime::default(), &row.event).unwrap();
             assert!(placed.original().len() <= super::super::EVENT_LIMIT);

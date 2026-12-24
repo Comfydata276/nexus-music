@@ -191,7 +191,7 @@ fn a_code_needs_its_new_password_and_change_needs_its_current_password() {
     let mut json: serde_json::Value = serde_json::from_slice(sample.bytes()).unwrap();
     json["credential"]["code"] = serde_json::json!(CODE);
     assert_eq!(read::<SignIn>(json.to_string().as_bytes()), Err(BadMessage::Form));
-    let incomplete = br#"{"head":{"speaks":[1,1],"restore":0},"request_id":1,"current_password":null,"new_password":"a valid new password"}"#;
+    let incomplete = br#"{"head":{"speaks":[2,2],"restore":0},"request_id":1,"current_password":null,"new_password":"a valid new password"}"#;
     assert_eq!(read::<ChangePassword>(incomplete), Err(BadMessage::Form));
 }
 
@@ -316,7 +316,7 @@ fn both_known_and_unknown_parts_obey_the_body_and_depth_limits() {
 #[test]
 fn escaped_passwords_keep_their_exact_characters() {
     let raw = format!(
-        r#"{{"credential":{{"password":{{"email":"ADA@example.org","password":"words\u00e9\ud83d\udd11\b\t\n\r\f\\\"\/"}}}},"device_secret":"{}","device_name":"Ada's phone","device_kind":"phone","app_version":"1.2.3","speaks":[1,1],"restore":null}}"#,
+        r#"{{"credential":{{"password":{{"email":"ADA@example.org","password":"words\u00e9\ud83d\udd11\b\t\n\r\f\\\"\/"}}}},"device_secret":"{}","device_name":"Ada's phone","device_kind":"phone","app_version":"1.2.3","speaks":[2,2],"restore":null}}"#,
         "21".repeat(32),
     );
     let value = read::<SignIn>(raw.as_bytes()).unwrap();
@@ -372,9 +372,9 @@ fn each_known_request_field_is_required_and_typed() {
         current_password: Password::new(PASSWORD).unwrap(),
         new_password: Password::new(PASSWORD).unwrap(),
     }, &["/head", "/request_id", "/current_password", "/new_password"]);
-    assert_eq!(read::<ForceOut>(br#"{"head":{"speaks":[1,1],"restore":0},"device":0,"session":1}"#), Err(BadMessage::Form));
-    assert_eq!(read::<SignOut>(br#"{"head":{"speaks":[1,1],"restore":0},"request_id":0,"revoke":null}"#), Err(BadMessage::Form));
-    assert_eq!(read::<SignOut>(br#"{"head":[[1,1],0],"request_id":1,"revoke":null}"#), Err(BadMessage::Form));
+    assert_eq!(read::<ForceOut>(br#"{"head":{"speaks":[2,2],"restore":0},"device":0,"session":1}"#), Err(BadMessage::Form));
+    assert_eq!(read::<SignOut>(br#"{"head":{"speaks":[2,2],"restore":0},"request_id":0,"revoke":null}"#), Err(BadMessage::Form));
+    assert_eq!(read::<SignOut>(br#"{"head":[[2,2],0],"request_id":1,"revoke":null}"#), Err(BadMessage::Form));
 
     let setup = encode(&signin(code_credential())).unwrap();
     let mut competing: serde_json::Value = serde_json::from_slice(setup.bytes()).unwrap();
@@ -640,10 +640,10 @@ fn session_values_use_strict_numbers_version_and_protocol_range() {
         r#"{"head":{"speaks":[1],"restore":3},"request_id":2,"revoke":null}"#,
         r#"{"head":{"speaks":[1,1,1],"restore":3},"request_id":2,"revoke":null}"#,
         r#"{"head":{"speaks":[1,4294967296],"restore":3},"request_id":2,"revoke":null}"#,
-        r#"{"head":{"speaks":[1,1],"restore":18446744073709551616},"request_id":2,"revoke":null}"#,
-        r#"{"head":{"speaks":[1,1],"restore":-1},"request_id":2,"revoke":null}"#,
-        r#"{"head":{"speaks":[1,1],"restore":1.0},"request_id":2,"revoke":null}"#,
-        r#"{"head":{"speaks":[1,1],"restore":3},"request_id":-1,"revoke":null}"#,
+        r#"{"head":{"speaks":[2,2],"restore":18446744073709551616},"request_id":2,"revoke":null}"#,
+        r#"{"head":{"speaks":[2,2],"restore":-1},"request_id":2,"revoke":null}"#,
+        r#"{"head":{"speaks":[2,2],"restore":1.0},"request_id":2,"revoke":null}"#,
+        r#"{"head":{"speaks":[2,2],"restore":3},"request_id":-1,"revoke":null}"#,
     ] {
         assert_eq!(read::<SignOut>(text.as_bytes()), Err(BadMessage::Form));
     }
@@ -662,12 +662,12 @@ fn the_sign_in_and_retry_wire_spellings_are_fixed() {
     let value = signin(Credential::Password { email: email(), password: Password::new(PASSWORD).unwrap() });
     let body = encode(&value).unwrap();
     let expected = format!(
-        r#"{{"credential":{{"password":{{"email":"ada@example.org","password":"{PASSWORD}"}}}},"device_secret":"{}","device_name":"Ada's phone","device_kind":"phone","app_version":"1.2.3","speaks":[1,1],"restore":null}}"#,
+        r#"{{"credential":{{"password":{{"email":"ada@example.org","password":"{PASSWORD}"}}}},"device_secret":"{}","device_name":"Ada's phone","device_kind":"phone","app_version":"1.2.3","speaks":[2,2],"restore":null}}"#,
         "21".repeat(SECRET_BYTES),
     );
     assert!(body.bytes() == expected.as_bytes());
     let wire = encode(&SignOut { head: head(), request_id: request_id(), revoke: None }).unwrap();
-    assert_eq!(wire.bytes(), br#"{"head":{"speaks":[1,1],"restore":8},"request_id":9,"revoke":null}"#);
+    assert_eq!(wire.bytes(), br#"{"head":{"speaks":[2,2],"restore":8},"request_id":9,"revoke":null}"#);
 }
 
 #[test]
@@ -1020,9 +1020,9 @@ fn a_grant_request_requires_an_exact_valid_change_and_has_its_own_body_ceiling()
         "/change/delete_listening_data/request_id", "/password",
     ]);
     for malformed in [
-        br#"{"head":{"speaks":[1,1],"restore":0},"change":{"change_password":{"account":1}},"password":"x"}"#.as_slice(),
-        br#"{"head":{"speaks":[1,1],"restore":0},"change":{"unknown":{"account":1}},"password":"x"}"#,
-        br#"{"head":{"speaks":[1,1],"restore":0},"change":{"delete_listening_data":{"account":1,"target_revision":0,"request_id":1},"delete_listening_data":{"account":2,"target_revision":0,"request_id":1}},"password":"x"}"#,
+        br#"{"head":{"speaks":[2,2],"restore":0},"change":{"change_password":{"account":1}},"password":"x"}"#.as_slice(),
+        br#"{"head":{"speaks":[2,2],"restore":0},"change":{"unknown":{"account":1}},"password":"x"}"#,
+        br#"{"head":{"speaks":[2,2],"restore":0},"change":{"delete_listening_data":{"account":1,"target_revision":0,"request_id":1},"delete_listening_data":{"account":2,"target_revision":0,"request_id":1}},"password":"x"}"#,
     ] {
         assert_eq!(read::<GrantRequest>(malformed), Err(BadMessage::Form));
     }

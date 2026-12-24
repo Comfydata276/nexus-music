@@ -41,7 +41,13 @@
 //! to the bar. What such a reading says is taken as the server's word heard of the song
 //! ([`Likes::read_song`]), never over a press, a write's answer or a read-back of the song, nor
 //! over a reading of Liked songs, taken since it was asked.
+//!
+//! A song on several albums has one heart: every id given is taken as [`ids::recording`] says, and
+//! every id handed back in an [`Act`] or in [`Hearts`] is that one. An app that keeps something
+//! of its own for a press keeps it by `ids::recording` too.
 
+use crate::ids;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 /// How a write came out.
@@ -149,6 +155,7 @@ impl Likes {
     /// server can't be reached now. (What the heart showed before is not taken to be what the
     /// server has: the first write for a song is always sent.)
     pub fn press(&mut self, id: &str, liked: bool, offline: bool) -> Vec<Act> {
+        let id = &*ids::recording(id);
         let pressed = self.number();
         let song = self.songs.entry(id.to_string()).or_insert(Song {
             wanted: liked, pressed, server: None, out: None, unknown: false, check: None, check_failures: 0,
@@ -206,6 +213,7 @@ impl Likes {
 
     /// The write numbered `write` for `id` came out as `outcome`.
     pub fn result(&mut self, id: &str, write: u64, outcome: Outcome) -> Vec<Act> {
+        let id = &*ids::recording(id);
         if self.songs.get(id).and_then(|song| song.out).is_some_and(|(number, ..)| number == write) {
             let mark = self.number();
             self.touched.insert(id.to_string(), mark);
@@ -254,6 +262,7 @@ impl Likes {
     /// read). Only the newest read-back for the song settles it; one that failed is asked again
     /// after a back-off.
     pub fn checked(&mut self, id: &str, check: u64, server: Option<bool>) -> Vec<Act> {
+        let id = &*ids::recording(id);
         if self.songs.get(id).is_some_and(|song| song.check == Some(check)) {
             let mark = self.number();
             self.touched.insert(id.to_string(), mark);
@@ -278,6 +287,7 @@ impl Likes {
     /// The back-off after a failed read-back of `id` is over: it is asked again (unless the
     /// server being there again asked it already).
     pub fn retry_check(&mut self, id: &str) -> Vec<Act> {
+        let id = &*ids::recording(id);
         let Some(song) = self.songs.get_mut(id) else { return Vec::new() };
         if !song.check_waiting {
             return Vec::new();
@@ -306,6 +316,7 @@ impl Likes {
     /// A press written down earlier and not yet known to be on the server (read back at
     /// start-up): held until the server is there, and settled against the server then.
     pub fn restore(&mut self, id: &str, liked: bool) {
+        let id = &*ids::recording(id);
         let pressed = self.number();
         self.touched.insert(id.to_string(), pressed);
         self.songs.insert(id.to_string(), Song {
@@ -333,17 +344,17 @@ impl Likes {
 
     /// Whether the newest press for `id` is written down.
     pub fn is_written(&self, id: &str) -> bool {
-        self.songs.get(id).is_some_and(|song| song.written)
+        self.songs.get(&*ids::recording(id)).is_some_and(|song| song.written)
     }
 
     /// Whether the server is not yet known to have the newest press for `id`.
     pub fn pending(&self, id: &str) -> bool {
-        self.songs.contains_key(id)
+        self.songs.contains_key(&*ids::recording(id))
     }
 
     /// The newest press for `id`, while it is pending: it is what the heart shows.
     pub fn shown(&self, id: &str) -> Option<bool> {
-        self.songs.get(id).map(|song| song.wanted)
+        self.songs.get(&*ids::recording(id)).map(|song| song.wanted)
     }
 
     /// Every pending song's newest press.
@@ -377,7 +388,8 @@ impl Likes {
 
     /// As `took_list`, saying which hearts may have changed (B6: only those are drawn again).
     pub fn take_list<I: IntoIterator<Item = S>, S: AsRef<str>>(&mut self, ids: I) -> Hearts {
-        let ids: Vec<S> = ids.into_iter().collect();
+        let given: Vec<S> = ids.into_iter().collect();
+        let ids: Vec<Cow<'_, str>> = given.iter().map(|id| ids::recording(id.as_ref())).collect();
         self.list_mark = self.number();
         let heard = std::mem::take(&mut self.heard);
         let hearts = self.take_order(&ids);
@@ -441,7 +453,7 @@ impl Likes {
         if self.list.is_some() {
             return false;
         }
-        self.order = ids.into_iter().map(|id| id.as_ref().to_string()).collect();
+        self.order = ids.into_iter().map(|id| ids::recording(id.as_ref()).into_owned()).collect();
         self.list = Some(self.order.iter().cloned().collect());
         true
     }
@@ -455,6 +467,7 @@ impl Likes {
     /// pending, else what the server said of it since Liked songs was taken, else whether Liked
     /// songs has it. None while Liked songs is not known and nothing was heard.
     pub fn liked_known(&self, id: &str) -> Option<bool> {
+        let id = &*ids::recording(id);
         self.shown(id)
             .or_else(|| self.heard.get(id).copied())
             .or_else(|| self.list.as_ref().map(|list| list.contains(id)))
@@ -483,6 +496,7 @@ impl Likes {
 
     /// As [`Likes::read_song`], distinguishing a reading refused as older than a concurrent reading (`Stale`).
     pub fn read_song_outcome(&mut self, id: &str, liked: bool, asked: u64) -> ReadSong {
+        let id = &*ids::recording(id);
         if self.songs.contains_key(id) { return ReadSong::Same; }
         if self.list_mark > asked || self.touched.get(id).is_some_and(|&at| at > asked) { return ReadSong::Stale; }
         let before = self.liked_known(id);
@@ -665,7 +679,8 @@ pub struct LikeOutbox { pending: Option<crate::link::message::LikeHint>, since_m
 
 impl LikeOutbox {
     pub fn note(&mut self, id: &str, now_ms: u64) {
-        let next = if crate::link::command::id_ok(id) { crate::link::message::LikeHint::Songs(vec![id.to_string()]) } else { crate::link::message::LikeHint::All };
+        let id = &*ids::recording(id);
+        let next = if ids::ok(id) { crate::link::message::LikeHint::Songs(vec![id.to_string()]) } else { crate::link::message::LikeHint::All };
         self.pending = Some(match self.pending.take() {
             None => { self.since_ms = now_ms; next }
             Some(old) => old.merge(next),

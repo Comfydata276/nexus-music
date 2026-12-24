@@ -163,14 +163,14 @@ mod tests {
     #[test]
     fn an_unknown_stop_can_resume_and_be_recovered_again() {
         let mut state = Continuation::default();
-        state.observe(&start(1, "Side A"));
+        state.observe(&start(1, "side-a"));
         let recovery = end_open_start(id(1), Some((id(1), 20_000)), id(2), 2).unwrap().place(2).unwrap();
         state.observe(&recovery);
         assert_eq!(state.open(), None);
-        assert_eq!(state.for_song("Side A"), Some(id(1)));
+        assert_eq!(state.for_song("side-a"), Some(id(1)));
 
         let mut restored: Continuation = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
-        restored.observe(&start(1, "Side A"));
+        restored.observe(&start(1, "side-a"));
         assert_eq!(restored.open(), None, "an older retained record cannot undo the recovery stop");
         restored.observe(&place(3, Kind::Resume { start: id(1), position_ms: 0 }));
         assert_eq!(restored.open(), Some(id(1)));
@@ -180,13 +180,13 @@ mod tests {
     #[test]
     fn another_start_and_an_explicit_stop_retire_the_earlier_play() {
         let mut state = Continuation::default();
-        state.observe(&start(1, "Side A"));
-        state.observe(&start(2, "Side B"));
+        state.observe(&start(1, "side-a"));
+        state.observe(&start(2, "side-b"));
         state.observe(&place(3, Kind::Stop {
             start: id(1), why: Stopped::Next, position_ms: Some(0), duration_ms: Some(60_000), heard_ms: Some(0),
         }));
-        assert_eq!(state.for_song("Side A"), None);
-        assert_eq!(state.for_song("Side B"), Some(id(2)));
+        assert_eq!(state.for_song("side-a"), None);
+        assert_eq!(state.for_song("side-b"), Some(id(2)));
         state.observe(&place(4, Kind::Stop {
             start: id(2), why: Stopped::Stopped, position_ms: Some(0), duration_ms: Some(60_000), heard_ms: Some(0),
         }));

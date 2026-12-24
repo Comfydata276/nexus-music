@@ -25,7 +25,7 @@ pub struct RecentPage {
 
 impl Start {
     fn valid(&self) -> bool {
-        self.at_ms <= events::TIME_MAX_MS && !self.song.trim().is_empty() && events::text_ok(&self.song)
+        self.at_ms <= events::TIME_MAX_MS && crate::ids::ok(&self.song)
     }
 
     fn order(&self) -> (std::cmp::Reverse<u64>, &str) {

@@ -15,6 +15,8 @@ pub mod discover;
 pub mod gate;
 pub mod handover;
 pub mod http;
+pub mod ids;
+pub mod library;
 pub mod levelling;
 pub mod lidarr;
 pub mod likes;

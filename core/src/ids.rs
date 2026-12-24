@@ -1,0 +1,165 @@
+//! What an id of the music server looks like: the one rule for every song, album, artist,
+//! playlist and cover this library is given, keeps, sends or names a thing by.
+//!
+//! Aurral's ids say what the thing is: `song:recording:<MusicBrainz id>`, or, for a file
+//! without MusicBrainz tags, its artist, album and title. Such a name is written
+//! percent-encoded, so an id holds only visible ASCII and never a space, a quote or a letter
+//! of another alphabet; but each of those letters is up to nine characters, and a song can be
+//! named by several hundred of them.
+//!
+//! An id is opaque: nothing decodes one or makes one up, and only [`recording`] looks inside. Put
+//! in an address it is encoded like any other value, `%` and all.
+//!
+//! A song whose id is longer than [`LONGEST`] plays like any other on its own device. It
+//! cannot be named to another device, in a Jam or in the lyric index, and whatever lists
+//! songs leaves it out and carries on with the rest.
+
+use crate::nexus::wire::{self, BadMessage};
+use serde_json::value::RawValue;
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+
+/// The longest id that is carried, in bytes. Every message that holds ids is sized by this.
+pub const LONGEST: usize = 1024;
+
+/// What an id costs in a JSON list, at most: itself, its quotes and a comma. No character of
+/// one needs an escape.
+pub const LONGEST_LISTED: usize = LONGEST + 3;
+
+/// Whether this can be an id: visible ASCII, with nothing that would need an escape.
+pub fn ok(id: &str) -> bool {
+    (1..=LONGEST).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'"' | b'\\'))
+}
+
+/// Which recording a song's id names. Aurral lists a recording once for each album it is on:
+/// as `song:<key>` on one of them and as `album-song:<album>:<key>` on every other. They share
+/// one heart, one rating and one count of plays, so whatever asks "is it that song?" (hearts,
+/// plays, a list with one of each, what already waits in a Jam) asks it of this. Any other id
+/// is its own.
+///
+/// A queue, a page, a playlist and a copy of the library keep the id they were given: it says
+/// which album was meant.
+pub fn recording(id: &str) -> Cow<'_, str> {
+    match id.strip_prefix("album-song:").and_then(|rest| rest.split_once(':')) {
+        Some((album, key)) if !album.is_empty() && !key.is_empty() && album.bytes().all(|byte| byte.is_ascii_digit()) => {
+            Cow::Owned(format!("song:{key}"))
+        }
+        _ => Cow::Borrowed(id),
+    }
+}
+
+/// Whether two ids name the same recording.
+pub fn same(a: &str, b: &str) -> bool {
+    a == b || recording(a) == recording(b)
+}
+
+/// `songs` with each recording once, in the place where it comes first: the one listed as
+/// `song:` if there is one, else the first. Liked songs, and a search of a copy of the
+/// library, have a recording once for each album it is on.
+pub fn one_of_each<T>(songs: Vec<T>, id: impl Fn(&T) -> &str) -> Vec<T> {
+    let mut places = HashMap::with_capacity(songs.len());
+    let mut kept: Vec<T> = Vec::with_capacity(songs.len());
+    for song in songs {
+        match places.entry(recording(id(&song)).into_owned()) {
+            Entry::Vacant(place) => {
+                place.insert(kept.len());
+                kept.push(song);
+            }
+            Entry::Occupied(place) => {
+                let first = &mut kept[*place.get()];
+                if id(first) != place.key() && id(&song) == place.key() {
+                    *first = song;
+                }
+            }
+        }
+    }
+    kept
+}
+
+pub(crate) fn read(raw: &RawValue) -> Result<String, BadMessage> {
+    wire::read_text(raw, |id| ok(id).then(|| id.to_owned()))
+}
+
+/// An id, or empty text where there is none.
+pub(crate) fn read_or_none(raw: &RawValue) -> Result<String, BadMessage> {
+    wire::read_text(raw, |id| (id.is_empty() || ok(id)).then(|| id.to_owned()))
+}
+
+/// Ids as Aurral 3.5.2 writes them, for the tests of everything that carries one.
+#[cfg(test)]
+pub(crate) mod samples {
+    use super::LONGEST;
+
+    pub const SONG: &str = "song:recording:0f3b1c2d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+    pub const SONG_COPY: &str = "album-song:18234:recording:0f3b1c2d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+    pub const SONG_BY_NAME: &str = "song:name:track:name%20album%20name%20artist%20the%20salt%20road%20lanterns:1:4:low%20tide";
+    /// 春の海 by 潮の音楽隊: nine characters a letter.
+    pub const SONG_IN_JAPANESE: &str = "song:name:track:name%20album%20name%20artist%20%E6%BD%AE%E3%81%AE%E9%9F%B3%E6%A5%BD%E9%9A%8A%20%E6%98%A5%E3%81%AE%E6%B5%B7:1:1:%E6%98%A5%E3%81%AE%E6%B5%B7";
+    pub const SONG_OF_A_PLAYLIST: &str = "shared-song:6f0d2f2e-51f6-4f4e-9f5e-3d9b8a7c6d5e:81c0a9f8-1111-4222-8333-444455556666";
+    pub const SONG_OF_A_FLOW: &str = "flow-song:6f0d2f2e-51f6-4f4e-9f5e-3d9b8a7c6d5e:title:the%20salt%20road%7Clow%20tide%20(it's%20late)!";
+    pub const ALBUM: &str = "album:release-group:7a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+    pub const ALBUM_BY_NAME: &str = "album:name:album:name%20artist%20the%20salt%20road:lanterns";
+    pub const ARTIST: &str = "artist:mbid:5c1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+    pub const ARTIST_BY_NAME: &str = "artist:name:artist:the%20salt%20road";
+    pub const PLAYLIST: &str = "shared:6f0d2f2e-51f6-4f4e-9f5e-3d9b8a7c6d5e";
+    pub const FLOW: &str = "flow:6f0d2f2e-51f6-4f4e-9f5e-3d9b8a7c6d5e";
+    pub const COVER: &str = "art-album:%7B%22id%22:%2218234%22%2C%22updatedAt%22:1766540000000%7D";
+
+    pub const ALL: &[&str] = &[
+        SONG, SONG_COPY, SONG_BY_NAME, SONG_IN_JAPANESE, SONG_OF_A_PLAYLIST, SONG_OF_A_FLOW, ALBUM, ALBUM_BY_NAME, ARTIST,
+        ARTIST_BY_NAME, PLAYLIST, FLOW, COVER,
+    ];
+
+    /// The longest song id there can be, one for each `n`.
+    pub fn longest(n: usize) -> String {
+        let start = format!("song:name:track:{n}:");
+        format!("{start}{}", "%E6%BD%AE".repeat(LONGEST).split_at(LONGEST - start.len()).0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_form_of_id_is_one_and_costs_no_escape() {
+        let longest = samples::longest(7);
+        assert_eq!(longest.len(), LONGEST);
+        for id in samples::ALL.iter().copied().chain([longest.as_str(), "a"]) {
+            assert!(ok(id), "{id}");
+            let written = serde_json::to_string(id).unwrap();
+            assert_eq!(written.len() + 1, id.len() + 3, "{id}");
+            assert_eq!(read(&serde_json::value::RawValue::from_string(written).unwrap()), Ok(id.to_owned()));
+        }
+    }
+
+    #[test]
+    fn a_song_on_two_albums_is_one_song() {
+        assert_eq!(recording(samples::SONG_COPY), samples::SONG);
+        for id in samples::ALL.iter().copied().filter(|id| *id != samples::SONG_COPY) {
+            assert_eq!(recording(id), id);
+        }
+        // Only that exact form is taken apart.
+        for id in ["album-song:", "album-song:12", "album-song:12:", "album-song::name:a", "album-song:1a:name:a", "x-album-song:1:a"] {
+            assert_eq!(recording(id), id);
+        }
+        let listed = vec![(samples::SONG_COPY, 1), (samples::SONG_BY_NAME, 2), (samples::SONG, 3), (samples::SONG_BY_NAME, 4)];
+        assert_eq!(one_of_each(listed, |one| one.0), [(samples::SONG, 3), (samples::SONG_BY_NAME, 2)]);
+        let copies = vec!["album-song:2:name:a", "album-song:1:name:a", "b"];
+        assert_eq!(one_of_each(copies, |id| id), ["album-song:2:name:a", "b"]);
+        assert!(same(samples::SONG, samples::SONG_COPY) && !same(samples::SONG, samples::SONG_BY_NAME));
+    }
+
+    #[test]
+    fn what_is_not_an_id() {
+        for not in ["", " ", "low tide", "a\"b", "a\\b", "a\nb", "a\u{7f}", "春の海", "a\u{202e}b", &"x".repeat(LONGEST + 1)] {
+            assert!(!ok(not), "{not:?}");
+        }
+        let raw = |text: &str| serde_json::value::RawValue::from_string(text.to_owned()).unwrap();
+        assert_eq!(read(&raw("\"\"")), Err(BadMessage::Form));
+        assert_eq!(read_or_none(&raw("\"\"")), Ok(String::new()));
+        assert_eq!(read_or_none(&raw("\"a b\"")), Err(BadMessage::Form));
+        assert_eq!(read(&raw("7")), Err(BadMessage::Form));
+    }
+}

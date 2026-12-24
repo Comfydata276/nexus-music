@@ -20,9 +20,10 @@ use serde_json::value::RawValue;
 mod sharing;
 pub use sharing::*;
 
-pub const MAX_ID_BYTES: usize = 256;
+pub const MAX_ID_BYTES: usize = crate::ids::LONGEST;
 pub const MAX_CONTEXT_CHARS: usize = MOST_CONTEXT;
-pub const SAVE_BYTES: usize = 256 * 1024;
+/// A whole window of the longest ids there are, and room for the rest of the save.
+pub const SAVE_BYTES: usize = (QUEUE_BEHIND + QUEUE_AHEAD + 1) * crate::ids::LONGEST_LISTED + 8 * 1024;
 pub const READ_BYTES: usize = 1024;
 pub const MAX_SAVE_AGE: i64 = 30;
 pub const MAX_SAMPLE_AGE: u64 = 300;
@@ -55,7 +56,7 @@ impl Queue {
             || index > QUEUE_BEHIND
             || ids.len() - index > QUEUE_AHEAD
             || queued >= ids.len() - index
-            || ids.iter().any(|id| id.is_empty() || id.chars().any(char::is_control))
+            || !ids.iter().all(|id| crate::ids::ok(id))
             || text::cut(&context, MAX_CONTEXT_CHARS) != context
         {
             return Err(BadMessage::Form);

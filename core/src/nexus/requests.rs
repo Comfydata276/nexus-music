@@ -2998,7 +2998,7 @@ mod tests {
     #[test]
     fn the_whole_tree_uses_the_shared_strict_reader() {
         fn read(call: &str) -> Result<Message, WireError> {
-            read_call(format!(r#"{{"head":{{"speaks":[1,1],"restore":2}},"call":{call}}}"#).as_bytes())
+            read_call(format!(r#"{{"head":{{"speaks":[2,2],"restore":2}},"call":{call}}}"#).as_bytes())
         }
         assert_eq!(read(r#"{"ask":"status","future":{"band":["Étoiles"]}}"#), Ok(message(Call::Status)));
         for call in [
@@ -3029,7 +3029,7 @@ mod tests {
         let nested = |depth| format!(r#"{{"ask":"status","future":{}0{}}}"#, "[".repeat(depth), "]".repeat(depth));
         assert!(read(&nested(14)).is_ok());
         assert!(read(&nested(15)).is_err());
-        let mut bad = br#"{"head":{"speaks":[1,1],"restore":2},"call":{"ask":"status"},"future":""#.to_vec();
+        let mut bad = br#"{"head":{"speaks":[2,2],"restore":2},"call":{"ask":"status"},"future":""#.to_vec();
         bad.extend_from_slice(&[0xff, b'"', b'}']);
         assert!(read_call(&bad).is_err());
         let good = write_call(&message(Call::Status)).unwrap();
@@ -3037,7 +3037,7 @@ mod tests {
         tail.extend_from_slice(b"{}");
         assert!(read_call(&tail).is_err());
         assert!(read_call(good.bytes().get(..good.bytes().len() - 1).unwrap()).is_err());
-        assert!(read_call(br#"{"head":[[1,1],2],"call":{"ask":"status"}}"#).is_err());
+        assert!(read_call(br#"{"head":[[2,2],2],"call":{"ask":"status"}}"#).is_err());
 
         let encoded = write_reply(&reply(Answer::Refused { reason: Refusal::Busy })).unwrap();
         let text = std::str::from_utf8(encoded.bytes()).unwrap();

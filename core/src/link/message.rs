@@ -109,8 +109,8 @@ pub const MOST_TEXT: usize = 80;
 const MOST_LOOK: usize = 64;
 /// The most a tell may be: one that says what is playing; one for a device that steers
 /// this one; and one that carries the queue.
-pub const MOST_BRIEF: usize = 4096;
-pub const MOST_FULL: usize = 70_000;
+pub const MOST_BRIEF: usize = 8 * 1024;
+pub const MOST_FULL: usize = 72_000;
 /// The most the entries of a full tell's queue come to, and the most of them there are.
 /// The rest are counted, not sent.
 pub const MOST_SHOWN_BYTES: usize = 60_000;
@@ -599,7 +599,7 @@ mod tests {
     #[test]
     fn every_ask_and_every_tell_says_how_its_sender_speaks() {
         let at = At { generation: 7, minute: 12 };
-        let id = "x".repeat(64);
+        let id = "x".repeat(super::super::command::MOST_ID);
         let asks = [
             Ask::Look(Want::Brief),
             Ask::Look(Want::Queue),
@@ -672,7 +672,7 @@ mod tests {
     #[test]
     fn saying_how_it_speaks_puts_no_message_over_its_size() {
         let most = At { generation: u64::MAX, minute: u64::MAX };
-        let id = "x".repeat(64);
+        let id = "x".repeat(super::super::command::MOST_ID);
         for want in [Want::Brief, Want::Full, Want::Queue] {
             assert!(Ask::Look(want).text().len() <= MOST_LOOK);
         }
@@ -698,11 +698,11 @@ mod tests {
         // A queue packed as full as one message goes, from its first song: ids of every
         // length, the longest context, the biggest numbers there are, and a place in the
         // song that takes the most digits a number can.
-        for (length, position) in [(64, 86_399.999_999_999_99), (64, 0.000_012_345_678_901_234_567), (22, 86_399.999_999_999_99), (1, 1.234_567_890_123_456_7e-5), (63, 12.5)] {
-            let ids: Vec<String> = (0..120_000).map(|n| format!("{n:0length$}").chars().rev().take(length).collect()).collect();
+        for (length, position) in [(1_024_usize, 86_399.999_999_999_99), (1_024, 0.000_012_345_678_901_234_567), (64, 0.000_012_345_678_901_234_567), (22, 86_399.999_999_999_99), (1, 1.234_567_890_123_456_7e-5), (63, 12.5)] {
+            let ids: Vec<String> = (0..120_000 / length.div_ceil(64)).map(|n| format!("{n:0length$}").chars().rev().take(length).collect()).collect();
             for context in [String::new(), "🎵".repeat(200), "\"".repeat(200)] {
                 let (adopt, left) = Adopt::fitted(&ids, 0, 0, position, &context).unwrap();
-                assert!(left > 0 && adopt.songs.len() > 3_000 / 64 * length.min(64), "{length}: {}", adopt.songs.len());
+                assert!(left > 0 && adopt.songs.len() > 190_000 / (length + 3).max(64) * length.min(64) / 64, "{length}: {}", adopt.songs.len());
                 let sent = adopt.songs.len();
                 let adopt = Ask::Do { command: Command::Adopt(adopt), at: most };
                 let size = adopt.text().len();
@@ -716,11 +716,11 @@ mod tests {
 
     #[test]
     fn a_command_over_the_size_its_kind_is_allowed_is_not_read() {
-        // A Pause padded past 256 bytes, and an `add` past 4,096: each would be read if it
+        // A Pause and an `add`, each padded past what its kind is allowed: each would be read if it
         // were an `adopt`, which is why the size goes by the command.
-        let padded = format!(r#"{{"t":"do","do":"pause","at":[7,12],"later":"{}"}}"#, "x".repeat(300));
+        let padded = format!(r#"{{"t":"do","do":"pause","at":[7,12],"later":"{}"}}"#, "x".repeat(super::super::command::MOST_SIMPLE));
         assert_eq!(read_ask(padded.as_bytes()), None);
-        let add = format!(r#"{{"t":"do","do":"add","at":[7,12],"with":{{"ids":["a"],"next":false}},"later":"{}"}}"#, "x".repeat(4_100));
+        let add = format!(r#"{{"t":"do","do":"add","at":[7,12],"with":{{"ids":["a"],"next":false}},"later":"{}"}}"#, "x".repeat(super::super::command::MOST_ADD));
         assert_eq!(read_ask(add.as_bytes()), None);
         let ids: Vec<String> = (0..3_000).map(|n| format!("{n:064}")).collect();
         let (adopt, left) = Adopt::fitted(&ids, 0, 0, 0.0, "Everything").unwrap();

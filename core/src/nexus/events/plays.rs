@@ -12,7 +12,7 @@ use serde_json::value::RawValue;
 use super::wire::{self, Fields, Value as _};
 use super::{
     Began, DeviceId, EventId, Fault, Kind, PLAY_MAX_MS, Placed, PlayedFrom, Sound, Stopped,
-    TIME_MAX_MS, clean_display_text, clean_text, disallowed_display_char, nonempty, raw_field,
+    TIME_MAX_MS, clean_display_text, clean_text, disallowed_display_char, raw_field,
     read_genres, recap, text, typed,
 };
 
@@ -219,11 +219,12 @@ pub struct Seek {
     pub to_ms: u32,
 }
 
-/// Song identity key: recording MusicBrainz ID when tagged, otherwise the song ID.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// Song identity key: recording MusicBrainz ID when tagged, otherwise the song ID, the same
+/// one whichever of its albums it was played from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SongKey<'a> {
     RecordingMbid(&'a str),
-    SongId(&'a str),
+    SongId(std::borrow::Cow<'a, str>),
 }
 
 /// One listening play assembled from its Start and any matching Stops, Pauses, Resumes, and Seeks.
@@ -291,7 +292,7 @@ impl Play {
     pub fn song_key(&self) -> SongKey<'_> {
         match self.recording_mbid.as_deref() {
             Some(mbid) => SongKey::RecordingMbid(mbid),
-            None => SongKey::SongId(&self.song_id),
+            None => SongKey::SongId(crate::ids::recording(&self.song_id)),
         }
     }
 
@@ -853,7 +854,7 @@ fn parse_recap(raw: &str, received_ms: Option<u64>) -> Parsed {
             let Ok(song_id) = text(&event, "song_id") else {
                 return Parsed::Invalid;
             };
-            if !nonempty(&song_id) {
+            if !crate::ids::ok(&song_id) {
                 return Parsed::Invalid;
             }
             let Ok(title) = text(&event, "title") else {
@@ -1185,9 +1186,7 @@ fn parse_credits(raw: Option<&RawValue>, cap: usize) -> Vec<ArtistCredit> {
 }
 
 fn opt_opaque_id(fields: &Fields<'_>, key: &str) -> Option<String> {
-    let raw = wire::json_string(fields.0.get(key)?).ok()?;
-    (!raw.is_empty() && raw.len() <= LABEL_BYTES && !raw.chars().any(char::is_control))
-        .then(|| raw.to_string())
+    crate::ids::read(fields.0.get(key)?).ok()
 }
 
 fn clean_label(raw: &str, max_bytes: usize) -> Option<String> {
@@ -2135,7 +2134,7 @@ mod tests {
             assert!(p.album_artists.is_empty());
             assert_eq!(p.album_artists_total, None);
             assert_eq!(p.album_id, None);
-            assert_eq!(p.song_key(), SongKey::SongId("song-nocred"));
+            assert_eq!(p.song_key(), SongKey::SongId("song-nocred".into()));
         }
     }
 

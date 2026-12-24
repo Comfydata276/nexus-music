@@ -7,12 +7,15 @@
 //! the describing and the working out; reading the playlist and sending the change is each
 //! app's own.
 //!
-//! `apply` and `positions` work on whatever list they are given. They do not check that the
-//! list is all the server holds: before sending a removal by position, or a whole new list,
-//! an app has to ask `hides_songs` of the same read of the playlist, and send nothing if it
-//! says yes (the Windows app's `playlists::carry_out` is that).
+//! Aurral leaves the songs of a playlist that are not there (not downloaded yet, or their file
+//! gone) out of its answer, out of the count, and out of the places it counts by: the place of
+//! a song is its place in the list it sent. It keeps the ones left out where it is told what to
+//! add and what to remove, and **loses them where it is given a whole new list** (`createPlaylist`
+//! with a `playlistId`). So a change is always sent as [`sending`] works it out, and a whole
+//! list never.
 
 use crate::model::Playlist;
+use std::collections::{HashMap, HashSet};
 
 /// The playlist the secret is kept in. A name the app keeps for itself, where linking is on.
 pub const PLAYLIST_NAME: &str = "Nexus Music link";
@@ -101,7 +104,90 @@ pub(crate) fn link_comment(comment: &str) -> LinkComment {
     }
 }
 
-/// Whether the server holds songs in this playlist that its answer leaves out. Navidrome keeps
+/// Whether this playlist is Aurral's own to fill (a flow): nothing in it can be added, moved
+/// or removed, and neither its name nor its description changed. Every such call is refused.
+pub fn read_only(id: &str) -> bool {
+    id.starts_with("flow:")
+}
+
+/// The most that one step of [`sending`] takes as a form's text. Aurral refuses a request of
+/// more than 100 KB; what is left is for the sign-in and the playlist's own id.
+pub const STEP_BYTES: usize = 80 * 1024;
+
+/// One `updatePlaylist`: the places to take out (each of them a place in the list as it is
+/// before this step), and the songs to put at the end.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Step {
+    pub remove: Vec<usize>,
+    pub add: Vec<String>,
+}
+
+/// The `updatePlaylist` calls, in order, that turn the playlist from `now` (the list the
+/// server just sent) into `next`. None if there is nothing to change.
+///
+/// Aurral only adds at the end, so everything from the first song that has to come later is
+/// taken out and put back in the new order; a plain removal takes out only what goes, and a
+/// plain addition takes out nothing. A song is taken out and put back by the same call, which
+/// Aurral does whole or not at all: where a change is too long for one ([`STEP_BYTES`]: about
+/// a thousand ordinary songs moved), a call that never arrives leaves some songs in the wrong
+/// place and never loses one. Read the playlist again then, and ask again for what is left.
+///
+/// Aurral keeps a song once in a playlist: one added that is there already is answered "ok"
+/// and changes nothing. So a second of the same id in `next` is left out here.
+pub fn sending(now: &[String], next: &[String]) -> Vec<Step> {
+    let mut given = HashSet::with_capacity(next.len());
+    let next: Vec<&String> = next.iter().filter(|id| given.insert(id.as_str())).collect();
+    // What can stay: the most of `next`, from its start, that `now` has in that order.
+    let mut kept = 0;
+    let mut there = vec![true; now.len()];
+    let mut moving: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (place, id) in now.iter().enumerate() {
+        if next.get(kept) == Some(&id) {
+            kept += 1;
+        } else {
+            moving.entry(id).or_default().push(place);
+        }
+    }
+    let taken_out = |places: &[usize]| places.iter().map(|place| "&songIndexToRemove=".len() + place.to_string().len()).sum::<usize>();
+    // What goes for good, and then each song in its new order with where it was.
+    let later: HashSet<&str> = next[kept..].iter().map(|id| id.as_str()).collect();
+    let mut gone: Vec<usize> = moving.iter().filter(|(id, _)| !later.contains(*id)).flat_map(|(_, places)| places.clone()).collect();
+    gone.sort_unstable();
+    let moved = next[kept..].iter().map(|id| (moving.get(id.as_str()).cloned().unwrap_or_default(), Some(*id)));
+    let (mut steps, mut places, mut add, mut bytes) = (Vec::new(), Vec::new(), Vec::new(), 0);
+    let mut close = |places: &mut Vec<usize>, add: &mut Vec<String>| {
+        // A place is counted in the list as this call finds it: without what went before.
+        places.sort_unstable();
+        let (mut remove, mut before, mut from) = (Vec::with_capacity(places.len()), 0, 0);
+        for &place in places.iter() {
+            before += there[from..place].iter().filter(|there| **there).count();
+            remove.push(before);
+            (before, from) = (before + 1, place + 1);
+        }
+        for place in places.drain(..) {
+            there[place] = false;
+        }
+        steps.push(Step { remove, add: std::mem::take(add) });
+    };
+    for (from, id) in gone.into_iter().map(|place| (vec![place], None)).chain(moved) {
+        let cost = taken_out(&from) + id.map_or(0, |id| "&songIdToAdd=".len() + crate::text::encode(id).len());
+        if bytes > 0 && bytes + cost > STEP_BYTES {
+            close(&mut places, &mut add);
+            bytes = 0;
+        }
+        bytes += cost;
+        places.extend(from);
+        add.extend(id.cloned());
+    }
+    if bytes > 0 {
+        close(&mut places, &mut add);
+    }
+    steps
+}
+
+/// Whether the server holds songs in this playlist that its answer leaves out. **Aurral's
+/// answers never show it** (its list of playlists leaves them out of the count too), and with
+/// [`sending`] it no longer matters: here only until the Windows app stops asking. Navidrome keeps
 /// an entry whose song has gone missing from the library (its file gone, or a disk offline
 /// during a scan) and still counts it when told to remove the song at a position, but leaves
 /// it out of the playlist's own answer, and out of that answer's count. The list of playlists
@@ -272,6 +358,86 @@ mod tests {
 
     fn list(text: &str) -> Vec<String> {
         text.split_whitespace().map(str::to_string).collect()
+    }
+
+    /// The list the server ends with, as Aurral 3.5.2 answered a try of each: out by place,
+    /// then the additions at the end, but for a song that is there already.
+    fn carried(now: &[String], steps: &[Step]) -> Vec<String> {
+        let mut list = now.to_vec();
+        for step in steps {
+            assert!(step.remove.iter().all(|place| *place < list.len()), "a place that is not there is refused");
+            list = list.into_iter().enumerate().filter(|(place, _)| !step.remove.contains(place)).map(|(_, id)| id).collect();
+            for id in &step.add {
+                if !list.contains(id) {
+                    list.push(id.clone());
+                }
+            }
+        }
+        list
+    }
+
+    #[test]
+    fn a_change_is_sent_as_what_to_take_out_and_what_to_add() {
+        let step = |remove: &[usize], add: &str| vec![Step { remove: remove.to_vec(), add: list(add) }];
+        for (now, next, steps) in [
+            ("a b c", "a b c", vec![]),
+            ("", "", vec![]),
+            ("", "a b", step(&[], "a b")),
+            ("a b", "", step(&[0, 1], "")),
+            // Added at the end, or taken out: nothing else is touched.
+            ("a b c", "a b c d", step(&[], "d")),
+            ("a b c d", "a c", step(&[1, 3], "")),
+            // Moved: everything from the first song that has to come later.
+            ("a b c d", "a d b c", step(&[1, 2], "b c")),
+            ("a b c d", "b c d a", step(&[0], "a")),
+            ("a b c", "x a b c", step(&[0, 1, 2], "x a b c")),
+            // Moved, taken out and added at once.
+            ("a b c d", "c a e", step(&[0, 1, 3], "a e")),
+        ] {
+            let sent = sending(&list(now), &list(next));
+            assert_eq!(sent, steps, "{now} -> {next}");
+            assert_eq!(carried(&list(now), &sent), list(next));
+        }
+        // A song is in a playlist once: the first place it is given.
+        assert_eq!(sending(&list("a b"), &list("a b a")), []);
+        assert_eq!(carried(&list("a b"), &sending(&list("a b"), &list("b c a c b"))), list("b c a"));
+        // The same recording from two albums is two songs to a playlist.
+        use crate::ids::samples::{SONG, SONG_COPY};
+        let both = vec![SONG_COPY.to_string(), SONG.to_string()];
+        assert_eq!(carried(&[], &sending(&[], &both)), both);
+    }
+
+    #[test]
+    fn a_change_too_long_for_one_call_is_sent_in_several_and_never_loses_a_song() {
+        let now: Vec<String> = (0..3_000).map(|n| format!("song:recording:0f3b1c2d-4e5f-4a6b-8c7d-9e0f1a2b{n:04}")).collect();
+        let mut next = apply(&now, &moving(&now, 2_999, 0));
+        next.retain(|id| !id.ends_with("77"));
+        next.push("new".into());
+        let sent = sending(&now, &next);
+        assert!(sent.len() > 1 && sent.len() < 8, "{}", sent.len());
+        assert_eq!(carried(&now, &sent), next);
+        for step in &sent {
+            let form: usize = step.remove.iter().map(|place| 19 + place.to_string().len()).sum::<usize>()
+                + step.add.iter().map(|id| 13 + crate::text::encode(id).len()).sum::<usize>();
+            assert!(form <= STEP_BYTES);
+        }
+        // Cut off after any of them: every song that is to stay is still there, and what is
+        // left can be worked out from the list as it is then.
+        for reached in 1..sent.len() {
+            let half = carried(&now, &sent[..reached]);
+            let there: HashSet<&String> = half.iter().collect();
+            assert!(next.iter().filter(|id| *id != "new").all(|id| there.contains(id)), "after {reached}");
+            assert_eq!(carried(&half, &sending(&half, &next)), next, "after {reached}");
+        }
+        // The longest ids there can be still go, a few to a call.
+        let long: Vec<String> = (0..100).map(crate::ids::samples::longest).collect();
+        assert_eq!(carried(&[], &sending(&[], &long)), long);
+    }
+
+    #[test]
+    fn a_flow_is_not_the_persons_to_change() {
+        use crate::ids::samples;
+        assert!(read_only(samples::FLOW) && !read_only(samples::PLAYLIST) && !read_only("flow"));
     }
 
     #[test]

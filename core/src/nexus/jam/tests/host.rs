@@ -1045,6 +1045,22 @@ fn a_search_finds_songs_and_nothing_else() {
     assert!(party.look(&mut jo, "t")[0].found.is_empty(), "no title is exactly that");
 }
 
+/// A song on two albums is one answer to a search, and one song however it came to wait.
+#[test]
+fn a_song_on_two_albums_is_one_song_to_the_guests() {
+    use crate::ids::samples::{SONG, SONG_COPY};
+    let mut party = Party::playing();
+    let mut jo = party.join("Jo");
+    let on = |id: &str, title: &str| Track { id: id.into(), ..track(title) };
+    party.library = vec![on(SONG_COPY, "Low tide"), on("b", "High tide"), on(SONG, "Low tide")];
+    let found = party.look(&mut jo, "tide");
+    assert_eq!(found[0].found.iter().map(|song| song.title.as_str()).collect::<Vec<_>>(), ["Title Low tide", "Title High tide"]);
+    // The host has it waiting from its other album.
+    party.deck.entries.insert(party.deck.at + 1, Track { queued: true, ..on(SONG_COPY, "Low tide") });
+    party.changed();
+    assert_eq!(party.take(&mut jo, found[0].found[0].handle), Outcome::AlreadyWaiting);
+}
+
 /// Ten titles of the longest, of the characters that take most to write, are still one answer.
 #[test]
 fn an_answer_is_never_over_its_size() {

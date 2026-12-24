@@ -16,7 +16,7 @@ pub use start::{Credit, LocalTime, StartFacts};
 pub const CAPABILITY: &str = "recap_events_v1";
 pub const NOTICE_CAPABILITY: &str = "recording_notice_4";
 pub const NOTICE_VERSION: u64 = 4;
-pub const EVENT_LIMIT: usize = 8 * 1024;
+pub const EVENT_LIMIT: usize = 12 * 1024;
 pub const ROW_CHARGE: u64 = 128;
 pub const ALLOWANCE_DEFAULT: u64 = 512 * 1024 * 1024;
 pub const PATH: &str = "/nexus/api/events/send/recap";

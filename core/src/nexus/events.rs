@@ -27,7 +27,8 @@ pub mod stats;
 pub const FILE_BYTES: usize = 1024 * 1024;
 pub const WAITING_BYTES: u64 = 64 * 1024 * 1024;
 pub const TAKEN_BYTES: u64 = 16 * 1024 * 1024;
-pub const EVENT_BYTES: usize = 2 * 1024;
+/// A play names its song and the list it was played from, both exactly.
+pub const EVENT_BYTES: usize = 2 * crate::ids::LONGEST + 2 * 1024;
 pub const TEXT_CHARS: usize = 200;
 pub const GENRES_MAX: usize = 8;
 pub const GENRE_CHARS: usize = 64;
@@ -827,11 +828,11 @@ impl Record {
                     | PlayedFrom::Playlist { id }
                     | PlayedFrom::Artist { id }
                     | PlayedFrom::Radio { id }
-                    | PlayedFrom::Mix { id } => nonempty(id),
+                    | PlayedFrom::Mix { id } => crate::ids::ok(id),
                     PlayedFrom::Search { words } => words_ok(words),
                     PlayedFrom::Queue | PlayedFrom::LikedSongs | PlayedFrom::Unknown => true,
                 };
-                nonempty(song_id)
+                crate::ids::ok(song_id)
                     && [title, artist, album].iter().all(|s| text_ok(s))
                     && genres.len() <= GENRES_MAX
                     && genres.iter().enumerate().all(|(i, genre)| {

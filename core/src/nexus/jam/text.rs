@@ -1,6 +1,6 @@
 //! Text that strangers and tags supply: cleaned, bounded, and never shown in `Debug`.
 
-use super::limits::{NAME_BYTES, NAME_CHARS, QUERY_BYTES, QUERY_CHARS, SHOWN_BYTES, SHOWN_CHARS, TRACK_BYTES};
+use super::limits::{NAME_BYTES, NAME_CHARS, QUERY_BYTES, QUERY_CHARS, SHOWN_BYTES, SHOWN_CHARS};
 use crate::nexus::wire::{self, BadMessage, Value};
 use serde::Serialize;
 use serde_json::value::RawValue;
@@ -205,10 +205,9 @@ impl Query {
 }
 
 impl Track {
-    /// None for what is no number a library would give.
+    /// None for what is no id the music server would give.
     pub fn new(id: &str) -> Option<Self> {
-        let fits = !id.is_empty() && id.len() <= TRACK_BYTES && !id.chars().any(|c| c.is_whitespace() || hidden(c));
-        fits.then(|| Self(id.to_owned()))
+        crate::ids::ok(id).then(|| Self(id.to_owned()))
     }
 }
 

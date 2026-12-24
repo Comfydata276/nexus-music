@@ -148,11 +148,11 @@ impl Requests {
     /// guests are shown one: while nothing plays, what the host has in a paused queue is the
     /// host's own business, and so is that it has it.
     pub(super) fn may_add(&self, queue: &Queue, playing: bool, by: u64, song: &Song) -> Result<(), WhyNot> {
-        if playing && queue.now.as_ref().is_some_and(|now| now.song.id == song.id) {
+        if playing && queue.now.as_ref().is_some_and(|now| crate::ids::same(&now.song.id, &song.id)) {
             return Err(WhyNot::Playing);
         }
         let mut waiting = self.waiting(queue, !playing);
-        if waiting.any(|request| request.song.id == song.id) || playing && queue.ahead.iter().any(|entry| entry.queued && entry.id == song.id) {
+        if waiting.any(|request| crate::ids::same(&request.song.id, &song.id)) || playing && queue.ahead.iter().any(|entry| entry.queued && crate::ids::same(&entry.id, &song.id)) {
             return Err(WhyNot::AlreadyWaiting);
         }
         let (all, own) = self.waiting(queue, !playing).fold((0, 0), |(all, own), request| (all + 1, own + usize::from(request.by == by)));

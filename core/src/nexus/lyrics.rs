@@ -88,9 +88,7 @@ pub struct Answer {
     pub hits: Vec<Hit>,
 }
 
-pub fn valid_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-}
+pub use crate::ids::ok as valid_id;
 
 impl wire::Value for Answer {
     fn read(raw: &RawValue) -> Result<Self, BadMessage> {

@@ -1,0 +1,153 @@
+//! Whether the music server's library has changed since a copy of it was made.
+//!
+//! Aurral does not say when it last scanned. It says two things that together are as good:
+//! how many recordings it has (`getScanStatus`), and when anything in its library last changed
+//! (`lastModified` of `getIndexes`: a file new, gone, tagged again or matched again). The two
+//! are the [`Stamp`] kept with a copy, and [`Stamp::look`] says what to do about it.
+//!
+//! The same `lastModified` also moves when the person asking likes a song, so that alone does
+//! not have a whole library fetched again at every heart ([`SETTLE_S`]).
+
+use serde::{Deserialize, Serialize};
+
+/// `getIndexes` with this as `ifModifiedSince` leaves the artists out, so that the answer is a
+/// few hundred bytes: a time later than any change (the last moment of the year 9999), in ms.
+pub const NEVER_SINCE_MS: u64 = 253_402_300_799_999;
+
+/// A copy whose `lastModified` alone differs is left this long, in seconds.
+pub const SETTLE_S: i64 = 60 * 60;
+
+/// A copy this old is made again whatever the server says, in seconds: how often each song has
+/// been played moves on without any change to the library.
+pub const REFRESH_S: i64 = 24 * 60 * 60;
+
+/// What the server said of its library when a copy was made.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Stamp {
+    /// `count` of `getScanStatus`: recordings. **Never compare it with the length of a
+    /// listing**, which has a recording once for each album it is on; [`crate::ids::one_of_each`]
+    /// of the listing is as long as this.
+    pub count: u64,
+    /// `lastModified` of `getIndexes`, in ms: 0 where it is not there.
+    pub changed_ms: u64,
+}
+
+/// What to do about a copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Look {
+    /// It is as good as the server's.
+    Same,
+    /// The server is reading its files: ask again later.
+    Wait,
+    /// Make it again.
+    Fetch,
+}
+
+impl Stamp {
+    /// What to do about a copy with this stamp that is `age_s` seconds old, now that the server
+    /// says `now` and whether it is `scanning`.
+    ///
+    /// A change is a stamp that is **different**, not a later one: `lastModified` goes back when
+    /// the thing changed last is taken out.
+    pub fn look(self, now: Stamp, scanning: bool, age_s: i64) -> Look {
+        if scanning {
+            Look::Wait
+        } else if self.count != now.count
+            || (self.changed_ms != now.changed_ms && !(0..SETTLE_S).contains(&age_s))
+            || !(0..REFRESH_S).contains(&age_s)
+        {
+            Look::Fetch
+        } else {
+            Look::Same
+        }
+    }
+
+    /// As [`Stamp::look`], for a reader that likes nothing and shows no counts of plays (the
+    /// lyric index): any difference at once, and nothing for age.
+    pub fn look_index(self, now: Stamp, scanning: bool) -> Look {
+        match (scanning, self == now) {
+            (true, _) => Look::Wait,
+            (false, true) => Look::Same,
+            (false, false) => Look::Fetch,
+        }
+    }
+
+    /// Whether a listing that began at this stamp and ended at `after` is of one library. If
+    /// not, a song may be missing from it or be in it twice: use it, but as one that is to be
+    /// made again ([`Stamp::unsure`]).
+    ///
+    /// A listing is read by place, 500 at a time, to the first **empty** page: one in the
+    /// middle can be short.
+    pub fn held(self, after: Stamp, scanning: bool) -> bool {
+        !scanning && self == after
+    }
+
+    /// The stamp for a copy that may not be whole: no server's, so the next look fetches.
+    pub fn unsure() -> Self {
+        Self { count: u64::MAX, changed_ms: 0 }
+    }
+}
+
+/// `indexes` of the answer to `getIndexes`, as far as a [`Stamp`] needs it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Indexes {
+    pub last_modified: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEPT: Stamp = Stamp { count: 10_829, changed_ms: 1_766_540_000_000 };
+
+    #[test]
+    fn a_library_that_did_not_change_is_not_fetched() {
+        for age in [0, 5, SETTLE_S, REFRESH_S - 1] {
+            assert_eq!(KEPT.look(KEPT, false, age), Look::Same);
+        }
+        assert_eq!(KEPT.look(KEPT, false, REFRESH_S), Look::Fetch);
+    }
+
+    #[test]
+    fn a_song_more_or_less_is_fetched_at_once_and_a_heart_is_not() {
+        assert_eq!(KEPT.look(Stamp { count: 10_828, ..KEPT }, false, 0), Look::Fetch);
+        for changed_ms in [KEPT.changed_ms + 1, KEPT.changed_ms - 1, 0] {
+            let now = Stamp { changed_ms, ..KEPT };
+            assert_eq!(KEPT.look(now, false, SETTLE_S - 1), Look::Same);
+            assert_eq!(KEPT.look(now, false, SETTLE_S), Look::Fetch, "earlier or later, it is different");
+        }
+    }
+
+    #[test]
+    fn nothing_is_fetched_while_the_server_reads_its_files() {
+        assert_eq!(KEPT.look(Stamp::default(), true, REFRESH_S * 9), Look::Wait);
+        assert!(!KEPT.held(KEPT, true));
+    }
+
+    #[test]
+    fn a_copy_that_may_not_be_whole_is_made_again() {
+        assert!(KEPT.held(KEPT, false));
+        assert!(!KEPT.held(Stamp { changed_ms: 7, ..KEPT }, false) && !KEPT.held(Stamp { count: 1, ..KEPT }, false));
+        assert_eq!(Stamp::unsure().look(KEPT, false, 0), Look::Fetch);
+        // A clock put back does not keep a copy for ever.
+        assert_eq!(KEPT.look(KEPT, false, -1), Look::Fetch);
+    }
+
+    #[test]
+    fn the_lyric_index_follows_every_change_and_none_of_the_age() {
+        assert_eq!(KEPT.look_index(KEPT, false), Look::Same);
+        assert_eq!(KEPT.look_index(Stamp { changed_ms: 7, ..KEPT }, false), Look::Fetch);
+        assert_eq!(KEPT.look_index(Stamp { count: 7, ..KEPT }, true), Look::Wait);
+    }
+
+    #[test]
+    fn reads_what_aurral_sends() {
+        let small: Indexes = serde_json::from_str(r#"{"ignoredArticles":"The El La Los Las Le Les","lastModified":1766540000000}"#).unwrap();
+        assert_eq!(small.last_modified, KEPT.changed_ms);
+        let whole = r#"{"ignoredArticles":"The","lastModified":5,"index":[{"name":"L","artist":[{"id":"artist:name:l","name":"L"}]}]}"#;
+        assert_eq!(serde_json::from_str::<Indexes>(r#"{"ignoredArticles":"The"}"#).unwrap().last_modified, 0);
+        assert_eq!(serde_json::from_str::<Indexes>(whole).unwrap().last_modified, 5);
+    }
+}

@@ -44,6 +44,8 @@ impl Finds {
         &mut self, (participant, query, library): (u64, u64, u64), text: &Query, songs: Vec<Song>, now: Time, mut handle: impl FnMut() -> Option<Handle>,
     ) -> Option<Upto<app::Song, FOUND_MAX>> {
         let exact = |song: &Song| song.title.trim().to_lowercase() == text.as_str().to_lowercase();
+        // A song on several albums is one answer.
+        let songs = crate::ids::one_of_each(songs, |song| &song.id);
         let found = songs.into_iter().filter(|song| may_be_found(song) && (!text.whole_title_only() || exact(song)));
         let songs = found.take(FOUND_MAX).map(|song| Some((handle()?, song))).collect::<Option<Vec<_>>>()?;
         let given: HashSet<Handle> = songs.iter().map(|(handle, _)| *handle).collect();

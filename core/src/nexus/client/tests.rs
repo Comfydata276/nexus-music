@@ -4450,7 +4450,7 @@ fn lyrics_search_requires_the_current_hello_and_checks_the_unstamped_answer() {
     let reply = rig.reply(ask.id, (200, br#"{"hits":[{"id":"one","line":"Blue lantern"}]}"#.to_vec()));
     assert_eq!(app_result(&reply, 3), Some(AppResult::Checked));
     let ask = only_ask(&send(&mut rig, 4)).id;
-    let reply = rig.reply(ask, (200, br#"{"hits":[{"id":"!"}]}"#.to_vec()));
+    let reply = rig.reply(ask, (200, br#"{"hits":[{"id":"not an id"}]}"#.to_vec()));
     assert_eq!(app_result(&reply, 4), Some(AppResult::Invalid));
     let ask = only_ask(&send(&mut rig, 5)).id;
     rig.happen(Happened::AppCancelled { request: 5 });

@@ -42,7 +42,7 @@ use super::message::SPEAKS;
 use super::text;
 
 /// The longest id of a song that is carried.
-pub const MOST_ID: usize = 64;
+pub const MOST_ID: usize = crate::ids::LONGEST;
 /// The most songs one `add` queues.
 pub const MOST_ADDED: usize = 50;
 /// The furthest place in a queue a command can name.
@@ -50,17 +50,14 @@ pub const MOST_PLACE: u64 = 100_000;
 /// The most a whole message may be, in bytes: one `adopt`, or one state with a queue in it.
 pub const MOST_MESSAGE: usize = 210_000;
 /// The most a `do` may be for a command that takes little with it, and for an `add`.
-pub const MOST_SIMPLE: usize = 256;
+pub const MOST_SIMPLE: usize = MOST_ID + 256;
 pub(super) const MOST_STEP_NOTCHES: i8 = 16;
-pub const MOST_ADD: usize = 4096;
+pub const MOST_ADD: usize = MOST_ADDED * crate::ids::LONGEST_LISTED + 256;
 /// The most characters of a context: what the queue is of ("Harbour Lights").
 pub const MOST_CONTEXT: usize = 80;
 
-/// Whether this is an id a song can be named by here: one to sixty-four visible ASCII
-/// characters, none of which needs escaping in the message.
-pub fn id_ok(id: &str) -> bool {
-    (1..=MOST_ID).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_graphic() && byte != b'"' && byte != b'\\')
-}
+/// Whether a song, album, artist or playlist can be named by this here.
+pub use crate::ids::ok as id_ok;
 
 /// A source list within the current account's library. Fixed pages need no ID.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -525,7 +522,7 @@ mod tests {
             ("jump", json!({"at": 1, "id": "a b"})),
             ("jump", json!({"at": 1, "id": "a\"b"})),
             ("jump", json!({"at": 1, "id": "é"})),
-            ("jump", json!({"at": 1, "id": "x".repeat(65)})),
+            ("jump", json!({"at": 1, "id": "x".repeat(MOST_ID + 1)})),
             ("move", json!({"from": 1, "to": 2, "id": "a"})),
             ("move", json!({"from": 1, "to": 2, "queued": 1, "id": "a"})),
             ("remove", json!({"id": "a"})),
@@ -554,6 +551,27 @@ mod tests {
     }
 
     #[test]
+    fn aurrals_ids_are_named_in_every_command_that_names_a_song() {
+        use crate::ids::samples;
+        let songs: Vec<String> = samples::ALL.iter().map(|id| id.to_string()).chain([samples::longest(1)]).collect();
+        for id in &songs {
+            for command in [Command::Jump { at: 3, id: id.clone() }, Command::Remove { at: 3, id: id.clone() }, Command::Move { from: 1, to: 2, queued: true, id: id.clone() }] {
+                assert_eq!(Command::read(command.name(), command.with().as_ref()), Some(command));
+            }
+        }
+        let add = Command::Add { ids: songs.clone(), next: true };
+        assert_eq!(Command::read("add", add.with().as_ref()), Some(add));
+        // A hand-over names each as it was given, the same recording on two albums included.
+        let (adopt, left) = Adopt::fitted(&songs, 0, 0, 0.0, "").unwrap();
+        assert_eq!((&adopt.songs, left), (&songs, 0));
+        assert_eq!(Command::read("adopt", Command::Adopt(adopt.clone()).with().as_ref()), Some(Command::Adopt(adopt)));
+        // One too long to name is left out, and the rest go.
+        let over = format!("{}x", samples::longest(1));
+        let (adopt, left) = Adopt::fitted(&[samples::SONG.into(), over, samples::SONG_BY_NAME.into()], 0, 0, 0.0, "").unwrap();
+        assert_eq!((adopt.songs, left), (vec![samples::SONG.to_string(), samples::SONG_BY_NAME.into()], 1));
+    }
+
+    #[test]
     fn each_command_fits_what_its_kind_is_allowed() {
         let wrapped = |command: &Command| json!({"t": "do", "do": command.name(), "at": [u64::MAX, u64::MAX], "with": command.with()}).to_string().len();
         let longest = "x".repeat(MOST_ID);
@@ -576,7 +594,7 @@ mod tests {
         let long = songs(5_000, MOST_ID);
         let (adopt, left) = Adopt::fitted(&long, 1_000, 2, 0.0, "Everything").unwrap();
         assert_eq!((adopt.index, adopt.songs.first(), adopt.queued), (0, long.get(1_000), 2));
-        assert!((3_000..3_200).contains(&adopt.songs.len()), "{}", adopt.songs.len());
+        assert!((190..205).contains(&adopt.songs.len()), "{}", adopt.songs.len());
         assert_eq!(left, 5_000 - adopt.songs.len());
         let message = json!({"t": "do", "do": "adopt", "at": [u64::MAX, u64::MAX], "with": Command::Adopt(adopt.clone()).with()}).to_string();
         assert!(message.len() <= MOST_MESSAGE, "{}", message.len());

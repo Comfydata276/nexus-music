@@ -37,7 +37,7 @@
       "method": "GET",
       "url": "wss://fixture.invalid:8443/nexus/api/live",
       "authorization": "Bearer 0707070707070707070707070707070707070707070707070707070707070707",
-      "headers": [["X-Nexus-Speaks", "1,1"], ["X-Nexus-Restore", "41"]],
+      "headers": [["X-Nexus-Speaks", "2,2"], ["X-Nexus-Restore", "41"]],
       "deadline_ms": 15001
     }
   },

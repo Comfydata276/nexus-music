@@ -119,13 +119,14 @@ fn bounds_cover_names_ids_search_and_version() {
         edit(&[(name, json!("a".repeat(TEXT_CHARS + 1)))], false);
         edit(&[(name, json!("a\tb"))], false);
     }
-    edit(&[("song_id", json!("a".repeat(TEXT_CHARS)))], true);
-    edit(&[("song_id", json!("a".repeat(TEXT_CHARS + 1)))], false);
+    edit(&[("song_id", json!(crate::ids::samples::longest(1)))], true);
+    edit(&[("song_id", json!(crate::ids::samples::SONG_IN_JAPANESE))], true);
+    edit(&[("song_id", json!("a".repeat(crate::ids::LONGEST + 1)))], false);
     edit(&[("song_id", json!(" "))], false);
     edit(
         &[(
             "from",
-            json!({"kind":"playlist", "id":"a".repeat(TEXT_CHARS + 1)}),
+            json!({"kind":"playlist", "id":"a".repeat(crate::ids::LONGEST + 1)}),
         )],
         false,
     );
@@ -644,8 +645,9 @@ fn the_player_makes_and_cleans_a_record_before_the_writer_places_it() {
 
 #[test]
 fn long_display_fields_are_trimmed_but_untrimmed_wire_events_are_refused() {
-    let song = "音".repeat(TEXT_CHARS);
-    let source = "🎵".repeat(TEXT_CHARS);
+    let song = crate::ids::samples::longest(1);
+    let source = crate::ids::samples::longest(2);
+    let tags: Vec<String> = (0..GENRES_MAX).map(|n| format!("{n}{}", "🎶".repeat(GENRE_CHARS - 1))).collect();
     let title = "🎵".repeat(TEXT_CHARS);
     let artist = "楽".repeat(TEXT_CHARS);
     let album = "\"\\".repeat(TEXT_CHARS / 2);
@@ -654,7 +656,7 @@ fn long_display_fields_are_trimmed_but_untrimmed_wire_events_are_refused() {
         (PlayedFrom::Search { words: "曲".repeat(TEXT_CHARS) }, None),
     ] {
         let kind = Kind::Start {
-            genres: Vec::new(),
+            genres: tags.clone(),
             song_id: song.clone(),
             title: title.clone(),
             artist: artist.clone(),
@@ -881,12 +883,12 @@ fn start_genres_are_clean_bounded_and_optional() {
     let kinds = [Vec::new(), long_tags];
     for (number, genres) in kinds.into_iter().enumerate() {
         let kind = Kind::Start {
-            song_id: "🎶".repeat(TEXT_CHARS),
+            song_id: crate::ids::samples::longest(1),
             title: "🎶".repeat(TEXT_CHARS),
             artist: "🎶".repeat(TEXT_CHARS),
             album: "🎶".repeat(TEXT_CHARS),
             genres,
-            from: PlayedFrom::Album { id: "🎶".repeat(TEXT_CHARS) },
+            from: PlayedFrom::Album { id: crate::ids::samples::longest(2) },
             began: Began::PressedHere,
             sound: Sound::Streamed,
             position_ms: 0,

@@ -14,7 +14,7 @@ pub(crate) const APPLIED_LIST: u64 = 1 << 5;
 pub(crate) const APPLIED_MUTE: u64 = 1 << 6;
 
 pub const MAX_HINT_IDS: usize = 4;
-pub const MOST_LIKE_HINT: usize = 512;
+pub const MOST_LIKE_HINT: usize = MAX_HINT_IDS * crate::ids::LONGEST_LISTED + 64;
 
 /// A hint that songs' likes changed on the music server (C70), sent as `PeerKind::State` (`number: None`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]

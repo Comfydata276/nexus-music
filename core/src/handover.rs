@@ -189,8 +189,8 @@ pub struct Saved {
 
 /// What is passed on of a queue, given its songs in the order they play: at most
 /// [`QUEUE_BEHIND`] before the current one and [`QUEUE_AHEAD`] from it on, radio stations
-/// left out. `None` with nothing at the cursor, or a station there (not something another
-/// device could pick up by id).
+/// left out. `None` with nothing at the cursor, or something there that another device
+/// could not pick up by id (a station).
 pub fn window(in_order: &[&Song], cursor: usize, position: f64) -> Option<Saved> {
     let current = in_order.get(cursor)?;
     if !saved_eligible(current) {
@@ -202,7 +202,7 @@ pub fn window(in_order: &[&Song], cursor: usize, position: f64) -> Option<Saved>
 }
 
 pub(crate) fn saved_eligible(song: &Song) -> bool {
-    song.radio_url.is_empty() && !song.id.is_empty()
+    song.radio_url.is_empty() && crate::ids::ok(&song.id)
 }
 
 pub(crate) fn saved_span(cursor: usize) -> (usize, usize) {

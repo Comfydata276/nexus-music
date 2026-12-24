@@ -533,7 +533,7 @@ fn changing_any_semantic_field_changes_the_identity() {
 
 #[test]
 fn maximum_saved_queue_fits_and_bad_shapes_fail_closed() {
-    let id = "\\\"".repeat(MAX_ID_BYTES / 2);
+    let id = crate::ids::samples::longest(1);
     let all = vec![id.clone(); QUEUE_BEHIND + QUEUE_AHEAD];
     let queue = Queue::new(all.clone(), id.clone(), QUEUE_BEHIND, u64::MAX, QUEUE_AHEAD - 1,
         "𐂂".repeat(MAX_CONTEXT_CHARS)).unwrap();

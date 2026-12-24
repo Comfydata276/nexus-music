@@ -56,7 +56,7 @@ fn the_opening_asks_for_jams_only_where_they_are_offered() {
         let Some(LineSend::Upgrade(opening)) = client.waits_for_line(open, 1) else { panic!("upgrade grant") };
         opening.headers
     };
-    let before = [(line::SPEAKS_HEADER, "1,1".to_owned()), (line::RESTORE_HEADER, "41".to_owned()),
+    let before = [(line::SPEAKS_HEADER, "2,2".to_owned()), (line::RESTORE_HEADER, "41".to_owned()),
         (line::HOST_HEADER, line::HOST_VALUE.to_owned())];
     assert_eq!(headers(line_on(&[proto::HAS_ACCOUNTS, proto::HAS_LIVE])), before, "not offered");
     let mut with = before.to_vec();
@@ -226,7 +226,7 @@ fn ask(to: line::PlaceId, n: u8) -> ToPeer {
 }
 
 /// The hello of the released server of 0.41.28, as it sends it, frozen here.
-const RELEASED: &str = r#"{"has":["accounts","stats_overview","recording_notice_2","recording_notice_3","recap_events_v1","recording_notice_4","live"],"id":"08080808080808080808080808080808","nexus":"0.41.28","speaks":[1,1]}"#;
+const RELEASED: &str = r#"{"has":["accounts","stats_overview","recording_notice_2","recording_notice_3","recap_events_v1","recording_notice_4","live"],"id":"08080808080808080808080808080808","nexus":"0.41.28","speaks":[2,2]}"#;
 
 /// With a server that knows nothing of Jams the app has none: not offered, not asked for, no
 /// turn on the line.

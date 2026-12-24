@@ -18,10 +18,13 @@ pub use device::*;
 pub use pages::*;
 pub use recent::*;
 
-pub const MAX_ITEM_BYTES: usize = 1024;
+/// A song's dates in a playlist name both, so an item can hold two ids.
+pub const MAX_ITEM_BYTES: usize = 2 * crate::ids::LONGEST + 2 * 1024;
 pub const MAX_ITEMS: usize = 20_000;
 pub const PAGE_ROWS: usize = 500;
-pub const WRITE_BYTES: usize = 4096;
+/// What the rows of one page come to at most. A page ends at the row before.
+pub const PAGE_BYTES: usize = wire::BODY_MAX_BYTES - 16 * 1024;
+pub const WRITE_BYTES: usize = MAX_ITEM_BYTES + 3 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Key {

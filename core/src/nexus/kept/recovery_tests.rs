@@ -900,7 +900,7 @@ fn provisioning_requires_the_grant_the_exact_internal_login_and_current_authorit
     };
 
     let other = br#"{"subsonic-response":{"status":"ok","user":{"username":"Bob"}}}"#;
-    let exact = br#"{"subsonic-response":{"status":"ok","user":{"username":"Alice"}}}"#;
+    let exact = br#"{"subsonic-response":{"status":"ok","user":{"username":"alice"}}}"#;
     assert_eq!(
         checked(&mut admin, &alice, 3, other).err(),
         Some(Outcome::NameDiffers)

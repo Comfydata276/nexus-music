@@ -60,7 +60,7 @@ fn report(client: &mut Client, scope: AppScope, at: u64, report: LineReport) -> 
 fn no_report_before_the_first_word() {
     let (mut client, scope, open) = start_host(u64::MAX, LineReport::default());
     let Some(LineSend::Upgrade(opening)) = client.waits_for_line(open, 1) else { panic!("upgrade grant") };
-    assert_eq!(opening.headers, [(line::SPEAKS_HEADER, "1,1".to_owned()), (line::RESTORE_HEADER, "41".to_owned()),
+    assert_eq!(opening.headers, [(line::SPEAKS_HEADER, "2,2".to_owned()), (line::RESTORE_HEADER, "41".to_owned()),
         (line::HOST_HEADER, line::HOST_VALUE.to_owned())]);
     drive(&mut client, 1, LineEvent::Upgraded { line: open.line });
     let opened = text(&mut client, open.line, 2, READY);

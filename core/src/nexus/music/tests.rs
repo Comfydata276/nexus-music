@@ -427,3 +427,75 @@ fn the_admin_page_gets_no_music_login_even_with_a_current_valid_seal() {
         MusicLoginResult::Login(_)
     ));
 }
+
+/// Aurral 3.5.2's own answers to a sign-in it refused: a token, a password and a key.
+#[test]
+fn every_refusal_of_a_sign_in_by_aurral_is_one() {
+    let refused = |code: u64| {
+        format!(
+            r#"{{"subsonic-response":{{"status":"failed","version":"1.16.1","type":"aurral","serverVersion":"3.5.2","openSubsonic":true,"error":{{"code":{code},"message":"Wrong username or password","helpUrl":"https://aurral.example.test/help"}}}}}}"#
+        )
+    };
+    for code in [40, 41, 44] {
+        assert!(sign_in_refused(code));
+        let answer = refused(code);
+        let answer = answer.as_bytes();
+        assert_eq!(ping_answer(Some((200, answer))), Err(Outcome::Refused), "{code}");
+        assert_eq!(user_answer(Some((200, answer)), "mira"), Err(Outcome::Refused), "{code}");
+        assert_eq!(classify_start(200, answer, true), ReplyStart::Refused, "{code}");
+    }
+    for code in [0, 10, 20, 30, 42, 43, 50, 70] {
+        assert!(!sign_in_refused(code));
+        assert_eq!(ping_answer(Some((200, refused(code).as_bytes()))), Err(Outcome::CouldNotAsk), "{code}");
+    }
+    assert_eq!(classify_start(200, refused(50).as_bytes(), true), ReplyStart::NotAllowed);
+    // Too many calls: plain text, not an envelope.
+    assert_eq!(classify_start(429, b"Too many requests", true), ReplyStart::Busy);
+}
+
+#[test]
+fn too_many_calls_say_how_long_to_wait() {
+    for (after, seconds) in [(Some("12"), 12), (Some(" 7 "), 7), (Some("0"), 1), (Some("86400"), 900), (Some("Fri, 25 Dec"), 30), (None, 30)] {
+        assert_eq!(wait_s(429, after), Some(seconds));
+    }
+    for status in [200, 403, 404, 500, 503] {
+        assert_eq!(wait_s(status, Some("12")), None);
+    }
+}
+
+#[test]
+fn the_server_may_ask_as_a_person_only_while_the_login_is_theirs_and_only_there() {
+    let (backend, account) = (BackendId::from_bytes([5; 16]), AccountId::new(1).unwrap());
+    let internal = "http://aurral.example.test:3001";
+    let key = SealingKey::new([9; 32]);
+    let install = |name: &str, password: &[u8]| {
+        let binding = CredentialBinding { backend, account, internal: internal.into(), name: Name::new(name).unwrap(), count: 1 };
+        MusicInstallation { sealed: key.seal(&binding, password, [7; 24]).unwrap(), binding }
+    };
+    let mut state = AccountState::new(backend, 1, account, crate::nexus::account::Email::new("mira@example.test").unwrap(), None);
+    let login = install("mira", b"Example password");
+    assert!(own_login(&state, Some(&login), &key, internal).is_none(), "none set yet");
+    state.music_login = 1;
+    let own = own_login(&state, Some(&login), &key, internal).unwrap();
+    // Python: base64.b64encode(b"mira:Example password")
+    assert_eq!(own.authorization(internal), Some("Basic bWlyYTpFeGFtcGxlIHBhc3N3b3Jk"));
+    assert_eq!(own.authorization("http://aurral.example.test"), None);
+    assert_eq!(format!("{own:?}"), "OwnLogin(..)");
+    // Every length of the last four, and the two letters the plain alphabet differs in.
+    for (password, header) in [(&b"a"[..], "Basic bTph"), (b"ab", "Basic bTphYg=="), (b"abc", "Basic bTphYmM="), (b"???", "Basic bTo/Pz8="), ("\u{3ff}\u{7ef}~".as_bytes(), "Basic bTrPv9+vfg==")] {
+        let own = own_login(&state, Some(&install("m", password)), &key, internal).unwrap();
+        assert_eq!(own.authorization(internal), Some(header));
+    }
+    assert!(own_login(&state, Some(&install("mi:ra", b"x")), &key, internal).is_none());
+    // Not for another server, by another key, or with none kept.
+    assert!(own_login(&state, Some(&login), &key, "http://other.example.test").is_none());
+    assert!(own_login(&state, Some(&login), &SealingKey::new([8; 32]), internal).is_none());
+    assert!(own_login(&state, None, &key, internal).is_none());
+    // Not of an account that is off, nor with a login since replaced.
+    state.status = Status::Off;
+    assert!(own_login(&state, Some(&login), &key, internal).is_none());
+    state.status = Status::On;
+    assert!(own_login(&state, Some(&login), &key, internal).is_some());
+    state.music_login = 2;
+    assert!(own_login(&state, Some(&login), &key, internal).is_none());
+}

@@ -116,14 +116,18 @@ impl Page {
     }
     /// S17 supplies *all* matching rows in ascending revision order (SQL LIMIT 501 is
     /// sufficient). Peek one beyond this page. The watermark never comes from a row count.
+    /// Rows with long ids fill a page before there are so many of them.
     pub fn from_rows(window: Window, rows: impl IntoIterator<Item = Row>) -> Result<Self, BadMessage> {
-        let mut iter = rows.into_iter();
-        let rows = iter.by_ref().take(PAGE_ROWS).collect();
-        let page = Self {
-            window,
-            rows,
-            more: iter.next().is_some(),
-        };
+        let mut page = Self { window, rows: Vec::new(), more: false };
+        let mut size = 0;
+        for row in rows {
+            size += serde_json::to_vec(&row).map_err(|_| BadMessage::Form)?.len() + 1;
+            if page.rows.len() == PAGE_ROWS || size > PAGE_BYTES {
+                page.more = true;
+                break;
+            }
+            page.rows.push(row);
+        }
         page.validate()?;
         Ok(page)
     }

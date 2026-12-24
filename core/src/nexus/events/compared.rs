@@ -18,14 +18,14 @@ use super::lookback::{
 };
 use super::plays::Play;
 use super::recap::Recording;
-use super::{TEXT_CHARS, december, text_ok};
+use super::{TEXT_CHARS, december};
 use crate::nexus::account::{
     self, AccountId, Name, Reply, ReplyResult, RequestHead, SMALL_REQUEST_MAX_BYTES,
 };
 use crate::nexus::wire::{self, BadMessage, Fields, Value, WireBody};
 
 /// The most an answer may take, with everything around it.
-pub const REPLY_BYTES: usize = 32 * 1024;
+pub const REPLY_BYTES: usize = 64 * 1024;
 /// Somebody with fewer counted plays than this is not compared.
 pub const PLAYS_NEEDED: u64 = 50;
 /// The top listener of an artist has at least this many plays of them.
@@ -272,7 +272,7 @@ fn count(person: &Person<'_>, period: Period, common_offset_min: i16) -> Option<
         songs: BTreeMap::new(),
     };
     for play in person.plays.iter().filter(|play| period.holds(play, offset_min)) {
-        let song = counts.songs.entry(play.song_id.clone()).or_default();
+        let song = counts.songs.entry(crate::ids::recording(&play.song_id).into_owned()).or_default();
         if let Some(recording) = play.recording_mbid.as_ref().filter(|id| !id.trim().is_empty()) {
             song.recordings.insert(recording.clone());
         }
@@ -766,19 +766,14 @@ impl wire::Message for Answer {
     const MAX_BYTES: usize = REPLY_BYTES;
 }
 
-/// An id as the library gave it. It is not shown, so only its form is checked.
-fn read_id(raw: &RawValue) -> Result<String, BadMessage> {
-    wire::read_text(raw, |id| (!id.is_empty() && text_ok(id)).then(|| id.to_owned()))
-}
-
 fn read_song_id(fields: &Fields<'_>) -> Result<String, BadMessage> {
-    read_id(fields.0.get("song_id").ok_or(BadMessage::Form)?)
+    crate::ids::read(fields.0.get("song_id").ok_or(BadMessage::Form)?)
 }
 
 /// The field is always there, and null for an artist who has none.
 fn read_artist_id(fields: &Fields<'_>) -> Result<Option<String>, BadMessage> {
     let raw = fields.0.get("artist_id").ok_or(BadMessage::Form)?;
-    if raw.get() == "null" { Ok(None) } else { read_id(raw).map(Some) }
+    if raw.get() == "null" { Ok(None) } else { crate::ids::read(raw).map(Some) }
 }
 
 /// The artist a card is about: without a name there is no sentence.

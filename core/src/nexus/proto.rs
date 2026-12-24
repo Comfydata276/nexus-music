@@ -6,7 +6,7 @@
 //!   never ending in the name of a picture, a script or a style sheet (a proxy may send those
 //!   somewhere else and keep the answer).
 //! - **`hello`** (design 12.1): `GET /nexus/api/hello` answers
-//!   `{"nexus":"0.2.0","id":"…","speaks":[1,1],"has":["accounts"]}`. [`Hello::read`] reads it,
+//!   `{"nexus":"0.2.0","id":"…","speaks":[2,2],"has":["accounts"]}`. [`Hello::read`] reads it,
 //!   checking every byte and every field before anything is made of it.
 //! - **Known by its status and its body together, never by a header** (design 6.1 and 12.1,
 //!   as the lead has ruled; experiment E1): a music server left to answer under `/nexus/`
@@ -256,8 +256,10 @@ impl Speaks {
     }
 }
 
-/// What this version of the library speaks: the numbers it was written to.
-pub const SPEAKS: Speaks = Speaks { low: 1, high: 1 };
+/// What this version of the library speaks: the numbers it was written to. 2 is the 1.x
+/// releases, whose music server is Aurral; a 0.x app or server (1) and one of these each say
+/// that the other is to be updated, and nothing between them is half understood.
+pub const SPEAKS: Speaks = Speaks { low: 2, high: 2 };
 
 /// Public ID of the backend that produced this HTTP response.
 pub const BACKEND_HEADER: &str = "x-nexus-backend";
@@ -858,7 +860,7 @@ mod tests {
     }
 
     fn good() -> String {
-        hello_json(r#""0.1.0""#, &format!("\"{ID}\""), "[1,1]", r#"["plays"]"#)
+        hello_json(r#""0.1.0""#, &format!("\"{ID}\""), "[2,2]", r#"["plays"]"#)
     }
 
     /// The design's `hello` with `extra` put in before its last brace, as bytes.
@@ -911,8 +913,8 @@ mod tests {
         let hello = read(good().as_bytes()).unwrap();
         assert_eq!(hello.nexus, Version { major: 0, minor: 1, patch: 0 });
         assert_eq!(hello.id.to_hex(), ID);
-        assert_eq!((hello.speaks.low(), hello.speaks.high()), (1, 1));
-        assert!(hello.speaks.understands(1) && !hello.speaks.understands(2));
+        assert_eq!((hello.speaks.low(), hello.speaks.high()), (2, 2));
+        assert!(hello.speaks.understands(2) && !hello.speaks.understands(1) && !hello.speaks.understands(3));
         assert!(hello.does(HAS_PLAYS) && !hello.does("queue"));
         assert_eq!(hello.has(), ["plays"]);
     }
@@ -952,7 +954,7 @@ mod tests {
         assert_eq!(hello.has(), ["plays", "queue"]);
         // A later release, speaking only numbers this one doesn't: still the backend, so the
         // app can say it is too old (design 12.2).
-        let later = hello_json(r#""2.1.0""#, &id, "[2,3]", r#"["plays","queue"]"#);
+        let later = hello_json(r#""2.1.0""#, &id, "[3,4]", r#"["plays","queue"]"#);
         let later = format!("{},\"words\":{{\"x\":[1]}}}}", &later[..later.len() - 1]);
         let hello = read(later.as_bytes()).unwrap();
         assert_eq!(hello.nexus, Version { major: 2, minor: 1, patch: 0 });
@@ -961,7 +963,7 @@ mod tests {
         let spaced = format!(" \r\n\t{} \n", good());
         assert!(read(spaced.as_bytes()).is_ok());
         // `has` may be empty: a backend that does nothing yet.
-        let empty = hello_json(r#""0.1.0""#, &id, "[1,1]", "[]");
+        let empty = hello_json(r#""0.1.0""#, &id, "[2,2]", "[]");
         assert_eq!(read(empty.as_bytes()).unwrap().has(), [] as [String; 0]);
         // Nested as deep as allowed.
         let deep = format!(r#","x":{}0{}"#, "[".repeat(HELLO_MAX_DEPTH - 1), "]".repeat(HELLO_MAX_DEPTH - 1));
@@ -1020,26 +1022,26 @@ mod tests {
             (String::new(), Form),
             ("null".into(), Form),
             ("[]".into(), Form),
-            (format!(r#"["0.1.0",{id},[1,1],[]]"#), Form),
+            (format!(r#"["0.1.0",{id},[2,2],[]]"#), Form),
             (format!("{} x", good()), Form),
             (format!("{}{}", good(), good()), Form),
             (good().replacen('{', "{\u{feff}", 1), Form),
             (format!("\u{feff}{}", good()), Form),
             // Each field missing.
-            (format!(r#"{{"id":{id},"speaks":[1,1],"has":[]}}"#), Form),
-            (format!(r#"{{"nexus":{v},"speaks":[1,1],"has":[]}}"#), Form),
+            (format!(r#"{{"id":{id},"speaks":[2,2],"has":[]}}"#), Form),
+            (format!(r#"{{"nexus":{v},"speaks":[2,2],"has":[]}}"#), Form),
             (format!(r#"{{"nexus":{v},"id":{id},"has":[]}}"#), Form),
-            (format!(r#"{{"nexus":{v},"id":{id},"speaks":[1,1]}}"#), Form),
+            (format!(r#"{{"nexus":{v},"id":{id},"speaks":[2,2]}}"#), Form),
             // Each field given twice, even the same.
-            (format!(r#"{{"nexus":{v},"nexus":{v},"id":{id},"speaks":[1,1],"has":[]}}"#), Form),
-            (format!(r#"{{"nexus":{v},"id":{id},"id":{id},"speaks":[1,1],"has":[]}}"#), Form),
-            (format!(r#"{{"nexus":{v},"id":{id},"speaks":[1,1],"speaks":[1,1],"has":[]}}"#), Form),
-            (format!(r#"{{"nexus":{v},"id":{id},"speaks":[1,1],"has":[],"has":[]}}"#), Form),
+            (format!(r#"{{"nexus":{v},"nexus":{v},"id":{id},"speaks":[2,2],"has":[]}}"#), Form),
+            (format!(r#"{{"nexus":{v},"id":{id},"id":{id},"speaks":[2,2],"has":[]}}"#), Form),
+            (format!(r#"{{"nexus":{v},"id":{id},"speaks":[2,2],"speaks":[2,2],"has":[]}}"#), Form),
+            (format!(r#"{{"nexus":{v},"id":{id},"speaks":[2,2],"has":[],"has":[]}}"#), Form),
             // Each field of the wrong type.
-            (hello_json("null", &id, "[1,1]", "[]"), Form),
-            (hello_json("1", &id, "[1,1]", "[]"), Form),
-            (hello_json(v, "null", "[1,1]", "[]"), Form),
-            (hello_json(v, "12345", "[1,1]", "[]"), Form),
+            (hello_json("null", &id, "[2,2]", "[]"), Form),
+            (hello_json("1", &id, "[2,2]", "[]"), Form),
+            (hello_json(v, "null", "[2,2]", "[]"), Form),
+            (hello_json(v, "12345", "[2,2]", "[]"), Form),
             (hello_json(v, &id, "null", "[]"), Form),
             (hello_json(v, &id, "1", "[]"), Form),
             (hello_json(v, &id, r#"{"low":1,"high":1}"#, "[]"), Form),
@@ -1047,31 +1049,31 @@ mod tests {
             (hello_json(v, &id, "[-1,1]", "[]"), Form),
             (hello_json(v, &id, r#"["1",1]"#, "[]"), Form),
             (hello_json(v, &id, "[1,4294967296]", "[]"), Form),
-            (hello_json(v, &id, "[1,1]", "null"), Form),
-            (hello_json(v, &id, "[1,1]", r#""plays""#), Form),
-            (hello_json(v, &id, "[1,1]", "[1]"), Form),
-            (hello_json(v, &id, "[1,1]", "[null]"), Form),
+            (hello_json(v, &id, "[2,2]", "null"), Form),
+            (hello_json(v, &id, "[2,2]", r#""plays""#), Form),
+            (hello_json(v, &id, "[2,2]", "[1]"), Form),
+            (hello_json(v, &id, "[2,2]", "[null]"), Form),
             // nexus.
-            (hello_json(r#""""#, &id, "[1,1]", "[]"), Version),
-            (hello_json(r#""1""#, &id, "[1,1]", "[]"), Version),
-            (hello_json(r#""0.1""#, &id, "[1,1]", "[]"), Version),
-            (hello_json(r#""0.1.0.0""#, &id, "[1,1]", "[]"), Version),
-            (hello_json(r#""0.1.0-beta""#, &id, "[1,1]", "[]"), Version),
-            (hello_json(r#""v0.1.0""#, &id, "[1,1]", "[]"), Version),
-            (hello_json(r#"" 0.1.0""#, &id, "[1,1]", "[]"), Version),
-            (hello_json(r#""01.1.0""#, &id, "[1,1]", "[]"), Version),
-            (hello_json(r#""0.+1.0""#, &id, "[1,1]", "[]"), Version),
-            (hello_json(r#""0..0""#, &id, "[1,1]", "[]"), Version),
-            (hello_json(r#""4294967296.0.0""#, &id, "[1,1]", "[]"), Version),
-            (hello_json(r#""0.0.99999999999""#, &id, "[1,1]", "[]"), Version),
+            (hello_json(r#""""#, &id, "[2,2]", "[]"), Version),
+            (hello_json(r#""1""#, &id, "[2,2]", "[]"), Version),
+            (hello_json(r#""0.1""#, &id, "[2,2]", "[]"), Version),
+            (hello_json(r#""0.1.0.0""#, &id, "[2,2]", "[]"), Version),
+            (hello_json(r#""0.1.0-beta""#, &id, "[2,2]", "[]"), Version),
+            (hello_json(r#""v0.1.0""#, &id, "[2,2]", "[]"), Version),
+            (hello_json(r#"" 0.1.0""#, &id, "[2,2]", "[]"), Version),
+            (hello_json(r#""01.1.0""#, &id, "[2,2]", "[]"), Version),
+            (hello_json(r#""0.+1.0""#, &id, "[2,2]", "[]"), Version),
+            (hello_json(r#""0..0""#, &id, "[2,2]", "[]"), Version),
+            (hello_json(r#""4294967296.0.0""#, &id, "[2,2]", "[]"), Version),
+            (hello_json(r#""0.0.99999999999""#, &id, "[2,2]", "[]"), Version),
             // id.
-            (hello_json(v, r#""""#, "[1,1]", "[]"), Id),
-            (hello_json(v, &format!("\"{}\"", &ID[..31]), "[1,1]", "[]"), Id),
-            (hello_json(v, &format!("\"{ID}0\""), "[1,1]", "[]"), Id),
-            (hello_json(v, &format!("\"{}\"", ID.to_uppercase()), "[1,1]", "[]"), Id),
-            (hello_json(v, r#""0123456789abcdef0123456789abcdeg""#, "[1,1]", "[]"), Id),
-            (hello_json(v, r#""0123456789abcdef-123456789abcdef""#, "[1,1]", "[]"), Id),
-            (hello_json(v, &format!("\" {}\"", &ID[1..]), "[1,1]", "[]"), Id),
+            (hello_json(v, r#""""#, "[2,2]", "[]"), Id),
+            (hello_json(v, &format!("\"{}\"", &ID[..31]), "[2,2]", "[]"), Id),
+            (hello_json(v, &format!("\"{ID}0\""), "[2,2]", "[]"), Id),
+            (hello_json(v, &format!("\"{}\"", ID.to_uppercase()), "[2,2]", "[]"), Id),
+            (hello_json(v, r#""0123456789abcdef0123456789abcdeg""#, "[2,2]", "[]"), Id),
+            (hello_json(v, r#""0123456789abcdef-123456789abcdef""#, "[2,2]", "[]"), Id),
+            (hello_json(v, &format!("\" {}\"", &ID[1..]), "[2,2]", "[]"), Id),
             // speaks.
             (hello_json(v, &id, "[]", "[]"), Speaks),
             (hello_json(v, &id, "[1]", "[]"), Speaks),
@@ -1080,15 +1082,15 @@ mod tests {
             (hello_json(v, &id, "[0,1]", "[]"), Speaks),
             (hello_json(v, &id, "[0,0]", "[]"), Speaks),
             // has.
-            (hello_json(v, &id, "[1,1]", r#"["plays","plays"]"#), Has),
-            (hello_json(v, &id, "[1,1]", r#"[""]"#), Has),
-            (hello_json(v, &id, "[1,1]", r#"["Plays"]"#), Has),
-            (hello_json(v, &id, "[1,1]", r#"["1plays"]"#), Has),
-            (hello_json(v, &id, "[1,1]", r#"["pla ys"]"#), Has),
-            (hello_json(v, &id, "[1,1]", r#"["pla-ys"]"#), Has),
-            (hello_json(v, &id, "[1,1]", &format!("[\"{}\"]", "a".repeat(HAS_NAME_MAX_BYTES + 1))), Has),
+            (hello_json(v, &id, "[2,2]", r#"["plays","plays"]"#), Has),
+            (hello_json(v, &id, "[2,2]", r#"[""]"#), Has),
+            (hello_json(v, &id, "[2,2]", r#"["Plays"]"#), Has),
+            (hello_json(v, &id, "[2,2]", r#"["1plays"]"#), Has),
+            (hello_json(v, &id, "[2,2]", r#"["pla ys"]"#), Has),
+            (hello_json(v, &id, "[2,2]", r#"["pla-ys"]"#), Has),
+            (hello_json(v, &id, "[2,2]", &format!("[\"{}\"]", "a".repeat(HAS_NAME_MAX_BYTES + 1))), Has),
             (
-                hello_json(v, &id, "[1,1]", &format!("[{}]", (0..=HAS_MAX).map(|n| format!("\"n{n}\"")).collect::<Vec<_>>().join(","))),
+                hello_json(v, &id, "[2,2]", &format!("[{}]", (0..=HAS_MAX).map(|n| format!("\"n{n}\"")).collect::<Vec<_>>().join(","))),
                 Has,
             ),
         ];
@@ -1097,9 +1099,9 @@ mod tests {
         }
         // The most `has` may hold is allowed.
         let most = (0..HAS_MAX).map(|n| format!("\"n{n}\"")).collect::<Vec<_>>().join(",");
-        assert!(read(hello_json(v, &id, "[1,1]", &format!("[{most}]")).as_bytes()).is_ok());
+        assert!(read(hello_json(v, &id, "[2,2]", &format!("[{most}]")).as_bytes()).is_ok());
         let longest = format!("[\"{}\"]", "a".repeat(HAS_NAME_MAX_BYTES));
-        assert!(read(hello_json(v, &id, "[1,1]", &longest).as_bytes()).is_ok());
+        assert!(read(hello_json(v, &id, "[2,2]", &longest).as_bytes()).is_ok());
     }
 
     #[test]

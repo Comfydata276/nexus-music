@@ -20,7 +20,7 @@ fn the_reader_and_writer_enforce_the_same_bounds() {
     };
     let bytes = wire::encode(&request).unwrap();
     assert_eq!(wire::read::<Request>(bytes.bytes()).unwrap().words, request.words);
-    assert!(wire::read::<Request>(br#"{"head":{"speaks":[1,1],"restore":1},"words":"a b c","words":"other words"}"#).is_err());
+    assert!(wire::read::<Request>(br#"{"head":{"speaks":[2,2],"restore":1},"words":"a b c","words":"other words"}"#).is_err());
     assert!(wire::read::<Request>(&[b' '; REQUEST_BYTES + 1]).is_err());
 
     let mut answer = Answer { hits: vec![Hit { id: "one".into(), line: Some("Copper kites".into()) }] };
@@ -44,4 +44,17 @@ fn long_lines_use_the_first_twelve_folded_words() {
     }
     assert_eq!(query_words(&"ha ".repeat(13)).unwrap(), ["ha"; 12]);
     assert_eq!(query_words("一二三四五六七八九十天地人").unwrap(), words("一二三四五六七八九十天地"));
+}
+
+#[test]
+fn a_full_answer_of_the_longest_ids_fits() {
+    use crate::ids::samples;
+    let line = Some("\u{6625}".repeat(LINE_CHARS));
+    let hits = (0..MAX_HITS).map(|n| Hit { id: samples::longest(n), line: line.clone() }).collect();
+    let bytes = wire::encode(&Answer { hits }).unwrap();
+    assert_eq!(wire::read::<Answer>(bytes.bytes()).unwrap().hits.len(), MAX_HITS);
+    let hits = samples::ALL.iter().map(|id| Hit { id: id.to_string(), line: None }).collect();
+    let bytes = wire::encode(&Answer { hits }).unwrap();
+    let ids: Vec<String> = wire::read::<Answer>(bytes.bytes()).unwrap().hits.into_iter().map(|hit| hit.id).collect();
+    assert_eq!(ids, samples::ALL);
 }
