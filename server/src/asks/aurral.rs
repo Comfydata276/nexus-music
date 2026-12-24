@@ -331,11 +331,10 @@ impl Aurral<'_> {
         let mut query = Query::new("/api/discover");
         query.add("limit", &FOUND_MAX.to_string());
         let answer: Answer = self.get(who, &query.path(), PAGE_BYTES, CATALOGUE_WITHIN).await?;
-        let mut seen = HashSet::new();
         Ok(answer.recommendations.into_iter().filter_map(|row| Some(Suggestion {
             because: row.because.iter().filter_map(|name| Text::new(name)).take(BECAUSE_MAX).collect(),
             artist: row.artist.artist()?,
-        })).filter(|suggestion| seen.insert(suggestion.artist.artist_id.clone())).take(FOUND_MAX).collect())
+        })).filter(once(|suggestion: &Suggestion| &suggestion.artist.artist_id)).take(FOUND_MAX).collect())
     }
 
     /// How these albums are doing, as the admin. One that is left out is not known: not done.
@@ -392,14 +391,14 @@ impl Aurral<'_> {
         let mut query = Query::new("/api/search/unified");
         query.add("q", words).add("limit", &FOUND_MAX.to_string());
         let answer: Answer = self.get(who, &query.path(), PAGE_BYTES, CATALOGUE_WITHIN).await?;
-        let mut albums: Vec<FoundAlbum> = answer.albums.into_iter().filter_map(AlbumRow::album).take(FOUND_MAX).collect();
+        let mut albums: Vec<FoundAlbum> = answer.albums.into_iter().filter_map(AlbumRow::album).filter(once(album_id)).take(FOUND_MAX).collect();
         // The search says "in the library" of an album of which one song is there.
         self.mark(who, &mut albums).await?;
         Ok(Found {
             looked: answer.status == "ok",
             songs: answer.tracks.into_iter().filter_map(TrackRow::song).take(FOUND_MAX).collect(),
             albums,
-            artists: answer.artists.into_iter().filter_map(ArtistRow::artist).take(FOUND_MAX).collect(),
+            artists: answer.artists.into_iter().filter_map(ArtistRow::artist).filter(once(artist_id)).take(FOUND_MAX).collect(),
         })
     }
 
@@ -492,7 +491,7 @@ impl Aurral<'_> {
         let name = Text::new(&page.name).ok_or(Trouble::Strange)?;
         // Its way of saying that nobody has this ID.
         if page.groups.is_empty() && page.name == "Unknown Artist" { return Err(Trouble::Missing); }
-        let mut albums: Vec<FoundAlbum> = page.groups.into_iter().filter_map(|group| group.album(Some((id, &name)))).collect();
+        let mut albums: Vec<FoundAlbum> = page.groups.into_iter().filter_map(|group| group.album(Some((id, &name)))).filter(once(album_id)).collect();
         let owned = self.mark(who, &mut albums).await?;
         let of = |text: &Option<String>| text.as_deref().and_then(Mbid::new);
         let popular = page.popular.into_iter().filter_map(|song| {
@@ -506,7 +505,7 @@ impl Aurral<'_> {
                 },
             })
         }).collect();
-        let similar = page.similar.into_iter().filter_map(ArtistRow::artist).collect();
+        let similar = page.similar.into_iter().filter_map(ArtistRow::artist).filter(once(artist_id)).collect();
         let beside = Beside { popular, similar, story: page.bio.as_deref().and_then(Story::new) };
         let about = page.disambiguation.as_deref().and_then(Text::new);
         Ok((FoundArtist { artist_id: id.clone(), name, about, picture: None }, albums, beside))
@@ -584,6 +583,17 @@ impl Aurral<'_> {
         Ok(songs)
     }
 }
+
+/// Keeps the first of each ID, for a list of Aurral's: it leaves in what its catalogue says twice,
+/// which would be two cards for one thing, and two of the albums that are asked for with one press.
+fn once<T>(id: fn(&T) -> &Mbid) -> impl FnMut(&T) -> bool {
+    let mut seen = HashSet::new();
+    move |one| seen.insert(id(one).clone())
+}
+
+fn album_id(found: &FoundAlbum) -> &Mbid { &found.album.album_id }
+
+fn artist_id(found: &FoundArtist) -> &Mbid { &found.artist_id }
 
 /// Which 403 it is: of the two that say whose a job is, one has these words, and the other says
 /// no more than "Forbidden". Every refusal of what a person may do says which permission.
