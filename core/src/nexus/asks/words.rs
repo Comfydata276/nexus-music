@@ -11,7 +11,7 @@ impl Row {
         Self {
             may_take_back: self.state.may_take_back(),
             may_try_again: self.state.may_try_again() && !pointless,
-            may_decide: WHO_DECIDES.asker_may() && !self.held.is_empty(),
+            may_decide: WHO_DECIDES.asker_may() && !self.held.is_empty() && !matches!(self.state, State::Here | State::TakenBack),
             ..self
         }
     }

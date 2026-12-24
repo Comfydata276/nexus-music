@@ -15,7 +15,8 @@
 //! Nothing is asked while offline or cut off from the server, while the window is hidden,
 //! minimised or in the tray, or for a list that is not on screen. At most one ask per list is
 //! out at a time; one that has started and has had no answer for [`ASK_LOST_MS`] is taken to be
-//! lost. A failed ask backs off, from [`LOOK_EVERY_MS`] doubling up to [`BACKOFF_MAX_MS`].
+//! lost. A failed ask backs off, from [`LOOK_EVERY_MS`] doubling up to [`BACKOFF_MAX_MS`]; while
+//! there is nothing of the list to show yet, it is first tried again sooner ([`FIRST_TRIES_MS`]).
 //!
 //! Every answer, whatever asked for it, passes one decision before anything is drawn, kept or
 //! written ([`Lists::answered`], [`Lists::took`]): an answer from another account's turn, older
@@ -46,6 +47,12 @@ pub const ASK_LOST_MS: u64 = 60_000;
 /// A failed ask is not repeated by itself before [`LOOK_EVERY_MS`], doubling with each failure
 /// in a row, up to this.
 pub const BACKOFF_MAX_MS: u64 = 300_000;
+/// While a list has not been read since the sign-in, and no copy of it is kept, there is nothing
+/// on screen: the first failed asks are repeated by themselves after this long each. The ones
+/// after wait as [`backoff_ms`] has it.
+pub const FIRST_TRIES_MS: [u64; 3] = [2_000, 5_000, 15_000];
+/// Said in place of the playlists while [`Lists::could_not_be_read`].
+pub const PLAYLISTS_NOT_READ: &str = "Your playlists could not be read. Trying again.";
 /// Kept for the app's check: how often at least it looks again (it arms its timer for
 /// [`Lists::next_check_ms`], never later than this).
 pub const CHECK_EVERY_MS: u64 = 5_000;
@@ -126,6 +133,8 @@ struct Out {
 struct Reads {
     /// When the reading now kept was asked for (or read from the disk with that age).
     read_at_ms: Option<u64>,
+    /// There is something of it to show, however old: an answer was taken, or a copy is kept.
+    to_show: bool,
     /// The ask still out (at most one).
     out: Option<Out>,
     /// The newest answer taken.
@@ -157,6 +166,17 @@ struct Reads {
     backoff_until_ms: Option<u64>,
     /// The server said the list is not there (a playlist deleted elsewhere).
     gone: bool,
+}
+
+impl Reads {
+    /// How long nothing is asked by itself after the last failure.
+    fn wait_ms(&self) -> u64 {
+        if self.to_show {
+            return backoff_ms(self.failures);
+        }
+        let first = FIRST_TRIES_MS.get(self.failures.saturating_sub(1) as usize).copied();
+        first.unwrap_or_else(|| backoff_ms(self.failures - FIRST_TRIES_MS.len() as u32))
+    }
 }
 
 /// Every list's readings for the account signed in: what to ask for and when, and which
@@ -201,6 +221,7 @@ impl Lists {
     /// The kept copy of `key` was read from the server at `at_ms` (a copy from the disk, say).
     pub fn kept_from(&mut self, key: &str, at_ms: u64) {
         let reads = self.reads(key);
+        reads.to_show = true;
         if reads.outdated_at_ms.is_some_and(|outdated| at_ms <= outdated) {
             return;
         }
@@ -212,6 +233,14 @@ impl Lists {
     /// How old the kept reading of `key` is, if there is one.
     pub fn age_ms(&self, key: &str, now_ms: u64) -> Option<u64> {
         self.reads.get(key)?.read_at_ms.map(|read| now_ms.saturating_sub(read))
+    }
+
+    /// Whether the last ask for `key` failed and there is nothing of it to show yet: say so
+    /// (for the playlists, [`PLAYLISTS_NOT_READ`]) and not that it is empty. It is tried again by
+    /// itself, so this holds until an answer is taken. While offline the app has its own words,
+    /// and one that draws a copy it did not tell of ([`Lists::kept_from`]) says nothing.
+    pub fn could_not_be_read(&self, key: &str) -> bool {
+        self.reads.get(key).is_some_and(|reads| reads.failures > 0 && !reads.to_show && !reads.gone)
     }
 
     /// Whether to ask the server for `key` now; if so, the ask is made (one is out from now).
@@ -412,7 +441,7 @@ impl Lists {
             return false;
         }
         reads.failures += 1;
-        reads.backoff_until_ms = Some(now_ms.saturating_add(backoff_ms(reads.failures)));
+        reads.backoff_until_ms = Some(now_ms.saturating_add(reads.wait_ms()));
         true
     }
 
@@ -524,8 +553,8 @@ impl Lists {
 }
 
 /// How long nothing is asked by itself after `failures` failed asks in a row: from
-/// [`LOOK_EVERY_MS`], doubling, up to [`BACKOFF_MAX_MS`]. (A like's failed read-back waits the
-/// same.)
+/// [`LOOK_EVERY_MS`], doubling, up to [`BACKOFF_MAX_MS`]. (A list never read is tried again sooner
+/// at first: [`FIRST_TRIES_MS`]. A like's failed read-back waits the same.)
 pub fn backoff_ms(failures: u32) -> u64 {
     LOOK_EVERY_MS.saturating_mul(1 << failures.saturating_sub(1).min(8)).min(BACKOFF_MAX_MS)
 }

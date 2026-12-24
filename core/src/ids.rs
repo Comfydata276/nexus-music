@@ -72,6 +72,11 @@ pub fn artist_mbid(artist: &str) -> Option<Mbid> {
     Mbid::new(artist.strip_prefix("artist:mbid:")?)
 }
 
+/// The id an artist has in a library that knows their MusicBrainz id: the other way round.
+pub fn of_artist(artist: &Mbid) -> String {
+    format!("artist:mbid:{}", artist.as_str())
+}
+
 /// `songs` with each recording once, in the place where it comes first: the one listed as
 /// `song:` if there is one, else the one whose id is first in plain text order, so that every
 /// device picks the same. Liked songs, and a search of a copy of the

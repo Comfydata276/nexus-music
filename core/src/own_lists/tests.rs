@@ -180,6 +180,65 @@ fn a_failed_ask_backs_off_doubling() {
     assert!(lists.ask(L, Moment::Forced, now + 1, IN_VIEW).is_some());
 }
 
+/// Nothing of the list is there yet: it is asked for again after 2, 5 and 15 s, and only then as
+/// one that has been read. By itself, at the check, for the side bar and any list on screen.
+#[test]
+fn a_list_never_read_is_asked_for_again_soon_after_a_failure() {
+    for key in [SIDEBAR, "playlists", L] {
+        let mut lists = Lists::new();
+        let mut now = 1_000;
+        for wait in [2_000, 5_000, 15_000, LOOK_EVERY_MS, 2 * LOOK_EVERY_MS, 4 * LOOK_EVERY_MS, 8 * LOOK_EVERY_MS, BACKOFF_MAX_MS, BACKOFF_MAX_MS] {
+            let ticket = lists.ask(key, Moment::Tick, now, IN_VIEW).expect("due");
+            assert!(lists.failed(key, ticket, now));
+            assert_eq!(lists.next_check_ms(key, now, IN_VIEW), Some(now + wait), "{key}");
+            assert!(lists.ask(key, Moment::Tick, now + wait - 1, IN_VIEW).is_none());
+            now += wait;
+        }
+    }
+}
+
+#[test]
+fn once_a_list_has_been_read_or_a_copy_of_it_is_kept_a_failure_waits_as_long_as_ever() {
+    let mut read_once = Lists::new();
+    let first = read_once.ask(SIDEBAR, Moment::Forced, 0, IN_VIEW).unwrap();
+    assert!(read_once.failed(SIDEBAR, first, 0));
+    let second = read_once.ask(SIDEBAR, Moment::Tick, 2_000, IN_VIEW).expect("soon");
+    assert!(read_once.answered(SIDEBAR, second));
+    let mut kept = Lists::new();
+    kept.kept_from(SIDEBAR, 2_000);
+    // A song added here: the reading there is no longer counts as fresh, but it is on screen.
+    let (mut added, mut added_to_kept) = (read_once.clone(), kept.clone());
+    added.outdated(SIDEBAR, 40_000);
+    added_to_kept.outdated(SIDEBAR, 40_000);
+    for mut lists in [read_once, kept, added, added_to_kept] {
+        let ticket = lists.ask(SIDEBAR, Moment::Tick, 40_000, IN_VIEW).expect("due");
+        assert!(lists.failed(SIDEBAR, ticket, 40_000));
+        assert_eq!(lists.next_check_ms(SIDEBAR, 40_000, IN_VIEW), Some(40_000 + LOOK_EVERY_MS));
+        assert!(!lists.could_not_be_read(SIDEBAR), "there is something to show");
+    }
+}
+
+#[test]
+fn a_list_that_could_not_be_read_is_said_to_be_so_until_it_is() {
+    let mut lists = Lists::new();
+    lists.new_turn(1);
+    assert!(!lists.could_not_be_read(SIDEBAR), "not asked yet");
+    let ticket = lists.ask(SIDEBAR, Moment::Forced, 0, IN_VIEW).unwrap();
+    assert!(!lists.could_not_be_read(SIDEBAR), "no answer yet");
+    assert!(lists.failed(SIDEBAR, ticket, 0));
+    assert!(lists.could_not_be_read(SIDEBAR));
+    let again = lists.ask(SIDEBAR, Moment::Tick, 2_000, IN_VIEW).unwrap();
+    assert!(lists.could_not_be_read(SIDEBAR), "being tried again");
+    assert!(lists.answered(SIDEBAR, again));
+    assert!(!lists.could_not_be_read(SIDEBAR));
+    // Another person signs in: nothing is said of the one before.
+    lists.new_turn(2);
+    let ticket = lists.ask(SIDEBAR, Moment::Forced, 5_000, IN_VIEW).unwrap();
+    lists.failed(SIDEBAR, ticket, 5_000);
+    lists.new_turn(3);
+    assert!(!lists.could_not_be_read(SIDEBAR));
+}
+
 #[test]
 fn an_answer_is_taken_and_dates_the_reading_from_when_it_truly_started() {
     let mut lists = Lists::new();

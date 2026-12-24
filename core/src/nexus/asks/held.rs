@@ -32,7 +32,7 @@ pub struct HeldId(String);
 
 impl HeldId {
     pub fn new(id: &str) -> Option<Self> {
-        let fits = (1..=64).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+        let fits = (1..=128).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
         fits.then(|| Self(id.to_owned()))
     }
 

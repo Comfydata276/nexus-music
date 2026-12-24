@@ -28,7 +28,7 @@ fn what_aurral_doubts_is_told_in_our_words() {
 fn a_doubt_of_a_later_server_is_read_as_one_that_cannot_be_told() {
     let read: Held = serde_json::from_str(r#"{"held":"7","found_ms":1,"title":"Isobar","doubts":["longer","too_quiet"]}"#).unwrap();
     assert_eq!(read.doubts, [Longer, CannotTell]);
-    for wrong in ["", "a/b", "a b", "..", &"a".repeat(65)] {
+    for wrong in ["", "a/b", "a b", "..", &"a".repeat(129)] {
         assert_eq!(HeldId::new(wrong), None, "it goes into an address: {wrong}");
     }
 }

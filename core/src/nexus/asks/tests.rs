@@ -234,6 +234,9 @@ fn a_held_song_says_why_and_who_may_decide() {
     assert_eq!(whole(State::Check, vec![held(Vec::new())]).line(), "1 song needs a check. If nobody checks in three days, it's looked for again");
     assert_eq!(whole(State::Coming, vec![held(Vec::new()); 2]).line(), "Downloading, 4 of 12 here. 2 songs need a check");
     assert!(!whole(State::Coming, Vec::new()).may_decide);
+    for over in [State::Here, State::TakenBack] {
+        assert!(!whole(over, vec![held(Vec::new())]).may_decide, "there is nothing left to decide");
+    }
 }
 
 #[test]

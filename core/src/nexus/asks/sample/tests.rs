@@ -96,6 +96,28 @@ fn own_music_started_meanwhile_is_left_alone() {
 }
 
 #[test]
+fn signed_out_nothing_goes_on() {
+    let mut sampler = playing(held(), file());
+    assert_eq!(sampler.silence(), [Stop], "the music of whoever signed out does not start again");
+    // Another was asked for while their own music waited.
+    let mut sampler = playing(song("Isobar"), clip());
+    sampler.press(song("Halfway Tram"), home());
+    assert_eq!(sampler.silence(), []);
+    assert_eq!(sampler.answered(2, Ok(clip()), true), [], "the answer comes too late");
+}
+
+#[test]
+fn a_file_of_a_row_that_is_taken_off_is_not_heard_any_longer() {
+    let row = |n: u64| RowId(n.try_into().unwrap());
+    let mut sampler = playing(held(), file());
+    assert_eq!(sampler.leave_row(row(6)), []);
+    assert_eq!(sampler.leave_row(row(5)), [Stop, ResumeOwn]);
+    assert_eq!(sampler.leave_row(row(5)), []);
+    let mut sampler = playing(song("Isobar"), clip());
+    assert_eq!(sampler.leave_row(row(5)), [], "a song is of no row");
+}
+
+#[test]
 fn it_is_not_offered_offline_in_the_car_in_a_jam_or_while_steering() {
     assert!(home().offers());
     for (setting, does) in [
@@ -115,7 +137,7 @@ fn it_is_not_offered_offline_in_the_car_in_a_jam_or_while_steering() {
 #[test]
 fn a_clip_is_fetched_from_the_public_web_only() {
     for wrong in [
-        "http://audio.example.com/a.mp3", "https://10.0.0.7/a.mp3", "https://[::1]/a.mp3", "https://2130706433/a.mp3", "https://nas/a.mp3", "https://nas.local/a.mp3",
+        "http://audio.example.com/a.mp3", "https://10.0.0.7/a.mp3", "https://[::1]/a.mp3", "https://2130706433/a.mp3", "https://nas/a.mp3", "https://nas.local/a.mp3", "https://nas.localdomain/a.mp3",
         "https://localhost/a.mp3", "https://me:pass@audio.example.com/a.mp3", "https://audio.example.com:8443/a.mp3", "https://audio.example.com/a b", "file:///etc/hosts", "",
     ] {
         assert_eq!(ClipAddress::new(wrong), None, "{wrong}");

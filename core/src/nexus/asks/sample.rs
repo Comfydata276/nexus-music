@@ -6,7 +6,7 @@
 //! has an id of the library, so there is nothing to record it by. The app's own player only
 //! pauses, and goes on afterwards if it was playing.
 
-use super::{Call, Song, This, Trouble};
+use super::{Call, RowId, Song, This, Trouble};
 use serde::{Deserialize, Serialize};
 
 /// Where the Nexus server sends a held file: `GET`, with the ticket in [`SOUND_HEADER`], and in
@@ -59,7 +59,7 @@ impl ClipAddress {
         let fits = address.len() <= ADDRESS_BYTES && address.starts_with("https://") && address.bytes().all(|byte| byte.is_ascii_graphic());
         let url = url::Url::parse(address).ok().filter(|url| fits && url.username().is_empty() && url.password().is_none() && url.port().is_none())?;
         let (_, last) = url.domain()?.trim_end_matches('.').rsplit_once('.')?;
-        let home = ["local", "localhost", "internal", "lan", "home", "arpa"].contains(&last);
+        let home = ["local", "localhost", "internal", "localdomain", "lan", "home", "arpa"].contains(&last);
         (!home).then(|| Self(address.to_owned()))
     }
 
@@ -235,7 +235,7 @@ impl Sampler {
         if self.plays(turn) { self.over(Some(NOT_PLAYED)) } else { Vec::new() }
     }
 
-    /// The person stopped it, or signed out.
+    /// The person stopped it: their own music goes on. (Signed out: [`Sampler::silence`].)
     pub fn stop(&mut self) -> Vec<SampleDo> {
         let mut does = self.quiet();
         does.extend(self.over(None));
@@ -247,8 +247,15 @@ impl Sampler {
         if self.mark(what) == SampleMark::Quiet { Vec::new() } else { self.stop() }
     }
 
-    /// The person's own music was started, by them or by another device; or everything is to be
-    /// silent (headphones pulled out, a call). Their own music is left as it is.
+    /// "Take off" was pressed for this row: no file of it is heard any longer.
+    pub fn leave_row(&mut self, row: RowId) -> Vec<SampleDo> {
+        let of_row = self.now.as_ref().is_some_and(|now| matches!(&now.what, Sampled::Held(this) if this.row == row));
+        if of_row { self.stop() } else { Vec::new() }
+    }
+
+    /// The person signed out; or their own music was started, by them or by another device; or
+    /// everything is to be silent (headphones pulled out, a call). Their own music is left as
+    /// it is, and is not started afterwards.
     pub fn silence(&mut self) -> Vec<SampleDo> {
         self.own_waits = false;
         self.stop()
