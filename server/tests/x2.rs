@@ -1679,6 +1679,31 @@ fn a_readable_store_of_this_backend_keeps_what_it_took_away_when_the_data_is_tak
     assert!(state(&mut keeper, ALICE).unwrap().password_reset_required);
 }
 
+/// A whole machine backed up while the server wrote may hold a damaged `nexus.db`. It is refused
+/// and left alone, and the README's way out works: a nightly copy in its place, nothing beside it.
+#[test]
+fn damaged_data_is_not_taken_as_is_and_a_nightly_copy_in_its_place_is() {
+    let root = Root::new("damaged-take");
+    world(&root);
+    let copy = copies::nightly(&root.data(), T0 + 2 * MINUTE).unwrap();
+    let place = root.data().join("nexus.db");
+    let mut bytes = fs::read(&place).unwrap();
+    // The first page whole, as in a file copied half before a change and half after it.
+    bytes[4096..].fill(0x5a);
+    fs::write(&place, &bytes).unwrap();
+    fs::remove_file(root.state().join("kept")).unwrap();
+    let why = unlocked(|| keeper::take_as_is(&root.state(), &root.data(), T0 + 5 * MINUTE)).err().unwrap();
+    assert!(why.0.contains("is damaged") || why.0.contains("can't be read"), "{why}");
+    assert_eq!(fs::read(&place).unwrap(), bytes, "refused data was changed");
+    for name in ["nexus.db", "nexus.db-wal", "nexus.db-shm"] {
+        let _ = fs::remove_file(root.data().join(name));
+    }
+    fs::copy(&copy.path, &place).unwrap();
+    unlocked(|| keeper::take_as_is(&root.state(), &root.data(), T0 + 6 * MINUTE)).unwrap();
+    let (mut keeper, _) = settled(&root, T0 + 7 * MINUTE);
+    assert!(state(&mut keeper, ALICE).unwrap().password_reset_required);
+}
+
 /// Finding 2: taking the data as it is, cut at any point, never loses a readable store's
 /// authority (its sealing key, its tombstones).
 #[test]

@@ -203,12 +203,15 @@ new people the numbers of accounts made after the backup. So, before it serves:
 
 1. Stop the backend, if it started by itself. Check the machine's clock (`date`).
 2. In the state folder, move `kept` away: `mv kept ../kept-from-the-backup`. Leave `backend-id`.
-3. Run `take-as-is`, then `recover <email>` for the admin, and start the backend.
+3. Run `take-as-is`, then `recover <email>` for the admin, and start the backend. If `take-as-is` says
+   that the data is damaged or can't be read, the backup was made while the server was writing. Then,
+   in the data folder, move `nexus.db`, `nexus.db-wal` and `nexus.db-shm` away, copy the newest
+   `copies/nightly-….db` to `nexus.db` (`cp -p`), and run it again. What came after that copy is lost.
 4. On the admin's page, type the Aurral admin sign-in again, and your own Aurral sign-in. Every other
    person needs a one-time code from the page, and their Aurral sign-in once more. If this server made
-   their Aurral account, nobody knows its password, and "Give them a new Aurral password" is refused:
-   set a new password for that user in Aurral, then choose "Use their Aurral account" and type it. (For
-   your own account the page says "my" in place of "their".)
+   their Aurral account, nobody knows its password: set a new password for that user in Aurral, then
+   choose "Use their Aurral account" on the page and type it. (For your own account the page says "my"
+   in place of "their".)
 5. **May request** is on again for everybody: switch it off where it was off. Accounts made after the
    backup are gone; make them again. Accounts deleted or switched off after it are back: delete them or
    switch them off again, and make no code for them.
