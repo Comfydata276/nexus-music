@@ -45,7 +45,7 @@ impl SongCache {
     /// server and the user). Empty: nobody's in particular (the tests).
     pub fn scope(&self, who: &str) {
         use sha2::{Digest, Sha256};
-        let hash: String = Sha256::digest(who.as_bytes()).iter().take(6).map(|byte| format!("{byte:02x}")).collect();
+        let hash: String = Sha256::digest(who.as_bytes()).iter().take(8).map(|byte| format!("{byte:02x}")).collect();
         *self.scope.lock().unwrap_or_else(|stuck| stuck.into_inner()) = hash;
     }
 
@@ -128,18 +128,16 @@ fn own_files(dir: &Path) -> impl Iterator<Item = (fs::Metadata, PathBuf)> + use<
     })
 }
 
-/// Whether `name` is as [`SongCache::file`] makes them: whose it is (12 digits; none in the
-/// tests), the song's key (32), the form, the kind. A download has no form (`key.mp3`).
+/// Whether `name` is as [`SongCache::file`] makes them: whose it is (16 digits), the song's key
+/// (32), the form, the kind. A download is nobody's and has no form (`key.mp3`). Nor is a song
+/// that 0.x kept in the same folder one of these: its names begin with 12 digits or with the id
+/// (which can have 32 digits too), and 1.x removes nothing of 0.x's.
 fn is_own_name(name: &str) -> bool {
     let digits = |text: &str, count: usize| text.len() == count && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
     let mut parts = name.split('.');
     let (Some(stem), Some(form), Some(_), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return false };
-    let key = match stem.split_once('-') {
-        Some((whose, key)) if digits(whose, 12) => key,
-        Some(_) => return false,
-        None => stem,
-    };
-    digits(key, 32) && (form == "raw" || (!form.is_empty() && form.bytes().all(|byte| byte.is_ascii_digit())))
+    let Some((whose, key)) = stem.split_once('-') else { return false };
+    digits(whose, 16) && digits(key, 32) && (form == "raw" || (!form.is_empty() && form.bytes().all(|byte| byte.is_ascii_digit())))
 }
 
 fn is_arriving(path: &Path) -> bool {
@@ -435,13 +433,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nexus-songcache-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let arriving = |song: &str| dir.join(format!("{}.raw.fetch", crate::ids::file_key(song)));
-        fs::write(arriving("half"), b"xx").unwrap();
+        let ada = "nexus-7-ab\nhttps://music.example.org\nada";
         let cache = SongCache::new(dir.clone());
+        cache.scope(ada);
+        let arriving = |song: &str| cache.file(song, 0, "fetch");
+        fs::write(arriving("half"), b"xx").unwrap();
+        SongCache::new(dir.clone());
         assert!(!arriving("half").exists());
 
         let (a, b, c) = (cache.file("song/a", 0, "flac"), cache.file("song-b", 320, "mp3"), cache.file("c", 0, ""));
-        let name = |song: &str, form: &str| format!("{}.{form}", crate::ids::file_key(song));
+        let whose = a.file_name().unwrap().to_str().unwrap().split_once('-').unwrap().0;
+        assert_eq!(whose.len(), 16);
+        let name = |song: &str, form: &str| format!("{whose}-{}.{form}", crate::ids::file_key(song));
         assert_eq!(a.file_name().unwrap().to_str().unwrap(), name("song/a", "raw.flac"));
         assert_eq!(b.file_name().unwrap().to_str().unwrap(), name("song-b", "320.mp3"));
         assert_eq!(c.file_name().unwrap().to_str().unwrap(), name("c", "raw.bin"));
@@ -472,9 +475,9 @@ mod tests {
         fs::write(&streamed, b"audio").unwrap();
         adopt(&streamed, &b);
         assert_eq!(fs::read(&b).unwrap(), b"audio");
-        assert!(!dir.join("song-b.320.adopt").exists());
+        assert!(!b.with_extension("adopt").exists());
         // Another person's, or another music server's, song of the same id is another file.
-        cache.scope("nexus-7-ab\nhttps://music.example.org\nada");
+        cache.scope("nexus-7-ab\nhttps://music.example.org\nbob");
         let theirs = cache.file("song-b", 320, "mp3");
         assert_ne!(theirs, b);
         assert!(!ready(&theirs));
@@ -496,6 +499,8 @@ mod tests {
             "My song.flac".to_string(), "01 - Track.320.mp3".into(), "holiday.raw.jpg".into(), "notes.fetch".into(), "take.2.adopt".into(),
             // Downloads, as `downloads::fetch` names them.
             format!("{key}.mp3"), format!("{key}.recovered.mp3"), format!("{key}.mp3.7.part"),
+            // Songs that 0.x kept in the same folder: before 0.41.6, and since.
+            format!("{key}.raw.flac"), "75FIm1bAoAIbdLmsGLMnPD.320.mp3".into(), format!("882c6ecce451-{key}.raw.mp3"), format!("882c6ecce451-{key}.raw.fetch"),
         ];
         for name in &theirs {
             fs::write(dir.join(name), vec![0u8; 1000]).unwrap();
