@@ -297,12 +297,12 @@ impl Controller {
     /// The song itself was pressed: the album it is on, with the song marked there.
     pub(super) fn open_offer(self: &Rc<Self>, offer: &pages::OfferData) {
         let (Some((route, hint)), Some(what)) = (self.page_of(offer), &offer.what) else { return };
-        self.seek(&route, what);
+        self.opened_for(&route, what);
         self.navigate_with(route, hint);
     }
 
     /// The page about to be opened is opened for this song.
-    fn seek(&self, route: &Route, what: &What) {
+    fn opened_for(&self, route: &Route, what: &What) {
         let song = matches!(what, What::Song(_)).then(|| (route.clone(), what.clone()));
         self.asking.sought.replace(song);
         self.asking.shown.set(false);
@@ -391,7 +391,7 @@ impl Controller {
             },
             "requests" => self.navigate(Route::Requests),
             "open" => if let Some(route) = page {
-                self.seek(route, what);
+                self.opened_for(route, what);
                 self.navigate(route.clone());
             },
             "artist" => if let Some(route) = artist_page(what) { self.navigate(route) },
@@ -466,7 +466,7 @@ impl Controller {
         };
         let route = own.filter(|id| !id.is_empty()).map(Route::Album).or_else(|| outside.map(|id| Route::OutsideAlbum(id.as_str().into())));
         if let Some(route) = route {
-            self.seek(&route, &asked.what);
+            self.opened_for(&route, &asked.what);
             self.navigate(route);
         }
     }

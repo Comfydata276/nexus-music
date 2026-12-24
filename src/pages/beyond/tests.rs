@@ -59,7 +59,7 @@ fn index() -> Index {
 fn row(n: u64, what: What, state: State) -> Row {
     Row {
         row: RowId(n.try_into().unwrap()), what, picture: None, asked_ms: 1_000, state, why: None, arrived_ms: None, here: 0, of: 1, percent: None,
-        may_take_back: state != State::Here, may_try_again: state == State::Failed,
+        held: Vec::new(), may_decide: false, may_take_back: state != State::Here, may_try_again: state == State::Failed,
     }
 }
 

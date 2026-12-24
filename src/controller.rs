@@ -6766,6 +6766,7 @@ mod artist_revisit {
             Call::Artist { artist_id } if artist_id.as_str() == ACACIA => Answer::Artist {
                 artist: FoundArtist { artist_id: Mbid::new(ACACIA).unwrap(), name: crate::asks::scene::text("Acacia"), about: None, picture: None },
                 albums: vec![crate::asks::scene::album(9, "New away")],
+                beside: Default::default(),
             },
             other => panic!("{other:?}"),
         });

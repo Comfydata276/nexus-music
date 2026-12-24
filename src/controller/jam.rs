@@ -867,7 +867,7 @@ mod tests {
         let page = std::thread::spawn(move || {
             // (Two: the first copy in a process may bear the number the Jam was given here.)
             for _ in 0..2 {
-                let _turn = test_loop::apart();
+                let _turn = crate::controller::test_loop::apart();
                 crate::asks::scene::library(&[]);
             }
             entered.send(()).unwrap();

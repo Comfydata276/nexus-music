@@ -971,6 +971,7 @@ fn playlist_extras(client: &Client, page: &PageData) -> Option<PageData> {
             requested: false,
             kind: String::new(),
             song: song.id.clone(),
+            ..Default::default()
         })
         .collect();
     Some(page)
@@ -1639,6 +1640,7 @@ mod tests {
             Call::Artist { artist_id } if artist_id.as_str() == ALDER => Answer::Artist {
                 artist: FoundArtist { artist_id: Mbid::new(ALDER).unwrap(), name: crate::asks::scene::text("Alder"), about: None, picture: None },
                 albums: vec![crate::asks::scene::album(9, "Missing Record")],
+                beside: Default::default(),
             },
             other => panic!("{other:?}"),
         });

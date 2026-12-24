@@ -448,7 +448,7 @@ impl Controller {
         if let Some(asked) = self.asked_row(row) {
             let icons = self.ui.global::<ui::Icons>();
             let mut entries = Vec::new();
-            if asked.own.is_some() { entries.push(self.entry("play-asked", "Play", icons.get_play())); }
+            if asked.own.is_some() { entries.push(self.entry("play-asked", "Play", icons.get_play_fill())); }
             if asked.may_try_again { entries.push(self.entry("try-now", "Try now", icons.get_refresh_cw())); }
             entries.push(self.entry("open-asked", if asked.own.is_some() { "Go to album" } else { "Open album" }, icons.get_disc_3()));
             if asked.may_take_back { entries.push(self.entry("take-off", "Take off the list", icons.get_x())); }

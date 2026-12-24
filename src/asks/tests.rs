@@ -62,8 +62,8 @@ fn song(title: &str, artist: &str) -> Song {
 
 fn row_of(n: u64) -> Row {
     Row {
-        row: RowId(n.try_into().unwrap()), what: What::Song(song("Isobar", "Brindle Hollow")), picture: None, asked_ms: 1, state: State::Asked, why: None, arrived_ms: None,
-        arrived_ms: None, here: 0, of: 1, percent: None, may_take_back: true, may_try_again: false,
+        row: RowId(n.try_into().unwrap()), what: What::Song(song("Isobar", "Brindle Hollow")), picture: None, asked_ms: 1, state: State::Asked, why: None,
+        arrived_ms: None, here: 0, of: 1, percent: None, held: Vec::new(), may_decide: false, may_take_back: true, may_try_again: false,
     }
 }
 

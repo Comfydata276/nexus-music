@@ -79,7 +79,8 @@ impl Client<'_> {
 
     pub fn artist(&self, artist_id: Mbid) -> Result<(FoundArtist, Vec<FoundAlbum>), Trouble> {
         self.call(Call::Artist { artist_id }, |answer| match answer {
-            Answer::Artist { artist, albums } => Some((artist, albums)),
+            // (What an artist's page has beside the albums is drawn from M3 on.)
+            Answer::Artist { artist, albums, beside: _ } => Some((artist, albums)),
             _ => None,
         })
     }

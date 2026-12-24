@@ -62,7 +62,7 @@ fn may_probe(out: Option<(Context, std::time::Instant)>, session: Context, now: 
 
 /// An account that may ask for music, on a server that has said so. A new number each time
 /// that is decided afresh: nothing found or asked for under one number is used under another.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub(crate) struct Connection {
     pub context: Context,
     pub number: u64,

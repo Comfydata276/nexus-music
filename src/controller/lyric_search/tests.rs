@@ -407,7 +407,7 @@ fn lyric_search_background_refresh_retires_the_waiting_row() {
     in_window(|ctl| {
         ctl.nav.borrow_mut().history.push(HistoryEntry { route: Route::Search("blue lant".into()), scroll: 0.0 });
         let ticket = waiting(ctl);
-        ctl.refresh_outside();
+        ctl.show(ctl.current_route().unwrap(), 0.0, true, None);
         assert!(!ctl.ui.global::<ui::Search>().get_open(), "background refresh left the waiting row open");
         assert!(ctl.lyric_search.page.borrow().as_ref().is_some_and(|l| Arc::ptr_eq(&ticket, &l.ticket)));
     });

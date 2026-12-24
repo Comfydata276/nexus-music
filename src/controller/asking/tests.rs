@@ -518,7 +518,7 @@ fn a_menu_offers_what_can_be_asked_for_and_the_album_opened_shows_the_song() {
         go(there.clone(), beyond::album(ON, album, &[song(1), song(2), song(3)], None));
         ctl.ui.global::<ui::View>().get_offers().iter().map(|offer| offer.marked).collect::<Vec<_>>()
     };
-    ctl.seek(&there, &What::Song(song(2).song));
+    ctl.opened_for(&there, &What::Song(song(2).song));
     assert_eq!(shown(), [false, true, false]);
     assert_eq!(of(2), ["Request song", "Request the whole album", "Go to artist"], "the page is open already");
     ctl.asked_changed();
@@ -528,7 +528,7 @@ fn a_menu_offers_what_can_be_asked_for_and_the_album_opened_shows_the_song() {
 
     // One far down a long album is scrolled to, once.
     let long = |to: u64| {
-        ctl.seek(&there, &What::Song(song(to).song));
+        ctl.opened_for(&there, &What::Song(song(to).song));
         go(there.clone(), beyond::album(ON, scene::album(100, "Cartography of Rain"), &(1..=20).map(song).collect::<Vec<_>>(), None));
         page.settle();
         std::thread::sleep(Duration::from_millis(80));
@@ -548,7 +548,7 @@ fn a_menu_offers_what_can_be_asked_for_and_the_album_opened_shows_the_song() {
     // The library's own album: the song has the keyboard's place.
     scene::library_songs(&[song(1).song, song(2).song]);
     let own = PageData { songs: crate::search::current().unwrap().library.songs.clone(), ..Default::default() };
-    ctl.seek(&Route::Album("own".into()), &What::Song(song(2).song));
+    ctl.opened_for(&Route::Album("own".into()), &What::Song(song(2).song));
     go(Route::Album("own".into()), PageData::default());
     assert_eq!(page.on(), (String::new(), vec![]), "nothing is there yet");
     ctl.apply_page(own.clone(), 0.0);
