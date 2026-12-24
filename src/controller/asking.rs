@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use nexus_core::nexus::account::RequestId;
-use nexus_core::nexus::asks::{self, Button, Due, Fill, Go, Kept, Known, Left, Look, Mark, Note, NOTE_MS, NOTHING_LEFT, Question, Row, RowId, State, Trouble, Went, What};
+use nexus_core::nexus::asks::{self, Button, Due, Fill, Go, Kept, Known, Left, Look, Mark, Note, NOTE_MS, NOTHING_LEFT, Question, Row, RowId, Sampled, State, Suggested, This, Trouble, Went, What};
 use nexus_core::requests::{Chosen, Place};
 use slint::{ComponentHandle, Model};
 
@@ -48,6 +48,11 @@ pub(super) struct Asking {
     place: RefCell<Place>,
     /// All that has arrived is listed, not only the newest.
     all_arrived: Cell<bool>,
+    /// The album whose files to check are listed under its row.
+    listed: Cell<Option<RowId>>,
+    /// The artists suggested to the account asking, and the file they are kept in.
+    suggested: RefCell<Suggested>,
+    suggested_file: RefCell<Option<PathBuf>>,
     /// Songs are being put into the playlists that waited for them.
     filling: Cell<bool>,
     /// The page last opened for one song, and that song.
@@ -114,12 +119,24 @@ pub(super) enum RowPress {
     Play,
     TakeOff,
     TryNow,
+    /// "Check", and "Hide".
+    List,
 }
 
+/// What was pressed under a row, for one file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HeldPress {
+    Listen,
+    Keep,
+    Another,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Change {
     TakeBack,
     Again,
+    /// A file is the right one (true), or another is to be found; and the song it is held for.
+    Decide(This, bool, String),
 }
 
 /// One press for several things, as far as it got: said of it when the connection it was made
@@ -182,7 +199,13 @@ impl Controller {
                 Some(KeptFile { file, written: kept.write(), kept })
             }));
         }
+        let file = now.map(|(context, _)| crate::asks::suggested_file(&self.requests_folder(), context));
+        if *self.asking.suggested_file.borrow() != file {
+            self.asking.suggested.replace(file.as_deref().map(crate::asks::read_suggested).unwrap_or_default());
+            self.asking.suggested_file.replace(file);
+        }
         self.asked_changed();
+        self.redraw_suggested();
     }
 
     // ---- looking ---------------------------------------------------------------------------------
@@ -196,6 +219,9 @@ impl Controller {
             self.look_at_requests();
         }
         self.look_beyond_again(clock());
+        if self.current_route() == Some(Route::Home) {
+            self.suggest_when_due();
+        }
     }
 
     /// A search, a link, or the page of an artist or an album that is not here came to nothing:
@@ -238,6 +264,50 @@ impl Controller {
             self.remember(&route.cache_key(), Instant::now(), found.clone());
         }
         self.apply_if_changed(found);
+    }
+
+    // ---- artists somebody might like ---------------------------------------------------------------
+
+    /// Asked for at most once a day (core's rule), while Home is open.
+    fn suggest_when_due(self: &Rc<Self>) {
+        let Some((context, number)) = self.asking_as() else { return };
+        if !self.asking.suggested.borrow_mut().begin(crate::nexus::asks_more(), chrono::Utc::now().timestamp()) { return; }
+        self.api_pool.spawn(move || {
+            let answer = Client::new(context).suggest();
+            post(move |ctl| {
+                // (What was suggested to somebody who has gone is not shown to whoever is here.)
+                if ctl.asking.known.borrow().connection() != number { return; }
+                let now = chrono::Utc::now().timestamp();
+                match answer {
+                    Ok(artists) => ctl.asking.suggested.borrow_mut().took(artists, now),
+                    Err(trouble) => {
+                        ctl.asking.suggested.borrow_mut().failed(trouble, now);
+                        ctl.refused(context, trouble);
+                    }
+                }
+                if let Some(file) = ctl.asking.suggested_file.borrow().clone() {
+                    let bytes = serde_json::to_vec(&*ctl.asking.suggested.borrow()).ok();
+                    ctl.saver.write_durable(file, move || bytes);
+                }
+                ctl.redraw_suggested();
+            });
+        });
+    }
+
+    fn redraw_suggested(self: &Rc<Self>) {
+        if self.current_route() == Some(Route::Home) && !self.ui.global::<ui::View>().get_loading() {
+            let page = self.page.borrow().clone();
+            self.apply_if_changed(page);
+        }
+    }
+
+    /// Home is drawn with those of the moment, also when it was kept from before.
+    fn with_suggested(&self, page: &mut PageData) {
+        if self.current_route() != Some(Route::Home) { return; }
+        let offered = self.asking_as().is_some() && crate::nexus::asks_more();
+        let index = crate::search::current();
+        let have = |id: &str| index.as_ref().is_some_and(|index| index.library.artists.iter().any(|artist| artist.id == id));
+        beyond::suggest(page, &self.asking.suggested.borrow().shown(offered, have));
     }
 
     pub(super) fn look_at_requests(self: &Rc<Self>) {
@@ -340,6 +410,7 @@ impl Controller {
     /// Every page is drawn with the marks of the moment, also one that was kept.
     pub(super) fn with_marks(&self, page: &mut PageData) {
         beyond::mark(page, &self.asking.known.borrow(), crate::search::current().as_deref());
+        self.with_suggested(page);
         // And the song that an album's page was opened for, for as long as it is open.
         let sought = self.asking.sought.borrow();
         let here = sought.as_ref().filter(|(route, _)| self.current_route().as_ref() == Some(route));
@@ -352,6 +423,7 @@ impl Controller {
     pub(super) fn open_requests(self: &Rc<Self>, scroll: f32) {
         self.asking.place.take();
         self.asking.all_arrived.set(false);
+        self.asking.listed.set(None);
         self.apply_page(self.requests_page(), scroll);
         self.look_at_requests();
     }
@@ -359,7 +431,7 @@ impl Controller {
     fn requests_page(&self) -> PageData {
         let index = crate::search::current();
         let known = self.asking.known.borrow();
-        beyond::requests(&known.page(day_ms(), self.asking.all_arrived.get()), known.connection(), index.as_deref())
+        beyond::requests(&known.page(day_ms(), self.asking.all_arrived.get()), known.connection(), index.as_deref(), self.asking.listed.get())
     }
 
     pub(super) fn draw_requests(self: &Rc<Self>) {
@@ -500,6 +572,11 @@ impl Controller {
         if artist_page(&what).is_some_and(|there| self.current_route() != Some(there)) {
             entries.push(self.entry("artist", "Go to artist", icons.get_user_round()));
         }
+        if let What::Song(song) = &what && mark != Mark::Here {
+            let clip = Sampled::Clip(song.clone());
+            let quiet = self.sample_mark(&clip) == asks::SampleMark::Quiet;
+            if !quiet || self.clips_offered() { entries.push(self.entry("clip", if quiet { clip.button() } else { "Stop" }, if quiet { icons.get_play_fill() } else { icons.get_square() })); }
+        }
         if entries.is_empty() { return; }
         let (title, connection) = (what.title().to_owned(), self.page.borrow().request_connection);
         self.open_menu(crate::actions::Target::Outside { connection, what: Box::new(what), page }, &title, entries, x, y);
@@ -514,6 +591,7 @@ impl Controller {
                 let album = self.asking.known.borrow().album_to_ask(song);
                 if let Some(album) = album { self.ask_for(album) }
             },
+            "clip" => if let What::Song(song) = what { self.press_sample(Sampled::Clip(song.clone())) },
             "requests" => self.navigate(Route::Requests),
             "open" => if let Some(route) = page {
                 self.opened_for(route, what);
@@ -575,8 +653,52 @@ impl Controller {
             RowPress::Play => self.play_arrived(&asked.what),
             RowPress::TakeOff if asked.may_take_back => self.take_back(asked.row),
             RowPress::TryNow if asked.may_try_again => self.ask_again(asked.row),
-            RowPress::TakeOff | RowPress::TryNow => {}
+            RowPress::List if asked.may_list() => self.list_held(asked.row),
+            RowPress::TakeOff | RowPress::TryNow | RowPress::List => {}
         }
+    }
+
+    /// "Check" and "Hide": the files of an album that wait, under its row.
+    fn list_held(self: &Rc<Self>, row: RowId) {
+        let listed = self.asking.listed.get() == Some(row);
+        self.asking.listed.set((!listed).then_some(row));
+        self.draw_requests();
+    }
+
+    pub(super) fn held_pressed(self: &Rc<Self>, at: i32, press: HeldPress) {
+        let Some(file) = usize::try_from(at).ok().and_then(|at| self.page.borrow().held.get(at).cloned()) else { return };
+        self.held_chosen(&file, press);
+    }
+
+    fn held_chosen(self: &Rc<Self>, file: &beyond::HeldFile, press: HeldPress) {
+        match press {
+            HeldPress::Listen => self.press_sample(Sampled::Held(file.this.clone())),
+            HeldPress::Keep | HeldPress::Another => {
+                self.leave_sample(&Sampled::Held(file.this.clone()));
+                self.change_request(file.this.row, Change::Decide(file.this.clone(), press == HeldPress::Keep, file.title.clone()));
+            }
+        }
+    }
+
+    /// The one file that a song's row waits for.
+    fn held_of(&self, asked: &beyond::Asked) -> Option<beyond::HeldFile> {
+        if asked.may_list() { return None; }
+        self.page.borrow().held.get(asked.held.clone())?.first().cloned()
+    }
+
+    /// The entries of a song's row for the file that needs a check.
+    pub(crate) fn held_entries(&self, asked: &beyond::Asked, entries: &mut Vec<ui::MenuEntry>) {
+        let icons = self.ui.global::<ui::Icons>();
+        if asked.may_list() {
+            entries.push(self.entry("list-held", if self.asking.listed.get() == Some(asked.row) { "Hide the songs to check" } else { "Check the songs" }, icons.get_disc_3()));
+        }
+        let Some(file) = self.held_of(asked) else { return };
+        let what = Sampled::Held(file.this);
+        if self.samples_offered() || self.sample_mark(&what) != asks::SampleMark::Quiet {
+            entries.push(self.entry("listen-held", if self.sample_mark(&what) == asks::SampleMark::Quiet { what.button() } else { "Stop" }, if self.sample_mark(&what) == asks::SampleMark::Quiet { icons.get_play_fill() } else { icons.get_square() }));
+        }
+        entries.push(self.entry("keep-held", "Keep it", icons.get_check()));
+        entries.push(self.entry("another-held", "Find another", icons.get_refresh_cw()));
     }
 
     pub(crate) fn request_menu_chosen(self: &Rc<Self>, id: &str, connection: u64, asked: &beyond::Asked) {
@@ -587,6 +709,11 @@ impl Controller {
             "try-now" => self.ask_again(asked.row),
             "take-off" => self.take_back(asked.row),
             "open-asked" => self.open_asked(asked),
+            "list-held" => self.list_held(asked.row),
+            "listen-held" | "keep-held" | "another-held" => if let Some(file) = self.held_of(asked) {
+                let press = match id { "listen-held" => HeldPress::Listen, "keep-held" => HeldPress::Keep, _ => HeldPress::Another };
+                self.held_chosen(&file, press);
+            },
             _ => {}
         }
     }
@@ -683,6 +810,7 @@ impl Controller {
     }
 
     pub(crate) fn take_back(self: &Rc<Self>, row: RowId) {
+        self.leave_samples_of(row);
         self.change_request(row, Change::TakeBack);
     }
 
@@ -706,9 +834,10 @@ impl Controller {
     fn send_change(self: &Rc<Self>, context: Context, number: u64, row: RowId, change: Change) {
         self.requests_pool.spawn(move || {
             let client = Client::new(context);
-            let answer = match change {
+            let answer = match &change {
                 Change::TakeBack => client.take_back(row),
                 Change::Again => client.again(row),
+                Change::Decide(this, keep, _) => client.decide(this.clone(), *keep),
             };
             post(move |ctl| {
                 if !ctl.waits_for(context, number) { return; }
@@ -718,8 +847,12 @@ impl Controller {
                         ctl.keep_from(number, |kept, _| match change {
                             Change::TakeBack => kept.taken_off(&now),
                             Change::Again => kept.asked(&now),
+                            Change::Decide(..) => {}
                         });
-                        ctl.note(Note::changed(&now));
+                        ctl.note(match &change {
+                            Change::Decide(_, kept, title) => Some(Note::decided(title, *kept)),
+                            _ => Note::changed(&now),
+                        });
                     }
                     Err(trouble) => {
                         ctl.refused(context, trouble);

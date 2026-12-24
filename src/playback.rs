@@ -838,6 +838,7 @@ impl Controller {
             (request, pb.playing)
         };
         self.retry_timer.stop();
+        if playing { self.silence_samples(); }
         self.engine.load(client, request);
         self.engine.set_playing(playing);
         let player = self.ui.global::<ui::Player>();
@@ -880,7 +881,7 @@ impl Controller {
                 token,
                 local: Some(path),
                 keep: None,
-                url: String::new(),
+                url: String::new().into(),
                 ranged: true,
                 suffix,
                 gain,
@@ -901,7 +902,7 @@ impl Controller {
                 token,
                 local: Some(path.clone()),
                 keep: None,
-                url: String::new(),
+                url: String::new().into(),
                 ranged: true,
                 suffix: kept_as,
                 gain,
@@ -919,7 +920,7 @@ impl Controller {
                 local: None,
                 // The server says how long the file is, so nothing shorter is kept.
                 keep: kept.map(|path| (path, Least::default())),
-                url: client.stream_url(&song.id, 0, 0),
+                url: client.stream_url(&song.id, 0, 0).into(),
                 ranged: true,
                 suffix,
                 gain,
@@ -1132,7 +1133,9 @@ impl Controller {
             (pb.current_token != 0, pb.resume_at)
         };
         if loaded {
-            self.engine.set_playing(self.playback.borrow().playing);
+            let playing = self.playback.borrow().playing;
+            if playing { self.silence_samples(); }
+            self.engine.set_playing(playing);
             self.sync_transport();
         } else {
             self.start_current(resume_at);
@@ -2079,6 +2082,7 @@ impl Controller {
         self.link_tick();
         self.jam_tick();
         self.guest_tick();
+        self.sampling_tick();
         let Some((token, seconds)) = position else { return };
         let lookahead;
         let (arm, submit, checkpoint) = {
@@ -2538,7 +2542,9 @@ impl Controller {
             player.set_repeat(pb.repeat as i32);
         }
         // Slider travel is squared so the quiet end of the range has usable resolution.
-        self.engine.set_volume(if pb.muted { 0.0 } else { pb.volume * pb.volume });
+        let volume = if pb.muted { 0.0 } else { pb.volume * pb.volume };
+        self.engine.set_volume(volume);
+        self.sample_volume(volume);
         let (playing, position) = (pb.playing, pb.position);
         drop(pb);
         self.sync_tray();

@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use symphonia::core::io::MediaSource;
 
+use crate::asks::sound::SoundAt;
 use crate::songcache::Least;
 use crate::subsonic::Client;
 
@@ -110,9 +111,24 @@ struct State {
     said: Option<String>,
 }
 
+/// Where a track is fetched from.
+#[derive(Clone)]
+pub enum Address {
+    /// Of the music server: fetched by the client signed in.
+    Music(String),
+    /// Something heard by itself, which has rules of its own.
+    Sample(Arc<SoundAt>),
+}
+
+impl From<String> for Address {
+    fn from(url: String) -> Self {
+        Self::Music(url)
+    }
+}
+
 struct Shared {
     client: Client,
-    url: String,
+    url: Address,
     /// Raw files can be range-requested; transcoded streams can't.
     ranged: bool,
     path: PathBuf,
@@ -138,6 +154,13 @@ struct Shared {
 }
 
 impl Shared {
+    fn open(&self, range: Option<(u64, Option<u64>)>) -> Result<crate::asks::sound::Opened, String> {
+        match &self.url {
+            Address::Music(url) => self.client.open_stream(url, range, IDLE).map_err(|e| e.to_string()),
+            Address::Sample(at) => at.open(range, IDLE),
+        }
+    }
+
     /// Looks at whether the download has gone quiet, and does something about it: a file
     /// that can be asked for from the middle is asked for again from where it stopped, and
     /// anything else is given up on so that whoever plays it can start it over.
@@ -190,7 +213,7 @@ pub struct Download {
 impl Download {
     pub fn start(
         client: Client,
-        url: String,
+        url: impl Into<Address>,
         ranged: bool,
         after_silence: bool,
         dir: &std::path::Path,
@@ -201,7 +224,7 @@ impl Download {
         let path = dir.join(format!("stream-{}-{id}.part", std::process::id()));
         let shared = Arc::new(Shared {
             client,
-            url,
+            url: url.into(),
             ranged,
             path,
             keep,
@@ -346,7 +369,7 @@ fn download_loop(shared: &Arc<Shared>, attempt: u64) {
             return finish(shared, attempt, Some(format!("Couldn't buffer the track: {e}")));
         }
         let range = (offset > 0).then_some((offset, None));
-        let (mut body, length) = match shared.client.open_stream(&shared.url, range, IDLE) {
+        let (mut body, length) = match shared.open(range) {
             Ok(v) => v,
             Err(e) => {
                 failures += 1;
@@ -490,7 +513,7 @@ struct SideData {
 fn fetch_side(shared: &Shared, side: &Side) {
     let end = side.start + side.len - 1;
     let result = (|| -> Result<(), String> {
-        let (mut body, _) = shared.client.open_stream(&shared.url, Some((side.start, Some(end))), IDLE).map_err(|e| e.to_string())?;
+        let (mut body, _) = shared.open(Some((side.start, Some(end))))?;
         let mut buf = vec![0u8; 32 * 1024];
         loop {
             if side.dropped.load(Ordering::Relaxed) || shared.cancel.load(Ordering::Relaxed) {

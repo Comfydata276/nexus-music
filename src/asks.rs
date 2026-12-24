@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use nexus_core::nexus::account::{Receipt, RequestId};
-use nexus_core::nexus::asks::{self, Answer, Call, Found, FoundAlbum, FoundArtist, FoundSong, Kept, Kinds, Mbid, Message, Own, Refusal, Row, RowId, Trouble, What, Which, Words};
+use nexus_core::nexus::asks::{self, Answer, Beside, Call, Found, FoundAlbum, FoundArtist, FoundSong, Kept, Kinds, Mbid, Message, Own, Refusal, Row, RowId, Sound, Suggested, Suggestion, This, Trouble, What, Which, Words};
 use nexus_core::nexus::requests::{TransportError, TransportReply};
 
 use crate::app_nexus_calls::{self as calls, Context};
@@ -17,6 +17,7 @@ use crate::search::Index;
 
 #[cfg(test)]
 pub(crate) mod scene;
+pub(crate) mod sound;
 
 /// How long a page or a search goes on being asked for while the server says it is busy. (The
 /// list of requests is not: core says when to look at that again.)
@@ -77,10 +78,9 @@ impl Client<'_> {
         })
     }
 
-    pub fn artist(&self, artist_id: Mbid) -> Result<(FoundArtist, Vec<FoundAlbum>), Trouble> {
+    pub fn artist(&self, artist_id: Mbid) -> Result<(FoundArtist, Vec<FoundAlbum>, Beside), Trouble> {
         self.call(Call::Artist { artist_id }, |answer| match answer {
-            // (What an artist's page has beside the albums is drawn from M3 on.)
-            Answer::Artist { artist, albums, beside: _ } => Some((artist, albums)),
+            Answer::Artist { artist, albums, beside } => Some((artist, albums, beside)),
             _ => None,
         })
     }
@@ -118,6 +118,27 @@ impl Client<'_> {
 
     pub fn again(&self, id: RowId) -> Result<Row, Trouble> {
         self.call(Call::Again { row: id }, move |answer| row(answer).filter(|row| row.row == id))
+    }
+
+    /// A held file: it is the right one, or it is not and another is looked for.
+    pub fn decide(&self, this: This, keep: bool) -> Result<Row, Trouble> {
+        let id = this.row;
+        self.call(if keep { Call::Keep { this } } else { Call::Another { this } }, move |answer| row(answer).filter(|row| row.row == id))
+    }
+
+    pub fn suggest(&self) -> Result<Vec<Suggestion>, Trouble> {
+        self.call(Call::Suggest, |answer| match answer {
+            Answer::Suggested { artists } => Some(artists),
+            _ => None,
+        })
+    }
+
+    /// Where something can be heard: the call is `Call::Clip` or `Call::Listen`.
+    pub fn hear(&self, call: Call) -> Result<Sound, Trouble> {
+        self.call(call, |answer| match answer {
+            Answer::Sound { sound } => Some(sound),
+            _ => None,
+        })
     }
 
     fn call<T>(&self, call: Call, take: impl FnOnce(Answer) -> Option<T>) -> Result<T, Trouble> {
@@ -222,6 +243,16 @@ pub(crate) fn read_kept(file: &Path) -> Option<Kept> {
         Ok(kept) => Some(kept),
         Err(_) => crate::config::set_aside(file).map(|_| Kept::default()),
     }
+}
+
+/// Where the artists last suggested to an account are, beside its requests.
+pub(crate) fn suggested_file(folder: &Path, context: Context) -> PathBuf {
+    folder.join(format!("suggested-{}-{}.json", context.backend.to_hex(), context.account.get()))
+}
+
+/// Nothing is lost with one that can't be read: they are asked for again.
+pub(crate) fn read_suggested(file: &Path) -> Suggested {
+    std::fs::read(file).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
 }
 
 #[cfg(test)]

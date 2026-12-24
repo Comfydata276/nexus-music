@@ -698,7 +698,7 @@ fn an_answer_does_not_draw_the_page_left_over_the_one_being_opened() {
     ctl.asked_changed();
     assert!(view.get_loading() && view.get_action() == "Request album", "nothing was drawn");
     // The page itself comes with the marks of the moment.
-    ctl.apply_page(beyond::artist(ON, &scene::artist(1, "Brindle Hollow"), vec![scene::album(100, "Cartography of Rain")], None), 0.0);
+    ctl.apply_page(beyond::artist(ON, &scene::artist(1, "Brindle Hollow"), vec![scene::album(100, "Cartography of Rain")], Beside::default(), None), 0.0);
     assert!(!view.get_loading());
     assert!(ctl.page.borrow().tail[0].cards[0].subtitle.ends_with("Requested"));
 }
@@ -1031,4 +1031,123 @@ fn a_link_with_nobody_to_ask_says_why() {
     let _scene = scene::server(|call| panic!("{call:?}"));
     let page = pages::load(&nobody, &Route::Search(link.into())).unwrap();
     assert!(page.empty.is_empty() && page.beyond.is_some_and(|beyond| !beyond.done));
+}
+
+/// A file that may not be the right one: listened to, kept or thrown away from its row; an
+/// album's are listed when "Check" is pressed.
+#[test]
+fn a_file_that_needs_a_check_is_decided_on_from_its_row() {
+    use nexus_core::nexus::asks::{Doubt, Held, HeldId, Refusal};
+    use std::sync::{Arc, Mutex};
+
+    let events = test_loop::take();
+    let page = Page::new("nexus-asks-held");
+    let ctl = &page.ctl;
+    let held = |n: u64, title: &str| Held { held: HeldId::new(&format!("job-{n}")).unwrap(), found_ms: n, title: scene::text(title), doubts: vec![Doubt::Shorter] };
+    let checks = |n: u64, what: What, files: Vec<Held>| Row { held: files, may_decide: true, ..scene::row(n, what, State::Check) };
+    let album = What::Album(scene::album(100, "Cartography of Rain").album);
+    let rows = vec![checks(2, album, vec![held(1, "Isobar"), held(2, "Slow Rain")]), checks(1, What::Song(song(8, "Fog")), vec![held(3, "Fog")])];
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let _scene = scene::server({
+        let (rows, calls) = (rows.clone(), calls.clone());
+        move |call| {
+            let said = match &call {
+                Call::Keep { this } => format!("keep {} of {}", this.held.as_str(), this.row.0),
+                Call::Another { this } => format!("another {} of {}", this.held.as_str(), this.row.0),
+                Call::Listen { this } => format!("listen {} of {}", this.held.as_str(), this.row.0),
+                Call::Mine { .. } => return Answer::Mine { rows: rows.clone(), more: false },
+                other => panic!("{other:?}"),
+            };
+            calls.lock().unwrap().push(said);
+            match call {
+                Call::Listen { .. } => Answer::Refused { reason: Refusal::NotNow },
+                Call::Keep { this } | Call::Another { this } => {
+                    let row = rows.iter().find(|row| row.row == this.row).unwrap();
+                    Answer::Row { row: Row { state: State::Coming, held: Vec::new(), may_decide: false, ..row.clone() } }
+                }
+                _ => unreachable!(),
+            }
+        }
+    });
+    ctl.asking.known.borrow_mut().select(0);
+    ctl.asking_changed();
+    page.read(rows);
+    let run = |until: &dyn Fn() -> bool| {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !until() {
+            events.jobs.recv_timeout(end.saturating_duration_since(Instant::now())).expect("nothing came of it")();
+        }
+        page.settle();
+    };
+    let view = ctl.ui.global::<ui::View>();
+    let files = || view.get_held().iter().map(|file| file.title.to_string()).collect::<Vec<_>>();
+    let at = |title: &str| ctl.tracks_model.iter().position(|row| row.title == title).unwrap() as i32;
+    ctl.sampling_tick();
+    assert!(view.get_samples_offered());
+    let row = |title: &str| { let row = ctl.tracks_model.row_data(at(title) as usize).unwrap(); (row.may_check, row.held_count) };
+    assert_eq!((files(), row("Fog"), row("Cartography of Rain")), (vec!["Fog".to_owned()], (false, 1), (true, 0)));
+    page.picture("asks-check");
+    view.invoke_check(at("Cartography of Rain"));
+    page.settle();
+    assert_eq!((files().len(), row("Cartography of Rain")), (3, (true, 2)));
+    page.picture("asks-check-album");
+
+    // "Listen": the server says that it has moved on, and the button is as before.
+    let of = |title: &str| files().iter().position(|file| file == title).unwrap() as i32;
+    let mark = |title: &str| view.get_held().row_data(of(title) as usize).unwrap().mark;
+    view.invoke_held_listen(of("Isobar"));
+    assert_eq!((mark("Isobar"), mark("Fog")), (1, 0));
+    run(&|| mark("Isobar") == 0);
+    assert_eq!(page.note().0, Refusal::NotNow.sentence());
+
+    view.invoke_held_keep(of("Slow Rain"));
+    run(&|| page.note().0 == "Kept “Slow Rain”.");
+    view.invoke_held_another(of("Fog"));
+    run(&|| page.note().0 == "Looking for another “Fog”.");
+    assert_eq!(*calls.lock().unwrap(), ["listen job-1 of 2", "keep job-2 of 2", "another job-3 of 1"]);
+    assert_eq!(files(), Vec::<String>::new(), "their rows are on their way again");
+    events.finish();
+}
+
+/// Artists somebody might like, on Home: asked for when it is open, once, and gone with the
+/// account.
+#[test]
+fn home_asks_once_for_the_artists_somebody_might_like() {
+    use nexus_core::nexus::asks::{FoundArtist, SUGGESTED_TITLE, Suggestion};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    let events = test_loop::take();
+    let page = Page::new("nexus-asks-suggested");
+    let ctl = &page.ctl;
+    static ASKED: AtomicU32 = AtomicU32::new(0);
+    let _scene = scene::server(|call| match call {
+        Call::Suggest => {
+            ASKED.fetch_add(1, Ordering::SeqCst);
+            let artist = FoundArtist { artist_id: scene::mbid(5), name: scene::text("Saffron Pylon"), about: None, picture: None };
+            Answer::Suggested { artists: vec![Suggestion { artist, because: vec![scene::text("Juniper Static")] }] }
+        }
+        Call::Mine { .. } => Answer::Mine { rows: Vec::new(), more: false },
+        other => panic!("{other:?}"),
+    });
+    ctl.asking.known.borrow_mut().select(0);
+    ctl.asking_changed();
+    page.leave();
+    let shelves = || ctl.ui.global::<ui::View>().get_shelves().iter().map(|shelf| shelf.title.to_string()).collect::<Vec<_>>();
+    ctl.look_when_due();
+    assert_eq!((ASKED.load(Ordering::SeqCst), shelves()), (0, vec![]), "a server that says nothing of it is not asked");
+    scene::has_more();
+    ctl.look_when_due();
+    let end = Instant::now() + Duration::from_secs(10);
+    while shelves().is_empty() {
+        events.jobs.recv_timeout(end.saturating_duration_since(Instant::now())).expect("nothing came of it")();
+    }
+    page.settle();
+    page.picture("asks-suggested");
+    assert_eq!(shelves(), [SUGGESTED_TITLE]);
+    ctl.look_when_due();
+    assert_eq!(ASKED.load(Ordering::SeqCst), 1);
+    scene::end(false);
+    ctl.asking_changed();
+    assert_eq!(shelves(), Vec::<String>::new(), "another account's are not shown");
+    events.finish();
 }

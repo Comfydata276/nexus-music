@@ -31,6 +31,17 @@ pub(crate) fn end(signed_in: bool) {
     *ENDED.lock().unwrap() = Some(signed_in);
 }
 
+static MORE: Mutex<bool> = Mutex::new(false);
+
+/// Whether the server says in its hello that it has suggestions and something to hear.
+pub(crate) fn has_more() {
+    *MORE.lock().unwrap() = true;
+}
+
+pub(crate) fn more() -> Option<bool> {
+    SERVER.lock().unwrap().is_some().then(|| *MORE.lock().unwrap())
+}
+
 /// None: no test's server is there.
 pub(crate) fn owns(of: Context) -> Option<bool> {
     SERVER.lock().unwrap().is_some().then(|| ENDED.lock().unwrap().unwrap_or(true) && context().same_session(of))
@@ -43,6 +54,7 @@ impl Drop for Scene {
     fn drop(&mut self) {
         *SERVER.lock().unwrap() = None;
         *ENDED.lock().unwrap() = None;
+        *MORE.lock().unwrap() = false;
         crate::search::set_current(None);
     }
 }

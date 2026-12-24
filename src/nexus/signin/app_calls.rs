@@ -26,6 +26,23 @@ pub(crate) fn lyrics_enabled() -> bool {
     LYRICS.load(Ordering::Acquire)
 }
 
+// Whether the server has suggestions and something to hear beside its requests.
+static ASKS_MORE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn asks_more() -> bool {
+    #[cfg(test)]
+    if let Some(offered) = crate::asks::scene::more() { return offered; }
+    ASKS_MORE.load(Ordering::Acquire)
+}
+
+/// Where the server that is signed in to gives out the sound of a file it holds.
+pub(crate) fn sound_address() -> Option<String> {
+    context()?;
+    let view = view();
+    let origin = view.record.saved.as_ref()?.get("nexus")?.as_str()?;
+    Some(format!("{origin}{}", nexus_core::nexus::asks::SOUND_PATH))
+}
+
 static NEXT_REQUEST: AtomicU64 = AtomicU64::new(0);
 /// C61 (K2): how much longer a call whose deed was written is waited for, past the 57 s: core's
 /// own limits end it well inside this (a parked answer's check, 18 s; a reconciliation, 10 s
@@ -131,7 +148,11 @@ pub(super) fn publish() {
     let stats_changed = STATS.swap(capabilities, Ordering::AcqRel) != capabilities;
     let lyrics = state.is_some() && machine.client.lyrics_search_supported();
     let previously = LYRICS.swap(lyrics, Ordering::AcqRel);
+    let more = state.is_some() && machine.client.asks_more_supported();
     drop(machine);
+    if ASKS_MORE.swap(more, Ordering::AcqRel) != more {
+        crate::controller::post(|ctl| ctl.asks_more_changed());
+    }
     let republish = {
         let mut prior = PUBLISHED.lock().unwrap_or_else(|poison| poison.into_inner());
         let republish = republish(*prior, (state, supported));

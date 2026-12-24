@@ -284,6 +284,10 @@ pub struct PageData {
     /// What each row of the Requests page is, and the heading above it where a part begins.
     #[serde(skip)]
     pub(crate) asked: Vec<beyond::Asked>,
+    /// The files on it that wait for somebody to say whether they are the right ones, as each
+    /// row of `asked` has them (`Asked::held`).
+    #[serde(skip)]
+    pub(crate) held: Vec<beyond::HeldFile>,
     #[serde(skip)]
     pub(crate) asked_sections: Vec<String>,
     /// More has arrived than is listed.
@@ -575,7 +579,7 @@ fn outside_artist(id: &str) -> PageData {
     let (connection, client) = match asking("Artist") { Ok(asking) => asking, Err(page) => return page };
     let Some(id) = nexus_core::nexus::asks::Mbid::new(id) else { return no_answer("Artist", nexus_core::nexus::asks::Trouble::NoAnswer) };
     match client.artist(id) {
-        Ok((artist, albums)) => beyond::artist(connection.number, &artist, albums, crate::search::current().as_deref()),
+        Ok((artist, albums, beside)) => beyond::artist(connection.number, &artist, albums, beside, crate::search::current().as_deref()),
         Err(trouble) => no_answer("Artist", trouble),
     }
 }
@@ -1266,20 +1270,20 @@ pub(crate) fn with_library_albums(page: &PageData, now: PageData) -> PageData {
     shown
 }
 
-/// Popular songs, biography and (with requests on) missing albums. The server gets popular
-/// songs and biography from Last.fm, which can take seconds, so the artist's own albums are
-/// on screen long before.
 /// The albums by an artist that the library doesn't have, or not all of, as a shelf to ask for
 /// them from. `mbid` is MusicBrainz's name for the artist, by the server or by the artist's id;
 /// without one nobody can say whose albums they would be.
 fn missing_albums(id: &str, mbid: &str, page: &mut PageData) {
     let Some(connection) = crate::requests::current() else { return };
     let Some(artist_id) = [mbid, id.strip_prefix("artist:mbid:").unwrap_or_default()].into_iter().find_map(nexus_core::nexus::asks::Mbid::new) else { return };
-    let Ok((artist, albums)) = crate::asks::Client::new(connection.context).artist(artist_id) else { return };
+    let Ok((artist, albums, _)) = crate::asks::Client::new(connection.context).artist(artist_id) else { return };
     let listed = page.clone();
     beyond::shelf(page, connection.number, &artist, albums, crate::search::current().as_deref(), |title| listed.has_artist_album(title));
 }
 
+/// Popular songs, biography and (with requests on) missing albums. The server gets popular
+/// songs and biography from Last.fm, which can take seconds, so the artist's own albums are
+/// on screen long before.
 fn artist_extras(client: &Client, id: &str, page: &PageData, publish: &mut dyn FnMut(PageData)) -> Option<PageData> {
     artist_extras_with(client, id, page, crate::requests::current().is_some(), publish)
 }

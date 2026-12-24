@@ -453,6 +453,7 @@ impl Controller {
             if let Some(page) = self.page_asked(&asked) {
                 entries.push(self.entry("open-asked", if matches!(page, crate::controller::Route::Album(_)) { "Go to album" } else { "Open album" }, icons.get_disc_3()));
             }
+            self.held_entries(&asked, &mut entries);
             if asked.may_take_back { entries.push(self.entry("take-off", "Take off the list", icons.get_x())); }
             if entries.is_empty() { return; }
             let (title, connection) = (asked.what.title().to_owned(), self.page.borrow().request_connection);

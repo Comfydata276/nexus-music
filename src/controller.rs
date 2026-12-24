@@ -23,6 +23,7 @@ use crate::subsonic::{ApiResult, Client, Playlist, Song};
 use crate::ui;
 
 mod asking;
+mod sampling;
 mod habits;
 mod december;
 pub(crate) mod lyric_search;
@@ -726,6 +727,7 @@ pub struct Controller {
     arrived_in_vain: RefCell<Option<(u64, String)>>,
     /// What is known of the person's requests, and what of them is still to be told.
     asking: asking::Asking,
+    sampling: sampling::Sampling,
     /// Counts ticks, to refresh the Requests page now and then while it's open.
     requests_ticks: Cell<u32>,
     requests_was_visible: Cell<bool>,
@@ -943,6 +945,7 @@ impl Controller {
             import_missing: RefCell::default(),
             arrived_in_vain: Default::default(),
             asking: Default::default(),
+            sampling: Default::default(),
             requests_ticks: Cell::new(0),
             requests_was_visible: Cell::new(true),
             device_name_typed: RefCell::new(None),
@@ -2971,6 +2974,7 @@ impl Controller {
         self.dismiss_prompt();
         crate::listening::dismiss(&self.ui);
         self.link_let_go();
+        self.silence_samples();
         // Stopping empties the queue, and an empty queue isn't kept. Being turned away by the
         // server is no reason to lose it, so the saved copy stays for the next sign-in.
         // (Signing out by choice removes it first.)
@@ -3997,6 +4001,8 @@ impl Controller {
                     mark: crate::pages::beyond::button(offer.mark),
                     number: offer.number.as_str().into(),
                     marked: offer.marked,
+                    may_sample: self.clip_of(offer).0,
+                    sample: self.clip_of(offer).1,
                 })
                 .collect::<Vec<_>>();
             if !anchored || !update_slots(&view.get_offers(), &offers) {
@@ -4041,6 +4047,7 @@ impl Controller {
         let old_map = std::mem::take(&mut self.track_view.borrow_mut().map);
         let marks_changed = self.page.borrow().lyric_matches != data.lyric_matches;
         let old = std::mem::replace(&mut *self.page.borrow_mut(), data);
+        self.show_samples();
         if !same_tracks {
             // A change to the list on screen draws only the rows it changes, where they are
             // few (B6).
@@ -4764,6 +4771,9 @@ impl Controller {
             row.may_play = asked.own.is_some();
             row.may_try_now = asked.may_try_again;
             row.may_take_off = asked.may_take_back;
+            row.may_check = asked.may_list();
+            row.held_from = asked.held.start as i32;
+            row.held_count = asked.held.len() as i32;
         }
         row
     }
@@ -4804,6 +4814,9 @@ impl Controller {
             may_play: false,
             may_try_now: false,
             may_take_off: false,
+            may_check: false,
+            held_from: 0,
+            held_count: 0,
         }
     }
 
@@ -5568,6 +5581,21 @@ impl Controller {
         view.on_try_now(|index| {
             with(|ctl| ctl.request_row(index, asking::RowPress::TryNow));
         });
+        view.on_check(|index| {
+            with(|ctl| ctl.request_row(index, asking::RowPress::List));
+        });
+        view.on_held_listen(|at| {
+            with(|ctl| ctl.held_pressed(at, asking::HeldPress::Listen));
+        });
+        view.on_held_keep(|at| {
+            with(|ctl| ctl.held_pressed(at, asking::HeldPress::Keep));
+        });
+        view.on_held_another(|at| {
+            with(|ctl| ctl.held_pressed(at, asking::HeldPress::Another));
+        });
+        view.on_offer_sample(|index| {
+            with(|ctl| ctl.press_clip_of(index as usize));
+        });
         view.on_show_arrived(|| {
             with(|ctl| ctl.show_arrived());
         });
@@ -5882,6 +5910,13 @@ fn update_slots<T: Clone + PartialEq + 'static>(model: &ModelRc<T>, rows: &[T]) 
         }
     }
     true
+}
+
+/// Puts these in a list on screen, in place where it can: a button under the mouse stays.
+fn show_rows<T: Clone + PartialEq + 'static>(model: &ModelRc<T>, rows: &[T], set: impl FnOnce(ModelRc<T>)) {
+    if model.row_count() != rows.len() || !update_slots(model, rows) {
+        set(ModelRc::new(VecModel::from(rows.to_vec())));
+    }
 }
 
 fn cards_model(cards: &[CardData]) -> ModelRc<ui::Card> {

@@ -1,6 +1,6 @@
 use super::*;
 use nexus_core::nexus::account::RequestId;
-use nexus_core::nexus::asks::{Album, Mbid, Refusal, Row, Song, State, Text};
+use nexus_core::nexus::asks::{Album, Doubt, Held, HeldId, Story, Mbid, Refusal, Row, Song, State, Text};
 
 const ON: u64 = 7;
 
@@ -165,7 +165,7 @@ fn an_artist_offers_all_albums_at_once_but_not_the_singles() {
     let single = FoundAlbum { single: true, ..album_of(103, "Isobar") };
     let have = FoundAlbum { have: true, ..album_of(101, "Lanterns") };
     let albums = vec![album_of(100, "Cartography of Rain"), have, album_of(102, "Tides"), single];
-    let mut page = artist(ON, &artist_of(1, "Brindle Hollow"), albums, Some(&index()));
+    let mut page = artist(ON, &artist_of(1, "Brindle Hollow"), albums, Beside::default(), Some(&index()));
     mark(&mut page, &known(Vec::new()), None);
     assert_eq!(cards(&page), [("Albums", vec![("Cartography of Rain", "1998"), ("Lanterns", "1998"), ("Tides", "1998")]), ("Singles and EPs", vec![("Isobar", "1998")])]);
     assert_eq!((page.action.as_str(), page.meta.as_str()), ("Request all 2 albums", "the folk trio"));
@@ -199,7 +199,7 @@ fn the_requests_page_has_its_parts_each_with_a_heading_and_what_its_buttons_do()
     let of = |n: u64, title: &str| What::Song(song(n, title).song);
     let rows = vec![row(5, of(5, "Tide"), State::Failed), row(4, of(4, "Fog"), State::Coming), row(3, of(3, "Dew"), State::Asked), row(2, of(1, "Isobar"), State::Here), row(1, of(9, "Gone"), State::Here)];
     let known = known(rows);
-    let page = requests(&known.page(2_000, false), ON, Some(&index()));
+    let page = requests(&known.page(2_000, false), ON, Some(&index()), None);
     assert_eq!(page.songs.iter().map(|song| song.title.as_str()).collect::<Vec<_>>(), ["Isobar", "Gone", "Fog", "Dew", "Tide"]);
     assert_eq!(page.asked_sections, ["Arrived", "", "On their way (2)", "", "Couldn't get (1)"]);
     assert_eq!((page.songs[2].artist.as_str(), &page.song_notes[1..3]), ("Brindle Hollow", &["In your library".to_owned(), "Downloading".to_owned()][..]));
@@ -210,7 +210,7 @@ fn the_requests_page_has_its_parts_each_with_a_heading_and_what_its_buttons_do()
 
 #[test]
 fn the_words_of_the_page_are_in_place_of_the_rows_or_above_them() {
-    let of = |known: &Known| { let page = requests(&known.page(0, false), ON, None); (page.songs.len(), page.empty, page.notice) };
+    let of = |known: &Known| { let page = requests(&known.page(0, false), ON, None, None); (page.songs.len(), page.empty, page.notice) };
     let mut fresh = Known::default();
     fresh.select(ON);
     assert_eq!(of(&fresh), (0, "Checking requests…".into(), String::new()));
@@ -258,4 +258,66 @@ fn an_open_album_says_what_came_since_it_was_read() {
     let mut page = album(ON, part, &songs, Some(&index()));
     mark(&mut page, &known(Vec::new()), Some(&index()));
     assert_eq!((page.meta.as_str(), came_since(&page)), ("1998 • 2 of 9 here", None));
+}
+
+/// The songs of theirs people play most above the albums, who is like them below, and what is
+/// written of them last; and nothing of it from a server that says nothing.
+#[test]
+fn an_artist_has_their_popular_songs_who_is_like_them_and_their_story() {
+    let beside = Beside {
+        popular: (1..=8).map(|n| song(n, &format!("Song {n}"))).collect(),
+        similar: vec![artist_of(5, "Saffron Pylon")],
+        story: Story::new("Three siblings.\nThey met at sea."),
+    };
+    let mut page = artist(ON, &artist_of(1, "Brindle Hollow"), vec![album_of(100, "Cartography of Rain")], beside, Some(&index()));
+    mark(&mut page, &known(Vec::new()), None);
+    assert_eq!((page.offers_heading.as_str(), page.offers.len()), ("Popular", 5));
+    assert_eq!((page.offers[0].mark, page.offers[4].mark), (Mark::Here, Mark::Free), "each with its own button");
+    assert_eq!(cards(&page).iter().map(|(title, cards)| (*title, cards.len())).collect::<Vec<_>>(), [("Albums", 1), ("Similar artists", 1)]);
+    assert_eq!(page.about, "Three siblings.\nThey met at sea.");
+    let plain = artist(ON, &artist_of(1, "Brindle Hollow"), vec![], Beside::default(), None);
+    assert!(plain.offers.is_empty() && plain.tail.is_empty() && plain.about.is_empty());
+}
+
+#[test]
+fn home_has_a_shelf_of_suggested_artists_only_while_there_are_any() {
+    let mut page = PageData { shelves: vec![ShelfData { title: "Made for you".into(), ..Default::default() }], ..Default::default() };
+    let before = page.clone();
+    let one = Suggestion { artist: artist_of(5, "Saffron Pylon"), because: vec![text("Juniper Static"), text("Vesna Karrow")] };
+    for _ in 0..2 {
+        suggest(&mut page, &[&one]);
+        assert_eq!(page.shelves.iter().map(|shelf| shelf.title.as_str()).collect::<Vec<_>>(), ["Made for you", "Artists you might like"]);
+    }
+    let card = &page.shelves[1].cards[0];
+    assert_eq!((card.title.as_str(), card.subtitle.as_str(), card.kind), ("Saffron Pylon", "Like Juniper Static and Vesna Karrow", Kind::OutsideArtist));
+    suggest(&mut page, &[]);
+    assert_eq!(page, before);
+}
+
+/// A song's file is under its row; an album's are once its row is opened; nobody's are who may
+/// not decide.
+#[test]
+fn the_files_that_need_a_check_are_under_the_rows_they_were_found_for() {
+    let held = |n: u64, title: &str| Held { held: HeldId::new(&format!("job-{n}")).unwrap(), found_ms: n, title: text(title), doubts: vec![Doubt::Longer] };
+    let checks = |n: u64, what: What, files: Vec<Held>| Row { held: files, may_decide: true, ..row(n, what, State::Check) };
+    let album = What::Album(album_of(100, "Cartography of Rain").album);
+    let rows = vec![checks(2, album, vec![held(1, "Isobar"), held(2, "Slow Rain")]), checks(1, What::Song(song(8, "Fog").song), vec![held(3, "Fog")])];
+    let known = known(rows.clone());
+    let of = |listed: Option<u64>| {
+        let page = requests(&known.page(2_000, false), ON, None, listed.map(|n| RowId(n.try_into().unwrap())));
+        let rows: Vec<_> = page.asked.iter().map(|asked| (asked.row.0.get(), asked.may_list(), page.held[asked.held.clone()].iter().map(|file| (file.title.clone(), file.words.clone())).collect::<Vec<_>>())).collect();
+        rows
+    };
+    let file = |title: &str, words: &str| (title.to_owned(), words.to_owned());
+    let mut closed = of(None);
+    closed.sort_by_key(|row| row.0);
+    assert_eq!(closed, [(1, false, vec![file("Fog", "")]), (2, true, vec![])]);
+    let mut open = of(Some(2));
+    open.sort_by_key(|row| row.0);
+    assert_eq!(open[1], (2, true, vec![file("Isobar", "It's longer than the song"), file("Slow Rain", "It's longer than the song")]));
+    assert_eq!(open[0].2, [file("Fog", "")]);
+
+    let theirs: Vec<Row> = rows.into_iter().map(|row| Row { may_decide: false, ..row }).collect();
+    let page = requests(&self::known(theirs).page(2_000, false), ON, None, Some(RowId(2.try_into().unwrap())));
+    assert!(page.held.is_empty() && page.asked.iter().all(|asked| !asked.may_list()));
 }

@@ -47,6 +47,20 @@ export struct Track {
     may-play: bool,
     may-try-now: bool,
     may-take-off: bool,
+    // An album with songs that need a check: "Check", and "Hide" while they are listed.
+    may-check: bool,
+    // The files listed under it, in View.held.
+    held-from: int,
+    held-count: int,
+}
+
+// A file under a row of the Requests page that may not be the right one.
+export struct HeldFile {
+    // The song it is held for, and what doesn't fit; nothing where the row says both itself.
+    title: string,
+    words: string,
+    // 0: quiet, 1: asked for, 2: it is being heard.
+    mark: int,
 }
 
 export struct Card {
@@ -83,6 +97,9 @@ export struct Offer {
     requested: bool,
     // The song this album's page was opened for.
     marked: bool,
+    // Thirty seconds of it can be heard; and 1: they are asked for, 2: they are being heard.
+    may-sample: bool,
+    sample: int,
 }
 
 // A figure at the top of a page, e.g. "312" over "hours listened".
@@ -490,6 +507,14 @@ export global View {
     callback play-asked(index: int);
     callback try-now(index: int);
     callback take-off(index: int);
+    callback check(index: int);
+    // The files that need a check, as the rows have them, and their buttons.
+    in property <[HeldFile]> held;
+    in property <bool> samples-offered;
+    callback held-listen(at: int);
+    callback held-keep(at: int);
+    callback held-another(at: int);
+    callback offer-sample(index: int);
     // More has arrived than is listed; and all of it being wanted.
     in property <bool> more-arrived;
     callback show-arrived();

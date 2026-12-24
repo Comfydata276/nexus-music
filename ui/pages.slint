@@ -8,7 +8,7 @@ import { Listening } from "listening.slint";
 import { RecapChoice } from "recap.slint";
 import { Jam, Keeps } from "jam.slint";
 import { Icons } from "icons.slint";
-import { App, Held, PasswordMatch, View, HabitChart, Player, Linked, Lyrics, Settings, Covers, Card, CardKind, Shelf, Offer, Offered, Page, QualityOption, ThemeOption, Track, DeviceRow, Menu } from "types.slint";
+import { App, Held, PasswordMatch, View, HabitChart, Player, Linked, Lyrics, Settings, Covers, Card, CardKind, Shelf, HeldFile, Offer, Offered, Page, QualityOption, ThemeOption, Track, DeviceRow, Menu } from "types.slint";
 import { Icon, IconButton, PlayButton, TextButton, LinkText, Cover, Field, PasswordConfirmation, Toggle, ChipRow, Segmented, Select, Slider, MediaCard, TrackRow, PageStatus, HoverIntent, SkeletonRows, ScrollThumb, ChoiceKeys, FocusRing } from "widgets.slint";
 
 // Cover, title and summary at the top of an album, playlist or artist.
@@ -594,12 +594,13 @@ component OfferRow inherits Rectangle {
     in property <Offer> offer;
     callback activated;
     callback request;
+    callback sample;
     callback menu(x: length, y: length);
     // Offered for a playlist from the library, not from beyond it.
     property <bool> own: self.offer.song != "";
     property <bool> settled: self.own ? self.offer.requested : self.offer.mark == Offered.requested || self.offer.mark == Offered.here;
     // On an album's own page the album needn't be named.
-    property <string> about: !self.own && self.offer.mark == Offered.asking ? "Asking…" : self.offer.about;
+    property <string> about: self.offer.sample == 2 ? "Preview" : !self.own && self.offer.mark == Offered.asking ? "Asking…" : self.offer.about;
 
     height: 56px;
     border-radius: 6px;
@@ -698,6 +699,20 @@ component OfferRow inherits Rectangle {
             horizontal-alignment: right;
             vertical-alignment: center;
             accessible-role: none;
+        }
+
+        // On an album's own page, and wherever it is being heard; elsewhere it is in the menu.
+        if root.offer.may-sample && (root.offer.number != "" || root.offer.sample != 0): VerticalLayout {
+            alignment: center;
+            IconButton {
+                width: 36px;
+                height: 36px;
+                icon: root.offer.sample == 0 ? Icons.play-fill : Icons.square;
+                icon-size: 16px;
+                keyboard: true;
+                label: root.offer.sample == 0 ? "Play 30 seconds of “" + root.offer.title + "”" : "Stop";
+                clicked => { root.sample(); }
+            }
         }
 
         VerticalLayout {
@@ -1000,6 +1015,7 @@ component OffersBlock inherits VerticalLayout {
             offer: offer;
             activated => { View.offer-activated(index); }
             request => { View.offer-request(index); }
+            sample => { View.offer-sample(index); }
             menu(x, y) => { View.offer-menu(index, x, y); }
         }
     }
@@ -1010,6 +1026,60 @@ component OffersBlock inherits VerticalLayout {
             min-width: 0px;
             preferred-width: 0px;
             shelf: shelf;
+        }
+    }
+}
+
+// A file that may not be the right one, under what it was found for: what doesn't fit, and the
+// three things to do about it. They have a line of their own, so that none is cut off.
+component HeldRow inherits VerticalLayout {
+    in property <int> at;
+    in property <HeldFile> file;
+    in property <string> of;
+    property <string> name: self.file.title != "" ? self.file.title : self.of;
+    padding-left: 64px;
+    padding-right: 8px;
+    padding-bottom: 10px;
+    spacing: 6px;
+
+    if root.file.words != "": Text {
+        text: root.file.title + " • " + root.file.words;
+        color: Theme.muted;
+        font-size: 13px;
+        wrap: word-wrap;
+    }
+
+    HorizontalLayout {
+        alignment: start;
+        spacing: 8px;
+
+        if View.samples-offered || root.file.mark != 0: TextButton {
+            text: root.file.mark == 0 ? "Listen" : "Stop";
+            busy: root.file.mark == 1;
+            compact: true;
+            keyboard: true;
+            accessible-description: root.name;
+            clicked => { View.held-listen(root.at); }
+        }
+        TextButton {
+            text: "Keep it";
+            compact: true;
+            keyboard: true;
+            accessible-description: root.name;
+            clicked => { View.held-keep(root.at); }
+        }
+        TextButton {
+            text: "Find another";
+            compact: true;
+            keyboard: true;
+            accessible-description: root.name;
+            clicked => { View.held-another(root.at); }
+        }
+        if root.file.mark == 2: Text {
+            text: "Preview";
+            color: Theme.accent-bright;
+            font-size: 13px;
+            vertical-alignment: center;
         }
     }
 }
@@ -1027,6 +1097,7 @@ component RequestRow inherits VerticalLayout {
     callback play;
     callback try-now;
     callback take-off;
+    callback check;
 
     if root.track.section != "": HorizontalLayout {
         // (The row's own place is 12 px in from the page's side.)
@@ -1128,6 +1199,15 @@ component RequestRow inherits VerticalLayout {
                         clicked => { root.try-now(); }
                     }
                 }
+                if root.track.may-check: VerticalLayout {
+                    alignment: center;
+                    TextButton {
+                        text: root.track.held-count > 0 ? "Hide" : "Check";
+                        compact: true;
+                        keyboard: true;
+                        clicked => { root.check(); }
+                    }
+                }
                 if root.track.may-take-off: VerticalLayout {
                     alignment: center;
                     TextButton {
@@ -1139,6 +1219,12 @@ component RequestRow inherits VerticalLayout {
                 }
             }
         }
+    }
+
+    for index in root.track.held-count: HeldRow {
+        at: root.track.held-from + index;
+        file: View.held[root.track.held-from + index];
+        of: root.track.title;
     }
 }
 
@@ -1526,6 +1612,7 @@ export component StackPage inherits Rectangle {
                     play => { View.play-asked(index); }
                     try-now => { View.try-now(index); }
                     take-off => { View.take-off(index); }
+                    check => { View.check(index); }
                 }
                 if App.route != "requests": TrackRow {
                     track: track;
@@ -1806,6 +1893,7 @@ export component TrackListPage inherits Rectangle {
                     offer: offer;
                     activated => { View.offer-activated(index); }
                     request => { View.offer-request(index); }
+                    sample => { View.offer-sample(index); }
                     menu(x, y) => { View.offer-menu(index, x, y); }
                 }
             }

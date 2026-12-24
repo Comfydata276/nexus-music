@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 
-use nexus_core::nexus::asks::{self, Found, FoundAlbum, FoundArtist, FoundSong, Known, Mark, Page, Picture, RowId, Trouble, UnderAlbum, UnderSong, What};
+use nexus_core::nexus::asks::{self, Beside, Found, FoundAlbum, FoundArtist, FoundSong, Known, Mark, Page, Picture, RowId, Suggestion, This, Trouble, UnderAlbum, UnderSong, What};
 
 use super::{CardData, Kind, OfferData, PageData, ShelfData};
 use crate::asks::Here;
@@ -120,8 +120,12 @@ pub(crate) fn searched(base: &PageData, connection: u64, found: Result<Found, Tr
 }
 
 /// An artist as the wider world knows them: what they have released, the library's own opening
-/// as usual and the rest there to be asked for.
-pub(crate) fn artist(connection: u64, artist: &FoundArtist, albums: Vec<FoundAlbum>, index: Option<&Index>) -> PageData {
+/// as usual and the rest there to be asked for. Above it their songs people play most, below it
+/// who is like them and what is written of them, each if there is any.
+pub(crate) fn artist(connection: u64, artist: &FoundArtist, albums: Vec<FoundAlbum>, beside: Beside, index: Option<&Index>) -> PageData {
+    let own = Here::of(index);
+    let popular: Vec<OfferData> = beside.popular.into_iter().take(asks::POPULAR_SHOWN).map(|song| song_row(&UnderSong::of(song, &own))).collect();
+    let similar = ShelfData { title: "Similar artists".into(), cards: beside.similar.iter().map(artist_card).collect(), ..Default::default() };
     let albums: Vec<UnderAlbum> = under_albums(albums, index);
     let cards = |single: bool| -> Vec<CardData> { albums.iter().filter(|album| album.found.single == single).map(|album| album_card(album, index, true)).collect() };
     let shelves = [("Albums", cards(false)), ("Singles and EPs", cards(true))];
@@ -133,7 +137,11 @@ pub(crate) fn artist(connection: u64, artist: &FoundArtist, albums: Vec<FoundAlb
         cover_round: true,
         empty: if albums.is_empty() { "No releases were found for this artist.".into() } else { String::new() },
         tail: shelves.into_iter().filter(|(_, cards)| !cards.is_empty())
-            .map(|(title, cards)| ShelfData { title: title.into(), wrap: true, cards, ..Default::default() }).collect(),
+            .map(|(title, cards)| ShelfData { title: title.into(), wrap: true, cards, ..Default::default() })
+            .chain(Some(similar).filter(|shelf| !shelf.cards.is_empty())).collect(),
+        offers_heading: "Popular".into(),
+        offers: popular,
+        about: beside.story.map(|story| story.as_str().to_owned()).unwrap_or_default(),
         artist_id: artist.artist_id.as_str().into(),
         local: true,
         request_connection: connection,
@@ -285,6 +293,15 @@ pub(crate) fn came_since(page: &PageData) -> Option<(bool, usize)> {
     (now.0 || now.1 > beyond.here).then_some(now)
 }
 
+/// The shelf of artists somebody might like, put last on Home, or taken off it where there is
+/// nobody to suggest.
+pub(crate) fn suggest(page: &mut PageData, artists: &[&Suggestion]) {
+    page.shelves.retain(|shelf| shelf.title != asks::SUGGESTED_TITLE);
+    if artists.is_empty() { return; }
+    let cards = artists.iter().map(|one| CardData { subtitle: one.line(), ..artist_card(&one.artist) }).collect();
+    page.shelves.push(ShelfData { title: asks::SUGGESTED_TITLE.into(), cards, ..Default::default() });
+}
+
 // ---- the Requests page ----------------------------------------------------------------------------
 
 /// A row of the page: what its buttons and its menu act on.
@@ -296,10 +313,33 @@ pub(crate) struct Asked {
     pub may_try_again: bool,
     /// Where it is in the library, once this PC's copy has it.
     pub own: Option<String>,
+    /// The files that need a check, which this person may decide on.
+    pub to_check: usize,
+    /// Where those that are listed under the row are in the page's `held`. (A song's always is;
+    /// an album's are once "Check" is pressed.)
+    pub held: std::ops::Range<usize>,
 }
 
-/// The page as core lays it out, in the window's list of songs.
-pub(crate) fn requests(asked: &Page<'_>, connection: u64, index: Option<&Index>) -> PageData {
+impl Asked {
+    /// "Check" and "Hide": an album can have many.
+    pub fn may_list(&self) -> bool {
+        self.to_check > 0 && matches!(self.what, What::Album(_))
+    }
+}
+
+/// A file under a row, with its buttons.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HeldFile {
+    pub this: This,
+    /// The song it is held for.
+    pub title: String,
+    /// What doesn't fit. Empty for a song: its row says so already.
+    pub words: String,
+}
+
+/// The page as core lays it out, in the window's list of songs. `listed`: the album whose files
+/// to check are listed.
+pub(crate) fn requests(asked: &Page<'_>, connection: u64, index: Option<&Index>, listed: Option<RowId>) -> PageData {
     let mut page = PageData { request_connection: connection, more_arrived: asked.more_arrived, ..super::opening_requests() };
     let own = Here::of(index);
     for section in &asked.sections {
@@ -312,9 +352,17 @@ pub(crate) fn requests(asked: &Page<'_>, connection: u64, index: Option<&Index>)
                 ..Default::default()
             });
             page.song_notes.push(shown.line.clone());
+            let files = if shown.may_decide { shown.row.held.as_slice() } else { &[] };
+            let album = matches!(what, What::Album(_));
+            let from = page.held.len();
+            if !album || listed == Some(shown.row.row) {
+                page.held.extend(files.iter().map(|file| HeldFile {
+                    this: file.this(shown.row.row), title: file.title.as_str().into(), words: if album { file.words() } else { String::new() },
+                }));
+            }
             page.asked.push(Asked {
                 row: shown.row.row, what: what.clone(), may_take_back: shown.may_take_back, may_try_again: shown.may_try_again,
-                own: shown.here.then(|| what.own(&own)).flatten(),
+                own: shown.here.then(|| what.own(&own)).flatten(), to_check: files.len(), held: from..page.held.len(),
             });
             page.asked_sections.push(if at == 0 { section.title.clone() } else { String::new() });
         }

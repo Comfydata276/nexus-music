@@ -24,7 +24,8 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::{Time, TimeBase};
 
 use super::dsp::{Controls, EQ_BANDS, Effects, soft_clip};
-use super::source::{Download, Interrupt};
+use super::source::{Address, Download, Interrupt};
+use crate::asks::sound::SoundAt;
 use crate::diagnostics::{FaultShape, SoundOutput};
 use crate::songcache::Least;
 use crate::subsonic::Client;
@@ -46,7 +47,7 @@ pub struct TrackRequest {
     /// When streaming: where to keep the file once it has all arrived, so it needn't be
     /// fetched again, and by what the whole song is known.
     pub keep: Option<(PathBuf, Least)>,
-    pub url: String,
+    pub url: Address,
     /// True when the server sends the original file, which supports byte ranges.
     pub ranged: bool,
     /// File extension, to help format detection.
@@ -66,6 +67,26 @@ pub struct TrackRequest {
     /// A retry of the song after a try that ended because its connection went silent: a
     /// conversion that brings nothing at all is given up on sooner (see `Download::start`).
     pub after_silence: bool,
+}
+
+impl TrackRequest {
+    /// Something heard by itself, from its start to its end.
+    pub fn sample(token: u64, at: SoundAt) -> TrackRequest {
+        TrackRequest {
+            token,
+            local: None,
+            keep: None,
+            suffix: at.suffix().into(),
+            url: Address::Sample(Arc::new(at)),
+            ranged: true,
+            gain: 1.0,
+            start_secs: 0.0,
+            base_secs: 0.0,
+            duration_secs: 0.0,
+            continues: false,
+            after_silence: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -212,6 +233,8 @@ pub(super) struct Shared {
     in_place: AtomicU64,
     /// Set by the device error callback when the stream must be rebuilt.
     pub(super) rebuild: AtomicBool,
+    /// A device held for this player alone is given back at the next pause without waiting.
+    let_go: AtomicBool,
     /// Seconds of overlap between one track and the next; 0 for none.
     crossfade: AtomicU32,
     effects: Controls,
@@ -230,6 +253,7 @@ impl Shared {
             decoding: AtomicU64::new(0),
             in_place: AtomicU64::new(0),
             rebuild: AtomicBool::new(false),
+            let_go: AtomicBool::new(false),
             crossfade: AtomicU32::new(0f32.to_bits()),
             effects: Controls::new(),
         }
@@ -425,6 +449,13 @@ impl Engine {
 
     pub fn set_playing(&self, playing: bool) {
         self.shared.playing.store(playing, Ordering::Relaxed);
+        let _ = self.tx.send(Cmd::Wake);
+    }
+
+    /// Paused, for something else of this app's to be heard: a device held for this player alone
+    /// is given back now, not after a while.
+    pub fn let_go(&self) {
+        self.shared.let_go.store(true, Ordering::Relaxed);
         let _ = self.tx.send(Cmd::Wake);
     }
 
@@ -835,6 +866,7 @@ impl Worker {
         // Suspend the device after a long pause; resume on play.
         let playing = self.shared.playing.load(Ordering::Relaxed);
         if playing {
+            self.shared.let_go.store(false, Ordering::Relaxed);
             self.paused_since = None;
             if self.suspended {
                 if let Some(Output::Device(stream)) = &self.output {
@@ -851,7 +883,7 @@ impl Worker {
         } else {
             let since = *self.paused_since.get_or_insert_with(Instant::now);
             #[cfg(windows)]
-            if matches!(self.output, Some(Output::Exclusive(_))) && since.elapsed() > EXCLUSIVE_RELEASE_AFTER {
+            if matches!(self.output, Some(Output::Exclusive(_))) && (since.elapsed() > EXCLUSIVE_RELEASE_AFTER || self.shared.let_go.load(Ordering::Relaxed)) {
                 // Don't keep other apps silent while nothing is playing.
                 self.output = None;
             }
@@ -1828,7 +1860,7 @@ mod tests {
             token,
             local: Some(path),
             keep: None,
-            url: String::new(),
+            url: String::new().into(),
             ranged: true,
             suffix: name.rsplit('.').next().unwrap().to_string(),
             gain: 1.0,
@@ -1922,11 +1954,22 @@ mod tests {
         Client::new(&address, "someone", "secret")
     }
 
+    /// A file the server holds for a check, heard by itself: all of it, though nothing says
+    /// what kind of file it is.
+    #[test]
+    fn a_held_file_is_played_from_its_start_to_its_end() {
+        let base = mp3_server(true, longer_mp3());
+        let held = |address: &str| SoundAt::Held { address: format!("{address}/sound"), ticket: nexus_core::nexus::asks::Ticket::new(&"5e".repeat(32)).unwrap() };
+        let frames = played("held", TrackRequest::sample(1, held(base.server())), |_| {});
+        assert!(frames.len() > 90_000, "{} frames came out", frames.len());
+        assert!(quietest(&frames) > 0.01);
+    }
+
     /// A conversion asked for, as a streaming quality below lossless does, starting `from`
     /// seconds in.
     fn conversion(client: &Client, from: f64) -> TrackRequest {
         let url = client.stream_url("song-1", 320, from as u32);
-        TrackRequest { local: None, url, ranged: false, suffix: "mp3".into(), base_secs: from, duration_secs: 2.0, ..track(1, "g.mp3", MP3) }
+        TrackRequest { local: None, url: url.into(), ranged: false, suffix: "mp3".into(), base_secs: from, duration_secs: 2.0, ..track(1, "g.mp3", MP3) }
     }
 
     /// Waits for the track to be heard, and gives where it was then.
@@ -1994,7 +2037,7 @@ mod tests {
         let client = Client::new(&address, "someone", "secret");
         let url = client.stream_url("song-1", if ranged { 0 } else { 320 }, 0);
         let request = TrackRequest {
-            local: None, url, ranged, suffix: "mp3".into(), duration_secs: 240.0,
+            local: None, url: url.into(), ranged, suffix: "mp3".into(), duration_secs: 240.0,
             ..track(1, &format!("{name}.mp3"), MP3)
         };
         let dir = std::env::temp_dir().join(format!("nexus-engine-test-{}-{name}", std::process::id()));
