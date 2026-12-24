@@ -365,6 +365,72 @@ class ReleaseBetaChecks(unittest.TestCase):
         self.rig.receipt()
         self.assertNotIn("scripts/check", self.passes("--one-host").split("Would now")[1])
 
+    # ---- 1.x is not published before the live switch ------------------------------------------------
+    # (Every case has all else a beta needs: the gate's PASS on this commit, the branch pushed and a
+    # number above every one published. Only the stop is left to refuse it.)
+    STOPPED = "1.x is not published before the live switch"
+    WORD = "--owner-said-publish="
+
+    def one_x(self):
+        self.rig.cargo_version("1.0.0")
+        self.rig.receipt()
+
+    def test_a_1x_beta_with_all_else_in_order_is_refused(self):
+        self.one_x()
+        for args in (["1.0.0"], ["--one-host", "1.0.1"], ["2.0.0"], [], ["--one-host"]):
+            with self.subTest(args=args):
+                said = self.refuses(self.STOPPED, *args)
+                self.assertIn("Nothing was built or published.", said)
+                self.assertNotIn(self.WORD, said, "the refusal must not hand over the way round it")
+
+    def test_a_1x_beta_for_real_is_refused_before_github_is_asked(self):
+        self.one_x()
+        said = self.refuses(self.STOPPED, "1.0.0", dry=False, stand_in=False)
+        self.assertNotIn("Couldn't ask GitHub", said)
+
+    def test_the_owners_word_is_for_the_very_version_published(self):
+        self.one_x()
+        said = self.passes(self.WORD + "1.0.1", "--one-host", "1.0.1")
+        self.assertIn(f"All checks passed for 1.0.1 at {self.rig.commit}", said)
+        self.assertIn("1.x, on the owner's word for 1.0.1", said)
+        self.assertIn("All checks passed for 1.0.0", self.passes(self.WORD + "1.0.0"))
+        for word, args in (("1.0.1", ["1.0.2"]), ("1.0.0", ["1.0.1"]), ("1.0.1", []), ("1", ["1.0.1"]), ("", ["1.0.1"]),
+                           ("yes", ["1.0.1"]), ("1.0.10", ["1.0.1"]), ("1.0.*", ["1.0.1"])):
+            with self.subTest(word=word, args=args):
+                self.refuses("The owner's word was given for", self.WORD + word, *args)
+        self.refuses("Unknown option", self.WORD[:-1], "1.0.1")
+        self.refuses("given twice", self.WORD + "1.0.1", self.WORD + "1.0.1", "1.0.1")
+
+    def test_the_word_takes_the_place_of_no_other_check(self):
+        self.one_x()
+        self.rig.no_receipt()
+        self.refuses("No passed full gate on exactly", self.WORD + "1.0.1", "1.0.1")
+        self.rig.receipt()
+        self.rig.publish("v1.0.1")
+        self.refuses("Version 1.0.1 is already released.", self.WORD + "1.0.1", "1.0.1")
+        self.refuses("Version 1.0.0 isn't above 1.0.1", self.WORD + "1.0.0", "1.0.0")
+
+    def test_neither_line_goes_out_under_the_others_number_whatever_is_said(self):
+        self.one_x()
+        self.refuses("Cargo.toml says 1.0.0", "0.41.31")
+        self.refuses("Cargo.toml says 1.0.0", self.WORD + "0.41.31", "0.41.31")
+        self.rig.cargo_version("0.41.30")
+        self.rig.receipt()
+        self.refuses("Cargo.toml says 0.41.30", "1.0.0")
+        self.refuses("Cargo.toml says 0.41.30", self.WORD + "1.0.0", "1.0.0")
+
+    def test_the_word_has_no_place_in_0x(self):
+        self.refuses("is for 1.x only", self.WORD + "0.41.31", "0.41.31")
+
+    def test_this_tree_as_it_stands_is_refused(self):
+        # (setUp gives the scratch clone a 0.x number; here it has the one this commit really has.)
+        real = run("git", "show", "HEAD:Cargo.toml", cwd=TREE).stdout
+        version = next(line for line in real.splitlines() if line.startswith("version")).split('"')[1]
+        self.assertFalse(version.startswith("0."), "this is the 1.x line")
+        self.rig.cargo_version(version)
+        self.rig.receipt()
+        self.refuses(self.STOPPED)
+
     # ---- the stand-in is for tests only -------------------------------------------------------------
     def test_the_stand_in_is_only_for_a_dry_run_and_a_local_remote(self):
         self.refuses("give --dry-run", "0.41.31", dry=False)

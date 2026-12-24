@@ -11,6 +11,13 @@
 # are given their numbers at build time (scripts/release-beta) and no longer move Cargo.toml, so
 # a gap in their numbers could otherwise let a Stable go out below a beta, which copies on that
 # beta would never be offered. scripts/test_release.py runs this script whole against stand-ins.
+# 1.x is NOT published before the live switch: a version that doesn't begin with "0." is refused
+# before anything is asked or built, in a dry run too, since every installed 0.x copy would be
+# offered it. Publishing any 1.x also ends 0.x repairs (they would be below it). Only once the
+# owner has said yes to this very version, for this one run:
+#   --owner-said-publish=<that version, in full>
+# It takes the place of no other check, and nothing in the environment stands for it. After the
+# live switch the stop is taken out here and in scripts/release-beta.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 version="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
@@ -19,8 +26,11 @@ refuse() { echo "$* Nothing was built or published. Usage: $usage" >&2; exit 1; 
 dry=""
 notes=""
 given_notes=""
+said=""
+owner_said=""
 for word in "$@"; do
   case "$word" in
+    --owner-said-publish=*) [ -z "$said" ] || refuse "--owner-said-publish given twice."; said=1; owner_said="${word#*=}" ;;
     --dry-run) [ -z "$dry" ] || refuse "--dry-run given twice."; dry=1 ;;
     -*) refuse "Unknown option $word." ;;
     *) [ -z "$given_notes" ] || refuse "Give one notes file at most."; given_notes=1; notes="$word" ;;
@@ -28,6 +38,14 @@ for word in "$@"; do
 done
 if [ -n "$given_notes" ] && { [ ! -f "$notes" ] || [ ! -s "$notes" ]; }; then
   refuse "\"$notes\" isn't a file with the release notes in it."
+fi
+# The stop on 1.x (above).
+if [[ "$version" == 0.* ]]; then
+  [ -z "$said" ] || refuse "--owner-said-publish is for 1.x only, and this is $version."
+elif [ -z "$said" ]; then
+  refuse "This is $version, and 1.x is not published before the live switch: every installed 0.x copy would be offered it, and no 0.x repair could follow. The top of scripts/release says who decides."
+elif [ "$owner_said" != "$version" ]; then
+  refuse "The owner's word was given for \"$owner_said\", not for $version."
 fi
 
 if [ -n "$(git status --porcelain)" ]; then
@@ -97,6 +115,7 @@ else
 fi
 if [ -n "$dry" ]; then
   echo "All checks passed for $version at $commit (highest published: ${highest:-none})."
+  [ -z "$said" ] || echo "This is 1.x, on the owner's word for $version: installed 0.x copies will be offered it."
   echo "Would now run:"
   echo "  scripts/check"
   echo "  scripts/dx cargo test --workspace --quiet"

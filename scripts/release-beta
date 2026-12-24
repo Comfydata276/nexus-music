@@ -14,6 +14,14 @@
 #   --one-host  builds with one-host linking switched on (scripts/package-windows --one-host);
 #               without it the beta is switched off, as every build before. Spelled exactly
 #               so, before the notes file; anything else is refused.
+# 1.x is NOT published before the live switch: a commit whose Cargo.toml, or a version given, that
+# doesn't begin with "0." is refused before GitHub is asked, in a dry run too, since every 0.x copy
+# on the beta channel would be offered it. Publishing any 1.x also ends 0.x repairs (they would be
+# below it). Only once the owner has said yes to this very version, for this one run:
+#   --owner-said-publish=<that version, in full>    before the notes file (and the version)
+# It takes the place of no other check, and nothing in the environment stands for it. A 1.x commit
+# is never published under a 0.x number, nor a 0.x commit under a 1.x one, whatever is said. After
+# the live switch the stop is taken out here and in scripts/release.
 # For testing this script without GitHub (I1), with --dry-run only: RELEASE_STAND_IN=<a stand-in's
 # address on this machine, answering GET /repos/<repo>/releases?per_page=100 as GitHub does>
 # (the phone repo's tools/github/standin.py admin port) and RELEASE_REMOTE=<a local git remote>.
@@ -34,8 +42,11 @@ fail() { echo "$*" >&2; exit 1; }
 usage="scripts/release-beta [--dry-run] [--one-host] [<version>] <notes file>"
 dry=""
 one_host=""
+said=""
+owner_said=""
 while [ $# -gt 1 ]; do
   case "$1" in
+    --owner-said-publish=*) [ -z "$said" ] || fail "--owner-said-publish given twice. Usage: $usage"; said=1; owner_said="${1#*=}" ;;
     --dry-run) [ -z "$dry" ] || fail "--dry-run given twice. Usage: $usage"; dry=1 ;;
     --one-host) [ -z "$one_host" ] || fail "--one-host given twice. Usage: $usage"; one_host=1 ;;
     -*) fail "Unknown option $1. Usage: $usage" ;;
@@ -106,6 +117,18 @@ else
   bump="Bump the version in Cargo.toml."
 fi
 tag="v$version"
+
+# The stop on 1.x (above). The commit's own line is its Cargo.toml's: a number given can't hide it.
+line_of() { [[ "$1" == 0.* ]] && echo 0.x || echo 1.x; }
+if [ "$(line_of "$cargo_version")" != "$(line_of "$version")" ]; then
+  fail "This commit's Cargo.toml says $cargo_version: it can't be published as $version. Nothing was built or published."
+elif [ "$(line_of "$version")" = 0.x ]; then
+  [ -z "$said" ] || fail "--owner-said-publish is for 1.x only, and this is $version. Nothing was built or published."
+elif [ -z "$said" ]; then
+  fail "This is $version, and 1.x is not published before the live switch: every 0.x copy on the beta channel would be offered it, and no 0.x repair could follow. The top of scripts/release-beta says who decides. Nothing was built or published."
+elif [ "$owner_said" != "$version" ]; then
+  fail "The owner's word was given for \"$owner_said\", not for $version. Nothing was built or published."
+fi
 
 # The full gate's receipt for exactly this commit (scripts/gate). Its location is fixed.
 receipt="$HOME/.cache/nexus-music-android/gates/receipts/$commit.windows.full"
@@ -188,6 +211,7 @@ publish=(gh release create "$tag" "${files[@]}" --repo "$repo" --verify-tag --pr
   --title "$title" --notes-file "$notes")
 if [ -n "$dry" ]; then
   echo "All checks passed for $version at $commit on $branch (highest published: ${highest:-none})."
+  [ -z "$said" ] || echo "This is 1.x, on the owner's word for $version: 0.x copies on the beta channel will be offered it."
   if [ -n "$given" ]; then
     echo "The version is given: built as $version (Cargo.toml says $cargo_version; it is not changed or read for the build)."
   fi

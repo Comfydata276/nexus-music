@@ -450,6 +450,7 @@ scripts/release --dry-run notes.md  # every check, the notes file's too; nothing
 scripts/release-beta 0.41.31 notes.md  # a pushed, gated branch as a pre-release for the Beta channel,
                                        # built as that version (no version commit; without the
                                        # number, Cargo.toml's, bumped and pushed first, as before)
+                                       # (Both refuse 1.x until the live switch: see the top of each.)
 python3 -I scripts/test_release.py       # scripts/release run whole against stand-ins, never GitHub
 python3 -I scripts/test_release_beta.py  # release-beta's checks against a stand-in for GitHub
                                          # (both run in the full gate's release step; the stand-in

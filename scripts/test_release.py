@@ -323,6 +323,41 @@ class Release(unittest.TestCase):
         (self.rig.dir / "api-fails").write_text("")
         self.refuses("Couldn't list the releases on GitHub. Nothing was published.", str(self.rig.notes))
 
+    # ---- 1.x is not published before the live switch ------------------------------------------------
+    STOPPED = "1.x is not published before the live switch"
+    WORD = "--owner-said-publish="
+
+    def test_a_1x_release_is_refused_before_anything_is_asked(self):
+        for version in ("1.0.0", "1.4.2", "2.0.0", "1.0.0-beta"):
+            self.rig.cargo_version(version)
+            for args in ([str(self.rig.notes)], [], ["--dry-run", str(self.rig.notes)]):
+                with self.subTest(version=version, args=args):
+                    self.refuses_first(self.STOPPED, *args)
+                    said, _ = self.refuses(self.STOPPED, *args)
+                    self.assertNotIn(self.WORD, said, "the refusal must not hand over the way round it")
+
+    def test_the_owners_word_is_for_the_very_version_published(self):
+        self.rig.cargo_version("1.0.1")
+        notes = str(self.rig.notes)
+        said, calls = self.passes(self.WORD + "1.0.1", notes)
+        self.assertEqual(self.acting(calls), self.steps("1.0.1", notes=True), said)
+        said, calls = self.passes(notes, "--dry-run", self.WORD + "1.0.1")
+        self.assertEqual(self.acting(calls), ["gh release view v1.0.1"], said)
+        self.assertIn("1.x, on the owner's word for 1.0.1", said)
+        for word in ("1.0.0", "1.0.10", "1.0", "1.0.*", "yes", ""):
+            with self.subTest(word=word):
+                self.refuses_first("The owner's word was given for", self.WORD + word, notes)
+        self.refuses_first("Unknown option", self.WORD[:-1], notes)
+        self.refuses_first("given twice", self.WORD + "1.0.1", self.WORD + "1.0.1", notes)
+
+    def test_the_word_takes_the_place_of_no_other_check_and_has_no_place_in_0x(self):
+        self.refuses_first("is for 1.x only", self.WORD + "0.41.33", str(self.rig.notes))
+        self.rig.cargo_version("1.0.1")
+        self.rig.published("v1.0.1")
+        self.refuses("Version 1.0.1 is already released.", self.WORD + "1.0.1", str(self.rig.notes))
+        self.rig.published("v1.0.2")
+        self.refuses("isn't above 1.0.2", self.WORD + "1.0.1", str(self.rig.notes))
+
     # ---- I1b: a dry run makes every check and stops ---------------------------------------------
     def test_a_dry_run_checks_everything_and_builds_and_publishes_nothing(self):
         said, calls = self.passes("--dry-run", str(self.rig.notes))
