@@ -77,7 +77,9 @@ pub(crate) fn signin(headers: HeaderMap, public_origin: Option<&str>) -> StatusC
 mod tests {
     use super::*;
     use crate::{bounds::BODY_MAX_BYTES, probe, serve};
+    use base64::{Engine, engine::general_purpose::STANDARD};
     use nexus_core::nexus::{account, proto::{BackendId, SPEAKS, Version}};
+    use sha2::{Digest, Sha256};
     use std::io::{ErrorKind, Read, Write};
     use std::net::{SocketAddr, TcpStream};
     use std::time::Duration;
@@ -229,8 +231,8 @@ mod tests {
         for (tag, directive) in [("script", "script-src"), ("style", "style-src")] {
             let (_, rest) = DOCUMENT.split_once(&format!("<{tag}>")).unwrap();
             let (block, _) = rest.split_once(&format!("</{tag}>")).unwrap();
-            let hash = nexus_core::gate::challenge(block).replace('-', "+").replace('_', "/");
-            assert!(CSP.contains(&format!("{directive} 'sha256-{hash}='")));
+            let hash = STANDARD.encode(Sha256::digest(block));
+            assert!(CSP.contains(&format!("{directive} 'sha256-{hash}'")));
         }
     }
 
