@@ -142,7 +142,7 @@ emulator `nexus-emu-<slice>-phone`), `NEXUS_WALKS_DIR` (scratch and runs, defaul
   A1: a person added by the admin gets an Aurral user from the Nexus server, and a login that
   finds the whole library. For each app (W1-W8, then P1-P8 with the PC closed): sign-in and a
   whole library copy; each album's own cover on its page (by its colour, and by the gate's log);
-  Hour One asked for as it is (`format=raw`) and Glass Harbour converted (`mp3`, 128 kbps: both
+  Hour One asked for as it is (`format=raw`) and Glass Harbour converted (`mp3`, 96 kbps: both
   apps start with that streaming quality), each of them sounding; search with a typing mistake;
   a like and its taking back; a playlist added to and taken from; the queue. Likes and playlists are
   judged by what Aurral holds for the person, streams by the gate's `evidence/music.jsonl`.

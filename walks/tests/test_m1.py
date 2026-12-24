@@ -16,6 +16,7 @@ import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
+from xml.etree import ElementTree
 
 sys.path[:0] = [str(Path(__file__).resolve().parent)]
 from pretend import Timeless  # noqa: E402
@@ -42,9 +43,9 @@ class MadeUp:
                 "getPlaylist": lambda: {"playlist": {"entry": songs(self.held)}}}[method]()
 
     def play(self, album, title):
-        how = {"format": "raw"} if album == "Long Hours" else {"format": "mp3", "maxBitRate": "128"}
+        how = {"format": "raw"} if album == "Long Hours" else {"format": "mp3", "maxBitRate": str(m1.KBPS)}
         if self.wrong == "always converted":
-            how = {"format": "mp3", "maxBitRate": "128"}
+            how = {"format": "mp3", "maxBitRate": str(m1.KBPS)}
         if self.wrong == "always as it is":
             how = {"format": "raw"}
         if self.wrong != "never asked":
@@ -97,8 +98,14 @@ class Checks(Timeless):
         said = {id: checks[id]() for id in checks if id != "W1"}
         self.assertEqual(sorted(said), [f"W{n}" for n in range(2, 9)])
         self.assertIn("raw", said["W3"])
-        self.assertIn("mp3 at 128", said["W4"])
+        self.assertIn(f"mp3 at {m1.KBPS}", said["W4"])
         self.assertIn("['Copper Three', 'Glass Meadow', 'Copper Two']", said["W7"])
+
+    def test_the_phone_finds_a_node_that_has_no_children(self):
+        node = ElementTree.fromstring('<node text="Glasswork"/>')
+        phone = m1.Phone(SimpleNamespace(phone=SimpleNamespace(find=lambda words, seconds: node if words == "Glasswork" else None)))
+        self.assertIs(phone.finds("Glasswork"), True)
+        self.assertIs(phone.finds("Copper Rooms"), False)
 
     def test_each_wrong_is_a_fail_of_its_own_check(self):
         for wrong, id in (("one cover for all", "W2"), ("always converted", "W3"), ("always as it is", "W4"), ("refused", "W3"),

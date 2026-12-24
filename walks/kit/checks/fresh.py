@@ -435,7 +435,7 @@ def fresh_checks(w):
         ph.set_offline(True)
         title = ph.now_playing()["title"]
         ph.tap("Queue")
-        queue = [song for song in SONGS[1] if ph.find(song, 4)]
+        queue = [song for song in SONGS[1] if ph.find(song, 4) is not None]
         ph.back()
         if title not in SONGS[1] or len(queue) < 2:
             raise Fail(f"0.9.x's queue is not there: {title}, {queue}")

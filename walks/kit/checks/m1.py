@@ -1,7 +1,7 @@
 """Milestone M1 of the 1.x series, "it plays": each app against Aurral, through a 1.x Nexus server.
 
 Sign in, the library with its covers, a song as it is and a song converted, search, a like, a playlist
-edited, the queue; then the two devices linked. Both apps stream at 128 kbps from their first start: the
+edited, the queue; then the two devices linked. Both apps stream at 96 kbps (their own "Low") from their first start: the
 MP3 albums (32 kbps) are within that and must come as they are, Glasswork (FLAC) must come converted.
 
 What decides each verdict is not the app's word for it: the sound (each walk song is one tone), what the
@@ -17,7 +17,7 @@ from checks import linking, local
 from config import PC_NAME, PEOPLE, SPEAKS
 from walk import Fail, NotRun, until
 
-KBPS = 128
+KBPS = 96         # a choice both apps offer; under every Glasswork file's own rate (128 to 135 kbps), or the file rightly comes as it is
 PLAYLIST, HELD = "Night Drive", ["Copper Three", "Hour Two", "Glass Meadow"]
 PLAIN, CONVERTED = ("Long Hours", "Hour One"), ("Glasswork", "Glass Harbour")
 PHONE_DATA = "/data/user/0/org.medianexus.music"
@@ -201,7 +201,7 @@ class Phone:
         self.ph.search(words)
 
     def finds(self, words):
-        return self.ph.find(words, 8)
+        return self.ph.find(words, 8) is not None      # (a found node with no children counts as false)
 
     def menu(self, title, item):
         self.ph.search(title)

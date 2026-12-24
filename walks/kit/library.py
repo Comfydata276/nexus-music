@@ -3,7 +3,7 @@ can be told from its sound alone (the tone's frequency names the song) and how l
 from its level. Made once with the ffmpeg inside the Aurral image the rig runs anyway, and
 kept: the same files every run (`manifest.json` lists them). Every album has a cover of one plain
 colour of its own, so that a picture says which cover was drawn. Glasswork is FLAC with MusicBrainz
-IDs (made up), the other two are MP3 without: so a limit of 128 kbps plays one album converted and
+IDs (made up), the other two are MP3 without: so a limit of 96 kbps plays one album converted and
 the others as they are, and the library has both of Aurral's kinds of ID.
 
 Nothing here is music or anybody's: invented artists, albums and titles, sine waves."""
