@@ -99,6 +99,9 @@ fn an_imported_playlist_gets_every_missing_song_and_none_twice() {
         let due = kept.due(&known(Vec::new()), &Copy(vec![(1, "Isobar"), (2, "Tidewrack")]));
         kept.filled(&due[0], made);
         assert_eq!(kept.still_to_give(missing.clone()), missing[2..]);
+        // Nor does a song that was taken out come back if the list is asked for by the playlist's id.
+        let by_id: Vec<Fill> = missing.iter().map(|fill| Fill { playlist: made.into(), ..fill.clone() }).collect();
+        assert_eq!(kept.still_to_give(by_id.clone()), by_id[2..]);
         // The same song for another playlist is another matter, and so is another import.
         let other = vec![Fill { name: "Winter".into(), ..fill("Isobar", "p2") }];
         assert_eq!(kept.still_to_give(other.clone()), other);

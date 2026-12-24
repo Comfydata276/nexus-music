@@ -30,7 +30,8 @@ pub struct Heard {
     pub hz: u32,
     #[serde(default)]
     pub bits: u8,
-    /// Bits a second: of an MP3 the average it states, or what its first frame has.
+    /// Bits a second: of an MP3 what its frames have ([`crate::whole::mp3_kbps`]), or the average
+    /// it states.
     #[serde(default)]
     pub bitrate: u32,
 }

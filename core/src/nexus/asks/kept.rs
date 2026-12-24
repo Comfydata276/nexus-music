@@ -163,11 +163,12 @@ impl Kept {
 
     /// The playlist has them, or is gone. (Not before: if the app is closed meanwhile they are
     /// due again, and a song that is there already is not added twice.) `playlist`: its id now;
-    /// one that was just made has the rest of its songs come to it by that.
+    /// one that was just made has the rest of its songs come to it by that, and is known by it from
+    /// then on.
     pub fn filled(&mut self, done: &Due, playlist: &str) {
         self.given.extend(self.fills.iter().filter(|fill| fill.is_for(&done.playlist, &done.name) && done.fills.iter().any(|what| what.same(&fill.what))).cloned());
         self.fills.retain(|fill| !fill.is_for(&done.playlist, &done.name) || !done.fills.iter().any(|what| what.same(&fill.what)));
-        for fill in self.fills.iter_mut().chain(&mut self.taken_off).filter(|fill| fill.playlist.is_empty() && fill.is_for(&done.playlist, &done.name)) {
+        for fill in self.fills.iter_mut().chain(&mut self.taken_off).chain(&mut self.given).filter(|fill| fill.playlist.is_empty() && fill.is_for(&done.playlist, &done.name)) {
             fill.playlist = playlist.to_owned();
         }
     }

@@ -144,7 +144,8 @@ impl Looks {
         }
     }
 
-    /// When to call [`Looks::begin`] next. None: when something here has changed.
+    /// When to call [`Looks::begin`] next. None: when something here has changed. To be asked only
+    /// while the list is offered: until then nothing begins, and the first one is wanted at once.
     pub fn next_ms(&self) -> Option<u64> {
         match &self.out {
             Some(out) => Some(out.at_ms.saturating_add(LOST_MS)),
