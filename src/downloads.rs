@@ -1549,6 +1549,11 @@ impl Controller {
                     }
                     downloads.batch_done += 1;
                     downloads.add(fetched.entry);
+                    // Under an id that the library in use doesn't have: it may have another for this very
+                    // file, and the downloads have had theirs. They are given them once more.
+                    if crate::search::current().is_some_and(|index| !index.library.songs.iter().any(|song| song.id == id)) {
+                        downloads.followed = 0;
+                    }
                     if downloads.cancelled.remove(id) { self.save_cancellations(&downloads); }
                     if first && let Some(observed) = crate::journal::ActionTime::now() {
                         observed.download(true, id);
@@ -1699,6 +1704,7 @@ impl Controller {
             return false;
         }
         // (A row can still have the id its download had before.)
+        let asked = ids;
         let ids: &[String] = &ids.iter().map(|id| self.downloads.borrow().own(id).unwrap_or(id).to_owned()).collect::<Vec<_>>();
         let observed = crate::journal::ActionTime::now();
         let kept: Vec<_> = if observed.is_some() {
@@ -1729,6 +1735,9 @@ impl Controller {
             }
         }
         self.cancel_downloads(ids);
+        for id in asked.iter().filter(|id| !ids.contains(id)) {
+            self.mark_download(id);
+        }
         true
     }
 

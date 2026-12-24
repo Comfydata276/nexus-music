@@ -156,7 +156,6 @@ impl Controller {
             self.mark_download(&song.id);
         }
         self.sync_downloads();
-        // What the kept lists said before was said of the old ids.
         self.sync_collections();
         true
     }
@@ -178,6 +177,9 @@ impl Controller {
             if !taken {
                 return false;
             }
+            // What the kept lists said so far they said of the old ids; and with the connection gone
+            // they aren't read again now.
+            downloads.flows.look_begins();
             let Downloads { files, cancelled, .. } = &mut *downloads;
             let count = cancelled.len();
             cancelled.retain(|id| !files.contains_key(id));

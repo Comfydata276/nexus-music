@@ -48,8 +48,9 @@ impl Library {
     /// used either way, but if the server has more or fewer songs by then, or it's scanning,
     /// the copy gets a stamp no server gives (`Stamp::unsure`) and is fetched again at the next
     /// look. If only the time of its last change moved (a heart does that too), or the server
-    /// can't say, the copy keeps the stamp from before: the next looks see the difference.
-    pub fn fetch(client: &Client, stamp: Stamp) -> ApiResult<Library> {
+    /// can't say, the copy keeps the stamp from before: the next looks see the difference. Says
+    /// too whether the server did say, and the copy is of one library.
+    fn fetch(client: &Client, stamp: Stamp) -> ApiResult<(Library, bool)> {
         let mut library = Library {
             stamp,
             fetched: chrono::Utc::now().timestamp(),
@@ -78,14 +79,14 @@ impl Library {
             page += 1;
         }
         // A slow answer doesn't hold up a copy that's ready.
-        let changed = client
+        let whole = client
             .scan_status_within(std::time::Duration::from_secs(5))
-            .is_ok_and(|after| after.scanning || after.count != stamp.count);
-        if changed {
+            .map(|after| !after.scanning && after.count == stamp.count);
+        if let Ok(false) = whole {
             library.stamp = Stamp::unsure();
         }
         library.compact();
-        Ok(library)
+        Ok((library, whole.unwrap_or(false)))
     }
 
     /// The song with this id; or, where a kept id has changed its form since (an album with a
@@ -139,7 +140,8 @@ pub enum Looked {
     Unsure,
     /// The copy in use is as the server has it.
     Same,
-    New(Library),
+    /// A new copy, and whether it is known to be as the server has it.
+    New(Library, bool),
 }
 
 /// Looks at the server's library, and fetches a new copy if `current`, the one in use, is out
@@ -153,7 +155,7 @@ pub fn renew(client: &Client, current: Option<&Library>, anew: bool) -> Looked {
         _ => Look::Fetch,
     };
     match look {
-        Look::Fetch => Library::fetch(client, stamp).map_or(Looked::Unsure, Looked::New),
+        Look::Fetch => Library::fetch(client, stamp).map_or(Looked::Unsure, |(library, whole)| Looked::New(library, whole)),
         // (A change can wait for its hour, and the copy is in use until then.)
         Look::Same if current.is_some_and(|library| library.stamp == stamp) => Looked::Same,
         _ => Looked::Unsure,
@@ -367,7 +369,7 @@ mod tests {
 
     /// The new copy, if the look made one.
     fn renewed(client: &Client, current: Option<&Library>) -> Option<Library> {
-        match renew(client, current, false) { Looked::New(library) => Some(library), _ => None }
+        match renew(client, current, false) { Looked::New(library, _) => Some(library), _ => None }
     }
     use crate::pages::Kind;
 

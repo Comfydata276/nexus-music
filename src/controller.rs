@@ -220,8 +220,9 @@ pub(crate) mod test_loop {
             *CURRENT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         }
 
-        /// Runs what comes until nothing is left to come: no worker has a job of this window's, and
-        /// what they posted has been run. However slow the machine is.
+        /// Runs what comes until nothing is left to come: none of the four workers that what is asked of
+        /// the music server goes through (not the quick one, nor that of Requests) has a job of this
+        /// window's, and what they posted has been run. However slow the machine is.
         pub(crate) fn rest(&self, ctl: &super::Controller) {
             let until = Instant::now() + Duration::from_secs(20);
             loop {
@@ -2707,9 +2708,9 @@ impl Controller {
             let current = match &looked {
                 crate::search::Looked::Unsure => false,
                 crate::search::Looked::Same => true,
-                crate::search::Looked::New(library) => library.stamp != nexus_core::library::Stamp::unsure(),
+                crate::search::Looked::New(_, whole) => *whole,
             };
-            if let crate::search::Looked::New(library) = looked {
+            if let crate::search::Looked::New(library, _) = looked {
                 library.save(&file);
                 crate::search::set_current(Some(crate::search::Index::new(library)));
                 post(|ctl| crate::listening::candidates_changed(ctl));
