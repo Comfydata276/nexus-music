@@ -28,6 +28,7 @@ mod flows;
 mod new_ids;
 #[cfg(test)]
 mod new_ids_tests;
+mod taken_out;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Entry {
@@ -75,8 +76,8 @@ pub struct Downloads {
     /// added to them later are downloaded too.
     collections: Vec<String>,
     /// Songs the person stopped. A kept playlist must not ask for them again.
-    cancelled: HashSet<String>,
-    /// Only the cancelled IDs present in each freshly read kept list. A missing
+    cancelled: taken_out::TakenOut,
+    /// Which of those each freshly read kept list names, by an id of theirs. A missing
     /// answer (including a failed read) cannot prove that a song has left all lists.
     checked: HashMap<String, HashSet<String>>,
     collection_pass: Arc<()>,
@@ -238,7 +239,7 @@ impl Downloads {
             followed: 0,
             awaited: HashMap::new(),
             collections,
-            cancelled: HashSet::new(),
+            cancelled: Default::default(),
             checked: HashMap::new(),
             collection_pass: Arc::default(),
             flows: flows::Flows::default(),
@@ -1221,41 +1222,6 @@ impl Controller {
         }
     }
 
-    fn save_cancellations(&self, downloads: &Downloads) {
-        if downloads.account.is_empty() { return; }
-        let file = cancelled_file(&self.paths.settings, &downloads.account);
-        if downloads.cancelled.is_empty() {
-            self.saver.remove(file);
-        } else {
-            let ids = downloads.cancelled.clone();
-            self.saver.write_durable(file, move || serde_json::to_vec(&ids).ok());
-        }
-    }
-
-    fn forget_cancellations<'a>(&self, downloads: &mut Downloads, ids: impl Iterator<Item = &'a String>) {
-        if downloads.cancelled.is_empty() { return; }
-        let before = downloads.cancelled.len();
-        for id in ids { downloads.cancelled.remove(id); }
-        if before != downloads.cancelled.len() { self.save_cancellations(downloads); }
-    }
-
-    /// Use accepted server answers only, never a cached page or a pending local edit.
-    pub(crate) fn checked_collection(&self, id: &str, songs: &[Song]) {
-        let mut downloads = self.downloads.borrow_mut();
-        if downloads.cancelled.is_empty() || !downloads.collections.iter().any(|kept| kept == id) { return; }
-        let present = songs.iter().filter(|s| downloads.cancelled.contains(&s.id)).map(|s| s.id.clone()).collect();
-        downloads.checked.insert(id.to_string(), present);
-        self.retire_cancellations(&mut downloads);
-    }
-
-    fn retire_cancellations(&self, downloads: &mut Downloads) {
-        let Downloads { cancelled, collections, checked, .. } = downloads;
-        if cancelled.is_empty() || collections.iter().any(|id| !checked.contains_key(id)) { return; }
-        let before = cancelled.len();
-        cancelled.retain(|id| checked.values().any(|songs| songs.contains(id)));
-        if cancelled.len() != before { self.save_cancellations(downloads); }
-    }
-
     /// Whether `asked` waits (said unless `quiet`): while the downloads are being moved, or a
     /// move of them that a start found stopped is being finished or can't be settled yet
     /// (C57-3). Their list is not written meanwhile: a song the move has in its other folder
@@ -1276,7 +1242,7 @@ impl Controller {
     pub(crate) fn adding_to_kept(&self, list: &str, songs: &[Song]) -> bool {
         let mut downloads = self.downloads.borrow_mut();
         if !downloads.collections.iter().any(|id| id == list) { return false; }
-        self.forget_cancellations(&mut downloads, songs.iter().map(|s| &s.id));
+        self.no_longer_out(&mut downloads, songs);
         // (One that is here for a flow is the person's own from now on.)
         self.asked_for_themselves(&mut downloads, songs, crate::config::Durable::InPassing);
         true
@@ -1356,15 +1322,12 @@ impl Controller {
             .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
         let before = kept.len();
         let mut downloads = self.downloads.borrow_mut();
-        downloads.cancelled = fs::read(cancelled_file(&self.paths.settings, &downloads.account)).ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+        downloads.cancelled = taken_out::TakenOut::of(&cancelled_file(&self.paths.settings, &downloads.account));
         downloads.flows = flows::Flows::of(&self.paths.settings, &downloads.account);
         downloads.checked.clear();
         let Downloads { files, cancelled, .. } = &mut *downloads;
-        let count = cancelled.len();
         // A missing drive also looks like an empty list of kept playlists.
-        cancelled.retain(|id| !files.contains_key(id));
-        if count != cancelled.len() { self.save_cancellations(&downloads); }
+        if cancelled.downloads_first(|id| files.contains_key(id)) { self.save_cancellations(&downloads); }
         downloads.wait_for(kept);
         drop(downloads);
         // A previous run may have saved arrivals before it could finish the batch.
@@ -1393,7 +1356,7 @@ impl Controller {
         let started: Vec<(Song, u64, Arc<AtomicU32>, Arc<AtomicBool>)> = {
             let mut downloads = self.downloads.borrow_mut();
             if !quiet {
-                self.forget_cancellations(&mut downloads, songs.iter().map(|s| &s.id));
+                self.no_longer_out(&mut downloads, &songs);
             }
             match why {
                 flows::For::Themselves => kept = self.asked_for_themselves(&mut downloads, &songs, crate::config::Durable::Flushed),
@@ -1554,7 +1517,7 @@ impl Controller {
                     if crate::search::current().is_some_and(|index| !index.library.songs.iter().any(|song| song.id == id)) {
                         downloads.followed = 0;
                     }
-                    if downloads.cancelled.remove(id) { self.save_cancellations(&downloads); }
+                    if downloads.cancelled.contains(id) && downloads.cancelled.downloads_first(|had| had == id) { self.save_cancellations(&downloads); }
                     if first && let Some(observed) = crate::journal::ActionTime::now() {
                         observed.download(true, id);
                     }
@@ -1642,24 +1605,14 @@ impl Controller {
 
     /// Stops these songs' downloads, whether waiting or part-way through.
     pub fn cancel_downloads(self: &Rc<Self>, ids: &[String]) {
-        let mut check = false;
-        {
+        let check = {
             let mut downloads = self.downloads.borrow_mut();
             // The question can have been open for several arrivals. Only stop what still waits.
             let selected: HashSet<_> = ids.iter().collect();
-            if !downloads.collections.is_empty() {
-                let Downloads { jobs, held, cancelled, .. } = &mut *downloads;
-                let count = cancelled.len();
-                cancelled.extend(jobs.iter().map(|job| &job.song).chain(held.iter())
-                    .filter(|song| selected.contains(&song.id)).map(|song| song.id.clone()));
-                if count != cancelled.len() {
-                    check = true;
-                    downloads.checked.clear();
-                    downloads.collection_pass = Arc::default();
-                    self.save_cancellations(&downloads);
-                }
-            }
-        }
+            let stopped: Vec<Song> = downloads.jobs.iter().map(|job| &job.song).chain(&downloads.held)
+                .filter(|song| selected.contains(&song.id)).cloned().collect();
+            self.take_out(&mut downloads, stopped)
+        };
         self.stop_downloads(ids);
         if check { self.read_collections(false); }
     }
@@ -1714,18 +1667,16 @@ impl Controller {
         } else {
             Vec::new()
         };
-        let removed = ids.len() == 1 && self.downloads.borrow().has(&ids[0]);
+        let removed = match ids {
+            [id] => self.downloads.borrow().entry(id).map(|entry| entry.song.clone()),
+            _ => None,
+        };
         self.downloads.borrow_mut().remove_many(ids);
-        if removed {
+        if let Some(song) = removed {
             let mut downloads = self.downloads.borrow_mut();
-            let id = &ids[0];
-            if !downloads.has(id) && !downloads.collections.is_empty() && downloads.cancelled.insert(id.clone()) {
-                downloads.checked.clear();
-                downloads.collection_pass = Arc::default();
-                self.save_cancellations(&downloads);
-                drop(downloads);
-                self.read_collections(false);
-            }
+            let out = !downloads.has(&song.id) && self.take_out(&mut downloads, vec![song]);
+            drop(downloads);
+            if out { self.read_collections(false); }
         }
         if let Some(observed) = observed {
             for id in kept {
@@ -2294,7 +2245,7 @@ impl Controller {
                 }
                 if ctl.remove_downloads(&ids) {
                     if keeps_playlist {
-                        ctl.forget_cancellations(&mut ctl.downloads.borrow_mut(), ids.iter());
+                        ctl.ids_no_longer_out(&mut ctl.downloads.borrow_mut(), &ids);
                     }
                     ctl.toast("Removed from downloads");
                 }

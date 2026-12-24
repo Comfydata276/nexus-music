@@ -227,7 +227,7 @@ mod guard_callers {
             // downloaded flow are taken off this PC (`Controller::let_go`, the only removal of
             // downloads without a press); and where a download that is here gets the id of one
             // still to come (`Controller::carry_out`).
-            (".stop_downloads(", &[("src/downloads.rs", 1), ("src/downloads/flows.rs", 1), ("src/downloads/new_ids.rs", 1)]),
+            (".stop_downloads(", &[("src/downloads.rs", 1), ("src/downloads/flows.rs", 1), ("src/downloads/new_ids.rs", 1), ("src/downloads/taken_out.rs", 1)]),
             // One download's file itself: `let_go`, and a test (two).
             ("downloads.remove(", &[("src/downloads.rs", 2), ("src/downloads/flows.rs", 1)]),
             (".forget_collections(", &[("src/downloads.rs", 1)]),

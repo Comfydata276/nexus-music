@@ -70,22 +70,24 @@ impl Downloads {
         self.former.retain(|old, now| !here.contains(old.as_str()) && *old != *now);
     }
 
-    /// `wanted` without the songs that look like the file of a download: it is about to get their
-    /// id, as this PC's copy of the library doesn't know them yet. They wait until the library has
-    /// been read again (`looked_at`), and are fetched if they are not here then.
+    /// `wanted` without the songs that look like the file of a download, or of a song that was taken
+    /// out (`taken_out`): it is about to get their id, as this PC's copy of the library doesn't know
+    /// them yet. They wait until the library has been read again (`looked_at`), and are fetched if
+    /// they are not here then, and not out.
     pub(super) fn set_apart(&mut self, wanted: Vec<Song>) -> (Vec<Song>, bool) {
-        if wanted.is_empty() || self.entries.is_empty() {
+        if wanted.is_empty() || self.entries.is_empty() && self.cancelled.is_empty() {
             return (wanted, false);
         }
         // A copy the downloads were not given their ids by (it was read while the library changed, or
         // the list waits for a move) may have this very file under its new id: it counts for none.
         let index = crate::search::numbered().filter(|(number, _)| *number == self.followed).map(|(_, index)| index);
         let known = |id: &str| index.as_ref()?.library.songs.iter().find(|song| song.id == id);
-        // (Core goes through all the downloads for each song: only for those as large as one.)
-        let sizes: HashSet<u64> = self.entries.iter().map(|entry| entry.song.size).collect();
+        let had = || self.entries.iter().map(|entry| &entry.song).chain(self.cancelled.songs());
+        // (Core goes through all of these for each song: only for those as large as one.)
+        let sizes: HashSet<u64> = had().map(|song| song.size).collect();
         let (later, now): (Vec<Song>, Vec<Song>) = wanted.into_iter().partition(|song| {
             let read_since = self.awaited.get(&song.id) == Some(&true);
-            sizes.contains(&song.size) && renamed::may_be_here(song, self.entries.iter().map(|entry| &entry.song), known, read_since)
+            sizes.contains(&song.size) && renamed::may_be_here(song, had(), known, read_since)
         });
         for song in &now {
             self.awaited.remove(&song.id);
@@ -148,6 +150,7 @@ impl Controller {
         downloads.followed = number;
         downloads.know_former_ids(&ids, &songs, library);
         drop(downloads);
+        self.follow_taken_out(library);
         if songs.is_empty() {
             return true;
         }
@@ -180,10 +183,6 @@ impl Controller {
             // What the kept lists said so far they said of the old ids; and with the connection gone
             // they aren't read again now.
             downloads.flows.look_begins();
-            let Downloads { files, cancelled, .. } = &mut *downloads;
-            let count = cancelled.len();
-            cancelled.retain(|id| !files.contains_key(id));
-            if count != cancelled.len() { self.save_cancellations(&downloads); }
             stopped
         };
         self.playback.borrow_mut().downloads_have_new_ids(ids);
