@@ -181,9 +181,54 @@ pub struct Wanted {
     pub client: Client,
     pub url: String,
     pub path: PathBuf,
-    /// The fewest bytes the whole song can come to, for a conversion (whose length the
-    /// server doesn't announce); 0 for a file as it is.
-    pub least: u64,
+    pub least: Least,
+}
+
+/// By what a conversion is known to be the whole song: the server doesn't say how long it will
+/// be, so one that ends well short of what its length in time comes to was cut off. The default
+/// is for a file as it is, which says its length.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Least {
+    pub seconds: u32,
+    /// As asked for.
+    pub kbps: u32,
+}
+
+impl Least {
+    /// The fewest bytes the whole song can come to, now that what came of it is in `file`. The
+    /// encoder may have gone lower than it was asked to, and the file says so: an MP3 of 24 kHz
+    /// or less can't be over 160 kbps, and the server never tells a song's sample rate.
+    pub fn bytes(self, file: &Path) -> u64 {
+        if self == Self::default() {
+            return 0;
+        }
+        let kbps = fs::File::open(file).ok().and_then(|file| mp3_kbps(file)).map_or(self.kbps, |came| came.min(self.kbps));
+        self.seconds as u64 * kbps as u64 * 125 * 4 / 5
+    }
+}
+
+/// The bit rate that an MP3's first frame gives, after a tag if it begins with one.
+fn mp3_kbps(mut file: impl Read + std::io::Seek) -> Option<u32> {
+    let mut head = [0u8; 10];
+    file.read_exact(&mut head).ok()?;
+    let mut at = 0;
+    if &head[..3] == b"ID3" {
+        // (Its length has seven bits to a byte.)
+        at = 10 + head[6..].iter().fold(0u64, |length, byte| length << 7 | u64::from(byte & 0x7f));
+    }
+    file.seek(std::io::SeekFrom::Start(at)).ok()?;
+    let mut near = Vec::new();
+    // (A tag can be followed by a few empty bytes.)
+    file.take(4096).read_to_end(&mut near).ok()?;
+    near.windows(3).find_map(|frame| {
+        let (version, layer, rate) = (frame[1] >> 3 & 3, frame[1] >> 1 & 3, usize::from(frame[2] >> 4));
+        if frame[0] != 0xff || frame[1] >> 5 != 7 || version == 1 || layer != 1 || !(1..15).contains(&rate) || frame[2] >> 2 & 3 == 3 {
+            return None;
+        }
+        const FULL: [u32; 14] = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+        const LOW: [u32; 14] = [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+        Some(if version == 3 { FULL } else { LOW }[rate - 1])
+    })
 }
 
 struct Plan {
@@ -419,7 +464,7 @@ fn bring(want: &Wanted, transfer: &Transfer) {
         }
         // Short of what was promised, or of what the whole song must come to: the
         // connection closed early.
-        Some(whole(got, length, want.least))
+        Some(whole(got, length, want.least.bytes(&arriving)))
     })();
     step(if came == Some(true) { Arrival::Whole } else { Arrival::Short }, &[]);
 }
@@ -557,6 +602,30 @@ mod tests {
         }
     }
 
+    /// An MP3 made from a song of 24 kHz or less stops at 160 kbps, whatever was asked for: it is
+    /// whole at that, and one that stopped half-way is still told by it.
+    #[test]
+    fn a_conversion_is_judged_by_the_rate_it_came_at() {
+        let file = std::env::temp_dir().join(crate::config::temp_for(Path::new("nexus-least.mp3")));
+        let least = |bytes: &[u8], kbps| {
+            fs::write(&file, bytes).unwrap();
+            Least { seconds: 100, kbps }.bytes(&file)
+        };
+        let tagged = |frame: &[u8]| [&b"ID3\x04\0\0\0\0\x01\x02"[..], &[0xff; 130], &[0; 7], frame, &[0; 50]].concat();
+        // MPEG 1 at 320; MPEG 2 at 160 and at 96; MPEG 2.5 at 64.
+        for (frame, asked, wanted) in [([0xff, 0xfb, 0xe0], 320, 320), ([0xff, 0xf3, 0xe0], 320, 160), ([0xff, 0xf3, 0xe0], 96, 96), ([0xff, 0xf3, 0xa0], 96, 96), ([0xff, 0xe3, 0x80], 128, 64)] {
+            let mut bytes = tagged(&frame);
+            assert_eq!(least(&bytes, asked), 100 * wanted * 100, "{frame:x?} asked for at {asked}");
+            bytes.drain(..147);
+            assert_eq!(least(&bytes, asked), 100 * wanted * 100, "{frame:x?}, no tag");
+        }
+        assert_eq!(least(b"nothing of the kind", 320), 100 * 320 * 100);
+        assert_eq!(least(include_bytes!("../tests/fixtures/half-second.mp3"), 320), 100 * 64 * 100);
+        assert_eq!(Least::default().bytes(&file), 0, "a file as it is says its length itself");
+        fs::remove_file(&file).unwrap();
+        assert_eq!(Least { seconds: 100, kbps: 128 }.bytes(&file), 100 * 128 * 100);
+    }
+
     /// Waits for the fetch ahead to let go of the song it was fetching (walked away from it):
     /// only then is the song, wanted again, fetched again at once (until then `want` takes it
     /// for the go still under way, and the app asks again a few seconds later).
@@ -617,7 +686,7 @@ mod tests {
         let (address, asked) = late_first_answer(body.clone(), first_asked);
         let client = Client::new(&address, "walker", "fixture");
         let path = dir.join("song-b.raw.mp3");
-        let wanted = || vec![Wanted { client: client.clone(), url: client.stream_url("b", 0, 0), path: path.clone(), least: 0 }];
+        let wanted = || vec![Wanted { client: client.clone(), url: client.stream_url("b", 0, 0), path: path.clone(), least: Least::default() }];
 
         let ahead = Ahead::new();
         ahead.want(wanted());
@@ -672,7 +741,7 @@ mod tests {
         });
         let client = Client::new(&address, "walker", "fixture");
         let path = dir.join("song-c.raw.mp3");
-        let wanted = || vec![Wanted { client: client.clone(), url: client.stream_url("c", 0, 0), path: path.clone(), least: 0 }];
+        let wanted = || vec![Wanted { client: client.clone(), url: client.stream_url("c", 0, 0), path: path.clone(), least: Least::default() }];
 
         let ahead = Ahead::new();
         ahead.want(wanted());
@@ -728,7 +797,7 @@ mod tests {
         });
         let client = Client::new(&address, "walker", "fixture");
         let path = dir.join("song-d.raw.mp3");
-        let wanted = || vec![Wanted { client: client.clone(), url: client.stream_url("d", 0, 0), path: path.clone(), least: 0 }];
+        let wanted = || vec![Wanted { client: client.clone(), url: client.stream_url("d", 0, 0), path: path.clone(), least: Least::default() }];
 
         let ahead = Ahead::new();
         ahead.want(wanted());
@@ -783,7 +852,7 @@ mod tests {
         let path = dir.join("song-e.raw.mp3");
         let ahead = Ahead::new();
         let began = Instant::now();
-        ahead.want(vec![Wanted { client: client.clone(), url: client.stream_url("e", 0, 0), path: path.clone(), least: 0 }]);
+        ahead.want(vec![Wanted { client: client.clone(), url: client.stream_url("e", 0, 0), path: path.clone(), least: Least::default() }]);
         let until = Instant::now() + IDLE * 4 + Duration::from_secs(10);
         while !ready(&path) && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(50));

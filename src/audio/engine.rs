@@ -26,6 +26,7 @@ use symphonia::core::units::{Time, TimeBase};
 use super::dsp::{Controls, EQ_BANDS, Effects, soft_clip};
 use super::source::{Download, Interrupt};
 use crate::diagnostics::{FaultShape, SoundOutput};
+use crate::songcache::Least;
 use crate::subsonic::Client;
 
 /// How long after pausing an exclusive device is handed back for other apps to use.
@@ -43,8 +44,8 @@ pub struct TrackRequest {
     /// A downloaded copy to play instead of streaming.
     pub local: Option<PathBuf>,
     /// When streaming: where to keep the file once it has all arrived, so it needn't be
-    /// fetched again, and the fewest bytes the whole song can come to.
-    pub keep: Option<(PathBuf, u64)>,
+    /// fetched again, and by what the whole song is known.
+    pub keep: Option<(PathBuf, Least)>,
     /// An internet radio stream: endless, with no seeking.
     pub live: bool,
     pub url: String,

@@ -17,7 +17,8 @@ use nexus_core::moving::{self, Asked, Decision, Found, GivingUp, Look, Moving, R
 use crate::diagnostics::{self, FaultPlace, FaultShape, Line, Note};
 use crate::controller::{Controller, Route, post};
 use crate::pages::{PageData, PlaySource};
-use crate::playback::{NATIVE_SUFFIXES, as_stored, least_bytes};
+use crate::playback::{NATIVE_SUFFIXES, as_stored, least};
+use crate::songcache::Least;
 use crate::subsonic::{Client, Song};
 use crate::ui;
 
@@ -992,13 +993,13 @@ fn fetch(
     let known = if original { song.size } else { 0 };
     // A conversion has none, and the server can cut one short without saying so: one far too
     // short for its length in time isn't the song.
-    let least = if original { 0 } else { least_bytes(song, rate) };
+    let least = if original { Least::default() } else { least(song, rate) };
     // A recovered copy may have arrived just before closing, and the short file gone since.
     // Remember the first free name, but look for a usable copy at both before starting a stream.
     let mut free = None;
     for file in [format!("{stem}.{extension}"), format!("{stem}.recovered.{extension}")] {
         match fs::metadata(dir.join(&file)) {
-            Ok(meta) if meta.is_file() && whole(meta.len(), known) && meta.len() >= least => {
+            Ok(meta) if meta.is_file() && whole(meta.len(), known) && meta.len() >= least.bytes(&dir.join(&file)) => {
                 return Ok(Fetched { entry: Entry { song: song.clone(), file, bytes: meta.len(), at: chrono::Utc::now().timestamp() }, created: false });
             }
             Ok(_) => {}
@@ -1052,7 +1053,7 @@ fn fetch(
         0 => Err(FetchFailure::failed(FaultShape::UnexpectedAnswer, "The server sent nothing.")),
         // A song can be retagged on the server while it waits. Prefer this response's length.
         _ if !whole(bytes, length.unwrap_or(known)) => Err(FetchFailure::failed(FaultShape::Read, "The song didn't match the size reported by the server.")),
-        _ if bytes < least => Err(FetchFailure::failed(FaultShape::Read, DROPPED)),
+        _ if bytes < least.bytes(&temp) => Err(FetchFailure::failed(FaultShape::Read, DROPPED)),
         // Cancelled as the last of it arrived: it isn't wanted, whole or not.
         _ if cancel.load(Ordering::Relaxed) => Err(FetchFailure::Cancelled),
         _ => Ok(()),

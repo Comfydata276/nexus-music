@@ -21,6 +21,7 @@ use crate::config::{Durable, SavedQueue, Settings, VOLUME_LEVELS};
 use crate::controller::{Controller, Route, with};
 use crate::jam_guest::aims::{self, Asked, Control};
 use crate::journal::{self, Began, Sound, Stopped};
+use crate::songcache::Least;
 use crate::subsonic::{ApiError, Lyrics, Song};
 use crate::ui;
 
@@ -942,7 +943,7 @@ impl Controller {
                 token,
                 local: None,
                 // The server says how long the file is, so nothing shorter is kept.
-                keep: kept.map(|path| (path, 0)),
+                keep: kept.map(|path| (path, Least::default())),
                 live: false,
                 url: client.stream_url(&song.id, 0, 0),
                 ranged: true,
@@ -961,7 +962,7 @@ impl Controller {
                 token,
                 local: None,
                 // Only a conversion that starts at the beginning is the whole song.
-                keep: kept.filter(|_| offset == 0.0).map(|path| (path, least_bytes(song, bitrate))),
+                keep: kept.filter(|_| offset == 0.0).map(|path| (path, least(song, bitrate))),
                 live: false,
                 url: client.stream_url(&song.id, bitrate, offset as u32),
                 ranged: false,
@@ -1027,7 +1028,7 @@ impl Controller {
                 in_use.insert(path.clone());
                 // The one playing is already streaming, and is kept when it has all arrived.
                 if place > 0 && !crate::songcache::ready(&path) {
-                    let least = if bitrate == 0 { 0 } else { least_bytes(song, bitrate) };
+                    let least = if bitrate == 0 { Least::default() } else { least(song, bitrate) };
                     wanted.push(crate::songcache::Wanted { client: client.clone(), url: client.stream_url(&song.id, bitrate, 0), path, least });
                 }
             }
@@ -3675,14 +3676,9 @@ impl Controller {
     }
 }
 
-/// The fewest bytes a whole converted song can come to: most of what its length works out at,
-/// at the bit rate asked for or the file's own if that's lower. A conversion doesn't say how
-/// long it will be, so one that ends well short of this was cut off, and isn't kept.
-pub fn least_bytes(song: &Song, bitrate: u32) -> u64 {
-    let rate = if song.bit_rate > 0 { bitrate.min(song.bit_rate) } else { bitrate };
-    // An MP3 of 24 kHz or less can't be over 160 kbps, whatever was asked for.
-    let rate = if (1..=24_000).contains(&song.sampling_rate) { rate.min(160) } else { rate };
-    song.duration as u64 * rate as u64 * 125 * 4 / 5
+/// By what a whole conversion of it is known, asked for at this bit rate.
+pub fn least(song: &Song, bitrate: u32) -> Least {
+    Least { seconds: song.duration, kbps: if song.bit_rate > 0 { bitrate.min(song.bit_rate) } else { bitrate } }
 }
 
 /// The usual MP3 bit rate nearest to one worked out from a file's size.
@@ -3785,15 +3781,6 @@ mod tests {
 
     fn named(id: &str) -> Song {
         Song { id: id.to_string(), ..Default::default() }
-    }
-
-    /// An MP3 made from a file of 24 kHz or less stops at 160 kbps: whole at that, not cut short.
-    #[test]
-    fn a_conversion_of_a_low_sample_rate_is_whole_at_the_formats_own_limit() {
-        let song = |sampling_rate| Song { duration: 100, sampling_rate, ..Song::default() };
-        for (sampling_rate, bitrate, rate) in [(22_050, 320, 160), (24_000, 256, 160), (24_000, 128, 128), (32_000, 320, 320), (44_100, 320, 320), (0, 320, 320)] {
-            assert_eq!(least_bytes(&song(sampling_rate), bitrate), 100 * rate * 100, "{sampling_rate} Hz at {bitrate}");
-        }
     }
 
     /// One rule for playing and downloading (the contract, 2.3): the file itself whenever its bit

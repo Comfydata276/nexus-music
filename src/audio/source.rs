@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use symphonia::core::io::MediaSource;
 
+use crate::songcache::Least;
 use crate::subsonic::Client;
 
 /// Reads further ahead of the download than this are served by a range request.
@@ -129,9 +130,9 @@ struct Shared {
     live: bool,
     title: Arc<Mutex<String>>,
     path: PathBuf,
-    /// Where to keep a copy once the whole track has arrived, if it's to be kept, and the
-    /// fewest bytes the whole track can be (for a conversion, whose length isn't announced).
-    keep: Option<(PathBuf, u64)>,
+    /// Where to keep a copy once the whole track has arrived, if it's to be kept, and by
+    /// what the whole track is known (for a conversion, whose length isn't announced).
+    keep: Option<(PathBuf, Least)>,
     state: Mutex<State>,
     progress: Condvar,
     cancel: AtomicBool,
@@ -208,7 +209,7 @@ impl Download {
         live: bool,
         after_silence: bool,
         dir: &std::path::Path,
-        keep: Option<(PathBuf, u64)>,
+        keep: Option<(PathBuf, Least)>,
         interrupt: Arc<Interrupt>,
     ) -> Download {
         let id = NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed);
@@ -509,7 +510,7 @@ fn finish_as(shared: &Shared, attempt: u64, error: Option<String>, silent: bool)
             // All of it: not a file that ended short of the length it was said to have, and
             // not a conversion (which has no announced length) that stopped well before the
             // song could have been over.
-            let least = shared.keep.as_ref().map_or(0, |(_, least)| *least);
+            let least = shared.keep.as_ref().map_or(0, |(_, least)| least.bytes(&shared.path));
             let whole = state.downloaded > 0
                 && state.total.is_none_or(|total| total == state.downloaded)
                 && (shared.ranged || state.downloaded >= least);
@@ -836,7 +837,7 @@ mod tests {
         (0..len).map(|i| (i * 31 % 251) as u8).collect()
     }
 
-    fn start(url: String, ranged: bool, keep: Option<(PathBuf, u64)>, interrupt: Arc<Interrupt>) -> (Download, PathBuf) {
+    fn start(url: String, ranged: bool, keep: Option<(PathBuf, Least)>, interrupt: Arc<Interrupt>) -> (Download, PathBuf) {
         let dir = std::env::temp_dir().join(format!("nexus-source-test-{}-{}", std::process::id(), NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed)));
         fs::create_dir_all(&dir).unwrap();
         let client = Client::new("http://127.0.0.1:9", "someone", "secret");
@@ -1086,12 +1087,12 @@ mod tests {
     }
 
     /// Starts a conversion (no byte ranges), kept at `keep` once whole (at least `least` bytes).
-    fn start_conversion(url: String, keep: Option<(PathBuf, u64)>) -> (Download, PathBuf) {
+    fn start_conversion(url: String, keep: Option<(PathBuf, Least)>) -> (Download, PathBuf) {
         start_conversion_as(url, keep, false)
     }
 
     /// The same, as a retry after a try that went silent if `after_silence`.
-    fn start_conversion_as(url: String, keep: Option<(PathBuf, u64)>, after_silence: bool) -> (Download, PathBuf) {
+    fn start_conversion_as(url: String, keep: Option<(PathBuf, Least)>, after_silence: bool) -> (Download, PathBuf) {
         let dir = std::env::temp_dir().join(format!("nexus-source-test-{}-{}", std::process::id(), NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed)));
         fs::create_dir_all(&dir).unwrap();
         let client = Client::new("http://127.0.0.1:9", "someone", "secret");
@@ -1257,7 +1258,7 @@ mod tests {
             fs::create_dir_all(&dir).unwrap();
             let keep = dir.join("kept.320.mp3");
             let client = Client::new("http://127.0.0.1:9", "someone", "secret");
-            let download = Download::start(client, url, false, false, false, &dir, Some((keep.clone(), 40_000)), Arc::default());
+            let download = Download::start(client, url, false, false, false, &dir, Some((keep.clone(), Least { seconds: 4, kbps: 100 })), Arc::default());
             let mut reader = download.reader().unwrap();
             // Some audio in hand: the reader is behind what has arrived.
             let mut got = vec![0u8; 5_000];
@@ -1384,7 +1385,7 @@ mod tests {
             let keep = dir.join("kept.320.mp3");
             let client = Client::new("http://127.0.0.1:9", "someone", "secret");
             // The whole song would come to at least 50,000 bytes.
-            let download = Download::start(client, url, false, false, false, &dir, Some((keep.clone(), 50_000)), Arc::default());
+            let download = Download::start(client, url, false, false, false, &dir, Some((keep.clone(), Least { seconds: 5, kbps: 100 })), Arc::default());
             let mut got = Vec::new();
             download.reader().unwrap().read_to_end(&mut got).unwrap();
             assert!(got == content);
