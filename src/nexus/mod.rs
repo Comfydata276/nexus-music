@@ -874,6 +874,17 @@ mod tests {
             if *name == "subsonic.rs" {
                 text = text.replace("nexus_core::nexus::music::", "");
             }
+            // So are what the player finds in a file, and the words for it: these names of that
+            // part of core, and no other (what is asked of the Nexus server is beside them).
+            let plain = match *name {
+                "playback.rs" => "nexus_core::nexus::quality::{self, Heard, Quality, words::{self, File}};",
+                "audio/engine.rs" => "nexus_core::nexus::quality::{Codec, Heard};",
+                _ => "",
+            };
+            if !plain.is_empty() {
+                assert_eq!(text.matches(plain).count(), 1, "{name}");
+                text = text.replace(plain, "");
+            }
             for word in ["nexus::", "crate::nexus", "super::nexus", "nexus_server", "nexus-server", "nexus_for", "nexus-for", "nexus_on", "nexus-on", "NEXUS_TEST_HOLD_NEXUS", "NEXUS_TEST_NEXUS", "NEXUS_TEST_PROBE", "NEXUS_TEST_SABOTAGE", "NEXUS_TEST_TRIGGER", "NEXUS_TEST_DEADLINE", "NEXUS_MUSIC_NEXUS"] {
                 assert!(!text.contains(word), "{name} names the Nexus server's component ({word})");
             }
