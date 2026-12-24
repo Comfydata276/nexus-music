@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use nexus_core::nexus::account::RequestId;
 use nexus_core::nexus::asks::{self, Button, Due, Fill, Go, Kept, Known, Left, Look, Mark, Note, NOTE_MS, NOTHING_LEFT, Question, Row, RowId, Sampled, State, Suggested, This, Trouble, Went, What};
-use nexus_core::requests::{Chosen, Place};
+use nexus_core::chosen::{Chosen, Place};
 use slint::{ComponentHandle, Model};
 
 use super::{Controller, Route, post};

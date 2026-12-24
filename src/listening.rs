@@ -9,7 +9,7 @@ pub(crate) mod reads;
 
 use nexus_core::nexus::account::{self, NotAllowed, Password, Reply, Stamp};
 use nexus_core::nexus::events::{self, HistoryDeleteError, HistoryDeletion, StatsPage, StatsRequest, lookback, stats};
-use nexus_core::nexus::requests::{TransportError, TransportReply};
+use nexus_core::nexus::transport::{TransportError, TransportReply};
 use nexus_core::nexus::events::december::{self, EntryDecision};
 use nexus_core::nexus::events::read_queue::{Data, Page, Want};
 use slint::ComponentHandle;

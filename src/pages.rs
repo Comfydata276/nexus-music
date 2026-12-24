@@ -1485,7 +1485,7 @@ mod tests {
             lead: vec![shelf("Artists", 2, Kind::Artist)],
             shelves: vec![shelf("Albums", 8, Kind::Album)],
             offers_title: "Not in your library".into(),
-            offers_note: nexus_core::nexus::requests::APP_REQUEST_ANY.into(),
+            offers_note: "Request any of these.".into(),
             offers: (0..6).map(|n| OfferData { title: format!("Offer {n}"), ..Default::default() }).collect(),
             tail: vec![shelf("Artists", 7, Kind::OutsideArtist)],
             context: "“words”".into(),

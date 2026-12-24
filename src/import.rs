@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use crate::search::{Index, fold, slips};
 use crate::subsonic::Song;
 
-pub use nexus_core::asked::Wanted;
+pub use nexus_core::playlists::Wanted;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WantedList {

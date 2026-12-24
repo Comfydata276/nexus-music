@@ -11,7 +11,7 @@ use nexus_core::nexus::{
     line::{Kind, SharingPost},
     queue,
     record,
-    requests::TransportError,
+    transport::TransportError,
     wire,
     write::Numbered,
 };

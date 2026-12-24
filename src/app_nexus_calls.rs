@@ -10,7 +10,7 @@ use nexus_core::nexus::{
     account::{RequestHead, RequestId},
     client::{AppScope, AppSession},
     proto::SPEAKS,
-    requests::{TransportError, TransportReply},
+    transport::{TransportError, TransportReply},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]

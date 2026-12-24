@@ -5,7 +5,7 @@
 use std::sync::{Arc, Mutex};
 
 use nexus_core::nexus::asks::{Refusal, look_again_ms};
-use nexus_core::nexus::requests as wire;
+use nexus_core::nexus::asks::access as wire;
 pub(crate) use wire::{APP_DISABLED, APP_REVOKED};
 
 use crate::app_nexus_calls::{self as calls, Context};

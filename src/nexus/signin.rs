@@ -3222,7 +3222,7 @@ mod tests {
     /// ask-thread steps (`grant_then`, `ask_ended`, `told`), the real caller (`app_calls::post`)
     /// and the effect worker's hand-on (`app_calls::finish`, as `run` does it), held back where a
     /// slow window or journal step would hold it. Nothing goes to the network.
-    use nexus_core::nexus::requests::TransportError;
+    use nexus_core::nexus::transport::TransportError;
     use crate::app_nexus_calls;
 
     mod stats_reads;

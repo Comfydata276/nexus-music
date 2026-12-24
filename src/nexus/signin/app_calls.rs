@@ -5,7 +5,7 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use nexus_core::nexus::client::{AppResult, AppSession, Happened, Typed, app_room_wait_ms};
-use nexus_core::nexus::requests::{TransportError, TransportReply};
+use nexus_core::nexus::transport::{TransportError, TransportReply};
 use zeroize::Zeroizing;
 
 use super::{NOT_KEPT, OFFLINE, QUITTING, machine, tell, view};

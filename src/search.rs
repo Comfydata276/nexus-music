@@ -275,15 +275,15 @@ static NUMBER: AtomicU64 = AtomicU64::new(0);
 /// Recordings that are liked (`ids::recording`): the library's own word on it goes out of date as hearts are clicked.
 static LIKED: RwLock<Option<HashSet<String>>> = RwLock::new(None);
 
-/// The library as the requests pages ask it (see `nexus_core::requests::Library`), over the
+/// The library as the requests pages ask it (see `nexus_core::holdings::Library`), over the
 /// index as it is: nothing is copied or rebuilt to answer.
-impl nexus_core::requests::Library for Index {
-    fn albums(&self) -> Box<dyn Iterator<Item = nexus_core::requests::AlbumRef<'_>> + '_> {
-        Box::new(self.library.albums.iter().map(|album| nexus_core::requests::AlbumRef { id: &album.id, title: &album.title, artist: &album.subtitle, cover: &album.cover }))
+impl nexus_core::holdings::Library for Index {
+    fn albums(&self) -> Box<dyn Iterator<Item = nexus_core::holdings::AlbumRef<'_>> + '_> {
+        Box::new(self.library.albums.iter().map(|album| nexus_core::holdings::AlbumRef { id: &album.id, title: &album.title, artist: &album.subtitle, cover: &album.cover }))
     }
 
-    fn songs(&self) -> Box<dyn Iterator<Item = nexus_core::requests::SongRef<'_>> + '_> {
-        Box::new(self.library.songs.iter().map(|song| nexus_core::requests::SongRef { title: &song.title, artist: song.artist_label() }))
+    fn songs(&self) -> Box<dyn Iterator<Item = nexus_core::holdings::SongRef<'_>> + '_> {
+        Box::new(self.library.songs.iter().map(|song| nexus_core::holdings::SongRef { title: &song.title, artist: song.artist_label() }))
     }
 
     fn artists(&self) -> Box<dyn Iterator<Item = &str> + '_> {
@@ -736,7 +736,7 @@ mod library {
     fn the_windows_library_answers_as_the_plain_lists_do() {
         // The window's index and the plain lists the phone hands across, made from the same
         // library, give the same answer to every question.
-        use nexus_core::requests::{Library as _, LibraryAlbum, Snapshot};
+        use nexus_core::holdings::{Library as _, LibraryAlbum, Snapshot};
         let albums = [("a1", "…Something to Be", "Rob Thomas"), ("a2", "Parachutes", "Coldplay"), ("a3", "Parachutes ", "coldplay"), ("a4", "X&Y", "Coldplay"), ("a5", "Beyoncé", "Beyoncé"), ("a6", "Harbour Lights: A Compilation", "Various Artists")];
         let songs = [("s1", "Yellow (Live)", "Coldplay", ""), ("s2", "Lonely No More", "Rob Thomas", ""), ("s3", "Fix You", "Coldplay", "Coldplay & Friends"), ("s4", "Halo", "Beyonce", ""), ("s5", "Harbour Song", "Various Artists", "The Quiet Harbour")];
         let artists = ["Coldplay", "Rob Thomas", "Beyoncé", "Various Artists"];
@@ -754,7 +754,7 @@ mod library {
         };
         // Which songs each has, by id: asked the same of both.
         let asked: Vec<String> = songs.iter().map(|(id, ..)| (*id).to_string()).chain(["not-a-song".to_string()]).collect();
-        assert_eq!(nexus_core::requests::Library::has_songs(&index, &asked), snapshot.has_songs(&asked));
+        assert_eq!(nexus_core::holdings::Library::has_songs(&index, &asked), snapshot.has_songs(&asked));
         assert_eq!(snapshot.has_songs(&asked).iter().filter(|has| **has).count(), songs.len());
         assert_eq!(index.album_names(), snapshot.album_names());
         assert_eq!(index.song_names(), snapshot.song_names());

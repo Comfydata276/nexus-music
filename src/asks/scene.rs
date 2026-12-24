@@ -8,7 +8,7 @@ use nexus_core::nexus::account::{AccountId, Receipt, Reply, SessionId, Stamp, St
 use nexus_core::nexus::asks::{self, Album, Row, RowId, Song, State, Text, What};
 pub(crate) use nexus_core::nexus::asks::{Answer, Call, FoundAlbum, FoundArtist, Mbid};
 use nexus_core::nexus::proto::BackendId;
-use nexus_core::nexus::requests::{TransportError, TransportReply};
+use nexus_core::nexus::transport::{TransportError, TransportReply};
 
 use crate::app_nexus_calls::Context;
 use crate::pages::{CardData, Kind};

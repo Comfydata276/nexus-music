@@ -29,7 +29,7 @@ use nexus_core::nexus::{
     client::{ConnectReason, ConnectShows, DeviceRow, HostLineEffect, LineEffect, LineEvent},
     line::{Act, Nonce, PlaceList},
 };
-use nexus_core::requests::{AlbumRef, Library, SongRef};
+use nexus_core::holdings::{AlbumRef, Library, SongRef};
 use nexus_core::ways::{Owed, Who};
 
 use crate::config::{self, QueuePlace, SavedQueue};

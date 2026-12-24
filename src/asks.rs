@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use nexus_core::nexus::account::{Receipt, RequestId};
 use nexus_core::nexus::asks::{self, Answer, Beside, Call, Found, FoundAlbum, FoundArtist, FoundSong, Kept, Kinds, Mbid, Message, Own, Refusal, Row, RowId, Sound, Suggested, Suggestion, This, Trouble, What, Which, Words};
-use nexus_core::nexus::requests::{TransportError, TransportReply};
+use nexus_core::nexus::transport::{TransportError, TransportReply};
 
 use crate::app_nexus_calls::{self as calls, Context};
 use crate::requests::Wanted;

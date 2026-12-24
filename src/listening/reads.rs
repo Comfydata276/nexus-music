@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 use nexus_core::nexus::client::AppScope;
 use nexus_core::nexus::events::{STATS_PATH, december, stats, read_queue::{Access, Call, Data, Effects, ReadQueue, Status, Version, Want}};
-use nexus_core::nexus::requests::TransportError;
+use nexus_core::nexus::transport::TransportError;
 use crate::app_nexus_calls::{self as calls, JournalAccount, StatsResult};
 use crate::local_time::Here;
 use crate::subsonic::Playlist;
