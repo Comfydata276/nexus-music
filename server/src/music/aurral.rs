@@ -88,7 +88,12 @@ pub struct Native<'a> {
 pub struct SessionCache {
     pub signed_in: Option<(u64, Instant, Login)>,
     retry_at: Option<Instant>,
+    /// The saved sign-in that was refused, and when.
+    refused: Option<(u64, Instant)>,
 }
+
+/// Ten wrong sign-ins in 15 minutes and Aurral takes none from this server, for anybody.
+const REFUSED_FOR: Duration = Duration::from_secs(3 * 60);
 
 impl SessionCache {
     pub async fn login(&mut self, api: &Native<'_>, name: &str, password: &str) -> Result<Login, MusicProblem> {
@@ -112,7 +117,10 @@ impl SessionCache {
         if !self.signed_in.as_ref().is_some_and(|(saved, at, _)| *saved == revision && at.elapsed() < SIGNED_IN_FOR) {
             // The last sign-in's token would live 30 days in Aurral.
             if let Some((_, _, old)) = self.signed_in.take() { api.sign_out(&old).await; }
-            let login = self.login(api, name, password).await?;
+            if self.refused.is_some_and(|(saved, at)| saved == revision && at.elapsed() < REFUSED_FOR) { return Err(LoginRefused); }
+            let login = self.login(api, name, password).await;
+            self.refused = matches!(login, Err(LoginRefused)).then(|| (revision, Instant::now()));
+            let login = login?;
             api.check_admin(&login).await?;
             self.signed_in = Some((revision, Instant::now(), login));
         }

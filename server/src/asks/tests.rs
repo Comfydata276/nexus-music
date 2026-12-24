@@ -50,6 +50,8 @@ struct World {
     /// The next call to a place that starts so gets this instead.
     refuse: Vec<(&'static str, u16, &'static str)>,
     away: bool,
+    /// Ana's name and password are not taken while this is so.
+    refuse_ana: bool,
     /// Hangs on to a question for the album or song asked for until told.
     hold: Option<Arc<tokio::sync::Notify>>,
     made: u64,
@@ -121,6 +123,7 @@ async fn aurral(Of(world): Of<Arc<Mutex<World>>>, method: Method, uri: Uri, head
     let mut world = world.lock().unwrap();
     world.calls.push((who.clone(), method.clone(), path.clone()));
     if world.away { return (StatusCode::BAD_GATEWAY, "<html>down</html>").into_response(); }
+    if who == "ana" && world.refuse_ana { return say(401, json!({"error": "Unauthorized"})); }
     if let Some(at) = world.refuse.iter().position(|(start, _, _)| path.starts_with(start)) {
         let (_, status, text) = world.refuse.remove(at);
         return (StatusCode::from_u16(status).unwrap(), [("retry-after", "7")], text).into_response();
@@ -429,6 +432,84 @@ fn two_people_share_a_job_and_one_taking_it_back_leaves_it_to_the_other() {
     assert_eq!(rig.world().jobs[0].status, "cancelled");
     assert_eq!(rig.call(2, Call::TakeBack { row: ben.row }), Answer::Refused { reason: Refusal::NotNow });
     assert_eq!(rig.call(2, Call::TakeBack { row: ana.row }), Answer::Refused { reason: Refusal::NoSuchRow }, "another's row is not there");
+}
+
+#[test]
+fn nobody_can_see_or_change_another_persons_row() {
+    let mut rig = Rig::new("others");
+    let ana = rig.ask(1, song("Isobar"));
+    let ben = rig.ask(2, album("Unheard Of", 9));
+    rig.told();
+    rig.world().set("Isobar", "failed");
+    rig.look();
+    let before = (rig.mine(1), rig.mine(2));
+    assert_eq!((before.0.len(), before.1.len()), (1, 1), "each sees their own");
+    rig.world().calls.clear();
+    for (who, other) in [(1, ben.row), (2, ana.row), (0, ana.row), (0, ben.row)] {
+        for call in [Call::TakeBack { row: other }, Call::Again { row: other }] {
+            assert_eq!(rig.call(who, call), Answer::Refused { reason: Refusal::NoSuchRow });
+        }
+        for which in [Which::Open, Which::All] {
+            // Another's number is only a place in the list: what comes is still one's own.
+            for at in [other, asks::RowId(std::num::NonZeroU64::new(99).unwrap())] {
+                let Answer::Mine { rows, .. } = rig.call(who, Call::Mine { before: Some(at), which }) else { panic!() };
+                assert!(rows.iter().all(|row| row.row != other), "{who} {rows:?}");
+            }
+        }
+    }
+    assert_eq!((rig.mine(1), rig.mine(2)), before);
+    assert!(rig.world().calls.is_empty(), "and nothing is said to Aurral");
+}
+
+#[test]
+fn the_same_number_from_two_people_is_two_presses() {
+    let rig = Rig::new("numbers");
+    let press = |title| Call::Ask { request_id: account::RequestId::new(5).unwrap(), what: song(title) };
+    let Answer::Row { row: ana } = rig.call(1, press("Isobar")) else { panic!() };
+    let Answer::Row { row: ben } = rig.call(2, press("Marsh Bell")) else { panic!() };
+    assert_eq!((ana.what.title(), ben.what.title()), ("Isobar", "Marsh Bell"));
+}
+
+#[test]
+fn a_login_aurral_refuses_is_tried_once_and_the_person_is_told() {
+    let mut rig = Rig::new("wrong-login");
+    for title in ["Isobar", "Marsh Bell", "Low Water"] { rig.ask(1, song(title)); }
+    rig.ask(2, song("Isobar"));
+    rig.world().refuse_ana = true;
+    rig.told();
+    let tries = |rig: &Rig| rig.world().calls.iter().filter(|(who, _, _)| who == "ana").count();
+    assert_eq!(tries(&rig), 1, "three songs, one try");
+    assert!(rig.mine(1).iter().all(|row| (row.state, row.why) == (State::Failed, Some(Why::NotAllowed))));
+    assert_eq!(rig.state(2).0, State::Waiting, "nobody else is held up");
+    let find = Call::Find { words: Words::new("isobar").unwrap(), kinds: Kinds::All };
+    assert_eq!(rig.call(1, find.clone()), Answer::Refused { reason: Refusal::NotSetUp });
+    rig.bench.advance(14 * MINUTE);
+    rig.told();
+    assert_eq!(tries(&rig), 1, "nor by itself later");
+    // Later a person may try, and once more it is one.
+    rig.bench.advance(MINUTE);
+    rig.world().calls.clear();
+    for _ in 0..3 { assert_eq!(rig.call(1, find.clone()), Answer::Refused { reason: Refusal::NotSetUp }); }
+    assert_eq!(tries(&rig), 1);
+    rig.world().refuse_ana = false;
+    rig.bench.advance(15 * MINUTE);
+    assert!(matches!(rig.call(1, find), Answer::Found { .. }));
+}
+
+#[test]
+fn when_aurral_has_had_enough_of_the_looks_they_wait_as_long_as_it_says() {
+    let mut rig = Rig::new("quiet");
+    rig.ask(1, song("Isobar"));
+    rig.told();
+    rig.world().refuse.push(("/api/playlists/jobs", 429, "Too many requests"));
+    rig.look();
+    rig.world().set("Isobar", "downloading");
+    rig.world().calls.clear();
+    rig.look();
+    assert!(rig.world().calls.is_empty());
+    rig.bench.advance(7_000);
+    rig.look();
+    assert_eq!(rig.state(1).0, State::Coming);
 }
 
 #[test]

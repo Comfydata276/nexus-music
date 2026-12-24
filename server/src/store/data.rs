@@ -306,6 +306,7 @@ CREATE INDEX diagnostics_expiry ON diagnostic_reports (received_ms, row_id);
 CREATE TABLE requests (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     account INTEGER NOT NULL REFERENCES accounts (number) ON DELETE CASCADE,
+    device INTEGER NOT NULL,
     ask BLOB NOT NULL CHECK (length(ask) = 8),
     item INTEGER NOT NULL CHECK (item >= 0),
     what TEXT NOT NULL,
@@ -320,7 +321,7 @@ CREATE TABLE requests (
     tries INTEGER NOT NULL DEFAULT 0 CHECK (tries >= 0),
     next_ms INTEGER NOT NULL DEFAULT 0,
     changed_ms INTEGER NOT NULL,
-    UNIQUE (account, ask, item)
+    UNIQUE (account, device, ask, item)
 ) STRICT;
 CREATE INDEX requests_by_account ON requests (account, id DESC);
 CREATE INDEX requests_open ON requests (next_ms, id) WHERE open = 1;

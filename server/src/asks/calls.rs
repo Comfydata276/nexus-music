@@ -9,7 +9,7 @@ use axum::Extension;
 use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{HeaderMap, Response};
-use nexus_core::nexus::account::{self, AccountId, Name, Receipt};
+use nexus_core::nexus::account::{self, AccountId, DeviceId, Name, Receipt};
 use nexus_core::nexus::admin::{self, asks as listed};
 use nexus_core::nexus::asks::{self, Answer, Call, FOUND_MAX, Kinds, LISTED_MAX, OPEN_MAX, OPEN_PER_PERSON, ROWS_MAX, Refusal, RowId, State as Now, What, fitted};
 use nexus_core::nexus::kept::{Access, SessionKind};
@@ -32,6 +32,9 @@ const ALIVE_WITHIN: Duration = Duration::from_secs(3);
 /// Who calls, and what they may do now.
 struct Person {
     account: u64,
+    device: DeviceId,
+    /// Which login of theirs this is about.
+    login_count: u64,
     /// The admin lets them ask for music.
     on: bool,
     /// The server can ask Aurral as the admin, and as them.
@@ -49,16 +52,19 @@ pub(super) async fn call(
         let message = asks::read_call(&body).map_err(|_| account::Refusal::Malformed)?;
         let ingress = service.admitted(&headers, caller, &message.head)?;
         let (clock, internal, head) = (service.accounts.clock.clone(), service.accounts.music.internal.clone(), message.head);
+        let shared = service.shared.clone();
         let mut person = events::answer(service.accounts.desk.ask(move |keeper| {
-            let (number, device, account, kind) = events::authenticated(keeper, &head, &ingress.hash, Access::Read, clock())?;
+            let now = clock();
+            let (number, device, account, kind) = events::authenticated(keeper, &head, &ingress.hash, Access::Read, now)?;
             ingress.check(&account, device, kind)?;
             if kind != SessionKind::App { return Err(events::denied()); }
             let login = login_of(keeper, &account, &internal);
             Ok(Person {
-                account: number,
+                account: number, device, login_count: account.state().music_login,
                 on: keeper.requests_switch(number).map_err(events::unavailable)?.enabled,
                 set_up: login.is_some() && crate::accounts::aurral::has_admin(keeper, &internal),
-                login,
+                // One that Aurral has just refused is not tried again with every search.
+                login: login.filter(|_| !shared.turned_away(number, account.state().music_login, now)),
                 receipt: events::receipt(keeper, account.state())?,
             })
         }).await)?;
@@ -78,7 +84,7 @@ impl Asks {
             Call::Status => Ok(Answer::Status { on: person.on, reachable: self.alive().await }),
             Call::Find { words, kinds } => {
                 let link = is_link(words.as_str());
-                let found = self.looked_up(login, async |own| {
+                let found = self.looked_up(person, login, async |own| {
                     if link { self.aurral().link(own, words.as_str()).await } else { self.aurral().find(own, words.as_str()).await }
                 }).await?;
                 // A link is of one thing, whichever kind it is.
@@ -91,19 +97,19 @@ impl Asks {
                 })
             }
             Call::Artist { artist_id } => {
-                let (artist, albums) = self.looked_up(login, async |own| self.aurral().artist(own, &artist_id).await).await?;
+                let (artist, albums) = self.looked_up(person, login, async |own| self.aurral().artist(own, &artist_id).await).await?;
                 Ok(Answer::Artist { artist, albums: fitted(albums, LISTED_MAX) })
             }
             Call::Album { album_id } => {
-                let (album, songs) = self.looked_up(login, async |own| self.aurral().album_page(own, &album_id).await).await?;
+                let (album, songs) = self.looked_up(person, login, async |own| self.aurral().album_page(own, &album_id).await).await?;
                 Ok(Answer::Album { album, songs: fitted(songs, LISTED_MAX) })
             }
             Call::Ask { request_id, what } => {
-                let row = self.written(person.account, request_id, vec![what]).await?.1.ok_or(Refusal::Busy)?;
+                let row = self.written(person, request_id, vec![what]).await?.1.ok_or(Refusal::Busy)?;
                 Ok(Answer::Row { row: row.shown() })
             }
             Call::AskMany { request_id, what } => {
-                let count = self.written(person.account, request_id, what).await?.0;
+                let count = self.written(person, request_id, what).await?.0;
                 Ok(Answer::Taken { count: count as u32 })
             }
             Call::Mine { before, which } => {
@@ -125,10 +131,11 @@ impl Asks {
         }
     }
 
-    async fn looked_up<T>(&self, login: Option<OwnLogin>, ask: impl AsyncFnOnce(Who<'_>) -> Result<T, Trouble>) -> Result<T, Refusal> {
+    async fn looked_up<T>(&self, person: &Person, login: Option<OwnLogin>, ask: impl AsyncFnOnce(Who<'_>) -> Result<T, Trouble>) -> Result<T, Refusal> {
         let login = login.ok_or(Refusal::NotSetUp)?;
         let answer = ask(Who::Own(&login)).await;
         self.shared.heard(&answer);
+        if matches!(answer, Err(Trouble::Login)) { self.shared.turn_away(person.account, person.login_count, (self.accounts.clock)()); }
         answer.map_err(refused)
     }
 
@@ -139,9 +146,10 @@ impl Asks {
     }
 
     /// Writes down what somebody asked for, before Aurral is told of any of it.
-    async fn written(&self, account: u64, ask: account::RequestId, what: Vec<What>) -> Result<(usize, Option<Kept>), Refusal> {
+    async fn written(&self, person: &Person, ask: account::RequestId, what: Vec<What>) -> Result<(usize, Option<Kept>), Refusal> {
+        let (account, device) = (person.account, person.device);
         let written = self.write(move |tx, now| {
-            let written = rows::write(tx, account, ask, &what, now)?;
+            let written = rows::write(tx, account, device, ask, &what, now)?;
             let first = written.first.map(|row| rows::one(tx, row)).transpose()?.flatten();
             Ok(((written.count, first, written.new), written.new))
         }).await?;

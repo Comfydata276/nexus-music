@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU64;
 
-use nexus_core::nexus::account::RequestId;
+use nexus_core::nexus::account::{DeviceId, RequestId};
 use nexus_core::nexus::asks::{FINISHED_KEPT_MS, Mbid, OPEN_MAX, OPEN_PER_PERSON, Picture, Row, RowId, Song, State, What, Which, Why};
 use rusqlite::{Connection, OptionalExtension, Result, Transaction, params, types::Type};
 use serde::{Serialize, de::DeserializeOwned};
@@ -38,8 +38,10 @@ const WANTED: &str = "(open = 1 OR (state IN ('failed', 'part') AND why IS NOT '
 const STILL_KEPT: usize = 500;
 /// How long until one of them is looked at again: a little under the pace of the seldom looks.
 pub(super) const STILL_EVERY: u64 = 55 * 60_000;
-/// "Do we have it" is a call for each: so many of them at one look, the rest at the next.
-const STILL_AT_ONCE: usize = 40;
+/// "Do we have it" is a call for each: so many of them at one look, the rest at the next. With
+/// as many of the others and a look every 10 seconds, that is inside the 5,000 calls Aurral
+/// allows one account in 15 minutes.
+const STILL_AT_ONCE: usize = 20;
 
 const FIELDS: &str = "id, account, what, asked_ms, state, why, album, here, total, tries, next_ms";
 
@@ -140,20 +142,20 @@ pub(super) struct Written {
 /// Writes down what a person asked for, as far as there is room. The same press again gives the
 /// same rows, and what the person has open already is that row and not a second one. So is what
 /// failed before: it is asked for again.
-pub(super) fn write(tx: &Transaction<'_>, account: u64, ask: RequestId, what: &[What], now: u64) -> Result<Written> {
+pub(super) fn write(tx: &Transaction<'_>, account: u64, device: DeviceId, ask: RequestId, what: &[What], now: u64) -> Result<Written> {
     let there = many(tx, &format!("WHERE account = ?1 AND {WANTED} ORDER BY open DESC, id"), [sql(account)?])?;
     let open = there.iter().filter(|row| row.state.open()).count();
     let total: i64 = tx.query_row("SELECT count(*) FROM requests WHERE open = 1", [], |row| row.get(0))?;
     let mut room = OPEN_PER_PERSON.saturating_sub(open).min(OPEN_MAX.saturating_sub(total as usize));
     let mut known = Known::default();
     for row in there { known.add(row.row, row.what, row.state); }
-    let (ask, millis, now) = (ask.get().to_be_bytes(), now, sql(now)?);
-    let mut find = tx.prepare_cached("SELECT id FROM requests WHERE account = ?1 AND ask = ?2 AND item = ?3")?;
+    let (device, ask, millis, now) = (sql(device.get())?, ask.get().to_be_bytes(), now, sql(now)?);
+    let mut find = tx.prepare_cached("SELECT id FROM requests WHERE account = ?1 AND device = ?2 AND ask = ?3 AND item = ?4")?;
     let mut add = tx.prepare_cached(
-        "INSERT INTO requests (account, ask, item, what, asked_ms, state, open, total, changed_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?5)")?;
+        "INSERT INTO requests (account, device, ask, item, what, asked_ms, state, open, total, changed_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?6)")?;
     let mut written = Written { count: 0, first: None, new: false };
     for (item, what) in what.iter().enumerate() {
-        let before = find.query_row(params![sql(account)?, ask, item as i64], |row| unsigned(row, 0)).optional()?
+        let before = find.query_row(params![sql(account)?, device, ask, item as i64], |row| unsigned(row, 0)).optional()?
             .and_then(NonZeroU64::new).map(|row| (RowId(row), State::Asked)).or_else(|| known.row(what));
         let row = match before {
             Some((row, state)) if state.open() => row,
@@ -170,7 +172,7 @@ pub(super) fn write(tx: &Transaction<'_>, account: u64, ask: RequestId, what: &[
             None => {
                 let text = serde_json::to_string(what).map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?;
                 let songs = i64::from(matches!(what, What::Song(_)));
-                add.execute(params![sql(account)?, ask, item as i64, text, now, word(State::Asked), songs])?;
+                add.execute(params![sql(account)?, device, ask, item as i64, text, now, word(State::Asked), songs])?;
                 room -= 1;
                 written.new = true;
                 let row = NonZeroU64::new(tx.last_insert_rowid() as u64).map(RowId).ok_or(rusqlite::Error::QueryReturnedNoRows)?;

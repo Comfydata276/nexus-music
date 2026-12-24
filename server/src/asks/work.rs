@@ -35,7 +35,11 @@ const NO_JOB_EVERY: u64 = 10 * MINUTE;
 /// How long Aurral may take to put a finished download in its library.
 const PUT_AWAY_WITHIN: Duration = Duration::from_secs(60 * 60);
 /// "Do we have it" is a call for each song: so many at one look, the rest at the next.
-const OWNED_AT_ONCE: usize = 40;
+const OWNED_AT_ONCE: usize = 20;
+/// Seven wrong passwords and Aurral refuses even the right one for some 13 minutes, so that the
+/// person's own apps stop too. One that was refused is therefore not tried again for this long,
+/// or until they have another.
+const TURNED_AWAY_FOR: u64 = 15 * MINUTE;
 /// A song may go from one of Aurral's lists to another between two of our questions, so only
 /// one that is in none of them twice running has gone.
 const GONE_AFTER: u32 = 2;
@@ -50,6 +54,10 @@ pub(super) struct Shared {
     /// is just being told may be about to share the job another gives up.
     turn: tokio::sync::Mutex<()>,
     seen: Mutex<Seen>,
+    /// Whose login Aurral refused: which one of theirs, and until when it is not tried.
+    away: Mutex<HashMap<u64, (u64, u64)>>,
+    /// Aurral has had enough of the admin's calls until then.
+    quiet: Mutex<u64>,
 }
 
 /// What a look remembers of those before it. Lost with a restart, which only starts the
@@ -62,7 +70,7 @@ struct Seen {
 
 impl Default for Shared {
     fn default() -> Self {
-        Self { send: Notify::new(), look: Notify::new(), watched: Mutex::default(), answers: AtomicBool::new(true), turn: Default::default(), seen: Mutex::default() }
+        Self { send: Notify::new(), look: Notify::new(), watched: Mutex::default(), answers: AtomicBool::new(true), turn: Default::default(), seen: Mutex::default(), away: Mutex::default(), quiet: Mutex::default() }
     }
 }
 
@@ -76,6 +84,14 @@ impl Shared {
     }
 
     fn is_watched(&self) -> bool { self.watched.lock().unwrap().is_some_and(|until| until >= Instant::now()) }
+
+    pub(super) fn turn_away(&self, account: u64, login: u64, now: u64) {
+        self.away.lock().unwrap().insert(account, (login, now + TURNED_AWAY_FOR));
+    }
+
+    pub(super) fn turned_away(&self, account: u64, login: u64, now: u64) -> bool {
+        self.away.lock().unwrap().get(&account).is_some_and(|(refused, until)| *refused == login && now < *until)
+    }
 
     pub(super) fn answers(&self) -> bool { self.answers.load(Ordering::Relaxed) }
 
@@ -98,7 +114,7 @@ enum Next {
     Wait(Option<u64>),
     /// Settled without asking.
     Settled(u64),
-    Tell { row: Box<Kept>, jobs: Vec<String>, login: OwnLogin },
+    Tell { row: Box<Kept>, jobs: Vec<String>, login: OwnLogin, count: u64 },
 }
 
 pub(super) enum Sent {
@@ -189,18 +205,19 @@ impl Asks {
         let turn = self.shared.turn.lock().await;
         let next = {
             let (clock, internal) = (self.accounts.clock.clone(), self.accounts.music.internal.clone());
-            self.accounts.desk.ask(move |keeper| next(keeper, after, &internal, clock())).await
+            let shared = self.shared.clone();
+            self.accounts.desk.ask(move |keeper| next(keeper, &shared, after, &internal, clock())).await
         };
         // The thread that writes is busy, or the data could not be read or written.
         let Ok(Ok(next)) = next else { return Sent::Wait(Duration::from_secs(5)); };
-        let (row, jobs, login) = match next {
+        let (row, jobs, login, count) = match next {
             Next::Wait(None) => return Sent::Wait(LOOK_SELDOM),
             Next::Wait(Some(at)) => {
                 let wait = at.saturating_sub((self.accounts.clock)()).clamp(1_000, HOUR);
                 return Sent::Wait(Duration::from_millis(wait));
             }
             Next::Settled(account) => return Sent::One(account),
-            Next::Tell { row, jobs, login } => (row, jobs, login),
+            Next::Tell { row, jobs, login, count } => (row, jobs, login, count),
         };
         let told = self.tell(&row, &jobs, &login).await;
         drop(login);
@@ -213,6 +230,11 @@ impl Asks {
             return Sent::Wait(Duration::from_secs(wait));
         }
         *away = 0;
+        if told == Err(Trouble::Login) {
+            // Tried once. The row fails at its next turn, unless they have another login by then.
+            self.shared.turn_away(account, count, (self.accounts.clock)());
+            return Sent::One(after);
+        }
         let result = told.clone();
         let written = self.write(move |tx, now| {
             let changed = match &result {
@@ -258,7 +280,7 @@ impl Asks {
         // Asked for before, and it failed or was taken back: the same job goes on.
         if let [job] = jobs {
             let again = match aurral.retry_job(own, job).await {
-                Err(Trouble::NotAllowed) => aurral.retry_job(Who::Admin(&self.admin().await?), job).await,
+                Err(Trouble::NotAllowed) => self.retry_as_admin(job).await,
                 other => other,
             };
             match again {
@@ -268,6 +290,18 @@ impl Asks {
             }
         }
         aurral.song(own, song).await
+    }
+
+    /// For a job in another person's name. What is wrong with the admin's sign-in is not said of
+    /// the person's.
+    async fn retry_as_admin(&self, job: &str) -> Result<(), Trouble> {
+        let tried = async {
+            let login = self.admin().await?;
+            let tried = self.aurral().retry_job(Who::Admin(&login), job).await;
+            if tried == Err(Trouble::Login) { self.accounts.aurral_admin_ended(&login).await; }
+            tried
+        }.await;
+        tried.map_err(|trouble| if trouble == Trouble::Login { Trouble::Failed } else { trouble })
     }
 
     async fn not_wanted(&self, jobs: Vec<String>, album: Option<String>) {
@@ -351,9 +385,14 @@ impl Asks {
     /// One look at how everything is doing, for everybody.
     pub(super) async fn look(&self, long: bool) -> Pace {
         let followed = self.read(rows::followed).await;
-        if let Ok(followed) = followed && !followed.is_empty() {
+        let now = (self.accounts.clock)();
+        let quiet = *self.shared.quiet.lock().unwrap() > now;
+        if let Ok(followed) = followed && !followed.is_empty() && !quiet {
             let looked = self.look_at(followed).await;
             self.shared.heard(&looked);
+            if let Err(Trouble::TooMany(wait)) = looked {
+                *self.shared.quiet.lock().unwrap() = now + wait.map_or(MINUTE, |wait| wait.as_millis() as u64);
+            }
         }
         if long { let _ = self.write(|tx, now| Ok(((), rows::forget(tx, now)?))).await; }
         self.read(rows::pace).await.unwrap_or(Pace::Often)
@@ -479,7 +518,7 @@ impl Asks {
     }
 }
 
-fn next(keeper: &mut Keeper, after: u64, internal: &str, now: u64) -> Result<Next, ()> {
+fn next(keeper: &mut Keeper, shared: &Shared, after: u64, internal: &str, now: u64) -> Result<Next, ()> {
     let (row, jobs) = {
         let db = keeper.data().connection();
         match rows::next_unsent(db, after, now).map_err(drop)? {
@@ -491,12 +530,14 @@ fn next(keeper: &mut Keeper, after: u64, internal: &str, now: u64) -> Result<Nex
     let allowed = keeper.requests_switch(row.account).map_err(drop)?.enabled;
     let account = keeper.load(row.account).map_err(drop)?;
     let login = if allowed { login_of(keeper, &account, internal) } else { None };
-    if let Some(login) = login { return Ok(Next::Tell { row: Box::new(row), jobs, login }); }
+    let count = account.state().music_login;
+    let refused = shared.turned_away(row.account, count, now);
+    if let Some(login) = login.filter(|_| !refused) { return Ok(Next::Tell { row: Box::new(row), jobs, login, count }); }
     let owner = row.account;
     keeper.write_data(now, |tx| {
         // A login may be on its way back (a new password): that is worth waiting for.
         let done = match after_trouble(Trouble::Login, row.tries) {
-            After::Again(wait) if allowed => rows::later(tx, row.row, None, row.tries + 1, now + wait)?,
+            After::Again(wait) if allowed && !refused => rows::later(tx, row.row, None, row.tries + 1, now + wait)?,
             _ => rows::step(tx, row.row, State::Asked, State::Failed, Some(Why::NotAllowed), now)?,
         };
         Ok(((), done))
