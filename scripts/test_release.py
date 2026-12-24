@@ -175,6 +175,14 @@ class Rig:
         self.commit_all(f"Cargo.toml says {version}")
         self.version = version
 
+    def handed_out(self, *versions):
+        """The list of numbers handed out privately, committed; with none given, no such list."""
+        listed = self.work / "scripts/handed-out"
+        listed.unlink(missing_ok=True)
+        if versions:
+            listed.write_text("# made-up\n" + "".join(version + "\n" for version in versions))
+        self.commit_all("handed out")
+
     def published(self, *releases):
         """Each "<tag>" (a release or beta) or "<tag> draft"."""
         self.releases.write_text("".join((r if " " in r else r + " -") + "\n" for r in releases))
@@ -218,6 +226,7 @@ class Release(unittest.TestCase):
     def setUp(self):
         rig = self.rig
         rig.clear()
+        rig.handed_out("1.0.0")
         rig.cargo_version("0.41.33")
         # Stable 0.41.30, then two betas (I1: betas no longer move Cargo.toml), and a tag not a version.
         rig.published("v0.41.32", "v0.41.31", "v0.41.30", "nightly")
@@ -357,6 +366,20 @@ class Release(unittest.TestCase):
         self.refuses("Version 1.0.1 is already released.", self.WORD + "1.0.1", str(self.rig.notes))
         self.rig.published("v1.0.2")
         self.refuses("isn't above 1.0.2", self.WORD + "1.0.1", str(self.rig.notes))
+
+    def test_a_number_handed_out_privately_is_never_published_whatever_is_said(self):
+        notes = str(self.rig.notes)
+        self.rig.cargo_version("1.0.0")
+        self.refuses_first("1.0.0 was handed out privately", self.WORD + "1.0.0", notes)
+        self.refuses_first("1.0.0 was handed out privately", self.WORD + "1.0.0", "--dry-run", notes)
+        self.rig.cargo_version("1.0.10")
+        self.passes(self.WORD + "1.0.10", "--dry-run", notes)
+        self.rig.handed_out("1.0.0", "1.0.10", "1.0.9")
+        self.refuses_first("1.0.10 was handed out privately", self.WORD + "1.0.10", notes)
+        self.rig.cargo_version("1.0.2")
+        self.refuses_first("1.0.10 was handed out privately", self.WORD + "1.0.2", notes)
+        self.rig.handed_out()
+        self.refuses_first("Couldn't read which versions were handed out", self.WORD + "1.0.2", notes)
 
     # ---- I1b: a dry run makes every check and stops ---------------------------------------------
     def test_a_dry_run_checks_everything_and_builds_and_publishes_nothing(self):

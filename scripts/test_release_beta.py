@@ -198,6 +198,14 @@ class Rig:
         toml.write_text("".join(lines))
         self.commit_all(f"Cargo.toml says {version}")
 
+    def handed_out(self, *versions):
+        """The list of numbers handed out privately, committed; with none given, no such list."""
+        listed = self.work / "scripts/handed-out"
+        listed.unlink(missing_ok=True)
+        if versions:
+            listed.write_text("# made-up\n" + "".join(version + "\n" for version in versions))
+        self.commit_all("handed out")
+
     def receipt(self, verdict="PASS", commit=None, mode="full", repo="windows"):
         commit = commit or self.commit
         (self.receipts / f"{self.commit}.windows.full").write_text(
@@ -265,6 +273,7 @@ class ReleaseBetaChecks(unittest.TestCase):
         rig = self.rig
         rig.clear()
         rig.no_receipt()
+        rig.handed_out("1.0.0")
         rig.cargo_version("0.41.30")
         rig.publish("v0.41.29", prerelease=False)
         rig.publish("v0.41.30")
@@ -393,8 +402,10 @@ class ReleaseBetaChecks(unittest.TestCase):
         said = self.passes(self.WORD + "1.0.1", "--one-host", "1.0.1")
         self.assertIn(f"All checks passed for 1.0.1 at {self.rig.commit}", said)
         self.assertIn("1.x, on the owner's word for 1.0.1", said)
-        self.assertIn("All checks passed for 1.0.0", self.passes(self.WORD + "1.0.0"))
-        for word, args in (("1.0.1", ["1.0.2"]), ("1.0.0", ["1.0.1"]), ("1.0.1", []), ("1", ["1.0.1"]), ("", ["1.0.1"]),
+        self.rig.cargo_version("1.0.1")
+        self.rig.receipt()
+        self.assertIn("All checks passed for 1.0.1", self.passes(self.WORD + "1.0.1"), "Cargo.toml's own number")
+        for word, args in (("1.0.1", ["1.0.2"]), ("1.0.0", ["1.0.1"]), ("1.0.2", []), ("1", ["1.0.1"]), ("", ["1.0.1"]),
                            ("yes", ["1.0.1"]), ("1.0.10", ["1.0.1"]), ("1.0.*", ["1.0.1"])):
             with self.subTest(word=word, args=args):
                 self.refuses("The owner's word was given for", self.WORD + word, *args)
@@ -408,7 +419,24 @@ class ReleaseBetaChecks(unittest.TestCase):
         self.rig.receipt()
         self.rig.publish("v1.0.1")
         self.refuses("Version 1.0.1 is already released.", self.WORD + "1.0.1", "1.0.1")
-        self.refuses("Version 1.0.0 isn't above 1.0.1", self.WORD + "1.0.0", "1.0.0")
+        self.rig.publish("v1.0.3")
+        self.refuses("Version 1.0.2 isn't above 1.0.3", self.WORD + "1.0.2", "1.0.2")
+
+    def test_a_number_handed_out_privately_is_never_published_whatever_is_said(self):
+        """Whoever has it would never be offered what was published under it, or under a lower one."""
+        self.one_x()
+        self.refuses("1.0.0 was handed out privately", self.WORD + "1.0.0")
+        self.refuses("1.0.0 was handed out privately", self.WORD + "1.0.0", "1.0.0")
+        self.passes(self.WORD + "1.0.1", "1.0.1")
+        self.rig.handed_out("1.0.0", "1.0.10", "1.0.9")
+        self.rig.receipt()
+        for version in ("1.0.0", "1.0.9", "1.0.10", "1.0.2"):
+            with self.subTest(version=version):
+                self.refuses("1.0.10 was handed out privately", self.WORD + version, version)
+        self.passes(self.WORD + "1.0.11", "1.0.11")
+        self.rig.handed_out()
+        self.rig.receipt()
+        self.refuses("Couldn't read which versions were handed out", self.WORD + "1.0.11", "1.0.11")
 
     def test_neither_line_goes_out_under_the_others_number_whatever_is_said(self):
         self.one_x()
@@ -430,6 +458,8 @@ class ReleaseBetaChecks(unittest.TestCase):
         self.rig.cargo_version(version)
         self.rig.receipt()
         self.refuses(self.STOPPED)
+        # 1.0.0 is what is handed out for the test period.
+        self.assertIn("1.0.0", (TREE / "scripts/handed-out").read_text().splitlines())
 
     # ---- the stand-in is for tests only -------------------------------------------------------------
     def test_the_stand_in_is_only_for_a_dry_run_and_a_local_remote(self):

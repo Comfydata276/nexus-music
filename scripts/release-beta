@@ -19,9 +19,10 @@
 # on the beta channel would be offered it. Publishing any 1.x also ends 0.x repairs (they would be
 # below it). Only once the owner has said yes to this very version, for this one run:
 #   --owner-said-publish=<that version, in full>    before the notes file (and the version)
-# It takes the place of no other check, and nothing in the environment stands for it. A 1.x commit
-# is never published under a 0.x number, nor a 0.x commit under a 1.x one, whatever is said. After
-# the live switch the stop is taken out here and in scripts/release.
+# It takes the place of no other check, and nothing in the environment stands for it. Nor is a
+# number published that somebody already has a private build of, or one below (scripts/handed-out).
+# A 1.x commit is never published under a 0.x number, nor a 0.x commit under a 1.x one, whatever is
+# said. After the live switch the stop is taken out here and in scripts/release; that list stays.
 # For testing this script without GitHub (I1), with --dry-run only: RELEASE_STAND_IN=<a stand-in's
 # address on this machine, answering GET /repos/<repo>/releases?per_page=100 as GitHub does>
 # (the phone repo's tools/github/standin.py admin port) and RELEASE_REMOTE=<a local git remote>.
@@ -128,6 +129,13 @@ elif [ -z "$said" ]; then
   fail "This is $version, and 1.x is not published before the live switch: every 0.x copy on the beta channel would be offered it, and no 0.x repair could follow. The top of scripts/release-beta says who decides. Nothing was built or published."
 elif [ "$owner_said" != "$version" ]; then
   fail "The owner's word was given for \"$owner_said\", not for $version. Nothing was built or published."
+else
+  # Never a number somebody already has a private build of, nor one below it: that copy would never
+  # be offered what is published under it.
+  handed="$(git show "$commit:scripts/handed-out" | grep -xE '[1-9][0-9]*\.[0-9]+\.[0-9]+' | sort -V | tail -n 1)" || handed=""
+  [ -n "$handed" ] || fail "Couldn't read which versions were handed out (scripts/handed-out). Nothing was built or published."
+  [ "$version" != "$handed" ] && [ "$(printf '%s\n' "$handed" "$version" | sort -V | tail -n 1)" = "$version" ] \
+    || fail "$handed was handed out privately, so $version is not published: give a higher version (scripts/handed-out). Nothing was built or published."
 fi
 
 # The full gate's receipt for exactly this commit (scripts/gate). Its location is fixed.

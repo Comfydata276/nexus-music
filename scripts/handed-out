@@ -1,0 +1,5 @@
+# Every 1.x version given to somebody without being published, one to a line, nothing else on it.
+# No version is ever used twice: whoever has one would never be offered another build under the
+# same number, or a lower one. So scripts/release and scripts/release-beta publish only what is
+# above all of these. Add the number in a commit of its own before the build is handed over.
+1.0.0

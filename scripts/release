@@ -16,8 +16,9 @@
 # offered it. Publishing any 1.x also ends 0.x repairs (they would be below it). Only once the
 # owner has said yes to this very version, for this one run:
 #   --owner-said-publish=<that version, in full>
-# It takes the place of no other check, and nothing in the environment stands for it. After the
-# live switch the stop is taken out here and in scripts/release-beta.
+# It takes the place of no other check, and nothing in the environment stands for it. Nor is a
+# number published that somebody already has a private build of, or one below (scripts/handed-out).
+# After the live switch the stop is taken out here and in scripts/release-beta; that list stays.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 version="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
@@ -46,6 +47,13 @@ elif [ -z "$said" ]; then
   refuse "This is $version, and 1.x is not published before the live switch: every installed 0.x copy would be offered it, and no 0.x repair could follow. The top of scripts/release says who decides."
 elif [ "$owner_said" != "$version" ]; then
   refuse "The owner's word was given for \"$owner_said\", not for $version."
+else
+  # Never a number somebody already has a private build of, nor one below it: that copy would never
+  # be offered what is published under it.
+  handed="$(cat scripts/handed-out | grep -xE '[1-9][0-9]*\.[0-9]+\.[0-9]+' | sort -V | tail -n 1)" || handed=""
+  [ -n "$handed" ] || refuse "Couldn't read which versions were handed out (scripts/handed-out)."
+  [ "$version" != "$handed" ] && [ "$(printf '%s\n' "$handed" "$version" | sort -V | tail -n 1)" = "$version" ] \
+    || refuse "$handed was handed out privately, so $version is not published: give a higher version (scripts/handed-out)."
 fi
 
 if [ -n "$(git status --porcelain)" ]; then
