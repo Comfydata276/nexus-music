@@ -1,0 +1,178 @@
+//! What an app's own player found in the sound it is playing: the second witness beside the
+//! server's list, and the one that knows what a conversion came at.
+
+use super::Quality;
+use super::words::is_one_of;
+use serde::Deserialize;
+
+/// What sort of sound it is. The player's name for anything else is left out: then nothing was
+/// heard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Codec {
+    Flac,
+    Alac,
+    /// Sound with nothing packed. It counts for a WAV or an AIFF alone: a player says the same
+    /// of any sound it has unpacked itself.
+    Pcm,
+    Mp3,
+    Aac,
+    Opus,
+    Vorbis,
+}
+
+/// Read from the file's or the codec's own header, never from what goes to the sound card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct Heard {
+    pub codec: Codec,
+    /// Samples a second. 0: not known, as with the two below.
+    #[serde(default)]
+    pub hz: u32,
+    #[serde(default)]
+    pub bits: u8,
+    /// Bits a second: of an MP3 the average it states, or what its first frame has.
+    #[serde(default)]
+    pub bitrate: u32,
+}
+
+impl Heard {
+    /// As the list would have it. `suffix`: the ending of the song's file.
+    fn quality(self, suffix: &str) -> Option<Quality> {
+        let (format, lossless) = match self.codec {
+            Codec::Flac => ("FLAC", true),
+            Codec::Alac => ("ALAC", true),
+            Codec::Pcm if is_one_of(suffix, &["wav"]) => ("WAV", true),
+            Codec::Pcm if is_one_of(suffix, &["aiff", "aif"]) => ("AIFF", true),
+            Codec::Pcm => return None,
+            Codec::Mp3 => ("MP3", false),
+            Codec::Aac => ("AAC", false),
+            Codec::Opus => ("Opus", false),
+            Codec::Vorbis => ("Vorbis", false),
+        };
+        let hz = match self.codec {
+            // By its definition, whatever it was made from.
+            Codec::Opus => 48_000,
+            // It may be the half of what the file plays at: a player need not notice (HE-AAC).
+            Codec::Aac if self.hz <= 24_000 => 0,
+            _ => self.hz,
+        };
+        Some(Quality { format: Some(format.into()), hz: (hz > 0).then_some(hz), bits: (lossless && self.bits > 0).then_some(self.bits), lossless: Some(lossless) })
+    }
+}
+
+/// What to say of the file that is played **as it is**: the list's facts, unless the player finds
+/// another sound in it, as the file was changed since the server read it. `listed`: from
+/// [`super::Book::of`]. (For a song that isn't playing, that alone is said.)
+///
+/// Another sound is another codec, or, of a lossless one, other kHz. A player may not know every
+/// depth, and of a lossy file it may not know the kHz: there the list has the more of it.
+pub fn facts(listed: Option<&Quality>, heard: Option<&Heard>, suffix: &str) -> Option<Quality> {
+    let heard = heard.and_then(|heard| heard.quality(suffix));
+    let (Some(listed), Some(heard)) = (listed, &heard) else { return listed.cloned().or(heard) };
+    let differ = |a: Option<u32>, b: Option<u32>| a.zip(b).is_some_and(|(a, b)| a != b);
+    let lossless = heard.lossless == Some(true);
+    if listed.format != heard.format || listed.lossless != heard.lossless || lossless && differ(listed.hz, heard.hz) {
+        return Some(heard.clone());
+    }
+    let mut said = listed.clone();
+    if lossless {
+        (said.hz, said.bits) = (said.hz.or(heard.hz), said.bits.or(heard.bits));
+    }
+    Some(said)
+}
+
+/// The rates an MP3 can have, in kbps.
+const RATES: [u32; 18] = [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 192, 224, 256, 320];
+
+/// The rate that an average of so many bits a second is of, if it is within a twenty-fifth of
+/// one: what the server converts to has one rate from end to end, and the average has the bytes
+/// around the sound in it.
+fn rate(bitrate: u64) -> Option<u32> {
+    let far = |rate: u32| (u64::from(rate) * 1_000).abs_diff(bitrate);
+    RATES.into_iter().min_by_key(|rate| far(*rate)).filter(|rate| far(*rate) * 25 <= u64::from(*rate) * 1_000)
+}
+
+/// The rate of an MP3 that a song was converted to, in kbps, for [`super::words::converted`]: as
+/// the player reads it off the MP3; before that is opened, from the size of one that is on this
+/// device whole, in bytes and seconds. 0: not known yet. **Never the rate that was asked for:** the
+/// server's encoder goes lower where a song has few kHz.
+pub fn arriving(heard: Option<&Heard>, size: Option<(u64, u32)>) -> u32 {
+    if let Some(heard) = heard.filter(|heard| heard.codec == Codec::Mp3 && heard.bitrate > 0) {
+        return rate(heard.bitrate.into()).unwrap_or(heard.bitrate.saturating_add(500) / 1_000);
+    }
+    size.filter(|(_, seconds)| *seconds > 0).and_then(|(bytes, seconds)| rate(bytes.saturating_mul(8) / u64::from(seconds))).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn heard(codec: Codec, hz: u32, bits: u8) -> Heard {
+        Heard { codec, hz, bits, bitrate: 0 }
+    }
+
+    fn quality(format: &'static str, hz: u32, bits: u8, lossless: bool) -> Quality {
+        Quality { format: Some(format.into()), hz: (hz > 0).then_some(hz), bits: (bits > 0).then_some(bits), lossless: Some(lossless) }
+    }
+
+    fn mp3(bitrate: u32) -> Heard {
+        Heard { bitrate, ..heard(Codec::Mp3, 44_100, 0) }
+    }
+
+    #[test]
+    fn what_the_player_finds_is_said_where_the_list_has_nothing() {
+        for (suffix, found, said) in [
+            ("flac", heard(Codec::Flac, 96_000, 24), Some(quality("FLAC", 96_000, 24, true))),
+            ("m4a", heard(Codec::Alac, 48_000, 0), Some(quality("ALAC", 48_000, 0, true))),
+            ("WAV", heard(Codec::Pcm, 44_100, 16), Some(quality("WAV", 44_100, 16, true))),
+            ("aif", heard(Codec::Pcm, 44_100, 24), Some(quality("AIFF", 44_100, 24, true))),
+            // Unpacked by the player: that says nothing of the file.
+            ("flac", heard(Codec::Pcm, 48_000, 16), None),
+            // No depth for a lossy one, whatever the player says it hands on.
+            ("mp3", heard(Codec::Mp3, 22_050, 16), Some(quality("MP3", 22_050, 0, false))),
+            ("m4a", heard(Codec::Aac, 44_100, 16), Some(quality("AAC", 44_100, 0, false))),
+            ("m4a", heard(Codec::Aac, 22_050, 16), Some(quality("AAC", 0, 0, false))),
+            ("opus", heard(Codec::Opus, 44_100, 0), Some(quality("Opus", 48_000, 0, false))),
+        ] {
+            assert_eq!(facts(None, Some(&found), suffix), said, "{suffix}: {found:?}");
+        }
+        assert_eq!(facts(None, None, "flac"), None);
+    }
+
+    #[test]
+    fn the_list_is_said_unless_the_player_finds_another_sound() {
+        let alac = quality("ALAC", 96_000, 24, true);
+        let of = |listed: &Quality, found: Heard, suffix: &str| facts(Some(listed), Some(&found), suffix);
+        assert_eq!(facts(Some(&alac), None, "m4a"), Some(alac.clone()), "a song in a list, or one that isn't open yet");
+        for less in [heard(Codec::Alac, 96_000, 0), heard(Codec::Alac, 0, 0), heard(Codec::Alac, 96_000, 16), heard(Codec::Pcm, 48_000, 16)] {
+            assert_eq!(of(&alac, less, "m4a"), Some(alac.clone()), "the list has the more of it: {less:?}");
+        }
+        // The file was changed since the server read it.
+        assert_eq!(of(&alac, heard(Codec::Alac, 44_100, 16), "m4a"), Some(quality("ALAC", 44_100, 16, true)));
+        assert_eq!(of(&alac, heard(Codec::Aac, 44_100, 0), "m4a"), Some(quality("AAC", 44_100, 0, false)));
+        assert_eq!(of(&quality("AAC", 44_100, 0, false), heard(Codec::Alac, 44_100, 16), "m4a"), Some(quality("ALAC", 44_100, 16, true)));
+        // What the list leaves out: a lossless file's own header says it.
+        assert_eq!(of(&quality("FLAC", 44_100, 0, true), heard(Codec::Flac, 44_100, 16), "flac"), Some(quality("FLAC", 44_100, 16, true)));
+        // HE-AAC: the list has the kHz it plays at, or knows that nobody can tell.
+        for listed in [quality("AAC", 44_100, 0, false), quality("AAC", 0, 0, false)] {
+            for hz in [22_050, 48_000] {
+                assert_eq!(of(&listed, heard(Codec::Aac, hz, 0), "m4a"), Some(listed.clone()), "{hz}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_conversion_has_the_rate_it_came_at() {
+        assert_eq!(arriving(None, None), 0);
+        for (bitrate, kbps) in [(160_000, 160), (192_914, 192), (320_000, 320), (0, 0)] {
+            assert_eq!(arriving(Some(&mp3(bitrate)), None), kbps, "{bitrate}");
+        }
+        assert_eq!(arriving(Some(&mp3(239_700)), None), 240, "of no one rate: as it is");
+        // One that is on this device, before it is opened; and what the player says goes first.
+        assert_eq!(arriving(None, Some((4_812_000, 200))), 192);
+        assert_eq!(arriving(None, Some((5_990_000, 200))), 0, "no rate is near: nothing is claimed");
+        assert_eq!(arriving(None, Some((5_990_000, 0))), 0);
+        assert_eq!(arriving(Some(&mp3(160_000)), Some((4_812_000, 200))), 160);
+        assert_eq!(arriving(Some(&heard(Codec::Flac, 44_100, 16)), Some((4_812_000, 200))), 192, "of the song before");
+    }
+}

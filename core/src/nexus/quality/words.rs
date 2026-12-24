@@ -13,8 +13,8 @@ pub struct File<'a> {
     pub suffix: &'a str,
     /// 0: not known.
     pub kbps: u32,
-    /// From [`super::Book::of`]; or, of a file that is played as it is, what the app's own
-    /// decoder found in it.
+    /// Of a song that isn't playing, from [`super::Book::of`]; of the one that is, and as it is,
+    /// from [`super::facts`].
     pub quality: Option<&'a Quality>,
 }
 
@@ -28,7 +28,7 @@ pub struct Line {
 
 impl File<'_> {
     pub fn lossless(&self) -> bool {
-        self.quality.and_then(|quality| quality.lossless).unwrap_or_else(|| LOSSLESS.iter().any(|kind| self.suffix.eq_ignore_ascii_case(kind)))
+        self.quality.and_then(|quality| quality.lossless).unwrap_or_else(|| is_one_of(self.suffix, &LOSSLESS))
     }
 
     /// Played as it is: "FLAC · 96 kHz · 24-bit", "MP3 · 256 kbps".
@@ -65,11 +65,20 @@ impl File<'_> {
     }
 }
 
-/// Played as an MP3 that was made of it: "MP3 · 192 kbps". `kbps`: what the MP3 that arrives
-/// says of itself, or the size of the copy says; 0 while that is not known.
+/// Played as an MP3 that was made of it: "MP3 · 192 kbps". `kbps`: from [`super::arriving`]; 0
+/// while it is not known.
 pub fn converted(kbps: u32) -> Line {
     let rate = (kbps > 0).then(|| format!("{kbps} kbps"));
     Line { text: joined([Some("MP3".to_owned()), rate], " · "), lossless: false }
+}
+
+/// The same within a sentence: "192 kbps MP3", or "MP3".
+pub fn mp3(kbps: u32) -> String {
+    if kbps > 0 { format!("{kbps} kbps MP3") } else { "MP3".to_owned() }
+}
+
+pub(super) fn is_one_of(suffix: &str, kinds: &[&str]) -> bool {
+    kinds.iter().any(|kind| suffix.eq_ignore_ascii_case(kind))
 }
 
 /// "44.1 kHz", "96 kHz", "22.05 kHz": as it is, and never rounded.
@@ -120,6 +129,7 @@ mod tests {
     fn a_conversion_says_what_arrives() {
         assert_eq!(converted(160), Line { text: "MP3 · 160 kbps".into(), lossless: false });
         assert_eq!(converted(0).text, "MP3", "not known yet");
+        assert_eq!((mp3(160), mp3(0)), ("160 kbps MP3".into(), "MP3".into()));
     }
 
     #[test]
