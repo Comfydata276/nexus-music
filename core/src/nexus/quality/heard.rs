@@ -85,6 +85,24 @@ pub fn facts(listed: Option<&Quality>, heard: Option<&Heard>, suffix: &str) -> O
     Some(said)
 }
 
+/// The ending to go by for a kept copy that is **not** the server's file any more (another size), in
+/// the place of the song's own: that one is of the file there is now, which may be of another kind.
+/// `song`: the song's. It stays where it fits what the player found, or nothing was found.
+pub fn ending_of_copy<'a>(heard: Option<&Heard>, song: &'a str) -> &'a str {
+    let (own, fits): (&'static str, &[&str]) = match heard.map(|heard| heard.codec) {
+        // (Unpacked by the player: that says nothing of the file.)
+        None | Some(Codec::Pcm) => return song,
+        Some(Codec::Mp3) => ("mp3", &["mp3"]),
+        Some(Codec::Flac) => ("flac", &["flac", "ogg", "oga"]),
+        Some(Codec::Alac) => ("m4a", &["m4a", "mp4", "m4b", "caf"]),
+        Some(Codec::Aac) => ("m4a", &["m4a", "mp4", "m4b", "aac"]),
+        Some(Codec::Opus) => ("opus", &["opus", "ogg", "oga"]),
+        Some(Codec::Vorbis) => ("ogg", &["ogg", "oga"]),
+    };
+    // Matroska holds anything.
+    if is_one_of(song, fits) || is_one_of(song, &["mka", "webm"]) { song } else { own }
+}
+
 /// The rates an MP3 can have, in kbps.
 const RATES: [u32; 18] = [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 192, 224, 256, 320];
 
@@ -181,6 +199,30 @@ mod tests {
                 assert_eq!(of(&listed, heard(Codec::Aac, hz, 0), "m4a"), Some(listed.clone()), "{hz}");
             }
         }
+    }
+
+    /// Kept as an MP3; the server's file is a FLAC now, and the other way round.
+    #[test]
+    fn a_kept_copy_has_the_name_of_what_is_in_it() {
+        use crate::nexus::quality::words::{File, Line};
+        let line = |song: &str, found: Option<Heard>| {
+            let suffix = ending_of_copy(found.as_ref(), song);
+            let quality = facts(None, found.as_ref(), suffix);
+            File { suffix, kbps: 0, quality: quality.as_ref() }.line()
+        };
+        let said = |text: &str, lossless| Line { text: text.into(), lossless };
+        assert_eq!(line("flac", Some(mp3(256_000))), said("MP3", false));
+        assert_eq!(line("mp3", Some(heard(Codec::Flac, 44_100, 16))), said("FLAC · 44.1 kHz · 16-bit", true));
+        assert_eq!(line("flac", Some(heard(Codec::Alac, 48_000, 24))), said("M4A · 48 kHz · 24-bit", true));
+        assert_eq!(line("FLAC", Some(heard(Codec::Aac, 44_100, 0))), said("M4A", false));
+        for (codec, name) in [(Codec::Opus, "opus"), (Codec::Vorbis, "ogg")] {
+            assert_eq!(ending_of_copy(Some(&heard(codec, 48_000, 0)), "flac"), name);
+        }
+        // The same kind as now, by whichever of its endings; and what tells nothing.
+        for (song, codec) in [("flac", Codec::Flac), ("ogg", Codec::Flac), ("ogg", Codec::Opus), ("oga", Codec::Vorbis), ("mp4", Codec::Alac), ("aac", Codec::Aac), ("mka", Codec::Mp3), ("wav", Codec::Pcm), ("flac", Codec::Pcm)] {
+            assert_eq!(ending_of_copy(Some(&heard(codec, 44_100, 0)), song), song, "{codec:?}");
+        }
+        assert_eq!(ending_of_copy(None, "flac"), "flac");
     }
 
     #[test]

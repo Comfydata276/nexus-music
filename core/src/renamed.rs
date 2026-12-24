@@ -10,7 +10,9 @@
 //! **Never across different files** (the contract, 1.2.1). The copies of a recording on two albums
 //! are two files. When in doubt nothing is given, and the song is fetched again: that is always
 //! right, and a wrong song under a name would stay.
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use serde::{Deserialize, Serialize};
 
 use crate::holdings::plain;
 use crate::ids;
@@ -54,16 +56,72 @@ pub struct Renamed<'a> {
     pub new: &'a str,
     /// The song as the library has it now, to be kept in the place of the one that was saved. None:
     /// the library has this file no more, and the id it had is another download's now. It only gives
-    /// that up: keep its song as it was saved, under the id given here.
+    /// that up: its song stays as it was saved, but for the id. [`Renamed::to_save`] sees to it.
     pub song: Option<&'a Song>,
+}
+
+impl Renamed<'_> {
+    /// The song to save with this download from now on. `had`: the one saved with it so far. The
+    /// file, its date and its quality stay.
+    pub fn to_save(&self, had: &Song) -> Song {
+        Song { id: self.new.to_owned(), ..self.song.unwrap_or(had).clone() }
+    }
+}
+
+/// The new ids of an answer of [`renamed`], for all that is kept by an id beside the downloads
+/// themselves. An app whose lists are in another file than its downloads writes it with these, to
+/// carry it out on the lists after a kill between the two: **once**, as doing it twice undoes an
+/// exchange.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct NewIds(BTreeMap<String, String>);
+
+impl NewIds {
+    pub fn of(all: &[Renamed<'_>]) -> Self {
+        Self(all.iter().map(|one| (one.old.to_owned(), one.new.to_owned())).collect())
+    }
+
+    /// The id that what was kept under this one has now.
+    pub fn now<'a>(&'a self, id: &'a str) -> &'a str {
+        self.0.get(id).map_or(id, String::as_str)
+    }
+
+    /// A downloaded list as it is after it, in its own order. (Never id after id by hand: an id may be
+    /// given up by one download and got by another.) An id is in it once.
+    pub fn list(&self, songs: &[String]) -> Vec<String> {
+        let mut seen = HashSet::new();
+        songs.iter().map(|id| self.now(id)).filter(|id| seen.insert(*id)).map(str::to_owned).collect()
+    }
+
+    /// Whether a fetch that waits or is under way for this id must have ended before it is carried
+    /// out. One for a new id would put its file in the place of the download that gets it; one for an
+    /// old id (a fresh copy) would come to the wrong download, or to none.
+    pub fn stops(&self, fetched: &str) -> bool {
+        self.0.iter().any(|(old, new)| old == fetched || new == fetched)
+    }
+}
+
+/// The name for the file of a new download. `stem`: made of its id by the app; `ending`: without the
+/// dot. `taken`: whether **another** download names that file, or it may not be replaced: after
+/// [`renamed`] a file can have the name that another id would give it, and belongs to the download
+/// that names it.
+pub fn file_name(stem: &str, ending: &str, taken: impl Fn(&str) -> bool) -> String {
+    let mut name = format!("{stem}.{ending}");
+    let mut number = 1;
+    while taken(&name) {
+        number += 1;
+        name = format!("{stem}.{number}.{ending}");
+    }
+    name
 }
 
 /// The downloads that get another id: asked each time the app has a new, whole and settled copy of
 /// the library, before anything more is fetched. `downloads`: all of them, each as it was saved;
 /// `library`: all of its songs.
 ///
-/// **Do all of it in one step**, as one download may get the id that another has until then. No two
-/// ever have the same id afterwards. Where more than one file could be meant, on either side, none
+/// **Do all of it in one step** (the contract, 1.2.1), as one download may get the id that another has
+/// until then: take all the old ones out, put all in with [`Renamed::to_save`], and [`NewIds`] for
+/// the rest. No two ever have the same id afterwards. Where more than one file could be meant, on either side, none
 /// is given: those downloads stay as they are, and so does one whose file was only written again.
 pub fn renamed<'a>(downloads: impl IntoIterator<Item = &'a Song>, library: impl IntoIterator<Item = &'a Song>) -> Vec<Renamed<'a>> {
     let mut by_id: HashMap<&'a str, &'a Song> = HashMap::new();
@@ -160,10 +218,7 @@ mod tests {
     /// What the downloads are after it, each told by its size.
     fn after(downloads: &[Song], library: &[Song]) -> Vec<Song> {
         let all = renamed(downloads, library);
-        downloads.iter().map(|had| match all.iter().find(|one| one.old == had.id) {
-            Some(one) => Song { id: one.new.into(), ..one.song.unwrap_or(had).clone() },
-            None => had.clone(),
-        }).collect()
+        downloads.iter().map(|had| all.iter().find(|one| one.old == had.id).map_or(had.clone(), |one| one.to_save(had))).collect()
     }
 
     fn ids_and_sizes(songs: &[Song]) -> Vec<(&str, u64)> {
@@ -271,6 +326,43 @@ mod tests {
         // Two that only change places.
         let crossed = [Song { id: SONG_COPY.into(), ..both[0].clone() }, Song { id: SONG.into(), ..both[1].clone() }];
         assert_eq!(after(&both, &crossed), crossed);
+    }
+
+    #[test]
+    fn what_is_kept_by_id_follows_an_exchange_at_once() {
+        let (first, second, second_alone) = on_two_albums();
+        let untagged = song(SONG_BY_NAME, 700, "Isobar", 2);
+        let library = [second_alone.clone(), song("song:recording:isobar", 700, "Isobar", 2)];
+        let had = [first.clone(), second, untagged];
+        let all = renamed(&had, &library);
+        let ids = NewIds::of(&all);
+        let list = |songs: &[&str]| ids.list(&songs.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>());
+        // The first album's list too, though its file has left the library.
+        assert_eq!(list(&["x", SONG, SONG_BY_NAME]), ["x", SONG_COPY, "song:recording:isobar"]);
+        assert_eq!(list(&[SONG_COPY, "y"]), [SONG, "y"]);
+        assert_eq!(list(&[SONG, "z", SONG_COPY]), [SONG_COPY, "z", SONG]);
+        assert_eq!(list(&[SONG_BY_NAME, "song:recording:isobar", "x"]), ["song:recording:isobar", "x"], "once");
+        // What is saved: of the one that is lost to the library, as it was but for its id.
+        let lost = all.iter().find(|one| one.song.is_none()).unwrap();
+        assert_eq!(lost.to_save(&first), Song { id: SONG_COPY.into(), ..first.clone() });
+        let found = all.iter().find(|one| one.new == SONG).unwrap();
+        assert_eq!(found.to_save(&had[1]), second_alone);
+        // Fetches: for an id that is given, and a fresh copy of one that is given up.
+        let stopped: Vec<&str> = [SONG, SONG_COPY, SONG_BY_NAME, "song:recording:isobar", "x"].into_iter().filter(|id| ids.stops(id)).collect();
+        assert_eq!(stopped, [SONG, SONG_COPY, SONG_BY_NAME, "song:recording:isobar"]);
+        // Written down and read again after a kill.
+        let read: NewIds = serde_json::from_str(&serde_json::to_string(&ids).unwrap()).unwrap();
+        assert_eq!(read, ids);
+        assert_eq!(NewIds::default().list(&["x".into()]), ["x"]);
+    }
+
+    #[test]
+    fn a_new_file_never_has_the_name_of_another_downloads() {
+        let named = |names: &'static [&'static str]| file_name("5f", "flac", |name| names.contains(&name));
+        assert_eq!(named(&[]), "5f.flac");
+        assert_eq!(named(&["5f.mp3", "6a.flac"]), "5f.flac");
+        assert_eq!(named(&["5f.flac"]), "5f.2.flac");
+        assert_eq!(named(&["5f.2.flac", "5f.flac"]), "5f.3.flac");
     }
 
     #[test]

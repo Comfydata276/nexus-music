@@ -219,7 +219,7 @@ mod tests {
     fn only_an_entry_of_a_persons_own_playlist_stands_for_a_song_that_is_not_here() {
         let absent = |size| samples::ALL.iter().copied().filter(|id| absent(id, size)).collect::<Vec<_>>();
         assert_eq!(absent(0), [samples::SONG_OF_A_PLAYLIST]);
-        assert!(absent(648_003).is_empty(), "it is matched to the library by now");
+        assert!(absent(648_003).is_empty(), "with a size there is a file");
         assert!(!super::absent("", 0), "a row that only names a song");
     }
 

@@ -21,7 +21,7 @@ mod book;
 mod heard;
 pub mod words;
 pub use book::{Book, Looks, NEW_SONG_MS};
-pub use heard::{Codec, Heard, arriving, facts};
+pub use heard::{Codec, Heard, arriving, ending_of_copy, facts};
 
 pub const PATH: &str = "/nexus/api/song-quality";
 /// In `hello`, where the server has the list.
