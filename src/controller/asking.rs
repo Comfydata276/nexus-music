@@ -295,12 +295,24 @@ impl Controller {
         });
     }
 
-    pub(super) fn redraw_suggested(self: &Rc<Self>) {
+    /// Home is drawn again if it is on screen: something came that is put on it as it is drawn.
+    pub(crate) fn redraw_suggested(self: &Rc<Self>) {
         // (Not while Home is still coming, or got no answer: the page kept is another's then.)
         if self.current_route() == Some(Route::Home) && *self.asking.drawn.borrow() == Some(Route::Home) {
             let page = self.page.borrow().clone();
             self.apply_if_changed(page);
         }
+    }
+
+    /// "It's been a while" on Home, by what the server last said of each song and by every play known
+    /// here since: Recently played, and this PC's own, which is there before the server answers.
+    fn with_neglected(&self, page: &mut PageData) {
+        if page.often.is_empty() { return; }
+        let mut plays = crate::mixes::plays();
+        plays.extend(self.history.borrow().iter().map(|played| (played.song.id.clone(), played.at)));
+        let index = crate::search::current();
+        let songs = index.as_ref().map(|index| index.library.songs.as_slice()).unwrap_or_default();
+        pages::been_a_while(page, songs, &plays, chrono::Utc::now().timestamp());
     }
 
     /// Home is drawn with those of the moment, also when it was kept from before.
@@ -412,6 +424,7 @@ impl Controller {
     /// Every page is drawn with the marks of the moment, also one that was kept.
     pub(super) fn with_marks(&self, page: &mut PageData) {
         beyond::mark(page, &self.asking.known.borrow(), crate::search::current().as_deref());
+        self.with_neglected(page);
         self.with_suggested(page);
         // And the song that an album's page was opened for, for as long as it is open.
         let sought = self.asking.sought.borrow();

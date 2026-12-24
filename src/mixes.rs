@@ -144,6 +144,10 @@ pub fn set_plays(plays: Vec<(String, i64)>) {
     }
 }
 
+pub fn plays() -> Vec<(String, i64)> {
+    PLAYS.read().map(|plays| plays.clone()).unwrap_or_default()
+}
+
 /// Shuffles the same way all day, so a mix doesn't change each time it's opened.
 fn shuffle_for_today(songs: &mut [&Song], id: &str, now: i64) {
     let seed = id.bytes().fold((now / DAY) as u64, |seed, byte| seed.wrapping_mul(31).wrapping_add(byte as u64));
@@ -211,7 +215,7 @@ fn genre_mix(index: &Index, genre: &str, now: i64) -> Vec<Song> {
 /// The mix with this id, if there's enough to make it from.
 pub fn one(index: &Index, id: &str) -> Option<Mix> {
     let now = chrono::Utc::now().timestamp();
-    let plays = PLAYS.read().map(|plays| plays.clone()).unwrap_or_default();
+    let plays = plays();
     // One made to rules is there as soon as it has been made, even while nothing fits it.
     if let Some(rule) = id.strip_prefix("rule:").and_then(|id| id.parse::<u64>().ok()) {
         let rules = rules().into_iter().find(|rules| rules.id == rule)?;
@@ -282,6 +286,8 @@ mod tests {
 
     #[test]
     fn builds_mixes_from_listening() {
+        // (Recently played is one for the whole app, and a window's test may set it.)
+        let _loop = crate::controller::test_loop::take();
         let now = chrono::Utc::now().timestamp();
         // Thirty rock songs played a lot long ago, twenty jazz songs played once this week,
         // and ten songs never played.

@@ -272,6 +272,9 @@ pub struct PageData {
     pub album_numbers: bool,
     pub disc_sections: bool,
     pub shelves: Vec<ShelfData>,
+    /// On Home: the albums played most, more of them than its shelf shows (`been_a_while`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub often: Vec<CardData>,
     /// Shelves that go above the songs instead of below them.
     pub lead: Vec<ShelfData>,
     /// The label of a button beside the title, if the page has something to offer.
@@ -677,12 +680,19 @@ fn mix(id: &str) -> PageData {
     }
 }
 
-/// When each album was last heard, going by its songs: the server says it of a song and never
-/// of an album. An album nobody has played isn't in it.
-fn last_heard(songs: &[Song]) -> std::collections::HashMap<&str, i64> {
+/// When each of the albums `wanted` was last heard, going by its songs: Aurral says it of a song
+/// and never of an album. By `plays` (Recently played) too, as this PC's copy of the library can
+/// be a day old. An album nobody has played isn't in it. (The phone's is `Mixes.albumsHeard`.)
+fn last_heard<'a>(songs: &'a [Song], plays: &[(String, i64)], wanted: impl Fn(&str) -> bool) -> std::collections::HashMap<&'a str, i64> {
+    let mut lately = std::collections::HashMap::new();
+    for (id, at) in plays {
+        let last = lately.entry(crate::ids::recording(id)).or_insert(*at);
+        *last = (*last).max(*at);
+    }
     let mut heard = std::collections::HashMap::new();
-    for song in songs.iter().filter(|song| !song.album_id.is_empty()) {
-        let at = crate::added::parse_time(&song.played);
+    for song in songs.iter().filter(|song| !song.album_id.is_empty() && wanted(&song.album_id)) {
+        let here = lately.get(&*crate::ids::recording(&song.id)).copied().unwrap_or(0);
+        let at = crate::added::parse_time(&song.played).max(here);
         if at > 0 {
             let last = heard.entry(song.album_id.as_str()).or_insert(at);
             *last = at.max(*last);
@@ -691,8 +701,34 @@ fn last_heard(songs: &[Song]) -> std::collections::HashMap<&str, i64> {
     heard
 }
 
+/// Home's shelf of albums played a lot, but not for a while.
+const BEEN_A_WHILE: &str = "It's been a while";
+
+/// Puts that shelf on Home as it is at `now`, or takes it off. Each time Home is drawn, not as it
+/// is read: at a start Recently played comes after Home, and a Home kept from before is shown
+/// again, when one of its albums may have been played since.
+pub(crate) fn been_a_while(page: &mut PageData, songs: &[Song], plays: &[(String, i64)], now: i64) {
+    page.shelves.retain(|shelf| shelf.title != BEEN_A_WHILE);
+    let often: std::collections::HashSet<&str> = page.often.iter().map(|album| album.id.as_str()).collect();
+    let heard = last_heard(songs, plays, |album| often.contains(album));
+    let cards: Vec<CardData> = page
+        .often
+        .iter()
+        .filter(|album| heard.get(album.id.as_str()).is_some_and(|last| now - last > 45 * 24 * 3600))
+        .take(12)
+        .cloned()
+        .collect();
+    if cards.len() < 4 {
+        return;
+    }
+    let at = page.shelves.iter().position(|shelf| shelf.route == MOST_PLAYED).map_or(page.shelves.len(), |at| at + 1);
+    page.shelves.insert(at, ShelfData { title: BEEN_A_WHILE.into(), cards, ..Default::default() });
+}
+
 /// Where the title of Home's shelf of what was played lately leads.
 const RECENTLY_PLAYED: &str = "albums:3";
+/// And that of what was played most.
+const MOST_PLAYED: &str = "albums:4";
 
 fn home(client: &Client) -> ApiResult<PageData> {
     // Four independent lists: ask for them all at once.
@@ -738,22 +774,14 @@ fn home(client: &Client) -> ApiResult<PageData> {
         })
         .collect();
     let made = (!mixes.is_empty()).then(|| ShelfData { title: "Made for you".into(), route: String::new(), wrap: false, cards: mixes });
-    // Albums played a lot, but not for a while.
-    let now = chrono::Utc::now().timestamp();
-    let heard = index.as_deref().map(|index| last_heard(&index.library.songs)).unwrap_or_default();
-    let neglected: Vec<Album> = frequent
-        .iter()
-        .filter(|album| heard.get(album.id.as_str()).is_some_and(|last| now - last > 45 * 24 * 3600))
-        .take(12)
-        .cloned()
-        .collect();
+    let often = frequent.iter().map(CardData::album).collect();
     let frequent = &frequent[..frequent.len().min(12)];
     let shelves: Vec<ShelfData> = [
         made,
         shelf("Recently added", "albums:0", &newest),
         shelf("Recently played", RECENTLY_PLAYED, &recent),
-        shelf("Most played", "albums:4", frequent),
-        (neglected.len() >= 4).then(|| shelf("It's been a while", "", &neglected)).flatten(),
+        // ("It's been a while" goes after it, as Home is drawn: `been_a_while`.)
+        shelf("Most played", MOST_PLAYED, frequent),
         shelf("Something different", "", &random),
     ]
     .into_iter()
@@ -764,7 +792,7 @@ fn home(client: &Client) -> ApiResult<PageData> {
     } else {
         String::new()
     };
-    Ok(PageData { title: greeting().into(), tiles, shelves, empty, ..Default::default() })
+    Ok(PageData { title: greeting().into(), tiles, shelves, often, empty, ..Default::default() })
 }
 
 fn search(client: &Client, query: &str) -> ApiResult<PageData> {
@@ -1413,16 +1441,67 @@ fn genre(client: &Client, name: &str) -> ApiResult<PageData> {
 mod tests {
     use super::*;
 
+    const NOW: i64 = 1_795_000_000;
+    const DAY: i64 = 24 * 3600;
+
+    /// The song of this recording on this album, last played so many days ago by the server's word.
+    fn heard_song(recording: &str, album: &str, days_ago: Option<i64>) -> Song {
+        let played = days_ago.map(|days| chrono::DateTime::from_timestamp(NOW - days * DAY, 0).unwrap().to_rfc3339()).unwrap_or_default();
+        Song { id: format!("song:recording:{recording}"), album_id: album.into(), played, ..Default::default() }
+    }
+
+    /// The cases are the phone's (`MixesTest.kt`, anAlbumWasLastHeardWhenTheNewestOfItsSongsWas):
+    /// they hold the two apps' rules together. Change them in both.
     #[test]
     fn an_album_was_last_heard_when_the_newest_of_its_songs_was() {
-        let song = |album: &str, played: &str| Song { album_id: album.into(), played: played.into(), ..Default::default() };
         let songs = [
-            song("a", "2026-09-02T10:00:00Z"), song("a", "2026-10-01T10:00:00.000Z"), song("a", ""),
-            song("b", ""), song("", "2026-12-01T10:00:00Z"),
+            heard_song("1", "a", Some(90)), heard_song("2", "a", Some(60)), heard_song("3", "a", None), heard_song("4", "b", None),
+            heard_song("5", "", Some(1)), heard_song("6", "c", Some(80)), heard_song("7", "d", None),
         ];
-        let heard = last_heard(&songs);
-        assert_eq!(heard.len(), 1, "an album nobody has played, and songs of no album, aren't in it");
-        assert_eq!(heard["a"], crate::added::parse_time("2026-10-01T10:00:00Z"));
+        let every = |_: &str| true;
+        // An album nobody has played, and songs of no album, aren't in it.
+        assert_eq!(last_heard(&songs, &[], every), std::collections::HashMap::from([("a", NOW - 60 * DAY), ("c", NOW - 80 * DAY)]));
+        // What was played since the copy of the library was made; the same recording from another album too.
+        let plays = [
+            ("album-song:12:recording:6".to_string(), NOW - 60), ("song:recording:6".into(), NOW - 5 * DAY),
+            ("song:recording:7".into(), NOW - 50 * DAY), ("song:recording:1".into(), NOW - 95 * DAY),
+        ];
+        assert_eq!(last_heard(&songs, &plays, every), std::collections::HashMap::from([("a", NOW - 60 * DAY), ("c", NOW - 60), ("d", NOW - 50 * DAY)]));
+        assert_eq!(last_heard(&songs, &plays, |album| album == "d"), std::collections::HashMap::from([("d", NOW - 50 * DAY)]));
+    }
+
+    /// The phone's too (`HomeModelTest.kt`, oldFavouritesNeedFourAndFortyFiveDays), and more.
+    #[test]
+    fn old_favourites_need_four_albums_and_forty_five_days() {
+        let songs: Vec<Song> = [("a", 50), ("b", 50), ("c", 50), ("d", 5), ("e", 46)].into_iter().map(|(id, days)| heard_song(id, id, Some(days))).collect();
+        let home = |albums: &[&str]| PageData {
+            shelves: vec![ShelfData { title: "Most played".into(), route: MOST_PLAYED.into(), ..Default::default() }, ShelfData { title: "Something different".into(), ..Default::default() }],
+            often: albums.iter().map(|id| CardData { id: (*id).into(), ..Default::default() }).collect(),
+            ..Default::default()
+        };
+        let shown = |page: &PageData| page.shelves.iter().find(|shelf| shelf.title == BEEN_A_WHILE).map(|shelf| shelf.cards.iter().map(|card| card.id.clone()).collect::<Vec<_>>());
+        let mut three = home(&["a", "b", "c", "d", "never played"]);
+        been_a_while(&mut three, &songs, &[], NOW);
+        assert_eq!((shown(&three), three.shelves.len()), (None, 2));
+        let mut four = home(&["e", "a", "d", "b", "c"]);
+        for _drawn_again in 0..2 {
+            been_a_while(&mut four, &songs, &[], NOW);
+            assert_eq!(shown(&four).unwrap(), ["e", "a", "b", "c"], "in the order of the most played");
+            assert_eq!(four.shelves.iter().map(|shelf| shelf.title.as_str()).collect::<Vec<_>>(), ["Most played", BEEN_A_WHILE, "Something different"]);
+        }
+        // One of them is played: three are left, and the shelf goes.
+        been_a_while(&mut four, &songs, &[("song:recording:a".into(), NOW - 60)], NOW);
+        assert_eq!((shown(&four), four.shelves.len()), (None, 2));
+        // At most a row of them, though more would fit.
+        let ids: Vec<String> = (0..20).map(|n| n.to_string()).collect();
+        let many: Vec<Song> = ids.iter().map(|id| heard_song(id, id, Some(60))).collect();
+        let mut row = home(&ids.iter().map(String::as_str).collect::<Vec<_>>());
+        been_a_while(&mut row, &many, &[("song:recording:0".into(), NOW)], NOW);
+        assert_eq!(shown(&row).unwrap(), ids[1..13], "the next one takes the place of the one just played");
+        // Nor on any other page.
+        let mut other = PageData { shelves: home(&[]).shelves, ..Default::default() };
+        been_a_while(&mut other, &many, &[], NOW);
+        assert_eq!(other.shelves.len(), 2);
     }
 
     /// C98: the album goes from "Not in your library" to "Albums" in one step, and nothing

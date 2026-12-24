@@ -1326,6 +1326,52 @@ fn home_asks_once_for_the_artists_somebody_might_like() {
     events.finish();
 }
 
+/// An album played today went on standing under "It's been a while", on the same Home as under
+/// "Recently played", for as long as this PC's copy of the library was: up to a day.
+#[test]
+fn an_album_played_since_is_not_a_while_ago() {
+    let _loop = test_loop::take();
+    let page = Page::new("nexus-been-a-while");
+    let ctl = &page.ctl;
+    page.leave();
+    let now = chrono::Utc::now().timestamp();
+    let long_ago = chrono::DateTime::from_timestamp(now - 60 * 24 * 3600, 0).unwrap().to_rfc3339();
+    let titles = ["Long Hours", "Tides", "Paper Lanterns", "Cartography of Rain"];
+    let song = |title: &str| crate::subsonic::Song { id: format!("song:recording:{title}"), album_id: title.into(), played: long_ago.clone(), ..Default::default() };
+    crate::search::set_current(Some(crate::search::Index::new(crate::search::Library { songs: titles.map(song).to_vec(), ..Default::default() })));
+    let often: Vec<_> = titles.iter().map(|title| pages::CardData { id: (*title).into(), title: (*title).into(), subtitle: "Slow Signal".into(), ..Default::default() }).collect();
+    let home = PageData {
+        title: "Good evening".into(), often: often.clone(),
+        shelves: vec![pages::ShelfData { title: "Most played".into(), route: "albums:4".into(), cards: often, ..Default::default() }], ..Default::default()
+    };
+    let shelves = || ctl.ui.global::<ui::View>().get_shelves().iter().map(|shelf| shelf.title.to_string()).collect::<Vec<_>>();
+    let played = |title: &str| crate::config::Played { song: song(title), at: now };
+
+    ctl.apply_page(home.clone(), 0.0);
+    page.settle();
+    page.picture("been-a-while");
+    assert_eq!(shelves(), ["Most played", "It's been a while"]);
+    // At a start Recently played comes from the server when Home is on screen: another device's play.
+    ctl.history.replace(vec![played("Tides")]);
+    ctl.took_recent((1, Default::default()));
+    assert_eq!(shelves(), ["Most played"]);
+    // A later answer moves nothing under the pointer.
+    ctl.history.replace(Vec::new());
+    ctl.took_recent((2, Default::default()));
+    assert_eq!(shelves(), ["Most played"]);
+    // Home as it was kept is shown again by the plays of now.
+    ctl.apply_page(home.clone(), 0.0);
+    assert_eq!(shelves(), ["Most played", "It's been a while"]);
+    ctl.history.replace(vec![played("Long Hours")]);
+    ctl.apply_page(home, 0.0);
+    assert_eq!(shelves(), ["Most played"]);
+
+    ctl.discard_shared_recent();
+    ctl.history.replace(Vec::new());
+    ctl.sync_history();
+    crate::search::set_current(None);
+}
+
 /// A1's V17: Offline mode off while the server was away, and the server back 20 s later. Whether
 /// Requests are there was asked once, and then not for five minutes: a search showed the library
 /// only. (Five seconds of this are core's first wait.)

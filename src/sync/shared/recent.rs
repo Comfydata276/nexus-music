@@ -200,8 +200,7 @@ impl Controller {
         let result = result.filter(|_| active && recent.accepts(scope));
         let revision = result.as_ref().map(|(revision, _)| *revision);
         if let Some(result) = result {
-            *recent.remote.borrow_mut() = Some(result);
-            self.sync_history();
+            self.took_recent(result);
         } else if active && recent.remote.borrow().is_none() {
             // A failed first read used to wait for a later activity notice or reconciliation.
             recent.retry.start(slint::TimerMode::SingleShot, Duration::from_secs(3), move || {
@@ -210,6 +209,17 @@ impl Controller {
         }
         if let Some(fetch) = recent.pending.take() {
             fetch.done(revision);
+        }
+    }
+
+    /// Recently played has come from the server. The first after a start comes when Home is on
+    /// screen already, and what was heard on another device meanwhile is no longer "a while" ago.
+    /// Not at the later ones: a shelf mustn't move under the pointer because a song began.
+    pub(crate) fn took_recent(self: &Rc<Self>, now: (u64, Arc<Vec<Played>>)) {
+        let first = self.sharing.recent.remote.replace(Some(now)).is_none();
+        self.sync_history();
+        if first {
+            self.redraw_suggested();
         }
     }
 
