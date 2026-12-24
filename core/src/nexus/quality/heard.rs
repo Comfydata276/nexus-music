@@ -64,8 +64,10 @@ impl Heard {
 /// another sound in it, as the file was changed since the server read it. `listed`: from
 /// [`super::Book::of`]. (For a song that isn't playing, that alone is said.)
 ///
-/// Another sound is another codec, or, of a lossless one, other kHz. A player may not know every
-/// depth, and of a lossy file it may not know the kHz: there the list has the more of it.
+/// Another sound is another codec, or, of a lossless one, other kHz. Of a lossy file a player may
+/// not know the kHz: there the list has the more of it. With all that alike and only the depths
+/// different, one of the two is of another file, and nobody can tell which: no depth is said. (So
+/// a player that does not have the depth from the file's own header gives 0.)
 pub fn facts(listed: Option<&Quality>, heard: Option<&Heard>, suffix: &str) -> Option<Quality> {
     let heard = heard.and_then(|heard| heard.quality(suffix));
     let (Some(listed), Some(heard)) = (listed, &heard) else { return listed.cloned().or(heard) };
@@ -76,7 +78,8 @@ pub fn facts(listed: Option<&Quality>, heard: Option<&Heard>, suffix: &str) -> O
     }
     let mut said = listed.clone();
     if lossless {
-        (said.hz, said.bits) = (said.hz.or(heard.hz), said.bits.or(heard.bits));
+        said.hz = said.hz.or(heard.hz);
+        said.bits = if said.bits.zip(heard.bits).is_some_and(|(a, b)| a != b) { None } else { said.bits.or(heard.bits) };
     }
     Some(said)
 }
@@ -144,9 +147,12 @@ mod tests {
         let alac = quality("ALAC", 96_000, 24, true);
         let of = |listed: &Quality, found: Heard, suffix: &str| facts(Some(listed), Some(&found), suffix);
         assert_eq!(facts(Some(&alac), None, "m4a"), Some(alac.clone()), "a song in a list, or one that isn't open yet");
-        for less in [heard(Codec::Alac, 96_000, 0), heard(Codec::Alac, 0, 0), heard(Codec::Alac, 96_000, 16), heard(Codec::Pcm, 48_000, 16)] {
+        for less in [heard(Codec::Alac, 96_000, 0), heard(Codec::Alac, 0, 0), heard(Codec::Alac, 96_000, 24), heard(Codec::Pcm, 48_000, 16)] {
             assert_eq!(of(&alac, less, "m4a"), Some(alac.clone()), "the list has the more of it: {less:?}");
         }
+        // One of the two is of another file, and which cannot be told.
+        assert_eq!(of(&alac, heard(Codec::Alac, 96_000, 16), "m4a"), Some(quality("ALAC", 96_000, 0, true)));
+        assert_eq!(of(&quality("FLAC", 44_100, 16, true), heard(Codec::Flac, 44_100, 24), "flac"), Some(quality("FLAC", 44_100, 0, true)));
         // The file was changed since the server read it.
         assert_eq!(of(&alac, heard(Codec::Alac, 44_100, 16), "m4a"), Some(quality("ALAC", 44_100, 16, true)));
         assert_eq!(of(&alac, heard(Codec::Aac, 44_100, 0), "m4a"), Some(quality("AAC", 44_100, 0, false)));

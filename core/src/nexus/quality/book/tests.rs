@@ -120,5 +120,58 @@ fn one_ask_at_a_time_and_seldom_where_there_is_no_answer() {
     // "More", and no further: not for ever.
     let (number, _) = looks.begin(&book, head(), true, now).unwrap();
     looks.ended(&mut book, number, Some(answer(LIST, 1, true, &[(TRAM, 50, flac(44_100, 16))])), now);
+    assert_eq!(looks.next_ms(), Some(now + NEW_SONG_MS), "the one after the library");
+    now += NEW_SONG_MS;
+    let (number, _) = looks.begin(&book, head(), true, now).unwrap();
+    looks.ended(&mut book, number, Some(answer(LIST, 1, true, &[])), now);
     assert_eq!(looks.next_ms(), None);
+}
+
+/// The server looks for new files every 5 minutes, so it seldom has those of an album the app has
+/// just read of. Its songs may be downloaded and heard far from any network after that.
+#[test]
+fn after_the_library_it_asks_twice() {
+    let nothing = || answer(LIST, 1, false, &[]);
+    let album = || answer(LIST, 2, false, &[(TRAM, 50, flac(44_100, 16))]);
+    let (mut looks, mut book) = (Looks::default(), Book::default());
+    told(&mut looks, &mut book, nothing(), 0);
+    looks.library_read(1_000);
+    told(&mut looks, &mut book, nothing(), 1_000);
+    let again = 1_000 + NEW_SONG_MS;
+    assert_eq!(looks.next_ms(), Some(again));
+    assert!(told(&mut looks, &mut book, album(), again));
+    assert_eq!((book.of(TRAM, 50), looks.next_ms()), (Some(&flac(44_100, 16)), None), "and that is all");
+
+    // The library is read as soon as the app starts, while the first ask is out.
+    let (mut looks, mut book) = (Looks::default(), Book::default());
+    let (number, _) = looks.begin(&book, head(), true, 0).unwrap();
+    looks.library_read(5);
+    looks.ended(&mut book, number, Some(nothing()), 10);
+    told(&mut looks, &mut book, nothing(), 10);
+    assert_eq!(looks.next_ms(), Some(10 + NEW_SONG_MS));
+
+    // It counts from the last page, and outlasts an ask that failed and one that was lost.
+    let (mut looks, mut book) = (Looks::default(), Book::default());
+    looks.library_read(0);
+    let (number, _) = looks.begin(&book, head(), true, 0).unwrap();
+    looks.ended(&mut book, number, None, 0);
+    looks.begin(&book, head(), true, 60_000).unwrap();
+    told(&mut looks, &mut book, answer(LIST, 1, true, &[(ISOBAR, 100, flac(96_000, 24))]), 60_000 + LOST_MS);
+    assert_eq!(looks.next_ms(), Some(60_000 + LOST_MS), "there is more");
+    told(&mut looks, &mut book, album(), 200_000);
+    assert_eq!(looks.next_ms(), Some(200_000 + NEW_SONG_MS));
+    told(&mut looks, &mut book, answer(LIST, 2, false, &[]), 200_000 + NEW_SONG_MS);
+    assert_eq!(looks.next_ms(), None);
+}
+
+/// A copy on this device is looked up by its own size, whatever the server has by now.
+#[test]
+fn a_copy_from_before_the_file_was_replaced_never_gets_the_new_files_facts() {
+    let (mut looks, mut book) = (Looks::default(), Book::default());
+    told(&mut looks, &mut book, answer(LIST, 1, false, &[(ISOBAR, 70, flac(44_100, 16))]), 0);
+    assert_eq!(book.of(ISOBAR, 70), Some(&flac(44_100, 16)));
+    looks.library_read(1);
+    // The server's words for the old one: known no more.
+    told(&mut looks, &mut book, answer(LIST, 3, false, &[(ISOBAR, 70, Quality::default()), (ISOBAR, 100, flac(96_000, 24))]), 1);
+    assert_eq!((book.of(ISOBAR, 70), book.of(ISOBAR, 100)), (None, Some(&flac(96_000, 24))));
 }

@@ -34,6 +34,10 @@ struct Written {
 impl Book {
     /// What is known of a song's file. None: nothing, or only of a file of another size (it was
     /// replaced since, or it is another copy of the recording).
+    ///
+    /// `size`: **of the file that is spoken of**, in bytes. In a list, in a song's details and for
+    /// a stream it is the size the music server gives. For a copy on this device that is played as
+    /// it is, it is that copy's own: the server's file may have been replaced since by a better one.
     pub fn of(&self, song: &str, size: u64) -> Option<&Quality> {
         let (_, kind) = self.songs.get(&*ids::recording(song))?.iter().find(|(of, _)| *of == size)?;
         self.kinds.get(*kind as usize)
@@ -81,8 +85,8 @@ impl Book {
     }
 }
 
-/// A song without facts is new, most often: the server has them about this long after it came.
-pub const NEW_SONG_MS: u64 = 5 * 60_000;
+/// By then the server has the facts of a new song, which it looks for every 5 minutes.
+pub const NEW_SONG_MS: u64 = 7 * 60_000;
 /// After an ask with no answer, twice as long each time.
 const AGAIN_MS: u64 = 60_000;
 const AGAIN_LONGEST_MS: u64 = 60 * 60_000;
@@ -99,6 +103,8 @@ pub struct Looks {
     /// It was asked in this run.
     begun: bool,
     failures: u32,
+    /// The library was read since the last answer that said all there was.
+    library_new: bool,
     /// The song that was last waited for.
     waited_for: String,
 }
@@ -109,11 +115,15 @@ struct Out {
     at_ms: u64,
     list: Option<String>,
     after: u64,
+    library_new: bool,
 }
 
 impl Looks {
-    /// The app's copy of the library was fetched anew: there may be new songs.
+    /// The app's copy of the library was fetched anew: there may be new songs. The list is asked
+    /// for now, and once more a while after the answer: the server may not have read them yet, and
+    /// their facts are wanted here before the app is offline.
     pub fn library_read(&mut self, now_ms: u64) {
+        self.library_new = true;
         self.sooner(now_ms);
     }
 
@@ -151,7 +161,9 @@ impl Looks {
         }
         self.number += 1;
         (self.begun, self.due_ms) = (true, None);
-        self.out = Some(Out { number: self.number, at_ms: now_ms, list: book.list.clone(), after: book.upto });
+        // (Of one that is lost, it is still to be done.)
+        let library_new = std::mem::take(&mut self.library_new) || self.out.as_ref().is_some_and(|lost| lost.library_new);
+        self.out = Some(Out { number: self.number, at_ms: now_ms, list: book.list.clone(), after: book.upto, library_new });
         Some((self.number, Request { head, list: book.list.clone(), after: book.upto }))
     }
 
@@ -163,6 +175,7 @@ impl Looks {
         let Some(answer) = answer.filter(|_| (&out.list, out.after) == (&book.list, book.upto)) else {
             let wait = AGAIN_MS.saturating_mul(1 << self.failures.min(10)).min(AGAIN_LONGEST_MS);
             self.failures += 1;
+            self.library_new |= out.library_new;
             self.due_ms = Some(now_ms.saturating_add(wait));
             return false;
         };
@@ -171,6 +184,9 @@ impl Looks {
         // One that says there is more and gets no further would be asked for ever.
         if answer.more && (another || answer.upto > out.after) {
             self.due_ms = Some(now_ms);
+            self.library_new |= out.library_new;
+        } else if out.library_new {
+            self.sooner(now_ms.saturating_add(NEW_SONG_MS));
         }
         if another {
             *book = Book { list: Some(answer.list), ..Book::default() };
