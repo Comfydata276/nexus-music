@@ -280,7 +280,9 @@ pub fn music_state(keeper: &Keeper, number: u64, state: &AccountState, internal:
         MusicLoginResult::NoneSetYet => MusicState::NoneSet,
         MusicLoginResult::Login(_) if state.music_managed => MusicState::Managed,
         MusicLoginResult::Login(_) => MusicState::Set,
-        MusicLoginResult::UnusableNow if state.music_managed => MusicState::ManagedUnavailable,
+        // A user this server made and can no longer prove its own: a new password would be
+        // refused, so it stands as any other sign-in that is to be typed again.
+        MusicLoginResult::UnusableNow if state.music_managed && !matches!(crate::store::aurral::proved(keeper, state, internal), Ok(None)) => MusicState::ManagedUnavailable,
         MusicLoginResult::UnusableNow => MusicState::TypeAgain,
     }
 }

@@ -7,7 +7,7 @@ use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce, aead::{Aead, Payload}
 use nexus_core::nexus::{
     account::{AccountId, Name},
     admin::MusicProblem,
-    kept::{DataChange, Effects, MusicRecovery, Status, Update},
+    kept::{AccountState, DataChange, Effects, MusicRecovery, Status, Update},
     music::{CredentialBinding, MusicInstallation, NONCE_BYTES, SealingKey},
 };
 use hmac::{Hmac, KeyInit as MacKeyInit, Mac};
@@ -230,11 +230,16 @@ pub(crate) fn last_username(keeper: &Keeper, account: AccountId) -> Option<Strin
 
 pub(crate) fn owner(keeper: &mut Keeper, account: AccountId, internal: &str) -> Result<Option<(String, String)>, ()> {
     let authority = keeper.load(account.get()).map_err(|_| ())?;
-    let state = authority.state();
+    proved(keeper, authority.state(), internal)
+}
+
+/// The Aurral user this server made for the account, by its id and name, if it can still prove
+/// that: not at another address, and not once the store kept apart was lost (the key went with it).
+pub(crate) fn proved(keeper: &Keeper, state: &AccountState, internal: &str) -> Result<Option<(String, String)>, ()> {
     if state.status == Status::Deleted || !state.music_managed {
         return Ok(None);
     }
-    let account = i64::try_from(account.get()).map_err(|_| ())?;
+    let account = i64::try_from(state.id.get()).map_err(|_| ())?;
     let count = i64::try_from(state.music_login).map_err(|_| ())?;
     let saved: Option<(String, String, [u8; 32])> = keeper.data().connection().query_row(
         "SELECT user_id, name, owner FROM music_logins WHERE account = ?1 AND count = ?2 AND internal = ?3 AND user_id IS NOT NULL AND owner IS NOT NULL",

@@ -2266,6 +2266,19 @@ test("A2: a person's row says at a glance whether they can listen, and the rail 
   assert.match(ready.children[1].children[0].children[2].textContent, /PixelPhone, app 0\.8\.0\. Last heard .*Sign this device out.*DeskPC, app 0\.8\.0\./);
 });
 
+test("a sign-in to be typed again offers no new password, and says what to do if nobody knows it", async () => {
+  for (const [state, renewed] of [["type_again", false], ["managed_unavailable", true]]) {
+    const mock = adminStandIn();
+    mock.setMusic(state);
+    const page = loadPage(mock.fetch);
+    await page.signIn("owner@example.test", adminPassword);
+    await settle();
+    assert.ok(page.button("accounts-list", "Use their Aurral account"), state);
+    assert.equal(!!page.button("accounts-list", "Give them a new Aurral password"), renewed, state);
+    assert.equal(/set a new one in Aurral first/.test(page.from("accounts-list").textContent), !renewed, state);
+  }
+});
+
 test("A2: an email typed where an Aurral user name goes is questioned before anything is sent", async () => {
   const page = loadPage(adminStandIn().fetch);
   await page.signIn("owner@example.test", adminPassword);

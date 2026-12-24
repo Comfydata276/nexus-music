@@ -880,6 +880,40 @@ fn manual_renewal_withholds_the_old_login_until_the_new_password_is_saved() {
     assert!(!rig.pending(id));
 }
 
+/// The page offers a new password only where one can be given: while this server can prove the
+/// Aurral user its own. With the store kept apart lost, or at another address, it is typed again.
+#[test]
+fn a_made_user_this_server_can_no_longer_prove_is_typed_again_and_not_renewed() {
+    use super::music::{MusicState, music_state};
+    let mut rig = Rig::new("aur-unproved", true);
+    rig.save_admin();
+    // No sign-in is handed to anybody before the address people use is set.
+    let public = account::MusicAddress::new("https://music.example.test").unwrap();
+    let (request_id, grant) = rig.grant(Action::SetMusicServer(public.clone()));
+    let request = account::GrantedChange { head: bench::head(rig.staff.restore), request_id, change: admin::MusicServerAddress { public }, grant };
+    assert_eq!(rig.bench.runtime.block_on(rig.bench.accounts.set_music_server(rig.session(), request)).status, 200);
+    let id = rig.add("listener", "listener@example.test").account;
+    let internal = rig.bench.accounts.music.internal.clone();
+    let states = |rig: &Rig, damage: &'static str| {
+        let internal = internal.clone();
+        rig.bench.runtime.block_on(rig.bench.accounts.desk.ask(move |keeper| {
+            keeper.data().connection().execute_batch(damage).unwrap();
+            let state = keeper.load(id.get()).unwrap().state().clone();
+            [music_state(keeper, id.get(), &state, &internal), music_state(keeper, id.get(), &state, "http://another.example.test")]
+        })).unwrap()
+    };
+    assert_eq!(states(&rig, ""), [MusicState::Managed, MusicState::TypeAgain]);
+    // Only the password can't be opened: a new one is offered, and can be given.
+    assert_eq!(states(&rig, "UPDATE music_logins SET sealed = zeroblob(length(sealed))")[0], MusicState::ManagedUnavailable);
+    let renewed: admin::MusicApplied = rig.change(MusicChange::Renew(id));
+    assert_eq!(renewed.music, None);
+    assert_eq!(states(&rig, "")[0], MusicState::Managed);
+    // Neither opens, as when the key went with the store: a new one would be refused.
+    assert_eq!(states(&rig, "UPDATE music_logins SET sealed = zeroblob(length(sealed)), owner = zeroblob(32)")[0], MusicState::TypeAgain);
+    let refused: admin::MusicApplied = rig.change(MusicChange::Renew(id));
+    assert_eq!(refused.music, Some(MusicProblem::UserChanged));
+}
+
 #[test]
 fn admin_password_reset_renews_managed_aurral_and_issues_a_nexus_code() {
     let mut rig = Rig::new("aur-admin-reset", true);
