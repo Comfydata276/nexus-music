@@ -65,6 +65,25 @@ pub fn plays_for<'a>(id: &str, downloaded: impl IntoIterator<Item = &'a str>) ->
     downloaded.into_iter().filter(|copy| same(copy, id)).min_by_key(|copy| (*copy != id, recording(copy) != **copy, *copy))
 }
 
+/// Whether this entry of a playlist stands for a song that is not here. The music server keeps such
+/// an entry of a person's own playlist, under an id of the playlist's and with no size, and has no
+/// file to send for it.
+///
+/// A song of a playlist that the server fills by itself (a flow) has no size either, wherever it is
+/// asked for, **and it is here**: it plays and can be downloaded. (If it went meanwhile its stream
+/// answers 404, as any song's.)
+pub fn absent(id: &str, size: u64) -> bool {
+    size == 0 && id.starts_with("shared-song:")
+}
+
+/// Whether the apps offer the heart, the stars and "Add to playlist" for this song. Not for a song
+/// of a flow, which plays, queues and downloads as any: liked or put in a playlist, the music server
+/// takes it into the library, or fetches it, past the Requests page and who may ask there. Nor for
+/// one that is not here.
+pub fn may_like_or_add(id: &str, size: u64) -> bool {
+    !id.is_empty() && !absent(id, size) && !id.starts_with("flow-song:")
+}
+
 /// The MusicBrainz recording a song's id names. None for a song without MusicBrainz tags.
 pub fn recording_mbid(song: &str) -> Option<Mbid> {
     Mbid::new(recording(song).strip_prefix("song:recording:")?)
@@ -194,6 +213,22 @@ mod tests {
         let copies = vec!["album-song:2:name:a", "album-song:1:name:a", "b"];
         assert_eq!(one_of_each(copies, |id| id), ["album-song:1:name:a", "b"], "in the place of the first, whichever comes first");
         assert!(same(samples::SONG, samples::SONG_COPY) && !same(samples::SONG, samples::SONG_BY_NAME));
+    }
+
+    #[test]
+    fn only_an_entry_of_a_persons_own_playlist_stands_for_a_song_that_is_not_here() {
+        let absent = |size| samples::ALL.iter().copied().filter(|id| absent(id, size)).collect::<Vec<_>>();
+        assert_eq!(absent(0), [samples::SONG_OF_A_PLAYLIST]);
+        assert!(absent(648_003).is_empty(), "it is matched to the library by now");
+        assert!(!super::absent("", 0), "a row that only names a song");
+    }
+
+    #[test]
+    fn a_song_of_a_flow_is_not_liked_or_added_anywhere() {
+        let not = |size| samples::ALL.iter().copied().filter(|id| !may_like_or_add(id, size)).collect::<Vec<_>>();
+        assert_eq!(not(0), [samples::SONG_OF_A_PLAYLIST, samples::SONG_OF_A_FLOW]);
+        assert_eq!(not(648_003), [samples::SONG_OF_A_FLOW], "whatever size it has");
+        assert!(!may_like_or_add("", 5));
     }
 
     #[test]

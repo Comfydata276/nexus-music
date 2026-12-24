@@ -10,7 +10,7 @@
 //! MP3 of 320 kbps from an Opus file of 128 if it is asked to.
 use std::io::{Read, Seek, SeekFrom};
 
-/// The file of a song at the music server. 0: not known.
+/// The file of a song at the music server. 0: not known, as the `size` of a flow's songs always is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct File {
     /// This app can play a file of that kind as it is.
@@ -186,6 +186,8 @@ mod tests {
         assert_eq!(came(0, 5_000_000, None), Came::Whole, "nothing is known against it");
         assert_eq!(came(5_000_000, 4_999_999, Some(5_000_000)), Came::OtherSize);
         assert_eq!(came(5_000_000, 4_999_999, None), Came::OtherSize);
+        // A song of a flow: no size anywhere but with the file itself.
+        assert_eq!((came(0, 648_003, Some(648_003)), came(0, 324_001, Some(648_003))), (Came::Whole, Came::OtherSize));
         assert_eq!(came(5_000_000, 0, Some(0)), Came::Nothing);
         assert_eq!(came(0, 0, None), Came::Nothing);
     }
