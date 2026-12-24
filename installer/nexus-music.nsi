@@ -91,6 +91,43 @@ Function WaitForAppEnd
   Push $0
 FunctionEnd
 
+; Puts the new program, written whole beside the old one as ${APP_EXE}.new, in the old one's
+; place, and pushes 1 once it is there, else 0. Its bytes are on the disk first (the flush), then
+; one call swaps it in and comes back when that is on the disk too (9: replace, write through).
+; So whatever ends this installer, or the PC, the program there is the old one or the new one,
+; never part of one. Tried for about 10 s: a virus scanner may hold either file for a moment.
+Function PutInPlace
+  StrCpy $1 0
+  ${Do}
+    StrCpy $2 0
+    ; Opened for writing (0x40000000), shared with everyone (7), only if it is there (3).
+    System::Call 'kernel32::CreateFileW(w "$INSTDIR\${APP_EXE}.new", i 0x40000000, i 7, p 0, i 3, i 0, p 0) p .r3'
+    ${If} $3 <> -1
+      System::Call 'kernel32::FlushFileBuffers(p r3) i .r2'
+      System::Call 'kernel32::CloseHandle(p r3)'
+    ${EndIf}
+    ${If} $2 <> 0
+      StrCpy $2 0
+      ; A read-only program can't be replaced. File took that mark off by itself.
+      SetFileAttributes "$INSTDIR\${APP_EXE}" NORMAL
+      System::Call 'kernel32::MoveFileExW(w "$INSTDIR\${APP_EXE}.new", w "$INSTDIR\${APP_EXE}", i 9) i .r2'
+    ${EndIf}
+    ${If} $2 <> 0
+      ${ExitDo}
+    ${EndIf}
+    IntOp $1 $1 + 1
+    ${If} $1 >= 40
+      ${ExitDo}
+    ${EndIf}
+    Sleep 250
+  ${Loop}
+  ${If} $2 <> 0
+    Push 1
+  ${Else}
+    Push 0
+  ${EndIf}
+FunctionEnd
+
 Section "Install"
   ; An upgrade can't replace the program while it's running. Ending it outright cuts short
   ; what its end saves and says (C57), so a running copy is given the chance to end by itself:
@@ -127,7 +164,20 @@ Section "Install"
   Sleep 400
 
   SetOutPath "$INSTDIR"
-  File "/oname=${APP_EXE}" "../target/x86_64-pc-windows-msvc/release/nexus-music.exe"
+  ; Never over the program itself: see PutInPlace. A full disk ends the install in File, a file
+  ; that can't be made sets the error flag; either way the version there before is untouched.
+  ClearErrors
+  File "/oname=${APP_EXE}.new" "../target/x86_64-pc-windows-msvc/release/nexus-music.exe"
+  ${If} ${Errors}
+    StrCpy $0 0
+  ${Else}
+    Call PutInPlace
+    Pop $0
+  ${EndIf}
+  ${If} $0 <> 1
+    MessageBox MB_OK|MB_ICONSTOP "${APP_NAME} couldn't be installed: the new program couldn't be put in place. A version that was installed before is still there, unchanged.$\n$\nRestart the PC, then run this installer again." /SD IDOK
+    Abort
+  ${EndIf}
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
   CreateShortcut "$SMPROGRAMS\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}"
@@ -153,8 +203,8 @@ Section "Install"
 SectionEnd
 
 ; The app updates itself by running this installer with /S /RELAUNCH: install quietly, then
-; open the new version.
-Function .onInstSuccess
+; open what is installed then.
+Function Relaunch
   ${GetParameters} $R0
   ClearErrors
   ${GetOptions} $R0 "/RELAUNCH" $R1
@@ -163,12 +213,24 @@ Function .onInstSuccess
   no_relaunch:
 FunctionEnd
 
+Function .onInstSuccess
+  Call Relaunch
+FunctionEnd
+
+; The app has ended for its update: the version that is still there opens again, and offers the
+; update as before.
+Function .onInstFailed
+  Delete "$INSTDIR\${APP_EXE}.new"
+  Call Relaunch
+FunctionEnd
+
 Section "Uninstall"
   nsExec::Exec /TIMEOUT=${HELPER_WAIT_MS} 'taskkill /IM "${APP_EXE}" /F'
   Pop $0
   Sleep 400
 
   Delete "$INSTDIR\${APP_EXE}"
+  Delete "$INSTDIR\${APP_EXE}.new"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
   Delete "$SMPROGRAMS\${APP_NAME}.lnk"

@@ -456,6 +456,8 @@ python3 -I scripts/test_release.py       # scripts/release run whole against sta
 python3 -I scripts/test_release_beta.py  # release-beta's checks against a stand-in for GitHub
                                          # (both run in the full gate's release step; the stand-in
                                          # is NEXUS_GITHUB_STANDIN's, else the phone line tree's)
+python3 -I scripts/test_release_installer.py  # the installer read as text: the new program goes in whole
+                                              # (in the gate's release step too)
 scripts/dx cargo test --manifest-path relay/Cargo.toml    # the jam relay's tests
 ```
 
