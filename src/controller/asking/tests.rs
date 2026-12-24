@@ -101,10 +101,17 @@ impl Page {
         self.ctl.ui.global::<ui::View>().get_empty().into()
     }
 
+    /// In the smallest window, and in a laptop's.
     fn picture(&self, name: &str) {
         let Ok(folder) = std::env::var("NEXUS_TEST_SHOTS") else { return };
-        let picture = self.ctl.ui.window().take_snapshot().unwrap();
-        image::save_buffer(format!("{folder}/{name}.png"), picture.as_bytes(), picture.width(), picture.height(), image::ColorType::Rgba8).unwrap();
+        let window = self.ctl.ui.window();
+        let small = slint::LogicalSize::new(820.0, 560.0);
+        for (size, name) in [(slint::LogicalSize::new(1143.0, 746.0), format!("{name}-1143")), (small, name.to_owned())] {
+            window.set_size(size);
+            self.settle();
+            let picture = window.take_snapshot().unwrap();
+            image::save_buffer(format!("{folder}/{name}.png"), picture.as_bytes(), picture.width(), picture.height(), image::ColorType::Rgba8).unwrap();
+        }
     }
 
     fn scroll(&self) -> f32 {
@@ -1166,6 +1173,35 @@ fn a_menu_decides_on_the_file_it_was_opened_for() {
     let end = Instant::now() + Duration::from_secs(10);
     while kept.lock().unwrap().is_empty() && Instant::now() < end { std::thread::sleep(Duration::from_millis(5)); }
     assert_eq!(*kept.lock().unwrap(), ["job-1"]);
+}
+
+/// An artist's page with all that the server has beside the albums, and the menu of a song that
+/// can be heard there.
+#[test]
+fn an_artist_s_popular_songs_can_be_heard_from_their_menu() {
+    let _loop = test_loop::take();
+    let page = Page::new("nexus-asks-popular");
+    let ctl = &page.ctl;
+    page.read(Vec::new());
+    page.leave();
+    let _scene = scene::server(|call| panic!("{call:?}"));
+    scene::has_more();
+    let beside = Beside {
+        popular: (1..=8).map(|n| FoundSong { song: song(n, &format!("Song {n}")), have: false, year: None, picture: None }).collect(),
+        similar: vec![scene::artist(5, "Saffron Pylon"), scene::artist(6, "Vesna Karrow")],
+        story: asks::Story::new("Three siblings from the coast.\nThey met at sea."),
+    };
+    ctl.nav.borrow_mut().history[0].route = Route::OutsideArtist(scene::mbid(1).as_str().into());
+    ctl.apply_page(beyond::artist(ON, &scene::artist(1, "Brindle Hollow"), vec![scene::album(100, "Cartography of Rain")], beside, None), 0.0);
+    ctl.sampling_tick();
+    page.settle();
+    page.picture("asks-artist");
+    let offer = ctl.page.borrow().offers[0].clone();
+    ctl.open_offer_menu(offer, 500.0, 300.0);
+    let menu: Vec<String> = ctl.ui.global::<ui::Menu>().get_entries().iter().map(|entry| entry.label.to_string()).collect();
+    assert!(menu.contains(&"Play 30 seconds".to_owned()), "{menu:?}");
+    page.settle();
+    page.picture("asks-artist-menu");
 }
 
 /// Artists somebody might like, on Home: asked for when it is open, once, and gone with the
