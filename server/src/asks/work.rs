@@ -300,7 +300,7 @@ impl Asks {
             What::Song(song) => song,
         };
         if let Some(owned) = aurral.owned(own, song).await? { return Ok(Told::Here(owned.recording)); }
-        // Asked for before, and it failed or was taken back: the same job goes on.
+        // Asked for before, and it failed: the same job goes on.
         if let [job] = jobs {
             match self.as_person(person, Step::Again(job)).await {
                 Ok(_) => return Ok(Told::Under { jobs: jobs.to_vec(), album: None, group: None }),
@@ -618,7 +618,7 @@ fn after_trouble(trouble: Trouble, tries: u32) -> After {
     let last = match trouble {
         Trouble::NotAllowed | Trouble::NotYours => return After::Failed(Why::NotAllowed),
         Trouble::Unclear => return After::Failed(Why::Unclear),
-        Trouble::Missing => return After::Failed(Why::NotFound),
+        Trouble::Missing => return After::Failed(Why::NotTaken),
         Trouble::Login => Why::NotAllowed,
         // It never took it up, and will not look for it by itself.
         _ => Why::NotTaken,

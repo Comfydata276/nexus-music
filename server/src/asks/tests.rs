@@ -1041,6 +1041,47 @@ fn what_aurral_took_up_once_is_still_looked_for_when_asking_again_goes_wrong() {
     assert_ne!(rig.look(), Pace::Never);
 }
 
+/// Its search ended in Aurral, so nobody looks for it, and it must not say that somebody does.
+#[test]
+fn what_was_taken_off_or_lost_is_not_said_to_be_looked_for_when_asking_again_goes_wrong() {
+    for (lost, by_asking) in [(false, false), (true, false), (true, true)] {
+        for what in [song("Isobar"), album("Small Hours", 1)] {
+            let mut rig = Rig::new("off-again");
+            known(&mut rig.world(), 1, &["One"]);
+            let row = rig.ask(1, what.clone());
+            rig.told();
+            if lost {
+                rig.world().jobs.clear();
+                let albums = std::mem::take(&mut rig.world().albums);
+                rig.look();
+                rig.look();
+                rig.world().albums = albums;
+                assert_eq!(rig.state(1), (State::Failed, Some(Why::Gone)));
+            } else {
+                rig.call(1, Call::TakeBack { row: row.row });
+                assert_eq!(rig.state(1).0, State::TakenBack);
+            }
+            // From the list, or found once more and asked for: that is the same row.
+            if by_asking { assert_eq!(rig.ask(1, what).row, row.row); } else { rig.call(1, Call::Again { row: row.row }); }
+            for wait in [MINUTE, 5 * MINUTE, 30 * MINUTE, 0] {
+                for path in ["POST /api/library/downloads/track", "POST /api/library/albums/request"] {
+                    rig.world().refuse.push((path, 500, "{\"error\":\"Failed\"}"));
+                }
+                rig.told();
+                assert_eq!(rig.world().refuse.len(), 1, "it was asked for");
+                rig.world().refuse.clear();
+                rig.bench.advance(wait);
+            }
+            assert_eq!(rig.state(1), (State::Failed, Some(Why::NotTaken)));
+            assert_eq!(rig.look(), Pace::Never);
+            // And once Aurral is itself again, it is asked for as if it were new.
+            rig.call(1, Call::Again { row: row.row });
+            rig.told();
+            assert_eq!(rig.state(1).0, State::Waiting);
+        }
+    }
+}
+
 #[test]
 fn a_row_says_when_it_came_and_that_does_not_move() {
     let mut rig = Rig::new("arrived");

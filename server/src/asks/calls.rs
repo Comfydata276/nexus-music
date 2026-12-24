@@ -11,7 +11,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, Response};
 use nexus_core::nexus::account::{self, AccountId, DeviceId, Name, Receipt};
 use nexus_core::nexus::admin::{self, asks as listed};
-use nexus_core::nexus::asks::{self, Answer, Call, FOUND_MAX, Kinds, LISTED_MAX, OPEN_MAX, OPEN_PER_PERSON, ROWS_MAX, Refusal, RowId, State as Now, What, fitted};
+use nexus_core::nexus::asks::{self, Answer, Call, FOUND_MAX, Kinds, LISTED_MAX, OPEN_MAX, OPEN_PER_PERSON, ROWS_MAX, Refusal, RowId, What, fitted};
 use nexus_core::nexus::kept::{Access, SessionKind};
 use nexus_core::nexus::music::OwnLogin;
 
@@ -175,7 +175,7 @@ impl Asks {
             let (own, all) = rows::open_count(tx, row.account)?;
             if own >= OPEN_PER_PERSON { return Ok((Err(Refusal::TooManyOpen), false)); }
             if all >= OPEN_MAX { return Ok((Err(Refusal::Busy), false)); }
-            let done = rows::step(tx, row.row, row.state, Now::Asked, None, now)?;
+            let done = rows::again(tx, row.row, row.state, now)?;
             Ok((rows::one(tx, row.row)?.filter(|_| done).ok_or(Refusal::NotNow), done))
         }).await??;
         self.shared.wake();

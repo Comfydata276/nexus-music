@@ -161,7 +161,7 @@ pub(super) fn write(tx: &Transaction<'_>, account: u64, device: DeviceId, ask: R
             // The rest may still be there from before.
             Some(_) if room == 0 => { written.too_many |= own == 0; continue; }
             Some((row, state)) => {
-                if step(tx, row, state, State::Asked, None, millis)? {
+                if again(tx, row, state, millis)? {
                     (room, own) = (room - 1, own - 1);
                     written.new = true;
                 }
@@ -279,6 +279,16 @@ pub(super) fn step(tx: &Transaction<'_>, row: RowId, from: State, to: State, why
         "UPDATE requests SET state = ?3, open = ?4, why = ?5, tries = 0, next_ms = ?7, changed_ms = ?6 WHERE id = ?1 AND state = ?2",
         params![sql(row.0.get())?, word(from), word(to), to.open(), why.map(word), sql(now)?, sql(next_look(to, now))?],
     ).map(|changed| changed == 1)
+}
+
+/// To be asked for once more. Aurral looks by itself for what failed, but not for what was
+/// taken off or lost: its numbers there are let go, and it is asked for as if it were new.
+pub(super) fn again(tx: &Transaction<'_>, row: RowId, from: State, now: u64) -> Result<bool> {
+    let id = sql(row.0.get())?;
+    let over = "id = ?1 AND state = ?2 AND (state = 'taken_back' OR why = 'gone')";
+    tx.execute(&format!("DELETE FROM request_jobs WHERE request IN (SELECT id FROM requests WHERE {over})"), params![id, word(from)])?;
+    tx.execute(&format!("UPDATE requests SET album = NULL, group_id = NULL WHERE {over}"), params![id, word(from)])?;
+    step(tx, row, from, State::Asked, None, now)
 }
 
 /// How a row is doing, from a look. `false`: it was so already, or has moved on meanwhile.
