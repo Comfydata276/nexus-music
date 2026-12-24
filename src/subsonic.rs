@@ -299,7 +299,7 @@ pub(crate) fn make_agent() -> ureq::Agent {
     agent_following(10, Duration::from_secs(300))
 }
 
-/// For the public services (see `corehttp::public`): one kept longer than `idle` isn't used
+/// For what is elsewhere on the web (`corehttp::picture`): one kept longer than `idle` isn't used
 /// again; it follows no redirects (its caller does that by its own rules); and it never
 /// connects to this machine or its network (`dns::PublicResolver`).
 pub(crate) fn make_public_agent(idle: Duration) -> ureq::Agent {
@@ -434,7 +434,7 @@ mod dns {
     /// With a proxy (ureq takes one from the environment: `ALL_PROXY`, `HTTPS_PROXY` and the
     /// like), the proxy looks the service's name up, not this; only the proxy's own address
     /// comes here, and it's the person's choice, so it's let through as it is. Then only the
-    /// written-address rule (`corehttp::Public`) applies to where a redirect leads.
+    /// written-address rule (`corehttp::next`) applies to where a redirect leads.
     #[derive(Debug, Default)]
     pub struct PublicResolver {
         inner: CachingResolver,
