@@ -17,21 +17,29 @@ use serde_json::value::RawValue;
 use std::num::NonZeroU64;
 
 mod found;
+mod held;
 mod kept;
 mod known;
 mod many;
 mod page;
 mod pasted;
 mod said;
+mod sample;
 mod state;
+mod suggested;
 mod trouble;
 mod words;
 pub use found::{Found, Own, Under, UnderAlbum, UnderSong, all_albums, not_shown, under};
+pub use held::{Deciders, Doubt, HELD_MAX, Held, HeldId, This, WHO_DECIDES};
 pub use kept::{Due, Fill, Kept, wants};
 pub use known::{ARRIVED_SHOWN_MS, Go, Known, LOOK_ELSEWHERE_MS, LOOK_MS, Look, Mark, Parts};
 pub use many::Went;
 pub use page::{ARRIVED_LISTED, Page, Part, Section, Shown, entry};
 pub use said::{Button, NOTE_MS, Note, Question};
+pub use sample::{ClipAddress, SOUND_HEADER, SOUND_PATH, SampleDo, SampleMark, Sampled, Sampler, Setting, Sound, TICKET_MS, Ticket};
+pub use suggested::{
+    BECAUSE_MAX, Beside, POPULAR_SHOWN, STORY_CHARS, SUGGESTED_SHOWN, SUGGESTED_TITLE, Story, Suggested, Suggestion, artist_answer,
+};
 pub use trouble::{Trouble, outcome};
 pub use pasted::{Listed, lines, link};
 pub use state::{AlbumJobs, Arrivals, State, Why, album_state, song_state};
@@ -39,6 +47,10 @@ pub use state::{AlbumJobs, Arrivals, State, Why, album_state, song_state};
 pub const PATH: &str = "/nexus/api/asks";
 /// In `hello`, where the server can be asked.
 pub const CAPABILITY: &str = "asks";
+/// In `hello` too, where it answers [`Call::Suggest`] and [`Call::Clip`]: neither is sent to a
+/// server that does not say so. (What a row, an artist and a held file have more is seen from
+/// the answers.)
+pub const MORE_CAPABILITY: &str = "asks_more";
 pub const CALL_MAX_BYTES: usize = wire::BODY_MAX_BYTES;
 
 pub const WORDS_CHARS: usize = 200;
@@ -272,12 +284,23 @@ pub enum Call {
     Mine { before: Option<RowId>, which: Which },
     TakeBack { row: RowId },
     Again { row: RowId },
+    /// Artists the person might like.
+    Suggest,
+    /// 30 seconds of a song that is not in the library.
+    Clip { song: Song },
+    /// A held file, to hear it.
+    Listen { this: This },
+    /// It is the right one: into the library with it.
+    Keep { this: This },
+    /// It is not: it is thrown away and looked for again.
+    Another { this: This },
 }
 
 impl Call {
     /// Whether it changes nothing, and so may be sent again when no answer came.
     pub fn read_only(&self) -> bool {
-        matches!(self, Self::Status | Self::Find { .. } | Self::Artist { .. } | Self::Album { .. } | Self::Mine { .. })
+        matches!(self, Self::Status | Self::Find { .. } | Self::Artist { .. } | Self::Album { .. } | Self::Mine { .. }
+            | Self::Suggest | Self::Clip { .. } | Self::Listen { .. })
     }
 }
 
@@ -323,21 +346,21 @@ impl wire::Message for Message {
 /// A long list of things to ask for, in as few `ask_many` calls as hold it. Each call gets a
 /// request id of its own.
 pub fn in_calls(what: Vec<What>) -> Vec<Vec<What>> {
-    in_lists(what, MANY_MAX)
+    in_lists(what, MANY_MAX, LIST_BYTES)
 }
 
 /// As many of `items`, from the first and at most `most`, as one answer holds: the rows of a
 /// `mine` ([`ROWS_MAX`]), the songs of an album or the releases of an artist ([`LISTED_MAX`]).
 pub fn fitted<T: Serialize>(items: Vec<T>, most: usize) -> Vec<T> {
-    in_lists(items, most).into_iter().next().unwrap_or_default()
+    in_lists(items, most, LIST_BYTES).into_iter().next().unwrap_or_default()
 }
 
-fn in_lists<T: Serialize>(items: Vec<T>, most: usize) -> Vec<Vec<T>> {
+fn in_lists<T: Serialize>(items: Vec<T>, most: usize, room: usize) -> Vec<Vec<T>> {
     let (mut lists, mut bytes) = (Vec::<Vec<T>>::new(), 0);
     for item in items {
         let size = serde_json::to_string(&item).map_or(0, |text| text.len()) + 1;
         match lists.last_mut() {
-            Some(list) if list.len() < most && bytes + size <= LIST_BYTES => {
+            Some(list) if list.len() < most && bytes + size <= room => {
                 bytes += size;
                 list.push(item);
             }
@@ -411,7 +434,12 @@ pub struct Row {
     /// How far the download is, where Aurral says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub percent: Option<u8>,
-    /// Both from [`Row::with_buttons`].
+    /// The files of it that wait for somebody to say whether they are the right ones.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<Held>,
+    /// Whether this person may say so. All three from [`Row::with_buttons`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub may_decide: bool,
     pub may_take_back: bool,
     pub may_try_again: bool,
 }
@@ -442,6 +470,8 @@ pub enum Refusal {
     LinkNotFound,
     /// The service did not answer, or not in time.
     LinkNotReached,
+    /// Neither Deezer nor Apple has 30 seconds of it.
+    NoClip,
     #[serde(other)]
     NotDealtWith,
 }
@@ -460,6 +490,7 @@ impl Refusal {
             Self::LinkNotKnown => "That link can't be opened here. Paste a link to a song, an album or an artist.",
             Self::LinkNotFound => "Nothing was found for that link.",
             Self::LinkNotReached => "Couldn't look up that link just now. Try again in a moment.",
+            Self::NoClip => "There's no preview of this song.",
             Self::NotDealtWith => "The server couldn't deal with the request.",
         }
     }
@@ -482,13 +513,22 @@ pub enum Answer {
         albums: Vec<FoundAlbum>,
         artists: Vec<FoundArtist>,
     },
-    Artist { artist: FoundArtist, albums: Vec<FoundAlbum> },
+    Artist {
+        artist: FoundArtist,
+        albums: Vec<FoundAlbum>,
+        #[serde(flatten)]
+        beside: Beside,
+    },
     Album { album: FoundAlbum, songs: Vec<FoundSong> },
     Row { row: Row },
     /// Of `ask_many`: those written down. The rest were over the most that may be open.
     Taken { count: u32 },
     /// `more`: ask again with the last row's number.
     Mine { rows: Vec<Row>, more: bool },
+    /// Of `suggest`. None: it has not worked any out.
+    Suggested { artists: Vec<Suggestion> },
+    /// Of `clip` and `listen`.
+    Sound { sound: Sound },
     Refused { reason: Refusal },
 }
 
@@ -500,9 +540,11 @@ impl wire::Value for Answer {
     fn check(&self) -> Result<(), BadMessage> {
         let fits = match self {
             Self::Found { songs, albums, artists, .. } => [songs.len(), albums.len(), artists.len()].iter().all(|len| *len <= FOUND_MAX),
-            Self::Artist { albums, .. } => albums.len() <= LISTED_MAX,
+            Self::Artist { albums, beside, .. } => albums.len() <= LISTED_MAX && beside.fits(),
             Self::Album { songs, .. } => songs.len() <= LISTED_MAX,
-            Self::Mine { rows, .. } => rows.len() <= ROWS_MAX,
+            Self::Mine { rows, .. } => rows.len() <= ROWS_MAX && rows.iter().all(|row| row.held.len() <= HELD_MAX),
+            Self::Row { row } => row.held.len() <= HELD_MAX,
+            Self::Suggested { artists } => artists.len() <= FOUND_MAX && artists.iter().all(|one| one.because.len() <= BECAUSE_MAX),
             _ => true,
         };
         if !fits {

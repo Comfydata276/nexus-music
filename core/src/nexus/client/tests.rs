@@ -4546,6 +4546,13 @@ fn a_requests_call_is_sent_and_its_answer_read() {
     assert_eq!(app_result(&out, 1), Some(AppResult::Checked));
     let id = only_ask(&send(&mut rig, 2)).id;
     assert_eq!(app_result(&rig.reply(id, (200, b"{}".to_vec())), 2), Some(AppResult::Invalid));
+    // Suggestions and 30 seconds of a song came later than the rest.
+    assert!(rig.client.asks_supported() && !rig.client.asks_more_supported());
+    let more = |does: &[&str]| Hello::new(Version { major: 0, minor: 2, patch: 0 }, backend(), SPEAKS, does).unwrap();
+    rig.client.heard_search_and_overview_hello(NEXUS, &more(&[proto::HAS_ACCOUNTS, wants::CAPABILITY, wants::MORE_CAPABILITY]));
+    assert!(rig.client.asks_more_supported());
+    rig.client.heard_search_and_overview_hello(NEXUS, &more(&[proto::HAS_ACCOUNTS, wants::MORE_CAPABILITY]));
+    assert!(!rig.client.asks_more_supported());
     // A server that has no requests is not asked.
     let capabilities = Hello::new(Version { major: 0, minor: 2, patch: 0 }, backend(), SPEAKS, &[proto::HAS_ACCOUNTS]).unwrap();
     rig.client.heard_search_and_overview_hello(NEXUS, &capabilities);

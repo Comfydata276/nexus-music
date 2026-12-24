@@ -32,7 +32,7 @@ fn row(title: &str, n: u64, state: State) -> Row {
     let recording_id = Mbid::new(&format!("a5000000-0000-4000-a000-{n:012}"));
     Row {
         row: RowId(n.try_into().unwrap()), what: What::Song(Song { recording_id, ..named(title) }), picture: None, asked_ms: 1,
-        arrived_ms: (state == State::Here).then_some(2), state, why: None, here: 0, of: 1, percent: None, may_take_back: false, may_try_again: false,
+        arrived_ms: (state == State::Here).then_some(2), state, why: None, here: 0, of: 1, percent: None, held: Vec::new(), may_decide: false, may_take_back: false, may_try_again: false,
     }
 }
 

@@ -1,5 +1,5 @@
 use super::*;
-use crate::nexus::asks::{Look, RowId, Song, Text, What};
+use crate::nexus::asks::{Held, HeldId, Look, RowId, Song, Text, What};
 
 const DAY: u64 = 24 * 60 * 60 * 1000;
 
@@ -7,7 +7,7 @@ fn row(n: u64, state: State) -> Row {
     Row {
         row: RowId(n.try_into().unwrap()), what: What::Song(Song::named(Text::new(&format!("Song {n}")).unwrap(), Text::new("Saffron Pylon").unwrap())),
         picture: None, asked_ms: n * DAY, arrived_ms: (state == State::Here).then_some(n * DAY), state, why: None, here: 0, of: 1, percent: None,
-        may_take_back: false, may_try_again: false,
+        held: Vec::new(), may_decide: false, may_take_back: false, may_try_again: false,
     }
     .with_buttons()
 }
@@ -45,6 +45,15 @@ fn the_page_lists_the_parts_there_are() {
     let page = known.page(30 * DAY, false);
     let failed = &page.sections[2].rows[0];
     assert_eq!((failed.may_take_back, failed.may_try_again), (false, false), "the call for it is out");
+}
+
+#[test]
+fn a_held_file_can_be_decided_until_a_call_for_its_row_is_out() {
+    let held = Held { held: HeldId::new("1").unwrap(), found_ms: 1, title: Text::new("Song 5").unwrap(), doubts: Vec::new() };
+    let mut known = known(vec![Row { held: vec![held], ..row(5, State::Check) }.with_buttons()]);
+    assert!(known.page(DAY, false).sections[0].rows[0].may_decide);
+    known.change(RowId(5.try_into().unwrap()));
+    assert!(!known.page(DAY, false).sections[0].rows[0].may_decide);
 }
 
 #[test]

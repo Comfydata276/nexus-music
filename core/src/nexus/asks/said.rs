@@ -114,7 +114,13 @@ impl Note {
         }
     }
 
-    /// A row could not be taken off or tried again: look at the list, too.
+    /// "Keep it" was pressed for a held file, or "Find another", and it was done. (That it is in
+    /// the library is told as everything that arrives is.)
+    pub fn decided(title: &str, kept: bool) -> Self {
+        Self::plain(if kept { format!("Kept “{title}”.") } else { format!("Looking for another “{title}”.") })
+    }
+
+    /// A row could not be taken off, tried again or decided: look at the list, too.
     pub fn not_changed(trouble: Trouble) -> Option<Self> {
         (trouble != Trouble::Stopped).then(|| Self::plain(trouble.sentence()))
     }

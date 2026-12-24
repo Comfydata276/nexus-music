@@ -46,6 +46,9 @@ pub struct Shown<'a> {
     pub may_take_back: bool,
     /// "Try now".
     pub may_try_again: bool,
+    /// "Listen", "Keep it" and "Find another", for each of [`Row::held`]: on the row itself for
+    /// a song, on the list of them for an album ([`super::Held::words`] says why).
+    pub may_decide: bool,
     /// Where it can be played as soon as the app's own copy of the library has it: until then
     /// there is no Play button.
     pub here: bool,
@@ -74,7 +77,7 @@ impl Known {
 
     fn shown<'a>(&self, row: &'a Row) -> Shown<'a> {
         let still = !self.changing(row.row);
-        Shown { row, line: row.line(), may_take_back: row.may_take_back && still, may_try_again: row.may_try_again && still, here: row.state == State::Here }
+        Shown { row, line: row.line(), may_take_back: row.may_take_back && still, may_try_again: row.may_try_again && still, may_decide: row.may_decide && still, here: row.state == State::Here }
     }
 }
 

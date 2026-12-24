@@ -1125,7 +1125,7 @@ fn finding_goes_as_the_person_and_reads_aurrals_own_answers() {
     let Answer::Found { looked, songs, .. } = find("nobody knows this", Kinds::All) else { panic!() };
     assert_eq!((looked, songs.len()), (false, 0), "the catalogue was away");
 
-    let Answer::Artist { artist, albums } = rig.call(1, Call::Artist { artist_id: Mbid::new(HOLLOW).unwrap() }) else { panic!() };
+    let Answer::Artist { artist, albums, .. } = rig.call(1, Call::Artist { artist_id: Mbid::new(HOLLOW).unwrap() }) else { panic!() };
     assert_eq!(artist.name.as_str(), "Brindle Hollow");
     let seen: Vec<_> = albums.iter().map(|album| (album.album.title.as_str(), album.single, album.have, album.here, album.of)).collect();
     assert_eq!(seen, [("Lanterns for the Low Tide", false, true, None, None), ("Halfway Tram", true, false, None, None),

@@ -96,7 +96,7 @@ impl Kept {
             of: if song { 1 } else { self.of },
             // Aurral gives none for a download that is running.
             percent: None,
-            may_take_back: false, may_try_again: false,
+            held: Vec::new(), may_decide: false, may_take_back: false, may_try_again: false,
         }.with_buttons()
     }
 }

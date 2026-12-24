@@ -17,7 +17,7 @@ fn album() -> What {
 fn row(what: What, state: State, here: u32) -> Row {
     Row {
         row: RowId(5.try_into().unwrap()), what, picture: None, asked_ms: 1, arrived_ms: None, state, why: None, here, of: 12, percent: None,
-        may_take_back: false, may_try_again: false,
+        held: Vec::new(), may_decide: false, may_take_back: false, may_try_again: false,
     }
 }
 
@@ -54,6 +54,12 @@ fn a_change_is_answered_in_words() {
     assert_eq!(Note::changed(&row(song("Isobar"), State::Here, 1)), None);
     assert_eq!(Note::not_changed(Trouble::Stopped), None);
     assert_eq!(said(Note::not_changed(Trouble::Refused { reason: Refusal::NotNow })).0, Refusal::NotNow.sentence());
+}
+
+#[test]
+fn a_decision_is_answered_in_words() {
+    assert_eq!(Note::decided("Isobar", true).words, "Kept “Isobar”.");
+    assert_eq!(Note::decided("Isobar", false).words, "Looking for another “Isobar”.");
 }
 
 #[test]
