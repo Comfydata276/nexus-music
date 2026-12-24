@@ -294,6 +294,132 @@ fn a_song_is_asked_for_at_once_and_its_arrival_is_told_once() {
     events.finish();
 }
 
+/// Offline mode goes on, or the server goes away, while a press is out: whoever made it hears
+/// what became of it, once, and what is known now is not touched. Signed out, nobody waits.
+#[test]
+fn a_press_the_connection_ended_under_is_answered_all_the_same() {
+    const OFFLINE: &str = "Turn off Offline mode to use Requests.";
+    let events = test_loop::take();
+    let page = Page::new("nexus-asks-ended");
+    let ctl = &page.ctl;
+    page.leave();
+    let songs = |of: std::ops::Range<u64>| of.map(|n| What::Song(song(n, &format!("Song {n}")))).collect::<Vec<_>>();
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Press { One, TakeBack, Many }
+    for (press, offline, signed_in, wanted) in [
+        (Press::One, true, true, OFFLINE),
+        (Press::One, false, true, "Couldn't ask for “Song 1”. Try again."),
+        (Press::One, false, false, ""),
+        (Press::TakeBack, true, true, OFFLINE),
+        (Press::TakeBack, false, true, Trouble::NoAnswer.sentence()),
+        (Press::TakeBack, false, false, ""),
+        (Press::Many, true, true, OFFLINE),
+        (Press::Many, false, true, "Couldn't ask for 4 songs. Try again."),
+        (Press::Many, false, false, ""),
+    ] {
+        let case = format!("{press:?}, offline {offline}, signed in {signed_in}");
+        // The call is held until the connection has ended.
+        let (came, held) = std::sync::mpsc::channel();
+        let (go, gone) = std::sync::mpsc::channel::<()>();
+        let gone = std::sync::Mutex::new(gone);
+        let _scene = scene::server(move |call| {
+            let answer = match call {
+                Call::Ask { .. } => Answer::Row { row: asked(1, State::Asked) },
+                Call::TakeBack { .. } => Answer::Row { row: asked(1, State::TakenBack) },
+                Call::AskMany { what, .. } => Answer::Taken { count: what.len() as u32 },
+                Call::Mine { .. } => return Answer::Mine { rows: Vec::new(), more: false },
+                other => panic!("{other:?}"),
+            };
+            came.send(()).unwrap();
+            gone.lock().unwrap().recv().unwrap();
+            answer
+        });
+        ctl.asking.known.borrow_mut().select(0);
+        ctl.asking_changed();
+        ctl.ui.global::<ui::Toast>().set_visible(false);
+        match press {
+            Press::One => ctl.ask_for(songs(1..2).remove(0)),
+            Press::TakeBack => {
+                page.read(vec![asked(1, State::Asked)]);
+                ctl.take_back(RowId(1.try_into().unwrap()));
+            }
+            Press::Many => ctl.request_all(ON, songs(1..5), Vec::new()),
+        }
+        held.recv_timeout(Duration::from_secs(10)).expect("the call was not sent");
+        // (What "Asking for 4 songs…" said is taken off, to see what is said after it.)
+        ctl.ui.global::<ui::Toast>().set_visible(false);
+        ctl.settings.borrow_mut().offline = offline;
+        scene::end(signed_in);
+        ctl.asking_changed();
+        assert_eq!(ctl.asking.known.borrow().connection(), 0);
+        go.send(()).unwrap();
+        let end = Instant::now() + Duration::from_secs(if wanted.is_empty() { 1 } else { 10 });
+        while page.note().0.is_empty() {
+            let Ok(job) = events.jobs.recv_timeout(end.saturating_duration_since(Instant::now())) else { break };
+            job();
+        }
+        assert_eq!(page.note(), (wanted.to_owned(), String::new()), "{case}");
+        assert_eq!((ctl.asking.known.borrow().connection(), ctl.asking.known.borrow().rows().count()), (0, 0), "{case}: nothing is known without a connection");
+        ctl.settings.borrow_mut().offline = false;
+    }
+    events.finish();
+}
+
+/// How far one press for several things had got when its connection ended.
+#[test]
+fn what_was_asked_for_before_the_connection_ended_is_counted() {
+    let sent = Sent { songs: false, total: 9, asked: 0, taken: 0 };
+    let said = |went: Went, offline: bool| went.note(offline).map(|note| note.words).unwrap_or_default();
+    assert_eq!(said(sent.ended(None), true), "Turn off Offline mode to use Requests.");
+    // All were sent, and the answer came: they are asked for, whatever ended since.
+    assert_eq!(said(sent.ended(Some((Ok(9), 9))), true), "Asked for 9 albums.");
+    let most = sent.answered(5, 5);
+    for ended in [None, Some((Err(Trouble::Stopped), 4)), Some((Err(Trouble::NoAnswer), 4))] {
+        assert_eq!(said(most.ended(ended), true), "5 were asked for. Couldn't ask for the rest. Try again.");
+    }
+    assert_eq!(said(sent.ended(Some((Ok(5), 5))), false), "5 were asked for. Couldn't ask for the rest. Try again.");
+    // The most that may be open are open: nothing more would have been sent.
+    assert_eq!(said(sent.ended(Some((Ok(3), 5))), false), "3 were asked for. Ask for the rest when some have arrived.");
+}
+
+/// "Request all" pressed again while the first is being sent, and pressed after its question's
+/// connection ended.
+#[test]
+fn a_second_request_for_all_says_why_it_waits() {
+    let events = test_loop::take();
+    let page = Page::new("nexus-asks-second");
+    let ctl = &page.ctl;
+    let (go, gone) = std::sync::mpsc::channel::<()>();
+    let gone = std::sync::Mutex::new(gone);
+    let _scene = scene::server(move |call| match call {
+        Call::AskMany { what, .. } => {
+            gone.lock().unwrap().recv().unwrap();
+            Answer::Taken { count: what.len() as u32 }
+        }
+        Call::Mine { .. } => Answer::Mine { rows: Vec::new(), more: false },
+        other => panic!("{other:?}"),
+    });
+    ctl.asking_changed();
+    page.leave();
+    let songs = |of: std::ops::Range<u64>| of.map(|n| What::Song(song(n, &format!("Song {n}")))).collect::<Vec<_>>();
+    ctl.request_all(ON, songs(1..3), Vec::new());
+    assert_eq!(page.note().0, "Asking for 2 songs…");
+    ctl.request_all(ON, songs(5..8), Vec::new());
+    assert_eq!(page.note().0, "Still asking for the ones before. Try again in a moment.");
+    go.send(()).unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
+    while page.note().0 != "Asked for 2 songs." {
+        events.jobs.recv_timeout(end.saturating_duration_since(Instant::now())).unwrap_or_else(|_| panic!("{:?}", page.note()))();
+    }
+    ctl.request_all(ON + 1, songs(5..8), Vec::new());
+    assert_eq!(page.note().0, "Couldn't ask for 3 songs. Try again.");
+    scene::end(true);
+    ctl.request_all(ON, songs(5..8), Vec::new());
+    assert_eq!(page.note().0, crate::requests::status_text());
+    assert!(!page.note().0.is_empty());
+    events.finish();
+}
+
 /// An imported list: which playlist waits for which song is on the disk before any is asked
 /// for, and is forgotten only where the server turned all of them down.
 #[test]
@@ -369,6 +495,22 @@ fn a_menu_offers_what_can_be_asked_for_and_the_album_opened_shows_the_song() {
     }
     ctl.open_outside_card_menu(scene::mbid(9).as_str(), 0.0, 0.0);
     assert_eq!(menu(), ["Request album", "Open album", "Go to artist"]);
+    let whole = |state: State| {
+        let mut known = ctl.asking.known.borrow_mut();
+        known.select(0);
+        known.select(ON);
+        let look = known.look(clock()).unwrap();
+        known.took(look, vec![scene::row(4, What::Album(scene::album(100, "Cartography of Rain").album), state)], false, clock());
+    };
+    whole(State::Failed);
+    assert_eq!(of(2), ["Request song", "Request the whole album", "Open album", "Go to artist"], "it failed before: it can be asked for again");
+    whole(State::Coming);
+    assert_eq!(of(2), ["Go to Requests", "Open album", "Go to artist"], "a song of an album that is on its way is on its way");
+    ctl.asking.known.borrow_mut().select(0);
+    page.open(ON);
+    page.read(vec![asked(2, State::Failed), asked(1, State::Coming)]);
+    page.leave();
+    go(Route::Search("Song".into()), PageData::default());
 
     let there = Route::OutsideAlbum(scene::mbid(100).as_str().into());
     let shown = || {

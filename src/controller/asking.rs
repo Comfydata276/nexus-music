@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use nexus_core::nexus::account::RequestId;
-use nexus_core::nexus::asks::{self, Button, Due, Fill, Go, Kept, Known, Look, Mark, Note, NOTE_MS, Question, Row, RowId, Trouble, Went, What};
+use nexus_core::nexus::asks::{self, Button, Due, Fill, Go, Kept, Known, Look, Mark, Note, NOTE_MS, Question, Row, RowId, State, Trouble, Went, What};
 use nexus_core::requests::{Chosen, Place};
 use slint::{ComponentHandle, Model};
 
@@ -86,10 +86,37 @@ enum Change {
     Again,
 }
 
-/// The album a song is on, as something to ask for: only where everything that takes is known.
-fn album_of(what: &What) -> Option<What> {
-    let What::Song(song) = what else { return None };
-    Some(What::Album(asks::Album { album_id: song.album_id.clone()?, artist_id: song.artist_id.clone()?, title: song.album.clone()?, artist: song.artist.clone() }))
+/// One press for several things, as far as it got: said of it when the connection it was made
+/// under has ended, and what is known with it.
+#[derive(Clone, Copy)]
+struct Sent {
+    songs: bool,
+    total: u32,
+    /// In the calls that were answered.
+    asked: u32,
+    taken: u32,
+}
+
+impl Sent {
+    fn answered(mut self, count: u32, sent: u32) -> Self {
+        self.asked += sent;
+        self.taken += count.min(sent);
+        self
+    }
+
+    /// It ends here, with this answer to the last call (None: that was never sent).
+    fn ended(self, answer: Option<(Result<u32, Trouble>, u32)>) -> Went {
+        let (now, trouble) = match answer {
+            None => (self, Some(Trouble::Stopped)),
+            Some((Err(trouble), _)) => (self, Some(trouble)),
+            // (Fewer than sent: the most that may be open are open, and no more would be sent.)
+            Some((Ok(count), sent)) => {
+                let now = self.answered(count, sent);
+                (now, (count >= sent && now.asked < now.total).then_some(Trouble::Stopped))
+            }
+        };
+        Went { songs: now.songs, taken: now.taken, total: now.total, trouble }
+    }
 }
 
 fn artist_page(what: &What) -> Option<Route> {
@@ -341,7 +368,7 @@ impl Controller {
         }
         // (The library's own album is asked for the rest of from its own menu.)
         let own = matches!(page, Some(Route::Album(_)));
-        if !own && let Some(album) = album_of(&what) && self.asking.known.borrow().mark(&album) == Mark::Free {
+        if !own && let What::Song(song) = &what && self.asking.known.borrow().album_to_ask(song).is_some() {
             entries.push(self.entry("ask-album", "Request the whole album", icons.get_disc_3()));
         }
         if page.is_some() { entries.push(self.entry("open", if own { "Go to album" } else { "Open album" }, icons.get_disc_album())); }
@@ -358,7 +385,10 @@ impl Controller {
         let asks = self.asking.known.borrow().connection() == connection;
         match id {
             "ask" if asks => self.ask_for(what.clone()),
-            "ask-album" if asks => if let Some(album) = album_of(what) { self.ask_for(album) },
+            "ask-album" if asks => if let What::Song(song) = what {
+                let album = self.asking.known.borrow().album_to_ask(song);
+                if let Some(album) = album { self.ask_for(album) }
+            },
             "requests" => self.navigate(Route::Requests),
             "open" => if let Some(route) = page {
                 self.seek(route, what);
@@ -441,10 +471,28 @@ impl Controller {
         }
     }
 
+    /// Whether Offline mode is on (not only a server that can't be reached).
+    fn offline_mode(&self) -> bool {
+        self.settings.borrow().offline
+    }
+
+    /// Whether whoever made a call under this connection waits for its answer. It may have
+    /// ended meanwhile, and what is known with it: Offline mode went on, or the server went
+    /// away. Then the answer is said all the same, and nothing else done with it.
+    fn waits_for(&self, context: Context, number: u64) -> bool {
+        self.asking.known.borrow().connection() == number || calls::owns(context)
+    }
+
+    /// What stopped a call, for whoever made it: let go of without Offline mode, and still
+    /// signed in, the server was gone.
+    fn heard(&self, context: Context, trouble: Trouble) -> Trouble {
+        if trouble == Trouble::Stopped && !self.offline_mode() && calls::owns(context) { Trouble::NoAnswer } else { trouble }
+    }
+
     /// The button beside something that is not in the library.
     pub(crate) fn ask_for(self: &Rc<Self>, what: What) {
         let Some((context, number)) = self.asking_as() else { return self.toast(crate::requests::status_text()) };
-        let Ok(id) = calls::new_id() else { return self.note(Note::not_asked(&what, Trouble::NoAnswer)) };
+        let Ok(id) = calls::new_id() else { return self.note(Note::not_asked(&what, Trouble::NoAnswer, self.offline_mode())) };
         let (go, mark) = {
             let mut known = self.asking.known.borrow_mut();
             known.select(number);
@@ -463,21 +511,21 @@ impl Controller {
         self.requests_pool.spawn(move || {
             let answer = Client::new(context).ask(id, what.clone());
             post(move |ctl| {
-                if ctl.asking.known.borrow().connection() != number { return; }
+                if !ctl.waits_for(context, number) { return; }
                 match answer {
                     Ok(row) => {
-                        let here = ctl.asking.known.borrow_mut().pressed(number, id, row.clone(), clock());
-                        if here {
+                        ctl.asking.known.borrow_mut().pressed(number, id, row.clone(), clock());
+                        if row.state == State::Here {
                             ctl.already_here(&row.what);
                         } else {
-                            ctl.keep(|kept, _| kept.asked(&row));
+                            ctl.keep_from(number, |kept, _| kept.asked(&row));
                             ctl.note(Some(Note::asked(&row)));
                         }
                     }
                     Err(trouble) => {
                         ctl.asking.known.borrow_mut().not_pressed(number, id, trouble, clock());
                         ctl.refused(context, trouble);
-                        ctl.note(Note::not_asked(&what, trouble));
+                        ctl.note(Note::not_asked(&what, ctl.heard(context, trouble), ctl.offline_mode()));
                     }
                 }
                 ctl.asked_changed();
@@ -521,11 +569,11 @@ impl Controller {
                 Change::Again => client.again(row),
             };
             post(move |ctl| {
-                if ctl.asking.known.borrow().connection() != number { return; }
+                if !ctl.waits_for(context, number) { return; }
                 ctl.asking.known.borrow_mut().changed(number, row, answer.as_ref().ok().cloned(), clock());
                 match answer {
                     Ok(now) => {
-                        ctl.keep(|kept, _| match change {
+                        ctl.keep_from(number, |kept, _| match change {
                             Change::TakeBack => kept.taken_off(&now),
                             Change::Again => kept.asked(&now),
                         });
@@ -533,7 +581,7 @@ impl Controller {
                     }
                     Err(trouble) => {
                         ctl.refused(context, trouble);
-                        ctl.note(Note::not_changed(trouble));
+                        ctl.note(Note::not_changed(ctl.heard(context, trouble), ctl.offline_mode()));
                         // It moved on, or it was done and the answer lost: seen by looking.
                         ctl.look_at_requests();
                     }
@@ -565,7 +613,7 @@ impl Controller {
     }
 
     fn prompt_many(self: &Rc<Self>, question: Question, wants: Vec<What>, fills: Vec<Fill>) {
-        let Some((_, connection)) = self.asking_as() else { return };
+        let Some((_, connection)) = self.asking_as() else { return self.toast(crate::requests::status_text()) };
         *self.prompt.borrow_mut() = Some(crate::actions::PromptAction::RequestAll { connection, wants, fills });
         self.open_prompt(&question.title, &question.detail, question.yes, None, false);
     }
@@ -580,37 +628,51 @@ impl Controller {
     }
 
     pub(crate) fn request_all(self: &Rc<Self>, connection: u64, wants: Vec<What>, fills: Vec<Fill>) {
-        let Some((context, number)) = self.asking_as().filter(|(_, number)| *number == connection) else { return };
-        let what = super::count(wants.len() as u32, if matches!(wants.first(), Some(What::Song(_))) { "song" } else { "album" });
-        if !self.asking.known.borrow_mut().press_many(wants, || calls::new_id().ok()) {
+        let Some((context, number)) = self.asking_as() else { return self.toast(crate::requests::status_text()) };
+        let sent = Sent { songs: matches!(wants.first(), Some(What::Song(_))), total: wants.len() as u32, asked: 0, taken: 0 };
+        let what = super::count(sent.total, if sent.songs { "song" } else { "album" });
+        // The question was asked under another connection.
+        if number != connection {
             return self.toast(format!("Couldn't ask for {what}. Try again."));
+        }
+        if !self.asking.known.borrow_mut().press_many(wants, || calls::new_id().ok()) {
+            let before = self.asking.known.borrow().many_call().is_some();
+            return if before { self.note(Some(Note::still_asking())) } else { self.toast(format!("Couldn't ask for {what}. Try again.")) };
         }
         self.toast(format!("Asking for {what}…"));
         self.asked_changed();
         if fills.is_empty() {
-            return self.send_many(context, number, fills);
+            return self.send_many(context, number, fills, sent);
         }
         // Which playlists wait for them is on the disk before any is asked for: if the app is
         // closed in the middle, they still get their songs.
         self.keep(|kept, _| kept.wait_for(fills.clone()));
-        self.saver.transaction(move || post(move |ctl| ctl.send_many(context, number, fills)));
+        self.saver.transaction(move || post(move |ctl| ctl.send_many(context, number, fills, sent)));
     }
 
     /// The next call of what was asked for with one press, until core has no more.
-    fn send_many(self: &Rc<Self>, context: Context, number: u64, fills: Vec<Fill>) {
-        if self.asking.known.borrow().connection() != number { return; }
+    fn send_many(self: &Rc<Self>, context: Context, number: u64, fills: Vec<Fill>, sent: Sent) {
+        if self.asking.known.borrow().connection() != number { return self.many_left(context, sent.ended(None)); }
         let Some((id, what)) = self.asking.known.borrow().many_call() else { return };
         self.requests_pool.spawn(move || {
+            let count = what.len() as u32;
             let answer = Client::new(context).ask_many(id, what);
             post(move |ctl| {
-                if ctl.asking.known.borrow().connection() != number { return; }
+                if ctl.asking.known.borrow().connection() != number { return ctl.many_left(context, sent.ended(Some((answer, count)))); }
                 let went = ctl.asking.known.borrow_mut().many_answered(number, id, answer, clock());
                 match went {
-                    None => ctl.send_many(context, number, fills),
+                    None => ctl.send_many(context, number, fills, answer.map_or(sent, |taken| sent.answered(taken, count))),
                     Some(went) => ctl.many_went(context, went, &fills),
                 }
             });
         });
+    }
+
+    /// The connection ended before all of them were asked for.
+    fn many_left(&self, context: Context, mut went: Went) {
+        if !calls::owns(context) { return; }
+        went.trouble = went.trouble.map(|trouble| self.heard(context, trouble));
+        self.note(went.note(self.offline_mode()));
     }
 
     fn many_went(self: &Rc<Self>, context: Context, went: Went, fills: &[Fill]) {
@@ -618,7 +680,7 @@ impl Controller {
         if let Some(trouble) = went.trouble {
             self.refused(context, trouble);
         }
-        self.note(went.note());
+        self.note(Went { trouble: went.trouble.map(|trouble| self.heard(context, trouble)), ..went }.note(self.offline_mode()));
         self.asked_changed();
         self.look_at_requests();
     }
@@ -682,6 +744,14 @@ impl Controller {
             self.saver.write_durable(held.file.clone(), move || Some(bytes));
         }
         Some(gives)
+    }
+
+    /// `keep`, for the answer to a call made under this connection: if that has ended, what is
+    /// kept now may be another account's.
+    fn keep_from(&self, number: u64, change: impl FnOnce(&mut Kept, &Known)) {
+        if self.asking.known.borrow().connection() == number {
+            self.keep(change);
+        }
     }
 
     /// The list was read. What has come since the last look is told once the library's new

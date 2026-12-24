@@ -21,12 +21,27 @@ static SERVER: Mutex<Option<Answers>> = Mutex::new(None);
 /// The number of the connection to it.
 pub(crate) const ON: u64 = 7;
 
+/// The connection ended (`end`), and whether they are signed in still.
+static ENDED: Mutex<Option<bool>> = Mutex::new(None);
+
+/// Nothing can be asked for any more, and a call that is out is let go of: Offline mode went on
+/// or the server went away (`signed_in`), or they signed out.
+pub(crate) fn end(signed_in: bool) {
+    *ENDED.lock().unwrap() = Some(signed_in);
+}
+
+/// None: no test's server is there.
+pub(crate) fn owns(of: Context) -> Option<bool> {
+    SERVER.lock().unwrap().is_some().then(|| ENDED.lock().unwrap().unwrap_or(true) && context().same_session(of))
+}
+
 /// The server is there until this is dropped.
 pub(crate) struct Scene;
 
 impl Drop for Scene {
     fn drop(&mut self) {
         *SERVER.lock().unwrap() = None;
+        *ENDED.lock().unwrap() = None;
         crate::search::set_current(None);
     }
 }
@@ -37,14 +52,16 @@ pub(crate) fn server(answers: impl Fn(Call) -> Answer + Send + Sync + 'static) -
 }
 
 pub(crate) fn connection() -> Option<Connection> {
-    SERVER.lock().unwrap().is_some().then(|| Connection { context: context(), number: ON })
+    (SERVER.lock().unwrap().is_some() && ENDED.lock().unwrap().is_none()).then(|| Connection { context: context(), number: ON })
 }
 
 pub(super) fn post(body: &[u8]) -> Option<Result<TransportReply, TransportError>> {
     let answers = SERVER.lock().unwrap().clone()?;
     let who = context();
     let stamp = Stamp { backend: who.backend, restore: who.restore, account: who.account, life: who.life, change: 1, tag: StampTag::from_bytes([7; 32]) };
-    let reply: asks::Reply = Reply::Done { result: answers(asks::read_call(body).unwrap().call), receipt: Receipt { stamp, music_login_count: 1 } };
+    let result = answers(asks::read_call(body).unwrap().call);
+    if ENDED.lock().unwrap().is_some() { return Some(Err(TransportError::Stopped)); }
+    let reply: asks::Reply = Reply::Done { result, receipt: Receipt { stamp, music_login_count: 1 } };
     Some(Ok(TransportReply { status: reply.status(), body: asks::write_reply(&reply).unwrap().bytes().to_vec() }))
 }
 

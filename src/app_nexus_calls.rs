@@ -100,6 +100,8 @@ pub(crate) fn core_session() -> Option<Context> {
 /// C61 (K7): the session that made a call is still the one core has signed in (Offline or not,
 /// checked or not).
 pub(crate) fn owns(context: Context) -> bool {
+    #[cfg(test)]
+    if let Some(owns) = crate::asks::scene::owns(context) { return owns; }
     core_session().is_some_and(|now| now.same_session(context))
 }
 
