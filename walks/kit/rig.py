@@ -27,7 +27,7 @@ from config import KIT, PEOPLE, SPEAKS, Run
 
 NGINX_IMAGE = "nginx:alpine"
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-UNITS = ("tap", "gate", "pacer", "deeds", "breaker")   # deeds: the deeds set's own; breaker: the backend set's
+UNITS = ("tap", "gate", "pacer", "deeds", "breaker", "outside")   # the last three: the deeds, backend and fresh sets' own
 CONTAINERS = ("front", "backend")     # and the music server, aurral-<slice> (aurral.py)
 
 

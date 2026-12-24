@@ -85,8 +85,11 @@ def streamed(w, lane, title, converted):
 
 def share(pixels, album):
     """The part of `pixels` that is the album's cover: its one colour, as WebP and scaling leave it."""
-    want = library.COVERS[album]
-    return sum(all(abs(a - b) <= 14 for a, b in zip(pixel, want)) for pixel in pixels) / max(len(pixels), 1)
+    return part_of(pixels, library.COVERS[album])
+
+
+def part_of(pixels, colour):
+    return sum(all(abs(a - b) <= 14 for a, b in zip(pixel, colour)) for pixel in pixels) / max(len(pixels), 1)
 
 
 # ---- the servers --------------------------------------------------------------------------

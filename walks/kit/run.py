@@ -1,6 +1,6 @@
 """The one command: from nothing to one page of results, unattended. See walks/README.md.
 
-    walks/run --windows <exe> [--apk <apk>] [--set m1|local|linking|presses|all|recap|car|deeds|backend] [--break <fault>]...
+    walks/run --windows <exe> [--apk <apk>] [--set m1|fresh|local|linking|presses|all|recap|car|deeds|backend] [--break <fault>]...
 
 Brings up the stand-in servers, the Windows copy and (for any set but a Windows-only local
 one) the phone; waits until each is truly ready (signed in, its own copy of the library whole,
@@ -18,9 +18,11 @@ import sys
 import time
 from pathlib import Path
 
+import apk
 import library
+import old_servers
 import rig
-from checks import m1
+from checks import fresh, m1
 from checks.linking import linking_checks
 from checks.linking_more import linking_more_checks
 from checks.presses import presses_checks
@@ -44,13 +46,15 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="walks/run", description=__doc__.split("\n\n")[1])
     parser.add_argument("--windows", type=Path, help="the Windows portable exe to walk (left out: the m1 set walks the phone alone)")
     parser.add_argument("--apk", type=Path, help="the phone APK to walk (needed for linking and all)")
-    parser.add_argument("--set", default="all", choices=["m1", "local", "linking", "presses", "all", "recap", "car", "deeds", "backend"], dest="which")
+    parser.add_argument("--old-apk", type=Path, help="fresh set: the 0.9.x APK that --apk is installed over (the same signer)")
+    parser.add_argument("--old-server-image", default=old_servers.OLD_IMAGE, help="fresh set: the 0.x Nexus server's image")
+    parser.add_argument("--set", default="all", choices=["m1", "fresh", "local", "linking", "presses", "all", "recap", "car", "deeds", "backend"], dest="which")
     parser.add_argument("--break", action="append", default=[], dest="breaks", choices=sorted(BREAKS),
                         help="break the rig on purpose, to show the checks can fail")
     parser.add_argument("--server-image", default="", help="the Nexus backend image (default: built from this commit)")
     parser.add_argument("--phone-repo", type=Path, default=Path(os.environ.get("NEXUS_PHONE_REPO", "")),
                         help="the phone repository (its walks/ drives the phone); or NEXUS_PHONE_REPO")
-    parser.add_argument("--probe", type=Path, help="the car probe APK (car set; default: the phone repository's "
+    parser.add_argument("--probe", type=Path, help="the car probe APK (car and fresh sets; default: the phone repository's "
                         "tools/carprobe build, or NEXUS_CAR_PROBE)")
     parser.add_argument("--no-phone", action="store_true", help="local and m1 sets: Windows only")
     parser.add_argument("--keep", action="store_true", help="leave everything running at the end (for looking)")
@@ -65,10 +69,12 @@ def main(argv=None):
     only = {c.strip() for c in args.only.split(",") if c.strip()}
     skip = {c.strip() for c in args.skip.split(",") if c.strip()}
 
-    if not args.windows and (args.which != "m1" or args.no_phone):
-        parser.error("--windows is needed (only the m1 set walks the phone alone)")
+    if not args.windows and (args.which not in ("m1", "fresh") or args.no_phone):
+        parser.error("--windows is needed (only the m1 and fresh sets walk the phone alone)")
+    if args.which == "fresh" and (args.windows or not args.old_apk):
+        parser.error("the fresh set walks the phone alone, with --apk (1.x) and --old-apk (0.9.x)")
     run = Run(server_image=args.server_image)
-    use_phone = args.which in ("linking", "presses", "all", "car") or (args.which in ("local", "m1") and not args.no_phone)
+    use_phone = args.which in ("linking", "presses", "all", "car", "fresh") or (args.which in ("local", "m1") and not args.no_phone)
     if use_phone and not args.apk:
         parser.error("--apk is needed for this set (or --no-phone with --set local or m1)")
     walked = ", ".join(f"{name} {file.name}" for name, file in (("Windows", args.windows), ("phone", use_phone and args.apk)) if file)
@@ -152,6 +158,8 @@ def main(argv=None):
             sets.append(deeds_checks(w))
         if args.which == "car":
             sets.append(car_checks(w))
+        if args.which == "fresh":
+            sets.append(fresh.fresh_checks(w))
         if args.which == "backend":
             sets.append(backend_checks(w))
         for checks in sets:
@@ -228,7 +236,9 @@ def preflight(args, run, use_phone):
     if use_phone and (phone_walks is None or not (phone_walks / "phone.py").is_file()):
         missing.append("the phone repository (its walks/ drives the phone): give --phone-repo <dir> or set "
                        "NEXUS_PHONE_REPO" + (f" ({args.phone_repo} has no walks/phone.py)" if phone_walks else ""))
-    if args.which == "car":
+    if args.which == "fresh":
+        missing += fresh_missing(args)
+    if args.which in ("car", "fresh"):
         if phone_walks is not None and (phone_walks / "phone.py").is_file() and not (phone_walks / "car.py").is_file():
             missing.append(f"the car driver: {phone_walks / 'car.py'} is not there (a phone repository from before "
                            "the car set)")
@@ -252,6 +262,19 @@ def preflight(args, run, use_phone):
     return missing
 
 
+def fresh_missing(args):
+    """What the fresh set needs besides: a 0.9.x APK that 1.x can go over, and the 0.x server's image."""
+    import subprocess
+    if not args.old_apk.is_file():
+        return [f"the 0.9.x APK: no such file {args.old_apk}"]
+    missing = []
+    if args.apk and args.apk.is_file() and (apk.signer(args.apk) is None or apk.signer(args.apk) != apk.signer(args.old_apk)):
+        missing.append("two APKs made with one key: these two have different signers, and Android would not install one over the other")
+    if subprocess.run(["docker", "image", "inspect", args.old_server_image], capture_output=True).returncode:
+        missing.append(f"the 0.x server's image {args.old_server_image} (--old-server-image)")
+    return missing
+
+
 def car_probe(args):
     """The car probe APK: --probe, NEXUS_CAR_PROBE, or the phone repository's own build."""
     if args.probe:
@@ -272,6 +295,10 @@ def bring_up(w, run, args, use_phone, out):
     if args.which == "car":
         # Liked songs and a playlist on the server before either app signs in.
         w.gate("car-library", lambda: setattr(w, "car_library", rig.car_library(run)))
+    if args.which == "fresh":
+        w.old, w.probe = old_servers.Old(run, args.old_server_image), car_probe(args)
+        say(f"servers: the 0.x ones beside them ({args.old_server_image})")
+        w.gate("old-servers", lambda: w.old.up())
     if args.which == "m1":
         w.gate("m1-playlist", lambda: m1.prepare(w))
     put_in(w, args, "start")                    # after rig.up, which makes the controls afresh
@@ -294,11 +321,11 @@ def bring_up(w, run, args, use_phone, out):
         w.phone = Phone(run.slice)
         ours = homes.free_for(homes.phone_home(emulator_cache(run)), run.slice, homes.Places())
         try:
-            up = w.gate("emulator", lambda: emulator(args.phone_repo, run, "up"))
+            up = w.gate("emulator", lambda: emulator(args.phone_repo, run, "up", (w.old.music_front, w.old.nexus_front) if w.old else ()))
         finally:                                # (Ctrl+C in that minute too: else nobody may ever delete it)
             if ours:
                 label_phone(run)
-        if up:
+        if up and args.which != "fresh":         # (that set installs its own two versions, one after the other)
             w.gate("phone", lambda: phone_ready(w, args.apk, "no-wait" in args.breaks))
             if args.which in ("linking", "presses", "all", "car", "m1") and w.gates.get("pc", "no Windows") is None and w.gates.get("phone") is None:
                 w.gate("linked", lambda: linked(w))
@@ -405,13 +432,13 @@ def linked(w):
     return None
 
 
-def emulator(phone_repo, run, what):
+def emulator(phone_repo, run, what, more=()):
     import subprocess
     env = {**os.environ, "NEXUS_SLICE": run.slice,
            "NEXUS_ANDROID_CACHE": os.environ.get("NEXUS_ANDROID_CACHE", str(run.cache / "emulator"))}
     args = [str(phone_repo / "walks" / "emulator"), what]
     if what == "up":
-        args += [str(run.tls / "front.pem"), str(run.music_front), str(run.nexus_front), str(run.github)]
+        args += [str(run.tls / "front.pem"), str(run.music_front), str(run.nexus_front), *map(str, more), str(run.github)]
     result = subprocess.run(args, env=env, capture_output=True, text=True, timeout=900)
     run.evidence.mkdir(parents=True, exist_ok=True)
     (run.evidence / "emulator.out").open("a").write(result.stdout + result.stderr)
@@ -431,6 +458,7 @@ def tear_down(w, run, use_phone, args):
                  # slot) from run to run; the caller stops it (walks/emulator down) at the end.
                  lambda: use_phone and not os.environ.get("NEXUS_KEEP_EMULATOR") and emulator(args.phone_repo, run, "down"),
                  lambda: rig.down(run, say=lambda *_: None),
+                 lambda: w.old and w.old.down(),
                  lambda: shutil.rmtree(run.controls, ignore_errors=True),
                  lambda: say("walk: " + end_homes(run, use_phone, args, copied))):
         try:
@@ -487,8 +515,10 @@ def keep_phone_logs(w):
         (into / name).write_bytes(w.phone.adb(*words))
     from phone import DATA
     # (Each only if it is there: the app's log, what the car asked, and where an app that didn't answer stood.)
-    for path in w.phone.sh(f"ls {DATA}/files/diagnostics.txt {DATA}/files/car-record.json /data/anr/* 2>/dev/null").split():
-        (into / Path(path).name).write_bytes(w.phone.adb("exec-out", "cat", path))
+    # (1.x keeps its own in files/v1; a phone that had both has both.)
+    places = " ".join(f"{DATA}/files/{part}{name}" for part in ("v1/", "") for name in ("diagnostics.txt", "car-record.json"))
+    for path in w.phone.sh(f"ls {places} /data/anr/* 2>/dev/null").split():
+        (into / (("v1-" if "/files/v1/" in path else "") + Path(path).name)).write_bytes(w.phone.adb("exec-out", "cat", path))
 
 
 def say(line):
@@ -506,6 +536,9 @@ if __name__ == "__main__":
         r.evidence.mkdir(parents=True, exist_ok=True)   # (the emulator's tear-down writes there)
         rig.down(r)
         rig.sh("docker", "rm", "-f", r.name("pc"), check=False)
+        r.run_dir = r.root / "state"
+        old_servers.Old(r).down()
+        r.run_dir = None
         repo = os.environ.get("NEXUS_PHONE_REPO")
         if repo and (Path(repo) / "walks" / "emulator").exists():
             emulator(Path(repo), r, "down")

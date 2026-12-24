@@ -53,6 +53,9 @@ class Run:
     @property
     def breaker(self): return self.base + 26        # the backend set's stand-in before every Nexus call (K2)
 
+    @property
+    def outside(self): return self.base + 27        # the picture sites on the web (the fresh set)
+
     # -- names and folders ---------------------------------------------------------------
     @property
     def music_name(self): return f"aurral-{self.slice}"   # the music server's container and its network (aurral.py)

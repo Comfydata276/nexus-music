@@ -43,6 +43,7 @@ class Walk:
     pc: object = None               # windows.Windows
     phone: object = None            # the phone repository's walks/phone.Phone
     car: object = None              # the phone repository's walks/car.Car (the car set)
+    old: object = None              # old_servers.Old: the 0.x servers (the fresh set)
     car_library: dict = None        # the car set's lists on the server (rig.car_library)
     gates: dict = field(default_factory=dict)    # name -> None (reached) or the reason it was not
     results: list = field(default_factory=list)

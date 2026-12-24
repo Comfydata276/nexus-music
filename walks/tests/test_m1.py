@@ -197,8 +197,10 @@ class Gate(unittest.TestCase):
                 self.assertEqual(ask("stream?u=wren&t=SECRET&s=SALT&id=gone&format=raw"), 404)
                 (state / "controls" / "refuse-ping").touch()
                 self.assertEqual(ask("ping"), 404)
+                (state / "controls" / "redirect-getCoverArt").write_text(f"http://127.0.0.1:{port}/rest/elsewhere\n")
+                self.assertEqual(ask("getCoverArt?id=album"), 200)      # (followed to the address in the file)
                 end = time.monotonic() + 10
-                while len(text := (state / "evidence" / "music.jsonl").read_text()) and text.count("\n") < 3 and time.monotonic() < end:
+                while len(text := (state / "evidence" / "music.jsonl").read_text()) and text.count("\n") < 5 and time.monotonic() < end:
                     time.sleep(.05)
             finally:
                 gate.terminate()
@@ -210,6 +212,7 @@ class Gate(unittest.TestCase):
             self.assertIn(dict(lane="pc", method="stream", id="song:a%20b", format="mp3", maxBitRate="128", status="200", outcome="passed"), keep)
             self.assertIn(dict(lane="pc", method="stream", id="gone", format="raw", maxBitRate=None, status="404", outcome="passed"), keep)
             self.assertEqual([row["outcome"] for row in rows if row["method"] == "ping"], ["refused"])
+            self.assertEqual([row["outcome"] for row in rows if row["method"] in ("getCoverArt", "elsewhere")], ["sent on", "passed"])
             self.assertNotIn("SECRET", text)
             self.assertNotIn("SALT", text)
 

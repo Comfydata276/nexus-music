@@ -5,7 +5,7 @@ machine, and one command that runs a set of checks unattended and writes one pag
 It replaces the per-experiment copies (X13 to X16) that each walk used to make afresh.
 
 ```
-walks/run --windows <exe> [--apk <apk>] [--set m1|local|linking|presses|all|recap|car|deeds|backend] [--break <fault>]...
+walks/run --windows <exe> [--apk <apk>] [--set m1|fresh|local|linking|presses|all|recap|car|deeds|backend] [--break <fault>]...
 walks/run --down          # tear down anything a --keep run left behind
 walks/run --sweep [--dry-run]   # delete the homes whose time is over (or only list them)
 walks/homes make|delete|list    # the same for the homes of a script of your own
@@ -59,13 +59,14 @@ and starts nothing.
 
 | Option | Meaning |
 |---|---|
-| `--windows <exe>` | the portable exe to walk (required) |
+| `--windows <exe>` | the portable exe to walk (required, but for `fresh` and an `m1` of the phone alone) |
 | `--apk <apk>` | the phone app; needed for `linking` and for the phone half of `local` |
-| `--set local\|linking\|presses\|all\|recap\|car\|deeds\|backend` | which checks (default `all`; `presses`, `recap`, `deeds` and `backend` (Windows only) and `car` are not in `all`; `walks/line`'s `everything` runs all but `deeds`) |
+| `--set m1\|fresh\|local\|linking\|presses\|all\|recap\|car\|deeds\|backend` | which checks (default `all`; `presses`, `recap`, `deeds` and `backend` (Windows only) and `car` are not in `all`; `walks/line`'s `everything` runs all but `deeds`) |
 | `--no-phone` | Windows only (the `local` set's W checks) |
 | `--only <ids>` | run only these checks of the set, e.g. `--only R0,R8` |
 | `--break <fault>` | break the thing under test on purpose (repeatable; see below) |
-| `--probe <apk>` | the car probe for the `car` set (or `NEXUS_CAR_PROBE`; default the phone repository's own build, `tools/carprobe/build/outputs/apk/debug/carprobe-debug.apk`) |
+| `--old-apk <apk>`, `--old-server-image <image>` | the `fresh` set: the 0.9.x app and its Nexus server |
+| `--probe <apk>` | the car probe for the `car` and `fresh` sets (or `NEXUS_CAR_PROBE`; default the phone repository's own build, `tools/carprobe/build/outputs/apk/debug/carprobe-debug.apk`) |
 | `--server-image <image>` | backend image (default `nexus-music-server:build-<commit>`; it is never built here: build through the queue, `build-turn`) |
 | `--phone-repo <dir>` | the phone repository (or `NEXUS_PHONE_REPO`) |
 | `--keep` | leave everything running for a look; `walks/run --down` clears it |
@@ -137,7 +138,7 @@ emulator `nexus-emu-<slice>-phone`), `NEXUS_WALKS_DIR` (scratch and runs, defaul
   - At an older server, which offers C53's Later / Accept notice instead, the three say NOT RUN
     and why. The set walked C53's notice until 21 Dec (git history).
 
-- **m1** ("it plays", 24 Dec; Windows alone with `--no-phone`): the 1.x apps against Aurral.
+- **m1** ("it plays", 24 Dec; Windows alone with `--no-phone`, the phone alone without `--windows`): the 1.x apps against Aurral.
   A1: a person added by the admin gets an Aurral user from the Nexus server, and a login that
   finds the whole library. For each app (W1-W8, then P1-P8 with the PC closed): sign-in and a
   whole library copy; each album's own cover on its page (by its colour, and by the gate's log);
@@ -149,6 +150,23 @@ emulator `nexus-emu-<slice>-phone`), `NEXUS_WALKS_DIR` (scratch and runs, defaul
   L0-L4: the two see one another, then the linking set's first four.
   Not covered: a song moved within a playlist, how the emulator's converted sound sounds.
   `python3 kit/m1_servers.py <image>` tries the servers alone, with no app and no rig turn.
+
+- **fresh** (the phone alone; `--apk` a 1.x, `--old-apk` a 0.9.x made with the same key, and the car probe):
+  1.x installed over a 0.9.x that is signed in, with songs downloaded, a queue, a play its server
+  never got and a download waiting for Wi-Fi. The 0.x servers stand beside the 1.x ones: Navidrome
+  and `--old-server-image`, brought up by the kit as it was at `59c1a374` (`kit/old_servers.py`
+  takes it from the history), ports 40 further on. Every file of the app is listed with size, time
+  and hash before, and compared after. The rows are walked in this order, each going on from the last:
+  F1 all of that made; F8 a headset's Play and Android's card right after the update start nothing;
+  F2 the first start is an empty sign-in screen that says this version starts fresh; F4 a minute of
+  Wi-Fi downloads nothing; F7 the old server's address: "too old", and no password sent; F12 a cover
+  Aurral has no picture of comes from the web (a stand-in, `kit/standins/outside.py`) with nothing of
+  the sign-in, and none is asked for in Offline mode; F9 the car's number for a 0.9.x song plays
+  nothing; F3 play, download, clear the cache, sign out, start again: 0.9.x's files as they were;
+  F5 back to 0.9.x (`adb install -r -d`, test builds only): signed in, its songs, its queue, its
+  play sent; F6 updated with a search open and opened from the recent apps: none of it comes back;
+  F10 0.9.x over 1.x refused (NOT RUN unless the 1.x build has the higher number); F11 uninstalled,
+  no folder left. A crash of the app fails the row it happens in. About a quarter of an hour.
 
 - **deeds** (Windows only; C61): Delete history with the right password while the answers
   around it are spoiled, through the deeds stand-in (`kit/standins/deeds.py`, port base+25), which
@@ -334,7 +352,7 @@ as the app's.
 A run killed outright (SIGKILL) cannot tear down: `walks/run --down` clears what it left.
 
 The controls are files in `<state>/controls/` that the stand-ins read: `hold-<lane>-<side>` and
-`refuse-<lane>` (tap), `hold-<method>[-<lane>]` and `refuse-<id>` (gate). Later pieces can add
+`refuse-<lane>` (tap), `hold-<method>[-<lane>]`, `refuse-<id>` and `redirect-<method>` (gate). Later pieces can add
 faults the same way.
 
 ## Layout
@@ -352,6 +370,8 @@ walks/kit/
   walk.py                  results, gates, evidence, the page
   aurral.py                the music server: Aurral, its admin, users, scan
   checks/m1.py             the 1.x series' first milestone: A1, W1-W9, L0-L4, P1-P8
+  checks/fresh.py          1.x installed over a real 0.9.x: F1-F12
+  old_servers.py, apk.py   the 0.x servers beside the 1.x ones; who signed an APK
   m1_servers.py            the same set's servers without an app: A1-A5
   checks/local.py          W1-W8, P1-P7
   checks/linking.py        L1-L10
@@ -369,6 +389,7 @@ walks/kit/
   homes.py                 labels on homes, who may delete one, the sweep, walks/homes
   cores.py                 old copies of the shared core in the nightly's phone build
   standins/tap.py          live-line tap, holds and refusals         (X15 live-tap.py)
+  standins/outside.py      the picture sites on the web (the fresh set)
   standins/gate.py         music gate, holds and 404s                (X15 hold-relay.py, hold-lookup.py)
   standins/pacer.py        TLS records one at a time to Wine         (new; X16's finding)
   standins/breaker.py      every Nexus call broken one way at a time (the backend set; e13a's modes)

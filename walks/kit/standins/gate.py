@@ -9,7 +9,9 @@ login's token) to `music.log`, and takes these from the control folder:
   the whole library): such requests wait until the file goes; `hold-<id>` holds what names that
   song or album;
 - `answer-<method>` (for example `answer-getSimilarSongs2`, which Aurral answers with little
-  when it may ask nobody outside): such requests are answered with the JSON in the file.
+  when it may ask nobody outside): such requests are answered with the JSON in the file;
+- `redirect-<method>` (`redirect-getCoverArt`): such requests are sent on (302) to the address in the
+  file, as Aurral does for a cover it has no picture of but knows on the web.
 
 Made from X15's `hold-relay.py` and `hold-lookup.py` (experiments/x15), which did one fault each.
 
@@ -73,6 +75,12 @@ async def relay(reader, writer):
         outcome = "answered"
         body = answer.read_bytes()
         writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(body) + body)
+        await writer.drain()
+        writer.close()
+    elif (away := CONTROLS / f"redirect-{method}").exists():
+        outcome = "sent on"
+        writer.write(b"HTTP/1.1 302 Found\r\nLocation: %s\r\nCache-Control: public, max-age=31536000, immutable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                     % away.read_bytes().strip())
         await writer.drain()
         writer.close()
     else:
