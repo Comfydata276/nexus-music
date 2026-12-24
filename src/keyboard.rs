@@ -127,6 +127,19 @@ pub(crate) fn a_text_field_has_it_at(window: &slint::Window, x: f32, y: f32) -> 
     (at.x..=at.x + rect.size.width).contains(&x) && (middle - y).abs() <= 21.0
 }
 
+/// For the tests: the top and bottom in the window of the button that has the keyboard, if one has.
+#[cfg(test)]
+pub(crate) fn button_with_the_keyboard(window: &slint::Window) -> Option<(f32, f32)> {
+    use slint::private_unstable_api::re_exports::TextInput;
+    let item = WindowInner::from_pub(window).focus_item.borrow().upgrade()?;
+    if item.downcast::<TextInput>().is_some() {
+        return None;
+    }
+    let rect = item.geometry();
+    let top = item.map_to_window(rect.origin).y;
+    Some((top, top + rect.size.height))
+}
+
 thread_local! {
     /// What had the keyboard when the sign-in form came over the window.
     static BEFORE_FORM: RefCell<ItemWeak> = RefCell::default();

@@ -2299,6 +2299,36 @@ export component NowPlayingPage inherits Rectangle {
     }
 }
 
+// Installs the newer version on offer, or opens its page.
+component UpdateButton inherits TextButton {
+    keyboard: true;
+    enabled: !Settings.update-busy;
+    text: Settings.update-download-failed ? "Open release page"
+        : Settings.can-self-update ? "Update to " + Settings.update-version : "Get " + Settings.update-version;
+    clicked => { Settings.install-update(); }
+}
+
+// The newer version on offer, in About's words, for the screens from which Settings can't be
+// opened: signing in, and an account with no music sign-in yet. Everybody starts on the first of
+// them, so a repair of signing in itself must be to be had there.
+component UpdateOffer inherits HorizontalLayout {
+    spacing: 10px;
+    Text {
+        text: Settings.update-status;
+        horizontal-stretch: 1;
+        min-width: 0px;
+        color: Theme.text;
+        font-size: 13px;
+        vertical-alignment: center;
+        wrap: word-wrap;
+    }
+    VerticalLayout {
+        horizontal-stretch: 0;
+        alignment: center;
+        UpdateButton { }
+    }
+}
+
 // One setting: what it is and what it does on the left, the control that changes it on the
 // right. Where the two can't sit side by side and leave the words room, the control goes
 // underneath them.
@@ -3499,13 +3529,8 @@ export component SettingsPage inherits Rectangle {
                                 text: "Check for updates";
                                 clicked => { Settings.check-updates-now(); }
                             }
-                            if Settings.update-version != "": TextButton {
-                                keyboard: true;
+                            if Settings.update-version != "": UpdateButton {
                                 primary: true;
-                                enabled: !Settings.update-busy;
-                                text: Settings.update-download-failed ? "Open release page"
-                                    : Settings.can-self-update ? "Update to " + Settings.update-version : "Get " + Settings.update-version;
-                                clicked => { Settings.install-update(); }
                             }
                         }
 
@@ -3801,6 +3826,16 @@ export component LoginPage inherits Rectangle {
                         wrap: word-wrap;
                     }
 
+                    if App.starts-fresh: Text {
+                        text: "This version starts fresh. Songs downloaded with the old version aren't used: download them again after you sign in.";
+                        color: Theme.text;
+                        font-size: 14px;
+                        wrap: word-wrap;
+                    }
+
+                    // Above the fields, so that it is seen in a small window without scrolling.
+                    if Settings.update-version != "": UpdateOffer { }
+
                     Text {
                         text: "Nexus server";
                         color: Theme.text;
@@ -4028,6 +4063,8 @@ export component NoMusicPage inherits Rectangle {
                         font-size: 14px;
                         wrap: word-wrap;
                     }
+
+                    if Settings.update-version != "": UpdateOffer { }
 
                     HorizontalLayout {
                         alignment: start;

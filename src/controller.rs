@@ -829,7 +829,8 @@ impl Controller {
     pub(crate) fn assemble(ui: ui::MainWindow, paths: Paths) -> Self {
         // Files flushed on this thread are counted and, with NEXUS_TRACE, printed.
         config::mark_window_thread();
-        let (settings, startup_note) = Settings::load_checked(&paths.settings);
+        let (mut settings, startup_note) = Settings::load_checked(&paths.settings);
+        settings.settle_channel(crate::update::built_as_beta());
         // What writes killed part-way left beside the app's files: cleared now, once, before
         // anything is written (`config::clear_leftovers`). An account's own are cleared when
         // it is entered, before anything of it is written (`load_account`).
@@ -1436,6 +1437,7 @@ impl Controller {
         let app = self.ui.global::<ui::App>();
         let beta = if crate::update::built_as_beta() { " (beta)" } else { "" };
         app.set_app_version(format!("{}{beta}", crate::version::VERSION).into());
+        app.set_starts_fresh(config::starts_fresh());
         let settings = self.settings.borrow().clone();
         app.set_server(settings.server.as_str().into());
         app.set_username(settings.username.as_str().into());
@@ -2011,24 +2013,7 @@ impl Controller {
                 let answered = ctl.offers.borrow_mut().answered(ticket, found);
                 match (answered, result) {
                     (Answered::Stale, _) => {}
-                    (Answered::Offered { .. }, Ok(Some(release))) => {
-                        page.set_update_download_failed(false);
-                        page.set_update_version(release.version.as_str().into());
-                        let named = if release.beta { "Beta" } else { "Version" };
-                        page.set_update_status(format!("{named} {} is available.", release.version).into());
-                        ctl.ui.global::<ui::App>().set_update_available(true);
-                        // Mention each new version once; after that the dot on the cog is enough.
-                        if ctl.settings.borrow().update_notified != release.version {
-                            ctl.settings.borrow_mut().update_notified = release.version.clone();
-                            ctl.save_settings_in_passing();
-                            let beta = if release.beta { "beta " } else { "" };
-                            ctl.toast(format!(
-                                "Nexus Music {beta}{} is available. Open Settings to update.",
-                                release.version
-                            ));
-                        }
-                        *ctl.update.borrow_mut() = Some(release);
-                    }
+                    (Answered::Offered { .. }, Ok(Some(release))) => ctl.show_update_offer(release),
                     _ => {
                         ctl.clear_update_offer();
                         page.set_update_status("You have the latest version.".into());
@@ -2036,6 +2021,27 @@ impl Controller {
                 }
             });
         });
+    }
+
+    /// Puts `release` on offer: in About, on the sign-in screen, and as the dot on the cog.
+    fn show_update_offer(&self, release: crate::update::Release) {
+        let (app, page) = (self.ui.global::<ui::App>(), self.ui.global::<ui::Settings>());
+        page.set_update_download_failed(false);
+        page.set_update_version(release.version.as_str().into());
+        let named = if release.beta { "Beta" } else { "Version" };
+        page.set_update_status(format!("{named} {} is available.", release.version).into());
+        app.set_update_available(true);
+        // Mention each new version once; after that the dot on the cog is enough. Not while the
+        // sign-in screen, or the one for no music sign-in, is up: the offer is on it, and
+        // Settings can't be opened from there.
+        let no_settings = app.get_show_sign_in() || (!app.get_signed_in() && !app.get_nexus_starting());
+        if !no_settings && self.settings.borrow().update_notified != release.version {
+            self.settings.borrow_mut().update_notified = release.version.clone();
+            self.save_settings_in_passing();
+            let beta = if release.beta { "beta " } else { "" };
+            self.toast(format!("Nexus Music {beta}{} is available. Open Settings to update.", release.version));
+        }
+        *self.update.borrow_mut() = Some(release);
     }
 
     fn show_limited_update_check(&self, limit: nexus_core::update::RateLimit, manual: bool, ticket: u64) {
@@ -6065,6 +6071,9 @@ pub(crate) fn requests_kept_for(now: Option<crate::app_nexus_calls::Context>, pr
     now.is_some_and(|now| !now.offline && (!now.verified || probing)
         && remembered == config::person_folder(&now.backend.to_hex(), now.account.get()))
 }
+
+#[cfg(test)]
+mod update_offer_tests;
 
 #[cfg(test)]
 mod requests_kept_tests {

@@ -6,7 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use super::{INSIDE, OWN, Paths, inside};
+use super::{INSIDE, OWN, Paths, first_over_an_older, inside};
 use crate::controller::Controller;
 use crate::nexus::vault;
 
@@ -154,5 +154,25 @@ fn what_0x_left_is_there_after_1x_has_run_and_none_of_it_is_taken() {
         let changed: Vec<_> = after.iter().filter(|(path, now)| before.get(*path).is_some_and(|was| was != *now)).map(|(path, _)| path).collect();
         assert!(gone.is_empty() && new.is_empty() && changed.is_empty(), "start {start}: gone {gone:?}, new {new:?}, changed {changed:?}");
     }
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// That it starts fresh is said in 1.x's first run on a PC that had 0.x: not on a new PC, and not
+/// again, an update of 1.x or a time back on 0.x in between or not.
+#[test]
+fn that_it_starts_fresh_is_said_in_the_first_run_over_0x_alone() {
+    let home = std::env::temp_dir().join(super::temp_for(Path::new("nexus-says-fresh")));
+    let config = home.join("config");
+    assert!(!first_over_an_older(&config), "a new PC");
+    Paths::in_dir(&home);
+    assert!(!first_over_an_older(&config), "its second run");
+    fs::remove_dir_all(&home).unwrap();
+
+    seed(&home, &home.join("chosen"));
+    assert!(first_over_an_older(&config), "the first run over 0.x");
+    Paths::in_dir(&home);
+    assert!(!first_over_an_older(&config), "the next run");
+    fs::write(config.join("settings.json"), "{}").unwrap();
+    assert!(!first_over_an_older(&config), "after a time back on 0.x");
     let _ = fs::remove_dir_all(&home);
 }

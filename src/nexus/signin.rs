@@ -2828,6 +2828,7 @@ mod tests {
             "The same again",
             "Sign in with my password instead",
             "Your password goes only to your Nexus server, and is never kept on this PC.",
+            "This version starts fresh. Songs downloaded with the old version aren't used: download them again after you sign in.",
         ];
         let kept = ["", "Offline mode is on.", "Turn off Offline mode", "Back"];
         let found = literals(login);

@@ -290,6 +290,8 @@ export global App {
     // The Nexus server's machine has not shown its first screen yet (src/nexus/signin.rs): the
     // window shows neither the sign-in form nor the player until it has.
     in property <bool> nexus-starting;
+    // The first run of 1.x on a PC that had 0.x: the sign-in screen says that it starts fresh.
+    in property <bool> starts-fresh;
     // Signed in to the Nexus server, whatever the player holds (an account whose admin has
     // not set its music sign-in yet is signed in, with no music).
     in property <bool> nexus-signed-in;
