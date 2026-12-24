@@ -23,6 +23,7 @@ pub mod line;
 pub mod lyrics;
 pub mod music;
 pub mod proto;
+pub mod quality;
 pub mod queue;
 pub mod record;
 pub mod requests;
