@@ -954,7 +954,7 @@ pub fn clear_settings_leftovers(dir: &Path) {
 /// downloads.
 pub fn clear_account_leftovers(paths: &Paths, downloads: &Path, account: &str) {
     if let Some(dir) = paths.settings.parent() {
-        let names = ["pending", "queue", "queue-place", "history", "downloads-move", "downloads-move-told", "downloads-waiting", "downloads-cancelled"].map(|name| format!("{name}-{account}.json"));
+        let names = ["pending", "queue", "queue-place", "history", "downloads-move", "downloads-move-told", "downloads-waiting", "downloads-cancelled", "downloads-for-flows"].map(|name| format!("{name}-{account}.json"));
         clear_leftovers(dir, |name| names.iter().any(|own| own == name));
     }
     clear_downloads_leftovers(downloads, account);

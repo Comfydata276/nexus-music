@@ -68,6 +68,8 @@ pub struct Downloads {
     /// answer (including a failed read) cannot prove that a song has left all lists.
     checked: HashMap<String, HashSet<String>>,
     collection_pass: Arc<()>,
+    /// The songs fetched only because a flow has them (`flows`).
+    flows: flows::Flows,
     /// In the order they'll be fetched.
     jobs: Vec<Job>,
     /// How far each song in `jobs` has got, by song id, so a row can be asked about without
@@ -224,6 +226,7 @@ impl Downloads {
             cancelled: HashSet::new(),
             checked: HashMap::new(),
             collection_pass: Arc::default(),
+            flows: flows::Flows::default(),
             jobs: Vec::new(),
             under_way: HashMap::new(),
             arrived,
@@ -1122,9 +1125,16 @@ fn publish(staged: &Path, name: &Path) -> std::io::Result<bool> {
 }
 
 impl Controller {
-    /// Saves these songs on this PC. Ones already saved or on their way are skipped.
+    /// Songs asked for by themselves (`download_list`).
+    #[cfg(test)]
     pub fn download_songs(self: &Rc<Self>, songs: Vec<Song>) {
-        self.download_songs_with(songs, false);
+        self.download_list(songs, None);
+    }
+
+    /// Saves these songs on this PC, as the person asked: ones already saved or on their way are
+    /// skipped. `list`: the playlist (or Liked songs) they are the whole of, if they are.
+    pub fn download_list(self: &Rc<Self>, songs: Vec<Song>, list: Option<&str>) {
+        self.download_songs_with(songs, false, list.map_or(flows::For::Themselves, flows::For::List));
     }
 
     /// The id under which the page on screen is kept downloaded, if it's a playlist.
@@ -1212,7 +1222,7 @@ impl Controller {
 
     pub(crate) fn added_to_kept(self: &Rc<Self>, list: &str, songs: Vec<Song>) {
         if !self.is_offline() && self.downloads.borrow().collections.iter().any(|id| id == list) {
-            self.download_songs_with(songs, true);
+            self.download_songs_with(songs, true, flows::For::List(list));
         }
     }
 
@@ -1222,6 +1232,7 @@ impl Controller {
     }
 
     // After a cancellation check membership only. Stopping a download must not start others.
+    // What has left a kept flow goes, whatever the look was for.
     fn read_collections(self: &Rc<Self>, top_up: bool) {
         if self.is_offline() {
             return;
@@ -1230,8 +1241,12 @@ impl Controller {
             let mut downloads = self.downloads.borrow_mut();
             downloads.checked.clear();
             downloads.collection_pass = Arc::default();
+            downloads.flows.look_begins();
             (downloads.collections.clone(), downloads.collection_pass.clone())
         };
+        if collections.is_empty() {
+            self.let_go();
+        }
         for id in collections {
             let (list, pass) = (id.clone(), pass.clone());
             self.request(
@@ -1249,7 +1264,15 @@ impl Controller {
                             _ => {}
                         }
                     }
-                    if top_up && let Ok(songs) = result { ctl.download_songs_with(songs, true); }
+                    let heard = (current && ctl.downloads.borrow().flows.any()).then(|| match &result {
+                        Ok(songs) => Some(songs.iter().map(|song| song.id.clone()).collect()),
+                        // (A playlist that was deleted wants nothing. A flow switched off is no
+                        // reason to take its songs away.)
+                        Err(crate::subsonic::ApiError::Server { code: 70, .. }) if list != "liked" && !nexus_core::playlists::read_only(&list) => Some(HashSet::new()),
+                        Err(_) => None,
+                    });
+                    if top_up && let Ok(songs) = result { ctl.download_songs_with(songs, true, flows::For::List(&list)); }
+                    if let Some(songs) = heard { ctl.list_heard(list, songs); }
                 },
             );
         }
@@ -1273,6 +1296,7 @@ impl Controller {
         let mut downloads = self.downloads.borrow_mut();
         downloads.cancelled = fs::read(cancelled_file(&self.paths.settings, &downloads.account)).ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+        downloads.flows = flows::Flows::of(&self.paths.settings, &downloads.account);
         downloads.checked.clear();
         let Downloads { files, cancelled, .. } = &mut *downloads;
         let count = cancelled.len();
@@ -1289,22 +1313,28 @@ impl Controller {
     pub(crate) fn ask_waiting(self: &Rc<Self>) {
         let waiting = if self.is_offline() { Vec::new() } else { self.downloads.borrow_mut().take_held() };
         if !waiting.is_empty() {
-            self.download_songs_with(waiting.clone(), true);
+            self.download_songs_with(waiting.clone(), true, flows::For::Again);
             self.downloads.borrow_mut().wait_for(waiting);
         }
     }
 
     /// `quiet` skips the messages: used when topping up in the background.
-    fn download_songs_with(self: &Rc<Self>, songs: Vec<Song>, quiet: bool) {
+    fn download_songs_with(self: &Rc<Self>, songs: Vec<Song>, quiet: bool, why: flows::For) {
         let Some(client) = self.client() else { return };
         if self.downloads_held(Asked::Download, quiet) {
             return;
         }
         let quality = self.settings.borrow().download_quality;
+        let mut kept = false;
         let started: Vec<(Song, u64, Arc<AtomicU32>, Arc<AtomicBool>)> = {
             let mut downloads = self.downloads.borrow_mut();
             if !quiet {
                 self.forget_cancellations(&mut downloads, songs.iter().map(|s| &s.id));
+            }
+            match why {
+                flows::For::Themselves => kept = self.asked_for_themselves(&mut downloads, &songs, crate::config::Durable::Flushed),
+                flows::For::List(list) => self.in_it_again(&mut downloads, list, &songs),
+                flows::For::Again => {}
             }
             let mut seen = HashSet::new();
             let wanted: Vec<Song> = songs
@@ -1314,6 +1344,9 @@ impl Controller {
                         && !downloads.cancelled.contains(&s.id) && seen.insert(s.id.clone())
                 })
                 .collect();
+            if let flows::For::List(list) = why {
+                self.fetched_for(&mut downloads, list, &wanted);
+            }
             // Is there room? Going by what the server says each file is, or for a smaller
             // copy what its length works out at, with something left over for the drive.
             let needed = wanted.iter().map(|song| expected_bytes(song, quality)).fold(SPARE, u64::saturating_add);
@@ -1363,7 +1396,8 @@ impl Controller {
         };
         if started.is_empty() {
             if !quiet {
-                self.toast("Already downloaded");
+                self.toast(if kept { "Kept in your downloads" } else { "Already downloaded" });
+                self.sync_download_button();
             }
             return;
         }
@@ -1469,7 +1503,7 @@ impl Controller {
         }
         self.mark_download(id);
         if let Some(song) = again {
-            self.download_songs_with(vec![song], true);
+            self.download_songs_with(vec![song], true, flows::For::Again);
         }
         let finished = {
             let downloads = self.downloads.borrow();
@@ -1517,7 +1551,6 @@ impl Controller {
         let mut check = false;
         {
             let mut downloads = self.downloads.borrow_mut();
-            let before = downloads.jobs.len();
             // The question can have been open for several arrivals. Only stop what still waits.
             let selected: HashSet<_> = ids.iter().collect();
             if !downloads.collections.is_empty() {
@@ -1532,6 +1565,17 @@ impl Controller {
                     self.save_cancellations(&downloads);
                 }
             }
+        }
+        self.stop_downloads(ids);
+        if check { self.read_collections(false); }
+    }
+
+    /// These are not to be fetched: those on their way stop, and none waits any more.
+    fn stop_downloads(self: &Rc<Self>, ids: &[String]) {
+        {
+            let mut downloads = self.downloads.borrow_mut();
+            let selected: HashSet<_> = ids.iter().collect();
+            let before = downloads.jobs.len();
             downloads.jobs.retain(|job| {
                 let cancelled = selected.contains(&job.song.id);
                 if cancelled {
@@ -1553,7 +1597,6 @@ impl Controller {
             }
         }
         self.keep_waiting();
-        if check { self.read_collections(false); }
         for id in ids {
             self.mark_download(id);
         }
@@ -2077,7 +2120,7 @@ impl Controller {
         let blocked: Vec<_> = downloads.held.iter().filter(|song| downloads.no_room.contains(&song.id)).cloned().collect();
         drop(downloads);
         for songs in [failed, blocked] {
-            if !songs.is_empty() { self.download_songs(songs); }
+            if !songs.is_empty() { self.download_songs_with(songs, false, flows::For::Again); }
         }
     }
 
@@ -2147,6 +2190,7 @@ impl Controller {
                 }
                 if let Some(id) = &collection {
                     ctl.keep_downloaded(id, false);
+                    ctl.flow_given_up(id);
                 }
                 if ctl.remove_downloads(&ids) {
                     if keeps_playlist {
@@ -2276,7 +2320,9 @@ impl Controller {
         view.set_can_download(offered);
         // (An entry that isn't in the library is no part of it: there is nothing to save.)
         let songs: Vec<&Song> = page.songs.iter().filter(|song| !crate::ids::not_in_library(song)).collect();
-        let saved = songs.iter().filter(|s| downloads.has(&s.id)).count();
+        // (Nor is one that is here only while a flow has it, but on a page kept downloaded.)
+        let list = self.page_collection();
+        let saved = songs.iter().filter(|s| downloads.stays(&s.id, list.as_deref())).count();
         let partial: f32 = songs.iter().map(|s| downloads.progress_of(&s.id).max(0.0)).sum();
         let busy = songs.iter().any(|s| downloads.queued(&s.id));
         view.set_download_state(if busy { 1 } else if saved == songs.len() && saved > 0 { 2 } else { 0 });
@@ -2299,7 +2345,7 @@ impl Controller {
             let busy = songs.iter().any(|s| downloads.queued(&s.id));
             let waits = |s: &&Song| downloads.queued(&s.id) || busy && downloads.held.iter().any(|held| held.id == s.id);
             let waiting: Vec<String> = songs.iter().filter(waits).map(|s| s.id.clone()).collect();
-            (songs.iter().all(|s| downloads.has(&s.id)), waiting)
+            (songs.iter().all(|s| downloads.stays(&s.id, collection.as_deref())), waiting)
         };
         if !waiting.is_empty() {
             self.cancel_page_downloads(waiting, collection);
@@ -2311,7 +2357,7 @@ impl Controller {
             if let Some(id) = &collection {
                 self.keep_downloaded(id, true);
             }
-            self.download_songs(songs);
+            self.download_list(songs, collection.as_deref());
         }
     }
 
@@ -2323,7 +2369,7 @@ impl Controller {
             return;
         }
         let songs = self.page.borrow().songs.clone();
-        self.download_songs_with(songs, true);
+        self.download_songs_with(songs, true, flows::For::List(&id));
     }
 
     /// Builds the Downloads page from what's on disk and what's on its way; no server involved.

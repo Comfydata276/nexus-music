@@ -222,6 +222,10 @@ mod guard_callers {
             // (playback.rs's is a test: the other album's copy goes, and the song is dim again.)
             (".remove_downloads(", &[("src/actions.rs", 1), ("src/downloads.rs", 3), ("src/playback.rs", 1)]),
             (".cancel_downloads(", &[("src/actions.rs", 1), ("src/downloads.rs", 3)]),
+            // The part of a cancel that asks nobody: after a cancel, and where songs that have left a
+            // downloaded flow are taken off this PC (`Controller::let_go`, the only removal of
+            // downloads without a press).
+            (".stop_downloads(", &[("src/downloads.rs", 1), ("src/downloads/flows.rs", 1)]),
             (".forget_collections(", &[("src/downloads.rs", 1)]),
             (".delete_playlist(", &[("src/actions.rs", 2)]),
             (".delete_mix(", &[("src/actions.rs", 1)]),

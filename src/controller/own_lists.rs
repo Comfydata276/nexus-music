@@ -1161,6 +1161,7 @@ impl Controller {
             self.put_likes_over(&mut page);
         } else if let Some(id) = key.strip_prefix("playlist:") {
             self.checked_collection(id, &page.songs);
+            self.flow_page_read(id, &page.songs);
         }
         // A reading that changes nothing only makes the copy kept as new as it: nothing is
         // written to disk or drawn again (B6).

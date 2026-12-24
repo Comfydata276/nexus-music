@@ -1,4 +1,205 @@
 //! Songs that have left a downloaded flow (a playlist Aurral fills by itself).
+//!
+//! Aurral throws a flow's songs away and picks others, every week or whenever it is asked to.
+//! What left a flow kept downloaded is taken off this PC at the first look at the kept lists
+//! after the queue has moved on from it, as on the phone.
+//!
+//! **Only a song noted as fetched for a flow's sake alone ever goes**, whatever its id (liked, a
+//! flow's song is given an id of the library's within seconds): `downloads-for-flows-<account>.json`
+//! says which flow each was fetched for. Without that note (lost, damaged, or never made) it
+//! stays. It is never made for a song that is here already, and is taken back when the person asks
+//! for the song (by itself, among others, or with its album). One that another kept list has stays
+//! while it has it. Nothing goes on an answer that says nothing: a list that couldn't be read, or
+//! a flow with no songs, which is one being filled.
+//!
+//! **A wanted song must never be left looking like a flow's.** So the note is taken back on the
+//! disk before the press does anything else; and making one, or losing one, is in passing: at
+//! worst a song stays.
+
+use super::*;
+use crate::config::Durable;
+
+fn file(settings: &Path, account: &str) -> PathBuf {
+    settings.with_file_name(format!("downloads-for-flows-{account}.json"))
+}
+
+/// Why some songs are to be downloaded.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum For<'a> {
+    /// The person asked for them, by themselves or among others chosen: they are never let go.
+    Themselves,
+    /// They are in this list, which is kept downloaded.
+    List(&'a str),
+    /// They were asked for before, for whatever it was.
+    Again,
+}
+
+/// The songs fetched for a flow, and what the look under way has heard.
+#[derive(Default)]
+pub(super) struct Flows {
+    /// By song, the flow it was fetched for. Empty: that flow's downloads have been removed since,
+    /// and the song waits only for the queue.
+    songs: HashMap<String, String>,
+    /// What each kept list answered: its songs, or that it couldn't be read.
+    heard: HashMap<String, Option<HashSet<String>>>,
+}
+
+impl Flows {
+    pub(super) fn of(settings: &Path, account: &str) -> Flows {
+        let songs = fs::read(file(settings, account)).ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+        Flows { songs, heard: HashMap::new() }
+    }
+
+    pub(super) fn any(&self) -> bool {
+        !self.songs.is_empty()
+    }
+
+    pub(super) fn look_begins(&mut self) {
+        self.heard.clear();
+    }
+
+    /// Of `flow`'s own list, or `None` if it tells nothing of what is in it.
+    fn believed(&self, flow: &str) -> Option<&HashSet<String>> {
+        self.heard.get(flow)?.as_ref().filter(|songs| !songs.is_empty())
+    }
+
+    /// Which songs may go now: each has left the flow it was fetched for, is in no kept list, and
+    /// is not in the queue. None until every kept list has answered; a list that isn't a flow and
+    /// couldn't be read may want any of them.
+    fn leaving(&self, kept: &[String], queued: &HashSet<&str>) -> Vec<String> {
+        let answered = kept.iter().all(|list| match self.heard.get(list) {
+            Some(songs) => songs.is_some() || nexus_core::playlists::read_only(list),
+            None => false,
+        });
+        if !answered {
+            return Vec::new();
+        }
+        self.songs.iter().filter(|(song, flow)| {
+            // (A flow that is not kept, and wasn't seen to be given up: its list may be one that
+            // couldn't be read.)
+            (flow.is_empty() || kept.contains(flow) && self.believed(flow).is_some())
+                && !queued.contains(song.as_str())
+                && !self.heard.values().flatten().any(|songs| songs.contains(*song))
+        }).map(|(song, _)| song.clone()).collect()
+    }
+}
+
+impl Downloads {
+    /// Whether a song is downloaded for more than a flow's sake: asked for, or in `list`, which is
+    /// kept downloaded. Only then does a page or a choice of songs count as downloaded.
+    pub(crate) fn stays(&self, id: &str, list: Option<&str>) -> bool {
+        self.has(id) && (!self.flows.songs.contains_key(id) || list.is_some_and(|list| self.collections.iter().any(|kept| kept == list)))
+    }
+}
+
+impl Controller {
+    /// `durable`: whether it waits for the disk, as a note taken back does. That can't be written
+    /// (a full disk): the notes are given up, and no song goes.
+    fn save_flows(&self, downloads: &Downloads, durable: Durable) {
+        if downloads.account.is_empty() { return; }
+        let path = file(&self.paths.settings, &downloads.account);
+        let written = !downloads.flows.songs.is_empty() && serde_json::to_vec(&downloads.flows.songs)
+            .is_ok_and(|json| crate::config::write_whole(&path, &json, durable, &crate::config::REPLACING).is_ok());
+        if !written {
+            let _ = crate::config::remove_surely(&path);
+        }
+    }
+
+    /// Asked for by the person: no longer a flow's, whatever becomes of the flow. Says whether one
+    /// was.
+    pub(super) fn asked_for_themselves(&self, downloads: &mut Downloads, songs: &[Song], durable: Durable) -> bool {
+        let before = downloads.flows.songs.len();
+        for song in songs { downloads.flows.songs.remove(&song.id); }
+        let taken = before != downloads.flows.songs.len();
+        if taken { self.save_flows(downloads, durable); }
+        taken
+    }
+
+    /// `list`, a flow, has these songs: one that its removal left behind (`flow_given_up`) is its
+    /// own again.
+    pub(super) fn in_it_again(&self, downloads: &mut Downloads, list: &str, songs: &[Song]) {
+        if !nexus_core::playlists::read_only(list) { return; }
+        let mut some = false;
+        for song in songs {
+            if let Some(flow) = downloads.flows.songs.get_mut(&song.id).filter(|flow| flow.is_empty()) {
+                list.clone_into(flow);
+                some = true;
+            }
+        }
+        if some { self.save_flows(downloads, Durable::InPassing); }
+    }
+
+    /// `songs`, of which none is here or on its way, are to be fetched because `list` has them.
+    pub(super) fn fetched_for(&self, downloads: &mut Downloads, list: &str, songs: &[Song]) {
+        if !nexus_core::playlists::read_only(list) {
+            // (Fetched for the person's own list: it stays when it leaves that, as ever.)
+            self.asked_for_themselves(downloads, songs, Durable::InPassing);
+            return;
+        }
+        let mut new = false;
+        // (One that waits for the server and is not noted was asked for by itself.)
+        let asked: HashSet<String> = downloads.held.iter().map(|song| song.id.clone())
+            .filter(|id| !downloads.flows.songs.contains_key(id)).collect();
+        for song in songs.iter().filter(|song| !asked.contains(&song.id)) {
+            new |= downloads.flows.songs.insert(song.id.clone(), list.into()).as_deref() != Some(list);
+        }
+        if new { self.save_flows(downloads, Durable::InPassing); }
+    }
+
+    /// The person removed this list's downloads: what the queue still held back goes too, once it
+    /// may.
+    pub(super) fn flow_given_up(&self, list: &str) {
+        let mut downloads = self.downloads.borrow_mut();
+        let mut some = false;
+        for flow in downloads.flows.songs.values_mut().filter(|flow| *flow == list) {
+            flow.clear();
+            some = true;
+        }
+        if some { self.save_flows(&downloads, Durable::InPassing); }
+    }
+
+    /// What a kept list answered in the look under way: its songs, or that it couldn't be read.
+    pub(super) fn list_heard(self: &Rc<Self>, list: String, songs: Option<HashSet<String>>) {
+        self.downloads.borrow_mut().flows.heard.insert(list, songs);
+        self.let_go();
+    }
+
+    /// The page of a kept list was read. If songs may have left it, all the kept lists are looked
+    /// at, as whether they may go hangs on the others too.
+    pub(crate) fn flow_page_read(self: &Rc<Self>, list: &str, songs: &[Song]) {
+        let look = {
+            let (downloads, playback) = (self.downloads.borrow(), self.playback.borrow());
+            let of_it = |song: &&String| downloads.flows.songs.get(*song).is_some_and(|flow| flow == list);
+            !songs.is_empty() && downloads.collections.iter().any(|kept| kept == list)
+                && downloads.flows.songs.keys().filter(of_it).any(|id| {
+                    !songs.iter().chain(&playback.queue).any(|song| song.id == *id)
+                })
+        };
+        if look { self.read_collections(false); }
+    }
+
+    /// Takes off this PC what may go (`Flows::leaving`), if all is known by now.
+    pub(super) fn let_go(self: &Rc<Self>) {
+        if self.downloads_held(Asked::Removal, true) { return; }
+        let ids = {
+            let (downloads, playback) = (self.downloads.borrow(), self.playback.borrow());
+            if downloads.unreadable { return; }
+            let queued = playback.queue.iter().map(|song| song.id.as_str()).collect();
+            downloads.flows.leaving(&downloads.collections, &queued)
+        };
+        if ids.is_empty() { return; }
+        {
+            let mut downloads = self.downloads.borrow_mut();
+            for id in &ids {
+                downloads.remove(id);
+                downloads.flows.songs.remove(id);
+            }
+            self.save_flows(&downloads, Durable::InPassing);
+        }
+        self.stop_downloads(&ids);
+    }
+}
 
 #[cfg(test)]
 mod tests {

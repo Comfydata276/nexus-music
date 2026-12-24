@@ -423,7 +423,9 @@ impl Controller {
         let (saved, unsaved) = {
             let downloads = self.downloads.borrow();
             let saved = songs.iter().filter(|s| downloads.has(&s.id) || downloads.progress_of(&s.id) >= 0.0).count();
-            (saved, songs.len() - saved)
+            // (Here only while a flow has it: it can still be asked for.)
+            let passing = songs.iter().filter(|s| downloads.has(&s.id) && !downloads.stays(&s.id, None)).count();
+            (saved, songs.len() - saved + passing)
         };
         if unsaved > 0 {
             entries.push(self.entry("download", "Download", icons.get_download()));
@@ -1056,10 +1058,11 @@ impl Controller {
                 self.remove_chosen_from_playlist(playlist.clone(), chosen)
             }
             ("download", _) => {
-                if let Target::Playlist { id, .. } = &target {
+                let list = if let Target::Playlist { id, .. } = &target { Some(id.clone()) } else { None };
+                if let Some(id) = &list {
                     self.keep_downloaded(id, true);
                 }
-                self.with_songs(target, |ctl, songs| ctl.download_songs(songs))
+                self.with_songs(target, move |ctl, songs| ctl.download_list(songs, list.as_deref()))
             }
             ("remove-download", Target::Song { song, .. }) => {
                 if self.remove_downloads(std::slice::from_ref(&song.id)) {
