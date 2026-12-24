@@ -50,7 +50,12 @@ elif [ "$owner_said" != "$version" ]; then
 else
   # Never a number somebody already has a private build of, nor one below it: that copy would never
   # be offered what is published under it.
-  handed="$(cat scripts/handed-out | grep -xE '[1-9][0-9]*\.[0-9]+\.[0-9]+' | sort -V | tail -n 1)" || handed=""
+  # A line that can't be read stops the run: passed over, its number would count as never handed out.
+  plain='[1-9][0-9]*\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)'
+  listed="$(cat scripts/handed-out)" || listed=""
+  odd="$(grep -avxE "(#.*)?|$plain" <<<"$listed")" || odd=""
+  [ -z "$odd" ] || refuse "There is a line in scripts/handed-out that isn't a version: \"${odd%%$'\n'*}\". One version to a line, nothing else on it."
+  handed="$(grep -axE "$plain" <<<"$listed" | sort -V | tail -n 1)" || handed=""
   [ -n "$handed" ] || refuse "Couldn't read which versions were handed out (scripts/handed-out)."
   [ "$version" != "$handed" ] && [ "$(printf '%s\n' "$handed" "$version" | sort -V | tail -n 1)" = "$version" ] \
     || refuse "$handed was handed out privately, so $version is not published: give a higher version (scripts/handed-out)."

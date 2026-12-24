@@ -438,6 +438,18 @@ class ReleaseBetaChecks(unittest.TestCase):
         self.rig.receipt()
         self.refuses("Couldn't read which versions were handed out", self.WORD + "1.0.11", "1.0.11")
 
+    def test_a_line_of_that_list_that_cannot_be_read_stops_the_run(self):
+        """Passed over in silence, its number would count as never handed out."""
+        self.one_x()
+        for line in ("1.0.3 ", " 1.0.3", "1.0.3 # for a PC", "v1.0.3", "1.0.3-beta", "1.0", "1.0.03", "0.41.40", "1.0.3\r", " "):
+            with self.subTest(line=line):
+                self.rig.handed_out("1.0.0", line, "1.0.1")
+                self.rig.receipt()
+                self.refuses("a line in scripts/handed-out that isn't a version", self.WORD + "1.0.4", "1.0.4")
+        self.rig.handed_out("1.0.0", "", "# another", "1.0.3")
+        self.rig.receipt()
+        self.passes(self.WORD + "1.0.4", "1.0.4")
+
     def test_neither_line_goes_out_under_the_others_number_whatever_is_said(self):
         self.one_x()
         self.refuses("Cargo.toml says 1.0.0", "0.41.31")

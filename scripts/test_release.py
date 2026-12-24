@@ -381,6 +381,17 @@ class Release(unittest.TestCase):
         self.rig.handed_out()
         self.refuses_first("Couldn't read which versions were handed out", self.WORD + "1.0.2", notes)
 
+    def test_a_line_of_that_list_that_cannot_be_read_stops_the_run(self):
+        """Passed over in silence, its number would count as never handed out."""
+        notes = str(self.rig.notes)
+        self.rig.cargo_version("1.0.4")
+        for line in ("1.0.3 ", " 1.0.3", "1.0.3 # for a PC", "v1.0.3", "1.0.3-beta", "1.0", "1.0.03", "0.41.40", "1.0.3\r", " "):
+            with self.subTest(line=line):
+                self.rig.handed_out("1.0.0", line, "1.0.1")
+                self.refuses_first("a line in scripts/handed-out that isn't a version", self.WORD + "1.0.4", "--dry-run", notes)
+        self.rig.handed_out("1.0.0", "", "# another", "1.0.3")
+        self.passes(self.WORD + "1.0.4", "--dry-run", notes)
+
     # ---- I1b: a dry run makes every check and stops ---------------------------------------------
     def test_a_dry_run_checks_everything_and_builds_and_publishes_nothing(self):
         said, calls = self.passes("--dry-run", str(self.rig.notes))
