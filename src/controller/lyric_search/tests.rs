@@ -24,10 +24,11 @@ fn lyric_search_only_runs_on_an_eligible_copy() {
     assert!(eligible(&source, "blue lantern"));
     assert!(!eligible(&source, "blue"));
     assert!(!eligible(&source, "a b"));
+    // Read while music was coming in; or the server counts one that it does not list (O13's S1).
     source.library.stamp = nexus_core::library::Stamp::unsure();
-    assert!(!eligible(&source, "blue lantern"));
+    assert!(eligible(&source, "blue lantern"));
     source.library.stamp.count = 9;
-    assert!(!eligible(&source, "blue lantern"));
+    assert!(eligible(&source, "blue lantern"));
     assert!(!eligible(&crate::search::Index::new(Library::default()), "blue lantern"));
 }
 
@@ -451,4 +452,69 @@ fn lyric_search_backspacing_to_one_word_keeps_an_ordinary_target_without_a_looku
         assert!(search.get_open());
         assert_eq!(search.get_highlight(), 1);
     });
+}
+
+/// O13's S2: nobody asked the server offline, so nothing is said of what it has; and once it
+/// can be asked again it is, with the page open or opened anew.
+#[test]
+fn lyrics_nobody_could_ask_for_are_not_said_to_be_missing_and_are_asked_for_again() {
+    use crate::subsonic::fake;
+    let events = test_loop::take();
+    let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-lyrics-offline")));
+    let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+    let address = fake::server(|path, _, stream| {
+        let has = r#""lyricsList":{"structuredLyrics":[{"synced":false,"line":[{"value":"a made-up marmalade lighthouse"}]}]}"#;
+        // (Any other call: nothing of it.)
+        fake::ok(stream, if !path.contains("getLyricsBySongId") { "" } else if path.contains("id=none") { r#""lyricsList":{}"# } else { has });
+    });
+    let client = crate::subsonic::Client::new(&address, "walker", "made-up");
+    ctl.set_test_client(client.clone());
+    ctl.nav.borrow_mut().history = vec![HistoryEntry { route: Route::Lyrics, scroll: 0.0 }];
+    ctl.nav.borrow_mut().index = 0;
+    let plays = |id: &str| {
+        let mut pb = ctl.playback.borrow_mut();
+        (pb.queue, pb.order, pb.cursor) = (vec![song(id)], vec![0], 0);
+    };
+    let offline = |on: bool| {
+        ctl.settings.borrow_mut().offline = on;
+        client.set_offline(on);
+    };
+    let page = ctl.ui.global::<ui::Lyrics>();
+    let says = |what: &str| {
+        let end = Instant::now() + Duration::from_secs(10);
+        while page.get_status() == "Looking for lyrics…" {
+            events.jobs.recv_timeout(end.saturating_duration_since(Instant::now())).unwrap_or_else(|_| panic!("{what}"))();
+        }
+        let line = page.get_lines().row_data(0).map(|line| line.text.to_string());
+        line.unwrap_or_else(|| page.get_note().into())
+    };
+    offline(true);
+    plays("one");
+    ctl.load_lyrics();
+    assert_eq!(says("offline"), "None are kept on this PC, and your server can't be asked while you're offline.");
+    // Back online with the page open.
+    offline(false);
+    ctl.came_online();
+    assert_eq!(says("back online"), "a made-up marmalade lighthouse");
+    // The same, and the page opened again only later.
+    offline(true);
+    plays("two");
+    ctl.load_lyrics();
+    assert_ne!(says("offline, the next song"), "a made-up marmalade lighthouse");
+    offline(false);
+    ctl.load_lyrics();
+    assert_eq!(says("opened again"), "a made-up marmalade lighthouse");
+    // Kept from then on, and there offline.
+    offline(true);
+    plays("one");
+    ctl.load_lyrics();
+    assert_eq!(says("kept"), "a made-up marmalade lighthouse");
+    // The server was asked, and has none.
+    offline(false);
+    plays("none");
+    ctl.load_lyrics();
+    assert_eq!(says("none"), "Your music server doesn't have any for it.");
+    events.finish();
+    ctl.release_test_window();
+    let _ = std::fs::remove_dir_all(&dir);
 }

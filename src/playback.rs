@@ -672,9 +672,16 @@ pub struct PlayFrom {
     pub list: Vec<String>,
 }
 
+/// Why there are no lyrics when the server wasn't asked: the phone's words, and those for a
+/// server that gave no answer while the app counts as online.
+const LYRICS_OFFLINE: &str = "None are kept on this PC, and your server can't be asked while you're offline.";
+const LYRICS_UNASKED: &str = "None are kept on this PC, and your server couldn't be asked just now.";
+
 #[derive(Default)]
 pub struct LyricsState {
     song_id: String,
+    /// The server could not be asked about it: the next look asks.
+    unasked: bool,
     /// Start time of each line, for timed lyrics.
     times: Vec<f64>,
     active: i32,
@@ -3176,7 +3183,7 @@ impl Controller {
             lyrics.set_note("".into());
             return;
         };
-        if self.lyrics.borrow().song_id == song.id {
+        if matches!(&*self.lyrics.borrow(), LyricsState { song_id, unasked: false, .. } if *song_id == song.id) {
             return;
         }
         *self.lyrics.borrow_mut() = LyricsState { song_id: song.id.clone(), ..Default::default() };
@@ -3212,10 +3219,13 @@ impl Controller {
                             ctl.show_lyrics(found);
                         }
                     }
-                    // The server couldn't be asked: what's kept stays; with nothing kept, say so.
+                    // The server couldn't be asked: what's kept stays. With nothing kept that is
+                    // what is said, and nothing of what the server has. (Lines on screen are not
+                    // drawn anew for another look.)
                     Err(_) => {
+                        ctl.lyrics.borrow_mut().unasked = !matches!(had, Some(Some(_)));
                         if had.is_none() {
-                            ctl.show_lyrics(None);
+                            ctl.no_lyrics(if ctl.is_offline() { LYRICS_OFFLINE } else { LYRICS_UNASKED });
                         }
                     }
                 }
@@ -3266,18 +3276,7 @@ impl Controller {
     fn show_lyrics(self: &Rc<Self>, found: Option<Lyrics>) {
         let lyrics = self.ui.global::<ui::Lyrics>();
         let Some(found) = found else {
-            // Whatever was on screen belonged to another song: take it away.
-            {
-                let mut state = self.lyrics.borrow_mut();
-                state.times.clear();
-                state.active = -1;
-            }
-            lyrics.set_lines(ModelRc::default());
-            lyrics.set_timed(false);
-            lyrics.set_active(-1);
-            lyrics.set_status("No lyrics for this song".into());
-            lyrics.set_note("Your music server doesn't have any for it.".into());
-            return;
+            return self.no_lyrics("Your music server doesn't have any for it.");
         };
         let timed = found.synced && found.line.iter().all(|l| l.start.is_some());
         let rows: Vec<ui::LyricLine> = found
@@ -3301,6 +3300,29 @@ impl Controller {
         lyrics.set_active(-1);
         lyrics.set_lines(ModelRc::new(VecModel::from(rows)));
         lyrics.set_status("".into());
+    }
+
+    /// `note`: why there are none.
+    fn no_lyrics(&self, note: &str) {
+        // Whatever was on screen belonged to another song: take it away.
+        {
+            let mut state = self.lyrics.borrow_mut();
+            state.times.clear();
+            state.active = -1;
+        }
+        let lyrics = self.ui.global::<ui::Lyrics>();
+        lyrics.set_lines(ModelRc::default());
+        lyrics.set_timed(false);
+        lyrics.set_active(-1);
+        lyrics.set_status("No lyrics for this song".into());
+        lyrics.set_note(note.into());
+    }
+
+    /// The server can be asked again: about the lyrics on screen too, if it couldn't be before.
+    pub(crate) fn ask_for_lyrics_again(self: &Rc<Self>) {
+        if self.lyrics.borrow().unasked && matches!(self.current_route(), Some(Route::Lyrics | Route::NowPlaying)) {
+            self.load_lyrics();
+        }
     }
 
     fn follow_lyrics(&self, position: f64) {

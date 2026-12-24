@@ -523,6 +523,7 @@ impl Controller {
         self.covers.retry_failed(self);
         self.resume_waiting();
         self.ask_waiting();
+        self.ask_for_lyrics_again();
         self.sync_collections();
         self.refresh_shared();
     }

@@ -11,8 +11,10 @@ const QUIET: Duration = Duration::from_millis(250);
 const LIMIT: Duration = Duration::from_millis(lyrics::WITHIN_MS);
 static WORKER: LazyLock<Pool> = LazyLock::new(|| Pool::new("lyric-search", 1, true));
 
+/// (Also of a copy that is not the library as it is now, read while music was coming in: a hit it
+/// does not have is left out by itself.)
 fn eligible(index: &crate::search::Index, words: &str) -> bool {
-    index.recordings > 0 && index.library.stamp.count == index.recordings as u64 && lyrics::query_words(words).is_some()
+    index.recordings > 0 && lyrics::query_words(words).is_some()
 }
 
 /// Every song here goes by its recording: the index names one of its copies, and the page or the
