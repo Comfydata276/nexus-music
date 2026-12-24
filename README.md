@@ -85,6 +85,8 @@ Other people's playlists aren't shown either: Aurral gives each person only thei
   which plays each song at its own sample rate.
 - MP3, FLAC, AAC/M4A, ALAC, Ogg Vorbis, WAV and AIFF are decoded by the app itself.
 - Synced lyrics, from the server: the ones embedded in a song or in a `.lrc` file beside it.
+  Where there are none, Aurral asks LRCLIB, a public lyrics site, with the song's artist, title,
+  album and length.
 - A Now Playing screen, a mini player that stays on top, a sleep timer, media keys, the Windows
   now-playing overlay and buttons on the taskbar thumbnail.
 
