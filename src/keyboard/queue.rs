@@ -869,7 +869,7 @@ fn a_queue_song_s_menu_follows_its_entry() {
         let both = Both::new("nexus-queue-follow-whole", size, "ABCD", 0);
         let ctl = &both.shown.ctl;
         ctl.open_queue_menu(1, 0., 0.);
-        ctl.replace_queue(["P", "A", "B", "C", "D"].map(song).to_vec(), 0, 0.0);
+        ctl.replace_queue_at(["P", "A", "B", "C", "D"].map(song).to_vec(), 0, 0.0, 0, "");
         both.shown.settle();
         ctl.act_on_menu("remove-queue");
         assert_eq!((both.coming().as_str(), toast(&both).as_deref()), ("ABCD", Some(changed)), "{size:?}: replaced");

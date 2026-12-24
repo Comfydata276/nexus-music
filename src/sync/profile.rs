@@ -88,7 +88,6 @@ pub(super) struct Profile {
 
 pub(crate) struct Projection {
     pub(super) scope: Scope,
-    pub(super) revision: Option<u64>,
     pub(super) choices: step::Shown,
     pub(super) added: notes::Kept,
     pub(super) enabled: bool,
@@ -384,7 +383,6 @@ impl Profile {
     pub(super) fn projection(&self) -> Projection {
         Projection {
             scope: self.writer.stream.scope(),
-            revision: self.replica.revision,
             choices: self.shown(),
             added: self.visible_added(),
             enabled: self.enabled,

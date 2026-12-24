@@ -3113,10 +3113,6 @@ impl Controller {
 
     /// Puts a queue from another device in place of this one, paused at `position` seconds
     /// into the song at `cursor`.
-    pub fn replace_queue(self: &Rc<Self>, songs: Vec<Song>, cursor: usize, position: f64) {
-        self.replace_queue_at(songs, cursor, position, 0, "");
-    }
-
     pub(crate) fn replace_queue_at(self: &Rc<Self>, mut songs: Vec<Song>, cursor: usize, position: f64, queued: usize, context: &str) {
         if songs.is_empty() {
             return;

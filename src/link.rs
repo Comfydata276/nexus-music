@@ -4891,7 +4891,7 @@ mod tests {
         let ctl = Rc::new(ctl);
         ctl.install_test_window();
         ctl.set_test_client(crate::subsonic::Client::new(&missing.server, "fixture", "fixture"));
-        ctl.replace_queue(vec![Song { id: "before".into(), ..Default::default() }], 0, 0.0);
+        ctl.replace_queue_at(vec![Song { id: "before".into(), ..Default::default() }], 0, 0.0, 0, "");
         // The lookup is out: what it posts is run until it has come back.
         let settled = || {
             let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
