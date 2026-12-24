@@ -195,7 +195,7 @@ serves: one program has the folders at a time), with the same settings, for exam
 | `nexus-music-server set-up <email> [<name>]` | Sets the backend up and makes its first admin, **without printing anything to the log**: a one-time code is said on this command's own terminal, once. Sign in with it from the app, choosing a password there. Refused once set up. |
 | `nexus-music-server recover <email>` | A one-time code for the account with that email, the owner's own included, with no sign-in: every session of it ends, its password stops working until the code is used, and it is an admin's and switched on. With no account by that email (the data was emptied, the last admin deleted) an admin's is made. |
 | `nexus-music-server put-back [<copy>]` | Puts a copy of the data back (with nothing after it, lists the nightly copies). Every session ends; what the store says was taken away since is taken away again. A copy of an older form is brought forward to this server's. If it says that listening data is held, see "Updating, and going back". |
-| `nexus-music-server take-as-is` | Takes the data as it is when the store kept apart is lost or does not belong with it. Every session ends, and every account then waits for a new one-time code (`recover`). **Check the machine's clock first** (`date`): accounts, devices and sessions made from then on are numbered by the time, so that no number is given twice. If the clock is earlier than the data's last write, the command says so and goes on. |
+| `nexus-music-server take-as-is` | Takes the data as it is when the store kept apart is lost or does not belong with it. Every session ends, and every account then waits for a new one-time code (`recover`). If the store was lost, see also steps 4 and 5 below. **Check the machine's clock first** (`date`): accounts, devices and sessions made from then on are numbered by the time, so that no number is given twice. If the clock is earlier than the data's last write, the command says so and goes on. |
 
 **When the whole machine was put back from a backup**, data folder and state folder together, nothing
 on it can show that: the two agree, and the server would serve as if nothing had happened, and give
@@ -204,9 +204,14 @@ new people the numbers of accounts made after the backup. So, before it serves:
 1. Stop the backend, if it started by itself. Check the machine's clock (`date`).
 2. In the state folder, move `kept` away: `mv kept ../kept-from-the-backup`. Leave `backend-id`.
 3. Run `take-as-is`, then `recover <email>` for the admin, and start the backend.
-4. Every other account waits for a one-time code too: the admin makes them on the page. What the
-   store kept is gone with it: Aurral's address and sign-ins are typed again on the admin's page, and
-   **May request** is on again for everybody, so switch it off again where it was off.
+4. On the admin's page, type the Aurral admin sign-in again, and your own Aurral sign-in. Every other
+   person needs a one-time code from the page, and their Aurral sign-in once more. If this server made
+   their Aurral account, nobody knows its password, and "Give them a new Aurral password" is refused:
+   set a new password for that user in Aurral, then choose "Use their Aurral account" and type it. (For
+   your own account the page says "my" in place of "their".)
+5. **May request** is on again for everybody: switch it off where it was off. Accounts made after the
+   backup are gone; make them again. Accounts deleted or switched off after it are back: delete them or
+   switch them off again, and make no code for them.
 
 Once all is well, delete `kept-from-the-backup`: it holds the server's keys.
 
