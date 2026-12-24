@@ -1326,6 +1326,15 @@ fn home_asks_once_for_the_artists_somebody_might_like() {
     events.finish();
 }
 
+/// A made-up account signed in at `ctl`.
+fn somebody(ctl: &Controller) -> crate::sync::shared::Entry {
+    use nexus_core::nexus::{account::{AccountId, DeviceId}, proto::BackendId};
+    let scope = nexus_core::nexus::write::Scope {
+        backend: BackendId::from_bytes([1; 16]), account: AccountId::new(1).unwrap(), device: DeviceId::new(2).unwrap(), restore: 1,
+    };
+    crate::sync::shared::Entry::inspect(&ctl.paths.settings, scope, 1)
+}
+
 /// An album played today went on standing under "It's been a while", on the same Home as under
 /// "Recently played", for as long as this PC's copy of the library was: up to a day.
 #[test]
@@ -1351,17 +1360,19 @@ fn an_album_played_since_is_not_a_while_ago() {
     page.settle();
     page.picture("been-a-while");
     assert_eq!(shelves(), ["Most played", "It's been a while"]);
-    // At a start Recently played comes from the server when Home is on screen: another device's play.
-    ctl.history.replace(vec![played("Tides")]);
-    ctl.took_recent((1, Default::default()));
+    // At a start Recently played comes from the server when Home is on screen: another device's play,
+    // which this PC's own list never has. (Somebody is signed in: only then is the server's list used.)
+    ctl.install_shared_profile(Some((somebody(ctl), Err(std::io::Error::other("no choices are needed here")))));
+    ctl.took_recent((1, std::sync::Arc::new(vec![played("Tides")])));
+    assert!(ctl.history.borrow().is_empty());
     assert_eq!(shelves(), ["Most played"]);
     // A later answer moves nothing under the pointer.
-    ctl.history.replace(Vec::new());
     ctl.took_recent((2, Default::default()));
     assert_eq!(shelves(), ["Most played"]);
     // Home as it was kept is shown again by the plays of now.
     ctl.apply_page(home.clone(), 0.0);
     assert_eq!(shelves(), ["Most played", "It's been a while"]);
+    // This PC's own play, which the server's list needn't have yet.
     ctl.history.replace(vec![played("Long Hours")]);
     ctl.apply_page(home, 0.0);
     assert_eq!(shelves(), ["Most played"]);
