@@ -689,12 +689,14 @@ impl Controller {
         self.asking.import_pressed.set(0);
         if self.asking_as().is_none() { return self.toast(crate::requests::status_text()); }
         match self.import_left() {
-            Left::Songs(wants) if wants.is_empty() => self.toast(NOTHING_LEFT),
-            // (A playlist also waits for what was asked for elsewhere.)
+            // (Some may be here without their playlist having them.)
+            Left::Songs(wants) if wants.is_empty() => {
+                self.wait_for(self.import_to_give());
+                self.toast(NOTHING_LEFT);
+            }
+            // (A playlist also waits for what was asked for elsewhere, or came another way.)
             Left::Songs(wants) => {
-                let index = crate::search::current();
-                let own = Here::of(index.as_deref());
-                let fills: Vec<Fill> = self.import_wants().into_iter().filter(|fill| fill.what.own(&own).is_none()).collect();
+                let fills = self.import_to_give();
                 self.prompt_many(Question::songs(wants.len(), &fills), wants, fills);
             }
             Left::StillAsking => self.note(Some(Note::still_asking())),
@@ -722,6 +724,38 @@ impl Controller {
         }
     }
 
+    /// An import has a report of its own.
+    pub(super) fn import_reported(&self, missing: Vec<ImportMissing>) {
+        self.asking.import_pressed.set(0);
+        self.import_missing.replace(missing);
+        self.keep(|kept, _| kept.imported());
+    }
+
+    /// Those of an import's missing songs that their playlists are still to have, by core's rule.
+    fn import_to_give(&self) -> Vec<Fill> {
+        let fills = self.import_wants();
+        let kept = self.asking.kept.borrow();
+        match kept.as_ref() {
+            Some(held) => held.kept.still_to_give(fills),
+            None => fills,
+        }
+    }
+
+    /// These playlists wait for these songs, which is on the disk before anything else is done;
+    /// and what of it is here goes into them at once.
+    fn wait_for(self: &Rc<Self>, fills: Vec<Fill>) {
+        if fills.is_empty() { return; }
+        let index = crate::search::current();
+        let own = Here::of(index.as_deref());
+        let due = self.keep(|kept, known| {
+            kept.wait_for(fills);
+            kept.due(known, &own)
+        });
+        if let Some(due) = due.filter(|due| !due.is_empty()) {
+            self.saver.transaction(move || post(move |ctl| ctl.fill_playlists(due, Vec::new())));
+        }
+    }
+
     fn import_left(&self) -> Left {
         let wants = asks::wants(&self.import_wants());
         self.asking.known.borrow().left_of(&wants, &Here::of(crate::search::current().as_deref()))
@@ -741,7 +775,12 @@ impl Controller {
             Left::Songs(wants) => wants.len(),
             Left::LookFirst | Left::StillAsking => asks::wants(&self.import_wants()).len(),
         };
-        if missing > 0 { format!("Request the {}", super::count(missing as u32, "missing song")) } else { String::new() }
+        if missing > 0 { return format!("Request the {}", super::count(missing as u32, "missing song")); }
+        // Nothing is left to ask for, but some came another way and their playlist hasn't got them.
+        let index = crate::search::current();
+        let own = Here::of(index.as_deref());
+        let here = self.import_to_give().iter().filter(|fill| fill.what.own(&own).is_some()).count();
+        if here > 0 { format!("Add the {}", super::count(here as u32, "missing song")) } else { String::new() }
     }
 
     pub(super) fn import_wants(&self) -> Vec<Fill> {
@@ -772,7 +811,7 @@ impl Controller {
         }
         // Which playlists wait for them is on the disk before any is asked for: if the app is
         // closed in the middle, they still get their songs.
-        self.keep(|kept, _| kept.wait_for(fills.clone()));
+        self.wait_for(fills.clone());
         self.saver.transaction(move || post(move |ctl| ctl.send_many(context, number, fills, sent)));
     }
 

@@ -778,6 +778,70 @@ fn an_import_asks_for_its_missing_songs_once() {
     events.finish();
 }
 
+/// Songs an import missed that came another way since: their playlist gets them at the press,
+/// also where nothing is left to ask for; and not again once it was given them.
+#[test]
+fn an_import_gives_its_playlist_what_came_another_way() {
+    use std::sync::{Arc, Mutex};
+    let events = test_loop::take();
+    let page = Page::new("nexus-asks-import-here");
+    let ctl = &page.ctl;
+    // The playlist as the music server has it.
+    let list = Arc::new(Mutex::new(vec!["song:recording:old".to_owned()]));
+    let music = crate::subsonic::fake::server({
+        let list = list.clone();
+        move |target, _, stream| {
+            let mut list = list.lock().unwrap();
+            if target.starts_with("/rest/updatePlaylist") {
+                let added = target.split('&').filter_map(|part| part.strip_prefix("songIdToAdd="));
+                list.extend(added.map(|id| id.replace("%3A", ":")));
+            }
+            let entries: Vec<String> = list.iter().map(|id| format!(r#"{{"id":"{id}","title":"T"}}"#)).collect();
+            crate::subsonic::fake::ok(stream, &format!(r#""playlist":{{"id":"p1","name":"Winter","songCount":{},"entry":[{}]}}"#, list.len(), entries.join(",")));
+        }
+    });
+    ctl.set_test_client(crate::subsonic::Client::new(&music, "fixture", "fixture"));
+    let _scene = scene::server(|call| match call {
+        Call::Mine { .. } => Answer::Mine { rows: Vec::new(), more: false },
+        other => panic!("{other:?}"),
+    });
+    ctl.asking_changed();
+    page.leave();
+    let missing = |title: &str| ImportMissing {
+        song: crate::import::Wanted { title: title.into(), artists: vec!["Brindle Hollow".into()], ..Default::default() }, playlist: "p1".into(), name: "Winter".into(),
+    };
+    ctl.import_reported(vec![missing("Song 1"), missing("Song 2")]);
+    ctl.nav.borrow_mut().history[0].route = Route::Import;
+    let view = ctl.ui.global::<ui::View>();
+    let run = |what: &str, until: &dyn Fn() -> bool| {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !until() {
+            events.jobs.recv_timeout(end.saturating_duration_since(Instant::now())).unwrap_or_else(|_| panic!("{what}: {:?} {:?}", view.get_action(), page.note()))();
+        }
+    };
+    ctl.look_at_requests();
+    run("the list is read", &|| matches!(ctl.import_left(), Left::Songs(_)));
+    // Both are here by now, and nothing was asked for.
+    scene::library_songs(&[song(1, "Song 1"), song(2, "Song 2")]);
+    ctl.show(Route::Import, 0.0, true, None);
+    assert_eq!(view.get_action(), "Add the 2 missing songs");
+    ctl.page_action();
+    assert_eq!(page.note().0, asks::NOTHING_LEFT);
+    run("they are put in", &|| ctl.import_to_give().is_empty());
+    let own = |n: u64| format!("song:recording:{}", scene::mbid(n).as_str());
+    assert_eq!(*list.lock().unwrap(), ["song:recording:old".to_owned(), own(1), own(2)]);
+    ctl.asked_changed();
+    assert_eq!(view.get_action(), "", "the playlist was given them");
+    // The person takes one out; another press puts nothing back. A new import may.
+    list.lock().unwrap().pop();
+    ctl.page_action();
+    assert!(ctl.import_to_give().is_empty() && !ctl.asking.filling.get());
+    ctl.import_reported(vec![missing("Song 2")]);
+    ctl.show(Route::Import, 0.0, true, None);
+    assert_eq!(view.get_action(), "Add the 1 missing song");
+    events.finish();
+}
+
 /// A song asked for from an import has no album known: "Open album" is not offered for it.
 #[test]
 fn open_album_is_offered_where_there_is_one() {

@@ -2703,11 +2703,11 @@ impl Controller {
             })
             .collect();
         // With requests switched on, those songs can be asked for.
-        *self.import_missing.borrow_mut() = reports.iter()
+        self.import_reported(reports.iter()
             .flat_map(|report| report.missing.iter().map(|wanted| asking::ImportMissing {
                 song: wanted.clone(), playlist: report.playlist.clone(), name: report.name.clone(),
             }))
-            .collect();
+            .collect());
         let page = PageData {
             title: "Imported from Spotify".into(),
             lead: vec![pages::ShelfData {
