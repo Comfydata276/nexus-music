@@ -1,18 +1,13 @@
 //! A fixed set of worker threads for blocking work (HTTP calls, image decoding).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
-struct BusyGuard<'a>(&'a AtomicUsize);
-impl Drop for BusyGuard<'_> { fn drop(&mut self) { self.0.fetch_sub(1, Ordering::AcqRel); } }
-
 struct Inner {
     queue: Mutex<VecDeque<Job>>,
     ready: Condvar,
-    busy: AtomicUsize,
     /// Newest job first. Right for artwork, where the most recent request is what's on screen.
     newest_first: bool,
 }
@@ -24,7 +19,7 @@ pub struct Pool {
 
 impl Pool {
     pub fn new(name: &str, threads: usize, newest_first: bool) -> Pool {
-        let inner = Arc::new(Inner { queue: Mutex::new(VecDeque::new()), ready: Condvar::new(), busy: AtomicUsize::new(0), newest_first });
+        let inner = Arc::new(Inner { queue: Mutex::new(VecDeque::new()), ready: Condvar::new(), newest_first });
         for index in 0..threads {
             let inner = inner.clone();
             std::thread::Builder::new()
@@ -45,7 +40,6 @@ impl Pool {
                                 }
                             }
                         };
-                        let _guard = BusyGuard(&inner.busy);
                         job();
                     }
                 })
@@ -57,10 +51,7 @@ impl Pool {
     pub fn spawn(&self, job: impl FnOnce() + Send + 'static) {
         #[cfg(test)]
         let job = crate::controller::test_loop::bind(job);
-        self.inner.busy.fetch_add(1, Ordering::AcqRel);
         self.inner.queue.lock().unwrap().push_back(Box::new(job));
         self.inner.ready.notify_one();
     }
-
-    pub fn busy(&self) -> bool { self.inner.busy.load(Ordering::Acquire) > 0 }
 }

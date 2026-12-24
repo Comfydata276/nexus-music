@@ -34,7 +34,6 @@ symphonia = { version = "0.6", default-features = false, features = [
 cpal = "0.18"
 rubato = "5"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
-md-5 = "0.11"
 sha2 = "0.11"
 directories = "6"
 fastrand = "2"
@@ -45,6 +44,9 @@ getrandom = "0.3"
 # Wipes a password or a session from memory when it is let go of (src/nexus/).
 zeroize = "1.8"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+
+[dev-dependencies]
+md-5 = "0.11"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
