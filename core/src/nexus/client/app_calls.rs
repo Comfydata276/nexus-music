@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::nexus::lyrics;
-use crate::nexus::{account::ReplyResult, asks, jam::history::past, line::{Kind, SharingPost}, queue, record, requests, write};
+use crate::nexus::{account::ReplyResult, asks, jam::history::past, line::{Kind, SharingPost}, quality, queue, record, requests, write};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct AppScope {
@@ -90,6 +90,7 @@ pub(super) enum Endpoint {
     StatsOverview,
     StatsLookback,
     Lyrics,
+    SongQuality,
     Grant,
     Delete,
     Requests,
@@ -107,6 +108,7 @@ impl Endpoint {
             events::stats::PATH => Self::StatsOverview,
             events::lookback::PATH => Self::StatsLookback,
             lyrics::PATH => Self::Lyrics,
+            quality::PATH => Self::SongQuality,
             account::GRANT => Self::Grant,
             account::DELETE_LISTENING_DATA => Self::Delete,
             requests::REQUESTS => Self::Requests,
@@ -128,6 +130,7 @@ impl Endpoint {
             Self::StatsOverview => events::stats::PATH,
             Self::StatsLookback => events::lookback::PATH,
             Self::Lyrics => lyrics::PATH,
+            Self::SongQuality => quality::PATH,
             Self::Grant => account::GRANT,
             Self::Delete => account::DELETE_LISTENING_DATA,
             Self::Requests => requests::REQUESTS,
@@ -145,6 +148,7 @@ impl Endpoint {
             Self::StatsOverview => (CALL_WITHIN_MS, events::stats::REPLY_BYTES),
             Self::StatsLookback => (CALL_WITHIN_MS, events::lookback::REPLY_BYTES),
             Self::Lyrics => (lyrics::WITHIN_MS, lyrics::ANSWER_BYTES),
+            Self::SongQuality => (CALL_WITHIN_MS, quality::ANSWER_BYTES),
             Self::Grant | Self::Delete | Self::DeletePastJam => (CALL_WITHIN_MS, account::SMALL_REPLY_MAX_BYTES),
             Self::PastJams => (CALL_WITHIN_MS, past::Pasts::MAX_DONE_BYTES),
             Self::PastJam => (CALL_WITHIN_MS, past::Told::MAX_DONE_BYTES),
@@ -162,6 +166,7 @@ impl Endpoint {
             Self::StatsOverview => account::read::<events::stats::Request>(bytes)?.head,
             Self::StatsLookback => account::read::<events::lookback::Request>(bytes)?.head,
             Self::Lyrics => account::read::<lyrics::Request>(bytes)?.head,
+            Self::SongQuality => account::read::<quality::Request>(bytes)?.head,
             Self::Grant => {
                 let ask = account::read::<account::GrantRequest>(bytes)?;
                 let account::GrantChange::DeleteListeningData { account, .. } = ask.change;
@@ -207,9 +212,9 @@ impl Endpoint {
             Self::StatsOverview => app_answer(events::stats::read_reply(status, body), scope, |_| None),
             Self::StatsLookback => app_answer(events::lookback::read_reply(status, body), scope, |_| None),
             Self::Grant => app_answer(account::read_reply::<account::GrantIssued>(status, body), scope, |_| None),
-            // Lyrics successes have no receipt and are checked in answer_for_app.
-            // Refusals use the same account envelope as other calls.
-            Self::Lyrics | Self::Delete => app_answer(account::read_reply::<SignedOut>(status, body), scope, |_| None),
+            // Lyrics and song quality successes have no receipt and are checked in
+            // answer_for_app. Refusals use the same account envelope as other calls.
+            Self::Lyrics | Self::SongQuality | Self::Delete => app_answer(account::read_reply::<SignedOut>(status, body), scope, |_| None),
             Self::PastJams => app_answer(account::read_reply::<past::Pasts>(status, body), scope, |_| None),
             Self::PastJam => app_answer(account::read_reply::<past::Told>(status, body), scope, |_| None),
             Self::DeletePastJam => app_answer(account::read_reply::<past::Deleted>(status, body), scope, |_| None),
@@ -348,6 +353,24 @@ impl Client {
         )
     }
 
+    /// The current online session has a confirmed origin with the list of what sound each file
+    /// holds ([`quality::Looks::begin`]'s `offered`).
+    pub fn song_quality_supported(&self) -> bool {
+        let Some(session) = self.app_session().filter(|s| s.verified && !s.offline) else { return false };
+        self.active_confirmed() && self.live.as_ref().and_then(|live| live.saved.as_ref()).is_some_and(|saved|
+            self.quality_hello.iter().any(|(at, id)| *at == saved.nexus && *id == session.scope.backend)
+        )
+    }
+
+    /// Whether an answer without a receipt is still for the session that asked: for the calls
+    /// whose answers have none.
+    pub(super) fn unstamped_current(&self, endpoint: Endpoint, scope: AppScope) -> bool {
+        match endpoint {
+            Endpoint::SongQuality => self.song_quality_supported() && self.app_session().is_some_and(|s| s.scope.same_session(scope)),
+            _ => self.lyrics_current(scope),
+        }
+    }
+
     pub(super) fn lyrics_current(&self, scope: AppScope) -> bool {
         self.lyrics_search_supported() && self.app_session().is_some_and(|s| s.scope.same_session(scope))
     }
@@ -356,6 +379,10 @@ impl Client {
         self.lyrics_hello.retain(|(at, _)| at != origin);
         if hello.does(lyrics::CAPABILITY) {
             self.lyrics_hello.push((origin.to_owned(), hello.id));
+        }
+        self.quality_hello.retain(|(at, _)| at != origin);
+        if hello.does(quality::CAPABILITY) {
+            self.quality_hello.push((origin.to_owned(), hello.id));
         }
         self.overview_hello.retain(|(at, _)| at != origin);
         if hello.does(events::stats::CAPABILITY) {
@@ -383,6 +410,9 @@ impl Client {
         }
         let Some(saved) = self.live.as_ref().and_then(|live| live.saved.as_ref()) else { return AppResult::Stopped };
         if matches!(endpoint, Endpoint::Lyrics) && !self.lyrics_search_supported() {
+            return AppResult::NotAvailable;
+        }
+        if matches!(endpoint, Endpoint::SongQuality) && !self.song_quality_supported() {
             return AppResult::NotAvailable;
         }
         if matches!(endpoint, Endpoint::Asks) && now.verified && !self.asks_supported() {
@@ -418,11 +448,15 @@ impl Client {
         } {
             return AppResult::Stopped;
         }
-        if matches!(endpoint, Endpoint::Lyrics) && status == 200 {
-            if !from.current || !self.lyrics_current(scope) || from.stamp.is_some_and(|id| id != scope.backend) {
+        if matches!(endpoint, Endpoint::Lyrics | Endpoint::SongQuality) && status == 200 {
+            if !from.current || !self.unstamped_current(endpoint, scope) || from.stamp.is_some_and(|id| id != scope.backend) {
                 return AppResult::Stopped;
             }
-            return if account::read::<lyrics::Answer>(body).is_ok() { AppResult::Checked } else { AppResult::Invalid };
+            let read = match endpoint {
+                Endpoint::SongQuality => account::read::<quality::Answer>(body).is_ok(),
+                _ => account::read::<lyrics::Answer>(body).is_ok(),
+            };
+            return if read { AppResult::Checked } else { AppResult::Invalid };
         }
         let (answer, scoped) = endpoint.answer(status, body, scope);
         if scoped && matches!(&answer, Outcome::Done(identity, _) if *identity != write) {

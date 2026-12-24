@@ -1178,6 +1178,7 @@ pub struct Client {
     asks_hello: Vec<(String, BackendId)>,
     asks_more_hello: Vec<(String, BackendId)>,
     lyrics_hello: Vec<(String, BackendId)>,
+    quality_hello: Vec<(String, BackendId)>,
     /// C61 (L1, L2): every app call from its post until the app has taken its result. Core is
     /// the only owner of a call's completion: each gets exactly one result, and it is kept
     /// here, with whether the call's deed was written, until the app says it has it. Lasts
@@ -1661,7 +1662,7 @@ impl Client {
         }
         match flight.what {
             Purpose::App { endpoint, scope, .. } if endpoint.sharing() => self.sharing_current(scope),
-            Purpose::App { endpoint: app_calls::Endpoint::Lyrics, scope, .. } => self.lyrics_current(scope),
+            Purpose::App { endpoint: endpoint @ (app_calls::Endpoint::Lyrics | app_calls::Endpoint::SongQuality), scope, .. } => self.unstamped_current(endpoint, scope),
             // C61 (K4): an Accept only while the press that asked for it is live.
             Purpose::RecapNotice { scope, accept: true } => self.recap_authority().is_some_and(|(current, _)| current == scope)
                 && self.accept_press_live(scope),

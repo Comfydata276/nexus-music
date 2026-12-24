@@ -17,6 +17,10 @@ use super::account::RequestHead;
 use super::wire::{self, BadMessage, Fields};
 use crate::ids;
 
+mod book;
+pub mod words;
+pub use book::{Book, Looks, NEW_SONG_MS};
+
 pub const PATH: &str = "/nexus/api/song-quality";
 /// In `hello`, where the server has the list.
 pub const CAPABILITY: &str = "song_quality";

@@ -4525,6 +4525,39 @@ fn lyrics_search_cancellation_is_not_a_report_about_the_server() {
     }
 }
 
+#[test]
+fn the_list_of_what_files_hold_is_asked_for_where_it_is_offered() {
+    use crate::nexus::quality::{self, Answer, Book, Looks};
+    let mut rig = Rig::new(DeviceKind::Pc);
+    let opening = rig.start(kept_signed_in(1));
+    let scope = rig.client.app_session().unwrap().scope;
+    let (mut looks, mut book) = (Looks::default(), Book::default());
+    assert!(looks.begin(&book, scope.head(), rig.client.song_quality_supported(), 0).is_none(), "the server has said nothing yet");
+    rig.reply(ask_to(&opening, proto::HELLO).id, hello_from(backend(), &[proto::HAS_ACCOUNTS, quality::CAPABILITY]));
+    let (number, request) = looks.begin(&book, scope.head(), rig.client.song_quality_supported(), 0).expect("offered");
+    let body = account::encode(&request).unwrap();
+    let send = |rig: &mut Rig, number| feature_post(rig, number, scope, quality::PATH, &body);
+    let out = send(&mut rig, 1);
+    let ask = only_ask(&out);
+    assert!(ask.url.ends_with("/nexus/api/song-quality"));
+    assert_eq!((ask.within_ms, ask.max_body), (CALL_WITHIN_MS, quality::ANSWER_BYTES));
+    let id = ask.id;
+    let isobar = "song:recording:bc26c623-4555-44ca-ac53-ea8d9851c0d9";
+    let answer = format!(r#"{{"list":"0123456789abcdef","upto":1,"more":false,"kinds":[{{"format":"ALAC","hz":96000,"bits":24,"lossless":true}}],"songs":[["{isobar}",900,0]]}}"#);
+    let out = rig.reply(id, (200, answer.clone().into_bytes()));
+    assert_eq!(app_result(&out, 1), Some(AppResult::Checked));
+    assert!(looks.ended(&mut book, number, account::read::<Answer>(answer.as_bytes()).ok(), 0));
+    assert_eq!(book.of(isobar, 900).and_then(|quality| quality.bits), Some(24));
+    // An answer that contradicts itself, and a server that has the list no longer.
+    let id = only_ask(&send(&mut rig, 2)).id;
+    assert_eq!(app_result(&rig.reply(id, (200, answer.replace(",900,0]", ",900,1]").into_bytes())), 2), Some(AppResult::Invalid));
+    let id = only_ask(&send(&mut rig, 3)).id;
+    let without = Hello::new(Version { major: 0, minor: 2, patch: 0 }, backend(), SPEAKS, &[proto::HAS_ACCOUNTS]).unwrap();
+    rig.client.heard_search_and_overview_hello(NEXUS, &without);
+    assert!(!rig.client.waits_for(id) && !rig.client.song_quality_supported());
+    assert_eq!(app_result(&send(&mut rig, 4), 4), Some(AppResult::NotAvailable));
+}
+
 /// The requests page of both apps asks through here.
 #[test]
 fn a_requests_call_is_sent_and_its_answer_read() {
