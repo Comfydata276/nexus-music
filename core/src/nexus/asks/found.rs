@@ -6,7 +6,8 @@ use super::{Album, FoundAlbum, FoundArtist, FoundSong, Mark, Refusal, Song, Trou
 use serde::Serialize;
 
 const REQUEST: &str = "Request a song or a whole album.";
-const COULD_NOT_LOOK: &str = "Couldn't look beyond your library just now.";
+/// Said also by an app whose question never left (nobody is signed in).
+pub const COULD_NOT_LOOK: &str = "Couldn't look beyond your library just now.";
 
 /// The app's own copy of the library, as it is asked here.
 pub trait Own {
