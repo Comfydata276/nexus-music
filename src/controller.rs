@@ -4636,7 +4636,7 @@ impl Controller {
         let map = self.track_view.borrow().map.clone();
         for (row, &index) in map.iter().enumerate() {
             let (Some(song), Some(mut track)) = (page.songs.get(index), self.tracks_model.row_data(row)) else { continue };
-            let unavailable = offline && !self.plays_offline(song);
+            let unavailable = crate::ids::not_in_library(song) || offline && !self.plays_offline(song);
             if std::mem::replace(&mut track.unavailable, unavailable) != unavailable {
                 self.tracks_model.set_row_data(row, track);
             }
@@ -4758,8 +4758,10 @@ impl Controller {
             self.selection_cursor.get().filter(|row| lit.contains(row)).or_else(|| lit.first().copied())
         };
         let Some(row) = row else { return };
-        if self.page.borrow().playlist.is_none() {
-            return;
+        match self.page.borrow().playlist.as_ref().map(|playlist| nexus_core::playlists::read_only(&playlist.id)) {
+            None => return,
+            Some(true) => return self.toast(crate::actions::READ_ONLY),
+            Some(false) => {}
         }
         self.open_track_menu(row, 0.0, 0.0);
         self.act_on_menu("remove-playlist");
@@ -4795,7 +4797,12 @@ impl Controller {
         };
         let songs: Vec<Song> = self.songs_on(&self.rows_for(row)).into_iter().map(|(_, song)| song).collect();
         let songs: Vec<Song> = songs.into_iter().filter(|s| s.radio_url.is_empty() && !s.id.is_empty()).collect();
+        let picked = !songs.is_empty();
+        let songs = crate::ids::in_library(songs);
         if songs.is_empty() {
+            if picked {
+                self.toast(crate::ids::NOT_IN_LIBRARY);
+            }
             return;
         }
         if target == "queue" {
@@ -4826,7 +4833,7 @@ impl Controller {
         );
         view.set_track_sort_custom(state.sort == 0);
         view.set_track_sort_descending(state.descending);
-        view.set_can_reorder(page.playlist.is_some() && state.is_default() && !page.pending);
+        view.set_can_reorder(page.playlist.as_ref().is_some_and(|playlist| !nexus_core::playlists::read_only(&playlist.id)) && state.is_default() && !page.pending);
         if !state.filter.trim().is_empty() && state.map.is_empty() {
             view.set_empty(format!("No songs here match “{}”.", state.filter.trim()).into());
         } else {
@@ -5178,12 +5185,19 @@ impl Controller {
     }
 
     pub fn track_row(&self, song: &Song) -> ui::Track {
+        // Said before the artist, so that no width cuts it off.
+        let missing = crate::ids::not_in_library(song);
+        let artist = match (missing, song.artist_label()) {
+            (false, artist) => artist.into(),
+            (true, "") => crate::ids::NOT_IN_LIBRARY.into(),
+            (true, artist) => slint::format!("{} · {artist}", crate::ids::NOT_IN_LIBRARY),
+        };
         ui::Track {
             lyric_match: false,
             lyric_line: SharedString::default(),
             id: song.id.as_str().into(),
             title: song.title.as_str().into(),
-            artist: song.artist_label().into(),
+            artist,
             artist_id: song.artist_id.as_str().into(),
             album: song.album.as_str().into(),
             album_id: song.album_id.as_str().into(),
@@ -5199,7 +5213,7 @@ impl Controller {
             playing: false,
             progress: self.downloads.borrow().progress_of(&song.id),
             selected: false,
-            unavailable: self.is_offline() && !self.plays_offline(song),
+            unavailable: missing || self.is_offline() && !self.plays_offline(song),
             removing: false,
             downloaded: self.downloads.borrow().has(&song.id),
         }

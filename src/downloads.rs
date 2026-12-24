@@ -1256,7 +1256,7 @@ impl Controller {
             let wanted: Vec<Song> = songs
                 .into_iter()
                 .filter(|s| {
-                    s.radio_url.is_empty() && !downloads.has(&s.id) && !downloads.queued(&s.id)
+                    s.radio_url.is_empty() && !crate::ids::not_in_library(s) && !downloads.has(&s.id) && !downloads.queued(&s.id)
                         && !downloads.cancelled.contains(&s.id) && seen.insert(s.id.clone())
                 })
                 .collect();
@@ -2220,16 +2220,18 @@ impl Controller {
             view.set_download_progress(downloads.batch_progress());
             return;
         }
-        let offered = !page.songs.is_empty()
+        let offered = page.songs.iter().any(|song| !crate::ids::not_in_library(song))
             && (page.playlist.is_some() || matches!(self.current_route(), Some(Route::Album(_)) | Some(Route::Liked)));
         view.set_can_download(offered);
-        let saved = page.songs.iter().filter(|s| downloads.has(&s.id)).count();
-        let partial: f32 = page.songs.iter().map(|s| downloads.progress_of(&s.id).max(0.0)).sum();
-        let busy = page.songs.iter().any(|s| downloads.queued(&s.id));
-        view.set_download_state(if busy { 1 } else if saved == page.songs.len() && saved > 0 { 2 } else { 0 });
+        // (An entry that isn't in the library is no part of it: there is nothing to save.)
+        let songs: Vec<&Song> = page.songs.iter().filter(|song| !crate::ids::not_in_library(song)).collect();
+        let saved = songs.iter().filter(|s| downloads.has(&s.id)).count();
+        let partial: f32 = songs.iter().map(|s| downloads.progress_of(&s.id).max(0.0)).sum();
+        let busy = songs.iter().any(|s| downloads.queued(&s.id));
+        view.set_download_state(if busy { 1 } else if saved == songs.len() && saved > 0 { 2 } else { 0 });
         view.set_download_done(saved as i32);
-        view.set_download_total(page.songs.len() as i32);
-        view.set_download_progress((saved as f32 + partial) / page.songs.len().max(1) as f32);
+        view.set_download_total(songs.len() as i32);
+        view.set_download_progress((saved as f32 + partial) / songs.len().max(1) as f32);
     }
 
     /// The button was pressed: cancel what's under way, download what's missing, or remove it
@@ -2239,7 +2241,7 @@ impl Controller {
             let ids: Vec<String> = self.downloads.borrow().waiting().into_iter().map(|song| song.id).collect();
             return self.cancel_page_downloads(ids, None);
         }
-        let songs = self.page.borrow().songs.clone();
+        let songs = crate::ids::in_library(self.page.borrow().songs.clone());
         let collection = self.page_collection();
         let (all_saved, waiting) = {
             let downloads = self.downloads.borrow();

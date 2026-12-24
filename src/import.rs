@@ -223,7 +223,7 @@ pub fn run(
         .playlists()
         .map_err(|e| e.to_string())?
         .into_iter()
-        .filter(|p| !nexus_core::playlists::unlisted(&p.name, false) && (p.owner.is_empty() || p.owner.to_lowercase() == mine))
+        .filter(|p| !nexus_core::playlists::unlisted(&p.name, false) && !nexus_core::playlists::read_only(&p.id) && (p.owner.is_empty() || p.owner.to_lowercase() == mine))
         .map(|p| (name_of(&p.name), p.id))
         .collect();
     let mut reports = Vec::new();

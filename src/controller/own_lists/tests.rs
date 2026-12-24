@@ -929,6 +929,103 @@ fn c59_closing_a_reading_ahead_of_a_click_never_overwrites_a_newer_copy() {
     assert_eq!(rig.on_disk(PLAYLIST), Some(ids(&["alder"])), "disk: the old list written over the newer");
 }
 
+/// An entry of a playlist whose song isn't in the library (Aurral: no file, an id of the
+/// playlist's own) is on the page and dimmed, can be moved and taken out, and is left out of
+/// everything that would ask the server for the song.
+#[test]
+fn an_entry_that_is_not_in_the_library_is_shown_and_never_asked_for() {
+    const GONE: &str = "shared-song:6f0d2f2e:81c0a9f8";
+    let rig = Rig::new(&[], &["alder", GONE, "birch"]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Playlist("p".into()), &["alder", GONE, "birch"]);
+    let row = |id: &str| ctl.tracks_model.row_data(rig.row_of(id)).unwrap();
+    assert!(row(GONE).unavailable && !row("alder").unavailable);
+    assert_eq!(row(GONE).artist, "Not in your library · Wren");
+    ctl.redraw_unavailable();
+    assert!(row(GONE).unavailable, "a look at what plays offline lit it");
+    let queue = || -> Vec<String> {
+        let pb = ctl.playback.borrow();
+        pb.order.iter().map(|&at| pb.queue[at].id.clone()).collect()
+    };
+
+    // Pressed: it says so, and nothing plays.
+    ctl.play_page_track(rig.row_of(GONE));
+    assert_eq!((rig.toast().as_str(), queue().len()), ("Not in your library", 0));
+    // The song after it: that one, with the places of both as they are on the page.
+    ctl.play_page_track(rig.row_of("birch"));
+    {
+        let pb = ctl.playback.borrow();
+        assert_eq!(pb.current().map(|song| song.id.as_str()), Some("birch"));
+        assert_eq!(pb.origins, [Some(0), Some(2)]);
+    }
+    assert_eq!(queue(), ids(&["alder", "birch"]));
+    // Its menu: only the way out of the playlist; several together are queued without it.
+    ctl.open_track_menu(rig.row_of(GONE), 0., 0.);
+    let offered = |ctl: &Controller| ctl.ui.global::<ui::Menu>().get_entries().iter().map(|entry| entry.id.to_string()).collect::<Vec<_>>();
+    assert_eq!(offered(ctl), ["remove-playlist"]);
+    ctl.set_selection([rig.row_of("alder"), rig.row_of(GONE)].into());
+    ctl.open_track_menu(rig.row_of(GONE), 0., 0.);
+    ctl.menu_activated("add-queue");
+    rig.settle();
+    assert_eq!(queue(), ids(&["alder", "birch", "alder"]));
+    // The heart; the download button, which counts the two there are.
+    ctl.toggle_song_star(&song(GONE));
+    rig.settle();
+    assert_eq!((rig.toast().as_str(), rig.asked("/rest/star")), ("Not in your library", 0));
+    assert_eq!(ctl.ui.global::<ui::View>().get_download_total(), 2);
+    ctl.toggle_page_download();
+    assert!(ctl.downloads.borrow().progress_of(GONE) < 0.0);
+
+    // The phone puts it first and one more after it: neither joins the queue.
+    rig.lib().playlist = ids(&["shared-song:6f0d2f2e:0b", GONE, "alder", "birch"]);
+    rig.later(31_000);
+    ctl.own_list_tick();
+    rig.until("the phone's change taken in", |_| rig.shown().len() == 4);
+    rig.settle();
+    assert!(queue().iter().all(|id| !id.starts_with("shared-song:")), "{:?}", queue());
+    // Taken out like any other.
+    ctl.open_track_menu(rig.row_of(GONE), 0., 0.);
+    ctl.menu_activated("remove-playlist");
+    rig.until("taken out", |_| rig.lib().playlist.len() == 3);
+    rig.settle();
+    assert_eq!(rig.lib().playlist, ids(&["shared-song:6f0d2f2e:0b", "alder", "birch"]));
+}
+
+/// A playlist the server makes by itself is played, queued and downloaded like any other;
+/// nothing offers to change it, and what is tried all the same is said and not sent.
+#[test]
+fn a_playlist_the_server_makes_cannot_be_edited() {
+    const FLOW: &str = "flow:6f0d2f2e";
+    let rig = Rig::new(&[], &["alder", "birch"]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Playlist("p".into()), &["alder", "birch"]);
+    let view = ctl.ui.global::<ui::View>();
+    let offered = || ctl.ui.global::<ui::Menu>().get_entries().iter().map(|entry| entry.id.to_string()).collect::<Vec<_>>();
+    assert!(view.get_can_reorder());
+    ctl.open_header_menu(0., 0.);
+    assert!(offered().contains(&"rename".to_string()) && offered().contains(&"delete".to_string()));
+
+    ctl.page.borrow_mut().playlist.as_mut().unwrap().id = FLOW.into();
+    ctl.rebuild_tracks();
+    assert!(!view.get_can_reorder());
+    ctl.open_header_menu(0., 0.);
+    assert!(offered().contains(&"add-queue".to_string()));
+    assert!(!offered().contains(&"rename".to_string()) && !offered().contains(&"delete".to_string()));
+    ctl.open_track_menu(0, 0., 0.);
+    assert!(offered().contains(&"add-queue".to_string()) && !offered().contains(&"remove-playlist".to_string()));
+    ctl.set_selection([0, 1].into());
+    ctl.open_track_menu(0, 0., 0.);
+    assert!(!offered().contains(&"remove-playlist".to_string()));
+    ctl.remove_selection();
+    assert!(rig.toast().contains("can't be changed"), "{}", rig.toast());
+    // Dropped on it in the side bar.
+    ctl.add_to_playlist(FLOW.into(), vec![song("cedar")]);
+    rig.settle();
+    assert!(rig.toast().contains("can't be changed"), "{}", rig.toast());
+    assert_eq!(rig.asked("/rest/updatePlaylist") + rig.asked("/rest/createPlaylist"), 0);
+    assert_eq!(rig.lib().playlist, ids(&["alder", "birch"]));
+}
+
 /// A5 (MUST 7): a song's menu left open while the phone reorders the playlist removes that
 /// song, not the one now in its old place; if it has gone, nothing is removed and the person
 /// is told; a selection's menu the same. On 3871d3b the remembered row was removed.

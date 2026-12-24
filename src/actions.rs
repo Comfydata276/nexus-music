@@ -9,6 +9,9 @@ use crate::controller::{Controller, Route, with};
 use crate::subsonic::Song;
 use crate::ui;
 
+/// Said for a playlist the server makes by itself: its songs are not a person's to change.
+pub(crate) const READ_ONLY: &str = "Your music server makes this playlist itself, so it can't be changed.";
+
 /// What a context menu was opened on.
 #[derive(Clone, Default)]
 pub enum Target {
@@ -311,6 +314,15 @@ impl Controller {
             return;
         }
         let icons = self.ui.global::<ui::Icons>();
+        // Nor is an entry whose song isn't in the library, but for taking it out.
+        if crate::ids::not_in_library(&song) {
+            if playlist.is_some() {
+                let title = song.title.clone();
+                let entries = vec![self.entry("remove-playlist", "Remove from this playlist", icons.get_trash_2())];
+                self.open_menu(Target::Song { song, playlist, upcoming, opened_on }, &title, entries, x, y);
+            }
+            return;
+        }
         let mut entries = vec![
             self.entry("play-next", "Play next", icons.get_list_start()),
             self.entry("add-queue", "Add to queue", icons.get_list_end()),
@@ -450,7 +462,7 @@ impl Controller {
             let playlist = {
                 let page = self.page.borrow();
                 let ids: Vec<&str> = page.songs.iter().map(|song| song.id.as_str()).collect();
-                page.playlist.as_ref().map(|p| {
+                page.playlist.as_ref().filter(|p| !nexus_core::playlists::read_only(&p.id)).map(|p| {
                     (p.id.clone(), nexus_core::own_lists::chosen_at(&ids, chosen.iter().map(|(index, _)| *index)))
                 })
             };
@@ -469,7 +481,7 @@ impl Controller {
             let Some(song) = page.songs.get(index).cloned() else { return };
             let ids: Vec<&str> = page.songs.iter().map(|song| song.id.as_str()).collect();
             let chosen = nexus_core::own_lists::chosen_at(&ids, [index]).pop();
-            (song, page.playlist.as_ref().zip(chosen).map(|(p, chosen)| (p.id.clone(), chosen)))
+            (song, page.playlist.as_ref().filter(|p| !nexus_core::playlists::read_only(&p.id)).zip(chosen).map(|(p, chosen)| (p.id.clone(), chosen)))
         };
         self.song_menu(song, playlist, None, x, y);
     }
@@ -520,10 +532,13 @@ impl Controller {
                 });
                 entries.push(self.entry("download", "Download", icons.get_download()));
                 entries.push(self.entry("export", "Export as CSV", icons.get_file_down()));
-                entries.push(self.entry("rename", "Rename", icons.get_pencil()));
-                let mut delete = self.entry("delete", "Delete playlist", icons.get_trash_2());
-                delete.danger = true;
-                entries.push(delete);
+                // (One Aurral makes is Aurral's to change.)
+                if !nexus_core::playlists::read_only(id) {
+                    entries.push(self.entry("rename", "Rename", icons.get_pencil()));
+                    let mut delete = self.entry("delete", "Delete playlist", icons.get_trash_2());
+                    delete.danger = true;
+                    entries.push(delete);
+                }
             }
             _ => {}
         }
@@ -636,10 +651,11 @@ impl Controller {
             self.entry("pl-new", "New playlist", icons.get_plus()),
         ];
         let playlists = self.playlists.borrow();
-        if !playlists.is_empty() {
+        let open = || playlists.iter().filter(|playlist| !nexus_core::playlists::read_only(&playlist.id));
+        if open().next().is_some() {
             entries.push(self.separator());
         }
-        for playlist in playlists.iter() {
+        for playlist in open() {
             entries.push(self.entry(&format!("pl:{}", playlist.id), &playlist.name, icons.get_list_music()));
         }
         let menu = self.ui.global::<ui::Menu>();
@@ -676,12 +692,22 @@ impl Controller {
                 ctl.toast(e.to_string())
             }
         };
+        // Whatever is asked of them, entries with no song of the library behind them are left out.
         let then: Then = Box::new(then);
         let otherwise: Otherwise = Box::new(otherwise);
+        let finish = move |ctl: &Rc<Controller>, result: crate::subsonic::ApiResult<Vec<Song>>, then: Then, otherwise: Otherwise| {
+            let listed = result.as_ref().is_ok_and(|songs| !songs.is_empty());
+            let result = result.map(crate::ids::in_library);
+            if listed && result.as_ref().is_ok_and(Vec::is_empty) {
+                otherwise(ctl);
+                return ctl.toast(crate::ids::NOT_IN_LIBRARY);
+            }
+            finish(ctl, result, then, otherwise)
+        };
         match target {
             Target::None | Target::Request { .. } => otherwise(self),
             Target::Song { song, .. } => then(self, vec![song]),
-            Target::Songs { songs, .. } => then(self, songs),
+            Target::Songs { songs, .. } => finish(self, Ok(songs), then, otherwise),
             Target::Album { id, .. } => self.request(
                 move |client| client.album(&id).map(|a| a.songs),
                 move |ctl, result| finish(ctl, result, then, otherwise),
@@ -980,7 +1006,8 @@ impl Controller {
             ("star-all", Target::Songs { songs, .. }) | ("unstar-all", Target::Songs { songs, .. }) => {
                 let like = id == "star-all";
                 // Only the songs this changes anything for, each once.
-                let chosen: Vec<Song> = songs.iter().filter(|song| self.is_starred(song) != like).cloned().collect();
+                let chosen: Vec<Song> = songs.iter()
+                    .filter(|song| self.is_starred(song) != like && !crate::ids::not_in_library(song)).cloned().collect();
                 let chosen = crate::ids::one_of_each(chosen, |song| &song.id);
                 let changed = chosen.len();
                 self.set_song_stars(chosen, like);
@@ -1587,6 +1614,9 @@ impl Controller {
         if self.refuse_playlist_edit_offline() {
             return;
         }
+        if nexus_core::playlists::read_only(&playlist_id) {
+            return self.toast(READ_ONLY);
+        }
         let id = playlist_id.clone();
         // The add ends in words by the limit from this press, check and add together (C66).
         let name = self.listening_playlist_name(&playlist_id).unwrap_or_else(|| "playlist".into());
@@ -1923,6 +1953,9 @@ impl Controller {
         }
         if !song.radio_url.is_empty() {
             return self.toast("Radio stations can't be added to Liked songs");
+        }
+        if crate::ids::not_in_library(song) {
+            return self.toast(crate::ids::NOT_IN_LIBRARY);
         }
         let starred = !self.is_starred(song);
         self.press_likes(std::slice::from_ref(song), starred);

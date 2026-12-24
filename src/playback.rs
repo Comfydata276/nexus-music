@@ -663,6 +663,20 @@ impl Controller {
             Some(from) => (from.key, vec![None; songs.len()], Vec::new()),
             None => (String::new(), vec![None; songs.len()], Vec::new()),
         };
+        // What stands for a song that isn't in the library is passed over; chosen itself, it says so.
+        let (songs, origins, start) = if songs.iter().any(crate::ids::not_in_library) {
+            if asked == Asked::Song && songs.get(start).is_some_and(crate::ids::not_in_library) {
+                return self.toast(crate::ids::NOT_IN_LIBRARY);
+            }
+            let before = songs.iter().take(start).filter(|song| !crate::ids::not_in_library(song)).count();
+            let (kept, kept_origins): (Vec<_>, Vec<_>) = songs.into_iter().zip(origins).filter(|(song, _)| !crate::ids::not_in_library(song)).unzip();
+            if kept.is_empty() {
+                return self.toast(crate::ids::NOT_IN_LIBRARY);
+            }
+            (kept, kept_origins, before)
+        } else {
+            (songs, origins, start)
+        };
         if self.in_a_jam() {
             let (all, context, from) = (songs.clone(), context.to_owned(), from.clone());
             let played_from = (!source.is_empty()).then(|| PlayFrom { key: source.clone(), rows: origins.iter().flatten().copied().collect(), list: source_list.clone() });
@@ -3540,8 +3554,9 @@ impl Controller {
             };
             let offline = self.is_offline();
             let downloads = self.downloads.borrow();
-            // Offline, a song that isn't downloaded can't join the queue.
-            let song_at = |place: usize| songs.get(place).filter(|song| !offline || downloads.has(&song.id)).cloned();
+            // Offline, a song that isn't downloaded can't join the queue; nor, ever, an entry
+            // with no song of the library behind it.
+            let song_at = |place: usize| songs.get(place).filter(|song| !crate::ids::not_in_library(song) && (!offline || downloads.has(&song.id))).cloned();
             let turn = pb.turn;
             let lost = pb.lost_place.filter(|&(noted, _)| noted == turn).map(|(_, lost)| lost);
             let (lineup, lost) = follow_list(lineup, pb.shuffle, &pb.source_list, &moved, &arrivals, &view, lost, &song_at, &mut |n| fastrand::usize(..n.max(1)));
