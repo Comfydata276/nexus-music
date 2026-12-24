@@ -400,6 +400,7 @@ impl Controller {
         self.settings.borrow_mut().offline = false;
         self.save_settings();
         self.sync_offline();
+        self.look_for_an_update_again();
         true
     }
 

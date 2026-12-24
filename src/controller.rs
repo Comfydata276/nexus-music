@@ -706,6 +706,8 @@ pub struct Controller {
     pub tick_timer: slint::Timer,
     update_timer: slint::Timer,
     update_retry_timer: slint::Timer,
+    /// A check for an update out of turn (`look_for_an_update_again`), waiting until it may be made.
+    update_again_timer: slint::Timer,
     automatic_update_in_flight: Cell<bool>,
     /// Changes waiting to be sent to the server.
     pub pending: RefCell<Vec<crate::offline::Pending>>,
@@ -918,6 +920,7 @@ impl Controller {
             tick_timer: slint::Timer::default(),
             update_timer: slint::Timer::default(),
             update_retry_timer: slint::Timer::default(),
+            update_again_timer: slint::Timer::default(),
             automatic_update_in_flight: Cell::new(false),
             pending: RefCell::default(),
             sending: RefCell::default(),
@@ -2021,6 +2024,27 @@ impl Controller {
                 }
             });
         });
+    }
+
+    /// A check out of turn, by itself: a sign-in failed, or Offline mode has ended. The ordinary
+    /// ones are 6 hours apart, one that failed too, and the sign-in screen has no "Check for
+    /// updates": what repairs signing in must not be that long in coming. Core says when it may
+    /// be made; asked for again meanwhile, it is still the one.
+    pub(crate) fn look_for_an_update_again(&self) {
+        {
+            let settings = self.settings.borrow();
+            if !settings.check_updates || settings.offline {
+                return;
+            }
+        }
+        self.update_again_timer.start(slint::TimerMode::SingleShot, self.update_checker.again_delay(), || {
+            with(|ctl| ctl.check_for_updates(false));
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn an_update_is_to_be_looked_for(&self) -> bool {
+        self.update_again_timer.running()
     }
 
     /// Puts `release` on offer: in About, on the sign-in screen, and as the dot on the cog.
@@ -3718,6 +3742,7 @@ impl Controller {
         self.set_offline_mode(on);
         if changed && !on {
             diagnostics::offline_changed(false);
+            self.look_for_an_update_again();
         }
     }
 

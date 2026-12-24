@@ -202,6 +202,7 @@ fn release_checks_share_a_rate_limit_across_workers() {
     let api = Server::new(move |_| answer("403 Forbidden",
         &format!("X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: {reset}\r\n"), ""));
     let checker = Checker::default();
+    assert!(checker.again_delay().is_zero());
     let check = || api.check(Duration::from_secs(4));
     let CheckOutcome::Limited(recorded) = checker.check_with(true, check) else {
         panic!("expected a rate limit");
@@ -209,6 +210,7 @@ fn release_checks_share_a_rate_limit_across_workers() {
     let limit = recorded.limit;
     assert!(recorded.changed);
     assert_eq!(checker.automatic_retry_delay(), None);
+    assert!(checker.again_delay() > Duration::from_secs(500), "a check out of turn keeps the hold too");
     assert_eq!(limit.until(), reset);
     assert_eq!(checker.before(false), update::CheckDecision::Skip);
     assert_eq!(checker.before(true), update::CheckDecision::Show(limit));

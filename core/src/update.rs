@@ -384,11 +384,24 @@ pub struct RecordedRateLimit {
     pub changed: bool,
 }
 
+/// How long after a check another may be made out of turn ([`CheckBackoff::again_at`]), and how
+/// long after one that got no answer (the PC's network was not up yet, say).
+const AGAIN_SECONDS: i64 = 600;
+const AGAIN_AFTER_NO_ANSWER_SECONDS: i64 = 60;
+
+/// The last check sent: when, and whether a list of releases came back.
+#[derive(Debug, Clone, Copy)]
+struct LastCheck {
+    at: i64,
+    answered: bool,
+}
+
 /// In-memory hold shared by all update channels and triggers for this run of the app.
 #[derive(Debug, Default)]
 pub struct CheckBackoff {
     limit: Option<RateLimit>,
     retry_automatic: bool,
+    last: Option<LastCheck>,
 }
 
 impl CheckBackoff {
@@ -414,6 +427,32 @@ impl CheckBackoff {
         self.limit = Some(limit);
         self.retry_automatic |= !manual;
         RecordedRateLimit { limit, changed: previous != Some(limit) }
+    }
+
+    /// A check is being sent.
+    pub fn sent(&mut self, now: i64) {
+        self.last = Some(LastCheck { at: now, answered: false });
+    }
+
+    /// The check last sent was answered with what is published.
+    pub fn answered(&mut self) {
+        if let Some(last) = &mut self.last {
+            last.answered = true;
+        }
+    }
+
+    /// The Unix time from which a check out of turn may be made: now, or later. The ordinary ones
+    /// are hours apart. One out of turn is for somebody who can't sign in, or whose Offline mode
+    /// has just ended: what repairs signing in may have been published since, or the last check
+    /// may never have got out. However often it is asked for, checks stay their distance apart, and
+    /// GitHub's hold is kept.
+    pub fn again_at(&self, now: i64) -> i64 {
+        let held = self.active_limit(now).map_or(now, RateLimit::until);
+        // (A last check in the future: the clock was set back.)
+        let spaced = self.last.filter(|last| last.at <= now).map_or(now, |last| {
+            last.at.saturating_add(if last.answered { AGAIN_SECONDS } else { AGAIN_AFTER_NO_ANSWER_SECONDS })
+        });
+        now.max(held).max(spaced)
     }
 
     /// The pending automatic retry's Unix time. If the hold expired, it is due now.
@@ -527,6 +566,29 @@ mod rate_limit_tests {
         let next = rate_limit(429, RateLimitHeaders { retry_after: Some("120"), ..Default::default() }, later.until()).unwrap();
         assert!(backoff.remember(next, later.until(), false).changed);
         assert_eq!(backoff.automatic_retry_at(later.until()), Some(next.until()));
+    }
+
+    #[test]
+    fn a_check_out_of_turn_keeps_its_distance_from_the_last_one() {
+        let mut backoff = CheckBackoff::default();
+        assert_eq!(backoff.again_at(NOW), NOW, "none was made in this run (Offline mode)");
+        backoff.sent(NOW);
+        assert_eq!(backoff.again_at(NOW + 5), NOW + 60, "no answer yet, or none that came");
+        assert_eq!(backoff.again_at(NOW + 60), NOW + 60);
+        assert_eq!(backoff.again_at(NOW + 90), NOW + 90, "long enough ago: at once");
+        backoff.answered();
+        assert_eq!(backoff.again_at(NOW + 90), NOW + 600, "it said what is published");
+        assert_eq!(backoff.again_at(NOW + 7000), NOW + 7000);
+        // Each one sent counts from its own time, whatever the one before it brought.
+        backoff.sent(NOW + 7000);
+        assert_eq!(backoff.again_at(NOW + 7001), NOW + 7060);
+        // GitHub's hold is kept when it is the longer.
+        let limit = |seconds| rate_limit(429, RateLimitHeaders { retry_after: Some(seconds), ..Default::default() }, NOW + 7000).unwrap();
+        backoff.remember(limit("30"), NOW + 7000, true);
+        assert_eq!(backoff.again_at(NOW + 7001), NOW + 7060);
+        backoff.remember(limit("900"), NOW + 7000, true);
+        assert_eq!(backoff.again_at(NOW + 7001), NOW + 7900);
+        assert_eq!(backoff.again_at(NOW - 86400), NOW - 86400, "the clock was set back");
     }
 
     #[test]

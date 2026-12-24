@@ -3,6 +3,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::Duration;
 
 use slint::platform::Key;
 use slint::ComponentHandle;
@@ -117,4 +118,38 @@ fn that_it_starts_fresh_is_not_said_again_after_a_sign_in() {
     assert!(app.get_signed_in() && !app.get_starts_fresh());
     ctl.leave("");
     assert!(!app.get_signed_in() && !app.get_starts_fresh(), "signed out in the same run");
+}
+
+/// An update is looked for again when Offline mode ends, and not over and over. (In the tests a
+/// check gets no answer, and none asks GitHub: `Checker::check`.)
+#[test]
+fn an_update_is_looked_for_when_offline_mode_ends_and_not_against_the_settings() {
+    let window = crate::controller::test_loop::take();
+    let shown = Shown::new("nexus-update-again", 820.0, 560.0);
+    let ctl = &shown.ctl;
+    ctl.ui.global::<ui::App>().set_signed_in(false);
+    // Once one was made, the next has to wait.
+    let made = || !ctl.update_checker.again_delay().is_zero();
+
+    ctl.settings.borrow_mut().offline = true;
+    ctl.look_for_an_update_again();
+    assert!(!ctl.an_update_is_to_be_looked_for(), "Offline mode is on");
+    ctl.settings.borrow_mut().check_updates = false;
+    ctl.switch_offline(false);
+    assert!(!ctl.an_update_is_to_be_looked_for(), "automatic checks are switched off");
+
+    ctl.settings.borrow_mut().check_updates = true;
+    ctl.settings.borrow_mut().offline = true;
+    ctl.switch_offline(false);
+    assert!(ctl.an_update_is_to_be_looked_for());
+    shown.settle();
+    while ctl.automatic_update_in_flight.get() {
+        window.jobs.recv_timeout(Duration::from_secs(10)).expect("the check's end")();
+    }
+    assert!(made() && !ctl.an_update_is_to_be_looked_for());
+
+    // Asked for again at once: it waits, and nothing is sent meanwhile.
+    ctl.look_for_an_update_again();
+    shown.settle();
+    assert!(ctl.an_update_is_to_be_looked_for() && !ctl.automatic_update_in_flight.get());
 }

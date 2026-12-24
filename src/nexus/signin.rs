@@ -2389,7 +2389,12 @@ fn show(shown: Shown) {
     let settings = ui.global::<ui::Settings>();
     app.set_nexus_starting(false);
     let form = &shown.sign_in;
+    let failed = app.get_login_busy() && form.state.is_error();
     app.set_login_busy(form.state == SignInState::Working);
+    // It may be this version that can't sign in: is there a newer one by now?
+    if failed {
+        crate::controller::with(|ctl| ctl.look_for_an_update_again());
+    }
     let (error, note) = login_lines(form);
     let expired = form.wait_s.is_some() && app.get_login_wait() == 0 && WAIT.with(|slot| slot.borrow().is_some());
     app.set_login_error(if expired { "" } else { error }.into());
@@ -2497,6 +2502,9 @@ fn show(shown: Shown) {
 
 #[cfg(test)]
 mod offhold_tests;
+
+#[cfg(test)]
+mod failed_tests;
 
 #[cfg(test)]
 mod tests {

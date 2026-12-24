@@ -276,7 +276,17 @@ impl Checker {
         self.backoff.lock().unwrap().take_automatic_retry(chrono::Utc::now().timestamp())
     }
 
+    /// How long until a check out of turn may be made (core's `again_at`): none, when at once.
+    pub fn again_delay(&self) -> Duration {
+        let now = chrono::Utc::now().timestamp();
+        Duration::from_secs((self.backoff.lock().unwrap().again_at(now) - now) as u64)
+    }
+
     pub fn check(&self, beta: bool, manual: bool) -> CheckOutcome {
+        // No test asks GitHub: there a check gets no answer.
+        if cfg!(test) {
+            return self.check_with(manual, || Err(CheckError::Request));
+        }
         self.check_with(manual, || check_at(&agent(), DETAILS, &check_url(beta), Duration::from_secs(20), beta))
     }
 
@@ -285,12 +295,18 @@ impl Checker {
         if let update::CheckDecision::Show(limit) = self.before(true) {
             return CheckOutcome::Held(limit);
         }
+        self.backoff.lock().unwrap().sent(chrono::Utc::now().timestamp());
         match fetch() {
             Err(CheckError::RateLimited(limit)) => {
                 let recorded = self.backoff.lock().unwrap().remember(limit, chrono::Utc::now().timestamp(), manual);
                 CheckOutcome::Limited(recorded)
             }
-            result => CheckOutcome::Finished(result),
+            result => {
+                if result.is_ok() {
+                    self.backoff.lock().unwrap().answered();
+                }
+                CheckOutcome::Finished(result)
+            }
         }
     }
 }
