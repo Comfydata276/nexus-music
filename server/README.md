@@ -94,8 +94,10 @@ up without a change to the song itself, so the worker revisits existing lyrics o
 details: kHz, bit depth, and whether an M4A is Apple Lossless. Without it the apps show none of
 those. Nexus takes them from Aurral's own list of its songs. For M4A files, where that list is
 not reliable, it reads the first few kilobytes of the file through Aurral, once for each file.
-FLAC and MP3 are done within a minute or two; M4A at about two a second. New songs follow
-within about five minutes, and once a day the whole list is read again. The facts are in
+It asks Aurral once a second, so that it and the lyrics together stay within what Aurral lets
+one login ask. The first time, 10,000 FLAC and MP3 songs take about two minutes and 10,000 M4A
+about six hours. New songs follow within about five minutes, and once a day the whole list is
+read again. The facts are in
 `song-quality.db` beside `nexus.db`. It can be left out of backups. A damaged one is set aside
 as `song-quality.db.damaged` and made again without anybody's help. The page shows progress
 under the lyric search. Apps ask with `POST /nexus/api/song-quality` where `hello` has

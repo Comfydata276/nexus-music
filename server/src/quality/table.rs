@@ -16,7 +16,7 @@ use crate::{accounts::setup::random, store::cache};
 pub const FILE: &str = "song-quality.db";
 const MARK: i64 = 0x4e58_5351; // NXSQ
 /// Of the table, and of the rules by which facts are made: another number and it starts anew.
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
 /// Room for the ids in one answer; the rest of it is for the kinds and the numbers.
 const IDS_BYTES: usize = 128 * 1024;
 

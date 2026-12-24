@@ -3,8 +3,13 @@
 
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
-use crate::{accounts::session::Clock, lyrics::{index::MAX_SONGS, source::{Failure, Reader}, worker::{DAY, POLL, delay, idle_seconds, list_again, pause, rest}}, store::cache};
+use crate::{accounts::session::Clock, lyrics::{index::MAX_SONGS, source::{APART, ASKED_AT_MOST, COUNTED_OVER, Failure, Reader}, worker::{DAY, POLL, delay, idle_seconds, list_again, pause, rest}}, store::cache};
 use super::{Shared, header, list, table::{self, Table}};
+
+/// The least time from one question to the next. The lyrics are read with the same login: both
+/// together stay within what Aurral lets it ask.
+const SLOWLY: Duration = Duration::from_secs(1);
+const _: () = assert!(COUNTED_OVER.as_millis() / SLOWLY.as_millis() + COUNTED_OVER.as_millis() / APART.as_millis() <= ASKED_AT_MOST);
 
 pub struct Worker {
     pub dir: PathBuf,
@@ -17,6 +22,7 @@ impl Worker {
     fn now(&self) -> u64 { (self.clock)() / 1000 }
 
     pub async fn run(mut self) {
+        self.reader = self.reader.slowed(SLOWLY);
         let mut failures = 0;
         loop {
             let Err(error) = self.fill(&mut failures).await;

@@ -10,7 +10,7 @@
 //!   words are the same, so one of them is read and indexed.
 use std::{collections::{BTreeMap, BTreeSet}, fs, io::Read, path::Path, time::Duration};
 
-use axum::http::{Method, header::CONTENT_RANGE};
+use axum::http::{Method, header::{CONTENT_RANGE, RETRY_AFTER}};
 use http_body_util::{BodyExt, Limited};
 use nexus_core::{ids, library::{NEVER_SINCE_MS, Stamp}, nexus::{account::MusicSalt, music::{SaltedToken, sign_in_refused}}, text::encode};
 use serde::Deserialize;
@@ -23,6 +23,12 @@ use crate::{accounts::{session::{Accounts, Clock}, setup::random}, music::{Music
 use super::index::{MAX_BODY, MAX_SONGS};
 
 const PAGE: usize = 200;
+/// The least time from one question to the next, for the lyrics.
+pub(crate) const APART: Duration = Duration::from_millis(250);
+/// What Aurral lets one login ask in a quarter of an hour (3.5.2, `rateLimit.ts`); after that it
+/// refuses everything until the quarter is over.
+pub(crate) const ASKED_AT_MOST: u128 = 5_000;
+pub(crate) const COUNTED_OVER: Duration = Duration::from_secs(15 * 60);
 const LIBRARY_WITHIN: Duration = Duration::from_secs(20);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -67,6 +73,7 @@ pub struct Reader {
     name: String,
     password: Zeroizing<String>,
     next: Instant,
+    apart: Duration,
     clock: Clock,
     pub identity: String,
     /// The last listing that did not have as many recordings as were counted, if the library
@@ -74,9 +81,9 @@ pub struct Reader {
     uneven: Option<(Stamp, usize)>,
 }
 
-async fn pace(next: &mut Instant) {
+async fn pace(next: &mut Instant, apart: Duration) {
     tokio::time::sleep_until(*next).await;
-    *next = Instant::now() + Duration::from_millis(250);
+    *next = Instant::now() + apart;
 }
 
 /// How long a busy server asked to be left alone, in seconds.
@@ -204,12 +211,15 @@ impl Reader {
             #[cfg(test)]
             fake: None,
             client: accounts.music.client.clone(), internal, name, password, identity,
-            next: Instant::now(), clock: accounts.clock.clone(), uneven: None,
+            next: Instant::now(), apart: APART, clock: accounts.clock.clone(), uneven: None,
         }))
     }
 
+    /// One that asks less often than the lyrics do.
+    pub(crate) fn slowed(self, apart: Duration) -> Self { Self { apart, ..self } }
+
     async fn turn(&mut self) -> Result<(), Failure> {
-        pace(&mut self.next).await;
+        pace(&mut self.next, self.apart).await;
         if super::worker::pause((self.clock)() / 1000) > 0 { Err(Failure::Maintenance) } else { Ok(()) }
     }
 
@@ -240,9 +250,10 @@ impl Reader {
             encode(&self.name), pair.salt().as_str(), pair.token().expose_hex().as_str(), encode(id)));
         let request = async {
             let opened = self.client.open(&self.internal, &path, None, Some(&format!("bytes={from}-{last}")), LIBRARY_WITHIN).await?;
-            let range = opened.headers.get(CONTENT_RANGE).and_then(|range| range.to_str().ok()).map(str::to_owned);
+            let said = |name| opened.headers.get(name).and_then(|value| value.to_str().ok()).map(str::to_owned);
             // Of a whole file nothing is read: it was a piece that was asked for.
-            if opened.status != 206 { return Some((opened.status, None, range)); }
+            if opened.status != 206 { return Some((opened.status, None, said(RETRY_AFTER))); }
+            let range = said(CONTENT_RANGE);
             let body = tokio::time::timeout(LIBRARY_WITHIN, Limited::new(opened.body, count).collect()).await.ok()?.ok()?;
             Some((206, Some(body.to_bytes().to_vec()), range))
         };
@@ -255,7 +266,7 @@ impl Reader {
             // The file is not the one that was listed any more, or is not there at all.
             (200 | 206 | 404 | 416, ..) => Err(Failure::BadItem),
             (401 | 403, ..) => Err(Failure::Denied),
-            _ => Err(Failure::Later(0)),
+            (_, _, retry) => Err(Failure::Later(wait(retry.as_deref(), (self.clock)() / 1000))),
         }
     }
 

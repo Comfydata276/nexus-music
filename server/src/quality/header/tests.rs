@@ -28,9 +28,11 @@ fn track(kind: &[u8; 4], entry: Vec<u8>) -> Vec<u8> {
 fn sound(entry: Vec<u8>) -> Vec<u8> { track(b"soun", entry) }
 
 /// As ffmpeg and iTunes write one: the sound first, or `moov` first.
-fn file(tracks: &[Vec<u8>], moov_first: bool) -> Vec<u8> {
+fn file(tracks: &[Vec<u8>], moov_first: bool) -> Vec<u8> { file_of(70_000, tracks, moov_first) }
+
+fn file_of(sound: usize, tracks: &[Vec<u8>], moov_first: bool) -> Vec<u8> {
     let moov = boxes(b"moov", &[&[a_box(b"mvhd", &[0; 100])], tracks].concat());
-    let (kind, data) = (a_box(b"ftyp", b"M4A \0\0\0\0"), a_box(b"mdat", &vec![7; 70_000]));
+    let (kind, data) = (a_box(b"ftyp", b"M4A \0\0\0\0"), a_box(b"mdat", &vec![7; sound]));
     if moov_first { [kind, moov, data].concat() } else { [kind, data, moov].concat() }
 }
 
@@ -62,12 +64,17 @@ fn packed(parts: &[(u32, usize)]) -> Vec<u8> {
     bits.chunks(8).map(|eight| eight.iter().enumerate().fold(0, |byte, (at, bit)| byte | (*bit as u8) << (7 - at))).collect()
 }
 
+/// What a file may cost: figures of their own, not the reader's.
+const MOST: usize = 8;
+const LARGEST: usize = 4096;
+
 /// What was read, and which pieces for it.
 fn look(size: u64, bytes: &[u8]) -> (Option<Quality>, Vec<(u64, usize)>) {
     let asked = RefCell::new(Vec::new());
     let read = read(size, async |from: u64, count: usize| {
         asked.borrow_mut().push((from, count));
         assert!(from + count as u64 <= size, "past the end of the file");
+        assert!(count <= LARGEST, "{count} at once");
         let from = (from as usize).min(bytes.len());
         Ok::<_, ()>(bytes[from..(from + count).min(bytes.len())].to_vec())
     });
@@ -129,13 +136,16 @@ fn aac_has_no_depth_and_he_aac_the_rate_it_plays_at() {
     assert_eq!(of(&aac_file(&packed(&[(31, 5), (4, 6), (4, 4), (2, 4)]))), None, "a lossless kind nobody uses");
 }
 
+/// FLAC's own box: 96,000 in 20 bits, two channels, 24 bits.
+fn flac_info() -> Vec<u8> {
+    let info = [&[0, 0, 0, 0, 0x80, 0, 0, 34][..], &[0; 10], &((96_000u64 << 44 | 1 << 41 | 23 << 36).to_be_bytes()), &[0; 16]].concat();
+    a_box(b"dfLa", &info)
+}
+
 #[test]
 fn other_sound_in_an_m4a_is_what_it_says() {
-    let mut info = vec![0, 0, 0, 0, 0x80, 0, 0, 34];
-    // 96,000 in 20 bits, two channels, 24 bits.
-    info.extend([&[0; 10][..], &((96_000u64 << 44 | 1 << 41 | 23 << 36).to_be_bytes()), &[0; 16]].concat());
-    assert_eq!(of(&file(&[sound(entry(b"fLaC", 0, 16, 0, &a_box(b"dfLa", &info)))], true)), Some(quality("FLAC", Some(96_000), Some(24), Some(true))));
-    assert_eq!(of(&file(&[sound(entry(b"mp4a", 0, 16, 44_100, &esds(0x6b, &[])))], true)), Some(quality("MP3", Some(44_100), None, Some(false))));
+    assert_eq!(of(&file(&[sound(entry(b"fLaC", 0, 16, 0, &flac_info()))], true)), Some(quality("FLAC", Some(96_000), Some(24), Some(true))));
+    assert_eq!(of(&file(&[sound(entry(b"mp4a", 0, 16, 44_100, &esds(0x6b, &[])))], true)), Some(quality("MP3", None, None, Some(false))), "its rate is said nowhere that can be relied on");
     assert_eq!(of(&file(&[sound(entry(b"Opus", 0, 16, 48_000, &[]))], true)), Some(quality("Opus", Some(48_000), None, Some(false))));
     assert_eq!(of(&file(&[sound(entry(b"drms", 0, 16, 44_100, &apple(16, 44_100)))], true)), None, "locked, and anything else");
 }
@@ -166,7 +176,7 @@ fn no_size_in_the_file_is_believed_beyond_the_box_it_is_in() {
             let mut bytes = good.clone();
             bytes[at..at + 4].copy_from_slice(&u32::to_be_bytes(lie));
             let (read, asked) = look(bytes.len() as u64, &bytes);
-            assert!(asked.len() <= PIECES, "{at} {lie}");
+            assert!(asked.len() <= MOST, "{at} {lie}");
             assert!(read.is_none() || read.as_ref() == Some(&expected), "{at} {lie}: {read:?}");
         }
     }
@@ -177,11 +187,11 @@ fn boxes_without_end_are_given_up() {
     // Millions of empty boxes; a size of 64 bits that goes round; one that is said to be nothing.
     let empty: Vec<u8> = std::iter::repeat_n(a_box(b"free", &[]), 100_000).flatten().collect();
     let (read, asked) = look(empty.len() as u64, &empty);
-    assert!(read.is_none() && asked.len() <= PIECES, "{asked:?}");
+    assert!(read.is_none() && asked.len() <= MOST, "{asked:?}");
     // Large ones, so that each costs a piece.
     let large: Vec<u8> = std::iter::repeat_n(a_box(b"free", &[0; 5_000]), 100).flatten().collect();
     let (read, asked) = look(large.len() as u64, &large);
-    assert!(read.is_none() && asked.len() == PIECES, "{asked:?}");
+    assert!(read.is_none() && asked.len() == MOST, "{asked:?}");
     let round = [&1u32.to_be_bytes()[..], b"free", &u64::MAX.to_be_bytes(), &[0; 100]].concat();
     assert_eq!(of(&round), None);
     assert_eq!(look(u64::MAX, &round).0, None);
@@ -211,4 +221,117 @@ fn what_makes_no_sense_in_the_codecs_own_box_is_not_repeated() {
 fn a_failed_read_is_a_failure_and_not_an_unclear_file() {
     let read = futures_now(read(90_000, async |_: u64, _: usize| Err::<Vec<u8>, _>("away")));
     assert_eq!(read, Err("away"));
+}
+
+/// A box whose size is written in 64 bits, as `size`.
+fn long_box(kind: &[u8; 4], size: u64, inside: &[u8]) -> Vec<u8> { [&1u32.to_be_bytes()[..], kind, &size.to_be_bytes(), inside].concat() }
+
+fn places(bytes: &[u8], what: &[u8]) -> Vec<usize> { (0..bytes.len() - what.len()).filter(|at| bytes[*at..].starts_with(what)).collect() }
+
+/// The first track has no box of its codec's own. Its sizes are made to reach to the second
+/// track's (O13's file). What is there is not the first track's.
+#[test]
+fn a_box_that_reaches_into_the_next_track_brings_nothing_from_there() {
+    let good = sound(entry(b"alac", 0, 24, 48_000, &apple(24, 96_000)));
+    for long in [false, true] {
+        let bare = entry(b"alac", 0, 16, 44_100, &if long { long_box(b"free", 28, &[0; 12]) } else { a_box(b"free", &[0; 20]) });
+        let bare = if long { long_box(b"alac", bare.len() as u64 + 8, &bare[8..]) } else { bare };
+        let mut bytes = file(&[sound(bare.clone()), good.clone()], true);
+        assert_eq!(of(&bytes), None, "it has none");
+        let entry = places(&bytes, &bare)[0];
+        let free = places(&bytes, b"free")[0] - 4;
+        let own = *places(&bytes, &apple(24, 96_000)).last().unwrap();
+        assert!(entry < free && free < own);
+        for (at, reaches) in [(free, own), (entry, own + 36)] {
+            let size = (reaches - at) as u64;
+            if long { bytes[at + 8..at + 16].copy_from_slice(&size.to_be_bytes()) } else { bytes[at..at + 4].copy_from_slice(&(size as u32).to_be_bytes()) }
+        }
+        assert_eq!(of(&bytes), None, "long: {long}");
+    }
+}
+
+#[test]
+fn the_codecs_own_box_is_not_smaller_than_its_head_nor_so_large_that_its_end_goes_round() {
+    let own = apple(24, 96_000);
+    for size in [2u32, 4, 7] {
+        let own = [&size.to_be_bytes()[..], &own[4..]].concat();
+        assert_eq!(of(&file(&[sound(entry(b"alac", 0, 24, 48_000, &own))], true)), None, "{size}");
+    }
+    for size in [0, 8, 15, u64::MAX, u64::MAX - 8, u64::MAX - 400] {
+        assert_eq!(of(&file(&[sound(entry(b"alac", 0, 24, 48_000, &long_box(b"alac", size, &own[8..])))], true)), None, "{size}");
+    }
+    assert!(of(&file(&[sound(entry(b"alac", 0, 24, 48_000, &long_box(b"alac", 44, &own[8..])))], true)).is_some());
+}
+
+/// One of every kind that is read: its name, the file, and its codec's own box.
+fn every_kind() -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
+    let (studio, cd, info) = (apple(24, 96_000), apple(16, 44_100), flac_info());
+    let aac = esds(0x40, &packed(&[(2, 5), (4, 4), (2, 4), (0, 3)]));
+    let doubled = esds(0x40, &packed(&[(2, 5), (6, 4), (2, 4), (0, 3), (0x2b7, 11), (5, 5), (1, 1), (3, 4)]));
+    let mp3 = esds(0x6b, &[]);
+    let opus = a_box(b"dOps", &[0, 2, 1, 56, 0, 0, 187, 128, 0, 0, 0]);
+    let wave = boxes(b"wave", &[a_box(b"frma", b"alac"), studio.clone()]);
+    let film = track(b"vide", entry(b"avc1", 0, 0, 0, &[0; 90]));
+    let one = |kind, version, own: &[u8], first| file_of(5_000, &[sound(entry(kind, version, 16, 44_100, own))], first);
+    vec![
+        ("Apple Lossless, moov first", one(b"alac", 0, &studio, true), studio.clone()),
+        ("Apple Lossless, moov last", one(b"alac", 0, &cd, false), cd.clone()),
+        ("QuickTime 1", one(b"alac", 1, &studio, true), studio.clone()),
+        ("QuickTime 2", one(b"alac", 2, &studio, true), studio.clone()),
+        ("QuickTime 1, wrapped", one(b"alac", 1, &wave, false), studio),
+        ("AAC", one(b"mp4a", 0, &aac, true), aac),
+        ("HE-AAC", one(b"mp4a", 0, &doubled, true), doubled),
+        ("MP3", one(b"mp4a", 0, &mp3, true), mp3),
+        ("FLAC", one(b"fLaC", 0, &info, true), info),
+        ("Opus", one(b"Opus", 0, &opus, true), opus),
+        ("a film ahead", file_of(5_000, &[film, sound(entry(b"alac", 0, 16, 44_100, &cd))], true), cd),
+    ]
+}
+
+/// Random damage, always the same (a failure names its kind and round). [`look`] sees to it that
+/// no piece is too large or goes past the end.
+#[test]
+fn files_damaged_at_random_end_too() {
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut any = |below: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % below as u64) as usize
+    };
+    for (name, whole, own) in every_kind() {
+        let expected = of(&whole);
+        assert!(expected.is_some(), "{name}");
+        let (mut same, mut nothing) = (0, 0);
+        for round in 0..2_000 {
+            let mut bytes = whole.clone();
+            // Half of them keep the codec's own box as it is.
+            let kept = any(2) == 0;
+            for _ in 0..=any(3) {
+                let near = places(&bytes, b"moov").first().map_or(0, |at| at - 4);
+                let end = if kept { *places(&bytes, &own).last().expect("it is kept") } else { bytes.len().min(near + 1_400) };
+                let at = near + any(end.saturating_sub(near + 9).max(1));
+                match any(5) {
+                    0 => bytes[at] = any(256) as u8,
+                    1 => bytes[at..at + 4].copy_from_slice(&[0, 1, 7, 8, 28, 0x7fff_ffff, u32::MAX, any(3_000) as u32][any(8)].to_be_bytes()),
+                    2 => bytes[at..at + 8].copy_from_slice(&[0, 1, 1 << 32, u64::MAX, u64::MAX - any(3_000) as u64][any(5)].to_be_bytes()),
+                    3 => drop(bytes.drain(at..at + 1 + any(8))),
+                    _ => { let again = bytes[at..at + 8].to_vec(); bytes.splice(at..at, again); }
+                }
+            }
+            if !kept && any(6) == 0 { bytes.truncate(1 + any(bytes.len())); }
+            // Its size as it was listed, and sizes that are a lie.
+            let size = match any(6) { 0 => i64::MAX as u64, 1 => u64::MAX, 2 => 1 + any(bytes.len()) as u64, _ => bytes.len() as u64 };
+            let (read, asked) = look(size, &bytes);
+            assert!(asked.len() <= MOST, "{name}, round {round}: {asked:?}");
+            match read {
+                None => nothing += 1,
+                Some(read) => {
+                    if read == *expected.as_ref().unwrap() { same += 1 } else { assert!(!kept, "{name}, round {round}: {read:?} is in no box of the codec's own") }
+                    assert!(read.hz.is_none_or(|hz| (1_000..=1_000_000).contains(&hz)) && (read.bits.is_none() || read.lossless == Some(true)), "{name}, round {round}: {read:?}");
+                }
+            }
+        }
+        assert!(same > 100 && nothing > 100, "{name}: damage that does nothing, or leaves nothing: {same}, {nothing}");
+    }
 }

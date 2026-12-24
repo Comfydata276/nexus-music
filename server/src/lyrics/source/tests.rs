@@ -79,10 +79,10 @@ async fn no_credits_accumulate_during_an_idle_period() {
     for pause in [0, 1, 2000, 0] {
         tokio::time::advance(Duration::from_millis(pause)).await;
         let start = Instant::now();
-        pace(&mut next).await;
+        pace(&mut next, APART).await;
         assert!(Instant::now() >= start);
         let first = Instant::now();
-        pace(&mut next).await;
+        pace(&mut next, APART).await;
         assert!(Instant::now() - first >= Duration::from_millis(250));
     }
 }
@@ -109,7 +109,7 @@ impl Reader {
             fake: Some(transport),
             client: MusicClient::trusting(tokio_rustls::rustls::RootCertStore::empty()),
             internal: String::new(), name: "reader".into(), password: Zeroizing::new(String::new()),
-            next: Instant::now(), clock, identity: "fixture".into(), uneven: None,
+            next: Instant::now(), apart: APART, clock, identity: "fixture".into(), uneven: None,
         }
     }
 }
@@ -222,4 +222,38 @@ async fn a_single_huge_song_stops_at_one() {
     let start = Instant::now();
     assert_eq!(reader.list(shelf).await, Err(Failure::Oversized));
     assert!(start.elapsed() >= Duration::from_millis(7 * 250));
+}
+
+/// A piece as it comes over the wire, from something that answers each question as told.
+#[tokio::test]
+async fn a_piece_of_a_file_is_taken_only_if_it_is_that_piece_of_that_file() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut reader = Reader::fake(std::sync::Arc::new(|| 0), Box::new(|_, _| None)).slowed(Duration::ZERO);
+    reader.fake = None;
+    reader.internal = format!("http://{}", listener.local_addr().unwrap());
+    let answers = [
+        ("206 Partial Content\r\nContent-Range: bytes 4-7/90", "abcd", Ok(b"abcd".to_vec())),
+        // Another size, another piece, too little, all of it, gone.
+        ("206 Partial Content\r\nContent-Range: bytes 4-7/91", "abcd", Err(Failure::BadItem)),
+        ("206 Partial Content\r\nContent-Range: bytes 0-3/90", "abcd", Err(Failure::BadItem)),
+        ("206 Partial Content\r\nContent-Range: bytes 4-7/90", "abc", Err(Failure::BadItem)),
+        ("200 OK", "the whole of the file", Err(Failure::BadItem)),
+        ("404 Not Found", "", Err(Failure::BadItem)),
+        ("401 Unauthorized", "", Err(Failure::Denied)),
+        ("429 Too Many Requests\r\nRetry-After: 287", "later", Err(Failure::Later(287))),
+        ("503 Service Unavailable", "", Err(Failure::Later(0))),
+    ];
+    for (head, body, expected) in answers {
+        let answer = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut asked = Vec::new();
+            while !asked.ends_with(b"\r\n\r\n") { asked.push(stream.read_u8().await.unwrap()); }
+            stream.write_all(format!("HTTP/1.1 {head}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            String::from_utf8(asked).unwrap().to_ascii_lowercase()
+        };
+        let (got, asked) = tokio::join!(reader.piece("song:recording:a", 90, 4, 4), answer);
+        assert_eq!(got, expected, "{head}");
+        assert!(asked.starts_with("get /rest/stream?") && asked.contains("format=raw") && asked.contains("range: bytes=4-7\r\n"));
+    }
 }

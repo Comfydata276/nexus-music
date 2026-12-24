@@ -122,9 +122,8 @@ impl<E, F: AsyncFnMut(u64, usize) -> Result<Vec<u8>, E>> File<F> {
         let fixed: [u8; 28] = self.within(entry.inside, 0).await?;
         // QuickTime's own versions have more before the boxes begin.
         let more = match u16::from_be_bytes([fixed[8], fixed[9]]) { 0 => 0, 1 => 16, 2 => 36, _ => return Err(Stop::Unclear) };
-        let outer = u32::from(u16::from_be_bytes([fixed[24], fixed[25]]));
-        let inside = Span { from: entry.inside.from + 28 + more, to: entry.inside.to };
-        if inside.from > inside.to { return Err(Stop::Unclear); }
+        // Where that is past the end of the box, nothing is found in it.
+        let inside = Span { from: (entry.inside.from + 28).saturating_add(more), to: entry.inside.to };
         match &entry.kind {
             b"alac" => {
                 let own = self.own(b"alac", inside).await?;
@@ -135,7 +134,7 @@ impl<E, F: AsyncFnMut(u64, usize) -> Result<Vec<u8>, E>> File<F> {
                 let length = (own.to - own.from).min(128);
                 let mut bytes = Vec::with_capacity(128);
                 for at in 4..length { bytes.push(self.within::<1>(own, at).await?[0]); }
-                Ok(mpeg4(&bytes, outer)?)
+                Ok(mpeg4(&bytes)?)
             }
             b"fLaC" => {
                 let own = self.own(b"dfLa", inside).await?;
@@ -176,7 +175,7 @@ fn flac(own: &[u8; 22]) -> Result<Quality, Unclear> {
 }
 
 /// The descriptions inside `esds`, each in the one before: which kind of sound, then how it is made.
-fn mpeg4(bytes: &[u8], outer: u32) -> Result<Quality, Unclear> {
+fn mpeg4(bytes: &[u8]) -> Result<Quality, Unclear> {
     let stream = part(bytes, 3)?;
     let flags = *stream.get(2).ok_or(Unclear)?;
     let mut skip = 3;
@@ -186,8 +185,8 @@ fn mpeg4(bytes: &[u8], outer: u32) -> Result<Quality, Unclear> {
     let decoder = part(stream.get(skip..).ok_or(Unclear)?, 4)?;
     match decoder.first().ok_or(Unclear)? {
         0x40 | 0x66..=0x68 => aac(part(decoder.get(13..).ok_or(Unclear)?, 5)?),
-        // An MP3 inside. Its rates all fit the outer box.
-        0x69 | 0x6b => Ok(quality("MP3", rate(outer).ok(), None, Some(false))),
+        // An MP3 inside. Its rate stands only in the outer box, which is not to be relied on.
+        0x69 | 0x6b => Ok(quality("MP3", None, None, Some(false))),
         _ => Err(Unclear),
     }
 }

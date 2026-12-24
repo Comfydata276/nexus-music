@@ -16,6 +16,8 @@ struct World {
     changed_ms: u64,
     /// Aurral can't be reached for these files.
     away: Vec<String>,
+    /// When to come back, as it is said for those.
+    busy: Option<&'static str>,
     /// Pages of more than these songs are too large.
     most: u64,
     /// What was asked for of the list, and of files.
@@ -51,7 +53,7 @@ impl World {
             "/rest/stream" => {
                 let (id, range) = extra.split_once(' ').unwrap();
                 self.pieces.push(id.to_owned());
-                if self.away.iter().any(|away| away == id) { return Some((503, None, None)); }
+                if self.away.iter().any(|away| away == id) { return Some((429, None, self.busy.map(str::to_owned))); }
                 let Some(file) = self.files.get(id) else { return Some((404, None, None)); };
                 let (from, last) = range.split_once('-').map(|(from, last)| (from.parse::<usize>().unwrap(), last.parse::<usize>().unwrap())).unwrap();
                 if from >= file.len() { return Some((416, None, None)); }
@@ -200,5 +202,27 @@ fn a_damaged_list_is_put_aside_and_made_again() {
         minutes(2).await;
         let after = run.rig.all();
         assert!(after.list != before.list && after.songs.len() == 3 && run.state() == "current");
+    });
+}
+
+#[test]
+fn aurral_is_asked_once_a_second_and_left_alone_for_as_long_as_it_says() {
+    let good = lossless_m4a(24, 48_000);
+    let world = World {
+        songs: vec![m4a("a", good.len())], files: [(file_id("a"), good)].into(),
+        away: vec![file_id("a")], busy: Some("840"), most: 100, ..World::default()
+    };
+    beside(world, async |run| {
+        // Who it is, the state of the library, its time, one page, then the file.
+        tokio::time::sleep(Duration::from_millis(3_500)).await;
+        assert!(run.pieces().is_empty(), "one question a second");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!((run.pieces().len(), run.state()), (1, "waiting"));
+        run.pages();
+        run.change(|world| world.away.clear());
+        tokio::time::sleep(Duration::from_secs(835)).await;
+        assert!(run.pieces().is_empty() && run.pages().is_empty(), "it said when to come back");
+        minutes(1).await;
+        assert_eq!((run.known().len(), run.state()), (1, "current"));
     });
 }
