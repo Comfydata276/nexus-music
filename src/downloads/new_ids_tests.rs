@@ -28,6 +28,9 @@ struct Server {
     /// When it last changed.
     changed: u64,
     scanning: bool,
+    /// Songs come in all the time: each time it is asked, it has one more by its count.
+    growing: bool,
+    more: usize,
     lists: HashMap<&'static str, Vec<Song>>,
     /// What is sent for an id that has another file than the library says: its kind and its bytes.
     sends: HashMap<&'static str, (&'static str, usize)>,
@@ -66,7 +69,10 @@ impl Rig {
             let rows = |songs: &[Song]| serde_json::to_string(songs).unwrap();
             let mut server = served.lock().unwrap();
             match path {
-                "/rest/getScanStatus" => ok(stream, &format!(r#""scanStatus":{{"scanning":{},"count":{}}}"#, server.scanning, server.library.len())),
+                "/rest/getScanStatus" => {
+                    if server.growing { server.more += 1; }
+                    ok(stream, &format!(r#""scanStatus":{{"scanning":{},"count":{}}}"#, server.scanning, server.library.len() + server.more));
+                }
                 "/rest/getIndexes" => ok(stream, &format!(r#""indexes":{{"lastModified":{}}}"#, server.changed)),
                 "/rest/search3" => {
                     let first = of("songOffset") == "0";
@@ -252,6 +258,32 @@ fn a_matched_song_is_not_fetched_again() {
     rig.close(ctl);
 }
 
+/// This PC's copy of the library has the new id, but was read while songs came in: the downloads
+/// haven't been given their ids by it, so it isn't a reason to fetch the song either.
+#[test]
+fn a_matched_song_is_not_fetched_while_the_library_is_growing() {
+    let rig = Rig::new("ids-growing");
+    rig.holds(&[song(UNTAGGED, 5)]);
+    rig.lists(LIST, &[song(UNTAGGED, 5)]);
+    let ctl = rig.start();
+    ctl.keep_downloaded(LIST, true);
+    rig.look(&ctl);
+    rig.holds(&[song(PLAIN, 5)]);
+    rig.lists(LIST, &[song(PLAIN, 5)]);
+    rig.server.lock().unwrap().growing = true;
+    rig.read_library(&ctl);
+    assert!(crate::search::current().unwrap().song(PLAIN).is_some(), "it is searched all the same");
+    rig.look(&ctl);
+    assert_eq!((here(&ctl), rig.streams().len()), (is(&[(UNTAGGED, 5)]), 1));
+    assert!(ctl.downloads.borrow().to_come(PLAIN), "it waits");
+    rig.server.lock().unwrap().growing = false;
+    ctl.load_library();
+    rig.settle(&ctl);
+    assert_eq!((here(&ctl), rig.streams().len()), (is(&[(PLAIN, 5)]), 1));
+    assert!(!ctl.downloads.borrow().to_come(PLAIN));
+    rig.close(ctl);
+}
+
 /// One that only looks like a download, and is none after the library was read: fetched then.
 /// Not before, as long as the server is reading its files.
 #[test]
@@ -357,26 +389,33 @@ fn a_fetch_under_an_id_that_a_download_gets_is_stopped() {
 }
 
 /// The list of downloads can't be written: nothing has changed then, and it is done at a later look.
+/// Until then the song isn't fetched for the playlist that has it by its new id.
 #[test]
 fn new_ids_that_cannot_be_written_wait() {
     let rig = Rig::new("ids-unwritten");
     rig.holds(&[song(UNTAGGED, 5)]);
+    rig.lists(LIST, &[song(UNTAGGED, 5)]);
     let ctl = rig.start();
-    rig.download(&ctl, &[song(UNTAGGED, 5)]);
+    ctl.keep_downloaded(LIST, true);
+    rig.look(&ctl);
+    ctl.downloads.borrow_mut().save_if_due(true);
     let list = { let downloads = ctl.downloads.borrow(); index_file(&downloads.dir, &downloads.account) };
     let kept = fs::read(&list).unwrap();
     fs::remove_file(&list).unwrap();
     fs::create_dir_all(list.join("in the way")).unwrap();
     rig.holds(&[song(PLAIN, 5)]);
+    rig.lists(LIST, &[song(PLAIN, 5)]);
     rig.read_library(&ctl);
+    rig.look(&ctl);
     let has = |id: &str| ctl.downloads.borrow().entries.iter().any(|entry| entry.song.id == id);
     assert!(has(UNTAGGED) && !has(PLAIN));
+    assert_eq!(rig.streams(), [UNTAGGED]);
     fs::remove_dir_all(&list).unwrap();
     fs::write(&list, kept).unwrap();
     ctl.load_library();
     rig.settle(&ctl);
     assert_eq!(here(&ctl), is(&[(PLAIN, 5)]));
-    assert_eq!(on_disk(&ctl)[0].0, PLAIN);
+    assert_eq!((on_disk(&ctl)[0].0.as_str(), rig.streams().len()), (PLAIN, 1));
     rig.close(ctl);
 }
 
