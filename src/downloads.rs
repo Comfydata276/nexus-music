@@ -3047,7 +3047,7 @@ mod tests {
         let ctl = waiting_playlist(&dir, &address, &[]);
         ctl.keep_downloaded("liked", true);
         ctl.keep_downloaded("ferry", true);
-        fs::write(cancellation_path(&ctl), br#"["album","extra","row"]"#).unwrap();
+        fs::write(cancellation_path(&ctl), taken_out(&["album", "extra", "row"])).unwrap();
         ctl.load_account();
         ctl.press_likes(&[entry("extra", "", 0).song], true);
         ctl.add_to_playlist("ferry".into(), vec![entry("album", "", 0).song]);
@@ -3056,7 +3056,7 @@ mod tests {
         let mut asked = calls.try_iter().collect::<Vec<_>>();
         asked.sort();
         assert_eq!(asked, ["album", "extra"]);
-        assert_eq!(fs::read_to_string(cancellation_path(&ctl)).unwrap(), r#"["row"]"#);
+        assert_eq!(read_taken_out(&cancellation_path(&ctl)), ["row"]);
         ctl.release_test_window();
         let _ = fs::remove_dir_all(dir);
     }
@@ -3068,10 +3068,24 @@ mod tests {
         let (address, _) = playlist_server();
         let ctl = waiting_playlist(&dir, &address, &[]);
         let path = cancellation_path(&ctl);
-        fs::write(&path, br#"["row"]"#).unwrap();
+        fs::write(&path, taken_out(&["row"])).unwrap();
         ctl.load_account();
         assert!(ctl.saver.flush());
-        assert_eq!(fs::read_to_string(path).unwrap(), r#"["row"]"#);
+        assert_eq!(read_taken_out(&path), ["row"]);
+        ctl.release_test_window();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Only ids, as a 1.x of before 1.0.0 wrote them, are none: nobody has one of those.
+    #[test]
+    fn a_list_of_mere_ids_is_no_list_of_songs_taken_out() {
+        let _events = crate::controller::test_loop::take();
+        let dir = folder("c94-ids");
+        let (address, _) = playlist_server();
+        let ctl = waiting_playlist(&dir, &address, &[]);
+        fs::write(cancellation_path(&ctl), br#"["row"]"#).unwrap();
+        ctl.load_account();
+        assert!(ctl.downloads.borrow().cancelled.is_empty());
         ctl.release_test_window();
         let _ = fs::remove_dir_all(dir);
     }
@@ -3167,7 +3181,7 @@ mod tests {
         drop(ctl);
 
         let other = crate::config::Paths::in_dir(&dir).settings.with_file_name("downloads-cancelled-other.json");
-        fs::write(&other, br#"["new"]"#).unwrap();
+        fs::write(&other, taken_out(&["new"])).unwrap();
         let ctl = waiting_playlist(&dir, &address, &[]);
         ctl.ask_waiting();
         ctl.sync_collections();
@@ -3178,9 +3192,21 @@ mod tests {
         finish_playlist_jobs(&events, &ctl, "row");
         assert_eq!(calls.try_iter().collect::<Vec<_>>(), ["row"]);
         assert!(!cancellation_path(&ctl).exists(), "asking for the row releases its exception");
-        assert_eq!(fs::read(&other).unwrap(), br#"["new"]"#);
+        assert_eq!(fs::read(&other).unwrap(), taken_out(&["new"]));
         ctl.release_test_window();
         let _ = fs::remove_dir_all(dir);
+    }
+
+    /// The file of what was taken out, with these songs in it.
+    fn taken_out(ids: &[&str]) -> Vec<u8> {
+        let all: Vec<_> = ids.iter().map(|id| serde_json::json!({ "song": entry(id, "", 0).song })).collect();
+        serde_json::to_vec(&all).unwrap()
+    }
+
+    /// The songs it has, by the id each has now.
+    fn read_taken_out(file: &Path) -> Vec<String> {
+        let all: Vec<serde_json::Value> = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+        all.iter().map(|one| one["song"]["id"].as_str().unwrap_or("no song").to_string()).collect()
     }
 
     fn cancellation_path(ctl: &Controller) -> PathBuf {
@@ -3188,7 +3214,7 @@ mod tests {
     }
 
     #[test]
-    fn c94_cancel_replaces_a_damaged_list_with_only_ids_and_retires_missing_songs() {
+    fn c94_cancel_replaces_a_damaged_list_and_retires_missing_songs() {
         let events = crate::controller::test_loop::take();
         let dir = folder("c94-cancel-many");
         let (address, _calls) = playlist_server();
@@ -3203,11 +3229,9 @@ mod tests {
         ctl.cancel_page_downloads(ids.clone(), None);
         ctl.ui.global::<ui::Prompt>().invoke_confirmed("".into());
         assert!(ctl.saver.flush());
-        let bytes = fs::read(&file).unwrap();
-        let mut saved: Vec<String> = serde_json::from_slice(&bytes).unwrap();
+        let mut saved = read_taken_out(&file);
         saved.sort();
         assert_eq!(saved, ids);
-        assert_eq!(bytes.len(), 175_001);
         // The only kept playlist has replaced its entire contents.
         ctl.sync_collections();
         finish_playlist_jobs(&events, &ctl, "new");
@@ -3225,7 +3249,7 @@ mod tests {
         ctl.keep_downloaded("ferry", true);
         ctl.keep_downloaded("liked", true);
         let file = cancellation_path(&ctl);
-        fs::write(&file, br#"["row","gone"]"#).unwrap();
+        fs::write(&file, taken_out(&["row", "gone"])).unwrap();
         // An interrupted saver can also leave an older waiting list.
         let stale = waiting_file(&ctl.paths.settings, &ctl.account());
         fs::write(&stale, serde_json::to_vec(&[entry("row", "", 0).song]).unwrap()).unwrap();
@@ -3237,7 +3261,7 @@ mod tests {
         let mut streams = calls.try_iter().collect::<Vec<_>>();
         streams.sort();
         assert_eq!(streams, ["extra", "new"]);
-        assert_eq!(fs::read_to_string(&file).unwrap(), r#"["row"]"#);
+        assert_eq!(read_taken_out(&file), ["row"]);
         ctl.keep_downloaded("ferry", false);
         assert!(ctl.saver.flush());
         assert!(!file.exists());
@@ -3254,14 +3278,14 @@ mod tests {
         ctl.wire_actions();
         ctl.keep_downloaded("ferry", true);
         let file = cancellation_path(&ctl);
-        fs::write(&file, br#"["saved","row"]"#).unwrap();
+        fs::write(&file, taken_out(&["saved", "row"])).unwrap();
         // A different run (including an older app) downloaded one of them.
         fs::write(ctl.downloads.borrow().dir.join("saved.flac"), b"music").unwrap();
         ctl.downloads.borrow_mut().add(entry("saved", "saved.flac", 5));
         ctl.downloads.borrow_mut().save_if_due(true);
         ctl.load_account();
         assert!(ctl.saver.flush());
-        assert_eq!(fs::read_to_string(&file).unwrap(), r#"["row"]"#);
+        assert_eq!(read_taken_out(&file), ["row"]);
         ctl.keep_downloaded("unrelated", true);
         ctl.confirm_remove_downloads(vec!["row".into(), "saved".into()], Some("ferry".into()));
         ctl.ui.global::<ui::Prompt>().invoke_confirmed("".into());

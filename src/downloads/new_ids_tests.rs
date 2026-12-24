@@ -557,3 +557,163 @@ fn a_row_with_the_old_id_shows_that_the_download_is_removed() {
     assert_eq!((here(&ctl), shown()), (is(&[]), [false, false]));
     rig.close(ctl);
 }
+
+// ---- songs taken out of a kept list's downloads (the contract, 1.2.3) -----------------------------
+
+/// What the file of them says: the id each song has, and those it had before.
+fn taken_out(ctl: &Controller) -> Vec<(String, Vec<String>)> {
+    assert!(ctl.saver.flush());
+    let Ok(bytes) = fs::read(cancelled_file(&ctl.paths.settings, &ctl.account())) else { return Vec::new() };
+    let all: Vec<serde_json::Value> = serde_json::from_slice(&bytes).unwrap();
+    let id = |value: &serde_json::Value| value.as_str().unwrap_or("no id").to_string();
+    all.iter().map(|one| (id(&one["song"]["id"]), one["also"].as_array().map_or(Vec::new(), |also| also.iter().map(id).collect()))).collect()
+}
+
+fn out(id: &str, also: &[&str]) -> (String, Vec<String>) {
+    (id.into(), also.iter().map(|id| id.to_string()).collect())
+}
+
+/// Aurral has matched it since. The playlist has the new id before this PC's copy of the library
+/// does. It stays out under both ids, over a restart, until no kept list names either.
+#[test]
+fn a_song_taken_out_stays_out_under_its_new_id() {
+    let rig = Rig::new("out-removed");
+    rig.holds(&[song(UNTAGGED, 5)]);
+    rig.lists(LIST, &[song(UNTAGGED, 5)]);
+    let ctl = rig.start();
+    ctl.keep_downloaded(LIST, true);
+    rig.look(&ctl);
+    assert!(ctl.remove_downloads(&[UNTAGGED.into()]));
+    rig.look(&ctl);
+    assert_eq!(rig.streams(), [UNTAGGED]);
+    rig.holds(&[song(PLAIN, 5)]);
+    rig.lists(LIST, &[song(PLAIN, 5)]);
+    rig.look(&ctl);
+    assert_eq!((here(&ctl), rig.streams()), (is(&[]), vec![UNTAGGED.to_string()]));
+    assert!(!ctl.downloads.borrow().to_come(PLAIN), "nor does it wait");
+    assert_eq!(taken_out(&ctl), [out(PLAIN, &[UNTAGGED])]);
+    // A list read just before that still has the old one.
+    rig.lists(LIST, &[song(UNTAGGED, 5)]);
+    rig.look(&ctl);
+    rig.close(ctl);
+    let ctl = rig.start();
+    rig.look(&ctl);
+    rig.lists(LIST, &[song(PLAIN, 5)]);
+    rig.look(&ctl);
+    assert_eq!((rig.streams().len(), taken_out(&ctl)), (1, vec![out(PLAIN, &[UNTAGGED])]));
+    // It has left the playlist; and comes into it again another day.
+    rig.lists(LIST, &[]);
+    rig.look(&ctl);
+    assert!(taken_out(&ctl).is_empty());
+    rig.lists(LIST, &[song(PLAIN, 5)]);
+    rig.look(&ctl);
+    assert_eq!(rig.streams(), [UNTAGGED, PLAIN]);
+    rig.close(ctl);
+}
+
+/// Stopped while it was still coming, and matched while the app was closed.
+#[test]
+fn a_song_stopped_stays_out_under_the_id_it_gets_while_the_app_is_closed() {
+    let rig = Rig::new("out-stopped");
+    rig.holds(&[song(UNTAGGED, 5)]);
+    rig.lists(LIST, &[song(UNTAGGED, 5)]);
+    let ctl = rig.start();
+    ctl.keep_downloaded(LIST, true);
+    rig.hold(true);
+    ctl.sync_collections();
+    rig.until("it is on its way", || rig.streams().len() == 1);
+    ctl.cancel_downloads(&[UNTAGGED.into()]);
+    rig.hold(false);
+    rig.settle(&ctl);
+    rig.close(ctl);
+    rig.holds(&[song(PLAIN, 5)]);
+    rig.lists(LIST, &[song(PLAIN, 5)]);
+    let ctl = rig.start();
+    rig.look(&ctl);
+    assert_eq!((here(&ctl), rig.streams()), (is(&[]), vec![UNTAGGED.to_string()]));
+    assert_eq!(taken_out(&ctl), [out(PLAIN, &[UNTAGGED])]);
+    rig.close(ctl);
+}
+
+/// The person asks for it again: under an id it had before, and under one this PC doesn't know yet to
+/// be its own. Either way it comes, and is no longer among those taken out.
+#[test]
+fn a_song_taken_out_comes_when_it_is_asked_for_by_any_of_its_ids() {
+    let rig = Rig::new("out-asked");
+    rig.holds(&[song(UNTAGGED, 5)]);
+    rig.lists(LIST, &[song(UNTAGGED, 5)]);
+    let ctl = rig.start();
+    ctl.keep_downloaded(LIST, true);
+    rig.look(&ctl);
+    assert!(ctl.remove_downloads(&[UNTAGGED.into()]));
+    rig.holds(&[song(PLAIN, 5)]);
+    rig.lists(LIST, &[song(PLAIN, 5)]);
+    rig.look(&ctl);
+    assert_eq!(rig.streams(), [UNTAGGED]);
+    rig.download(&ctl, &[song(UNTAGGED, 5)]);
+    rig.look(&ctl);
+    assert_eq!((here(&ctl), taken_out(&ctl)), (is(&[(PLAIN, 5)]), vec![]));
+    assert_eq!(rig.streams(), [UNTAGGED, UNTAGGED]);
+
+    assert!(ctl.remove_downloads(&[PLAIN.into()]));
+    rig.holds(&[song(FOUR, 5)]);
+    rig.lists(LIST, &[song(FOUR, 5)]);
+    rig.download(&ctl, &[song(FOUR, 5)]);
+    rig.read_library(&ctl);
+    rig.look(&ctl);
+    assert_eq!((here(&ctl), taken_out(&ctl)), (is(&[(FOUR, 5)]), vec![]));
+    assert_eq!(rig.streams(), [UNTAGGED, UNTAGGED, FOUR]);
+    rig.close(ctl);
+}
+
+/// When in doubt it is fetched: two songs could be the one taken out; or its file was written again,
+/// with another size.
+#[test]
+fn a_song_that_may_not_be_the_one_taken_out_is_fetched() {
+    let rig = Rig::new("out-doubt");
+    rig.holds(&[song(UNTAGGED, 5)]);
+    rig.lists(LIST, &[song(UNTAGGED, 5)]);
+    let ctl = rig.start();
+    ctl.keep_downloaded(LIST, true);
+    rig.look(&ctl);
+    assert!(ctl.remove_downloads(&[UNTAGGED.into()]));
+    rig.holds(&[song(PLAIN, 5), song(NINE, 5)]);
+    rig.lists(LIST, &[song(PLAIN, 5)]);
+    rig.look(&ctl);
+    assert_eq!((here(&ctl), rig.streams()), (is(&[(PLAIN, 5)]), vec![UNTAGGED.to_string(), PLAIN.to_string()]));
+    rig.look(&ctl);
+    assert!(taken_out(&ctl).is_empty(), "no list has it any more");
+
+    assert!(ctl.remove_downloads(&[PLAIN.into()]));
+    rig.holds(&[song(FOUR, 6)]);
+    rig.lists(LIST, &[song(FOUR, 6)]);
+    rig.look(&ctl);
+    assert_eq!((here(&ctl), rig.streams().len()), (is(&[(FOUR, 6)]), 3));
+    rig.close(ctl);
+}
+
+/// The id it gets was a download's until then: that has its own new one first. Then the two exchange
+/// theirs: what a download has is never taken out.
+#[test]
+fn a_song_taken_out_gets_the_id_that_a_download_gives_up() {
+    let rig = Rig::new("out-after");
+    rig.holds(&[song(UNTAGGED, 5), song(PLAIN, 7)]);
+    rig.lists(LIST, &[song(UNTAGGED, 5), song(PLAIN, 7)]);
+    let ctl = rig.start();
+    ctl.keep_downloaded(LIST, true);
+    rig.look(&ctl);
+    assert!(ctl.remove_downloads(&[UNTAGGED.into()]));
+    rig.holds(&[song(PLAIN, 5), song(NINE, 7)]);
+    rig.lists(LIST, &[song(PLAIN, 5), song(NINE, 7)]);
+    rig.look(&ctl);
+    rig.look(&ctl);
+    assert_eq!((here(&ctl), rig.streams().len()), (is(&[(NINE, 7)]), 2));
+    assert_eq!(taken_out(&ctl), [out(PLAIN, &[UNTAGGED])]);
+    rig.holds(&[song(PLAIN, 7), song(NINE, 5)]);
+    rig.lists(LIST, &[song(PLAIN, 7), song(NINE, 5)]);
+    rig.read_library(&ctl);
+    rig.look(&ctl);
+    assert_eq!((here(&ctl), rig.streams().len()), (is(&[(PLAIN, 7)]), 2));
+    assert_eq!(taken_out(&ctl), [out(NINE, &[UNTAGGED])]);
+    rig.close(ctl);
+}
