@@ -66,8 +66,6 @@ pub struct MenuState {
 
 pub enum PromptAction {
     Confirm(Confirmation<Rc<Controller>>),
-    /// Some of these songs are already in the playlist: add them all, or only the new ones.
-    AddDuplicates { playlist_id: String, all: Vec<Song>, fresh: Vec<Song> },
     CreatePlaylist(Vec<Song>),
     /// The file or folder to import playlists from was typed in.
     ImportPath,
@@ -188,7 +186,7 @@ impl Controller {
     /// nothing of the server and saying nothing of its own (D2).
     pub(crate) fn playlist_retired_ui(&self, id: &str) {
         let prompt_on_it = matches!(&*self.prompt.borrow(),
-            Some(PromptAction::RenamePlaylist(on)) | Some(PromptAction::AddDuplicates { playlist_id: on, .. }) if on == id);
+            Some(PromptAction::RenamePlaylist(on)) if on == id);
         if prompt_on_it {
             self.dismiss_prompt();
         }
@@ -1435,11 +1433,6 @@ impl Controller {
         let name = text.trim().to_string();
         match action {
             PromptAction::Confirm(action) => action.apply(self.turn.get(), self),
-            PromptAction::AddDuplicates { playlist_id, fresh, .. } => {
-                if !fresh.is_empty() {
-                    self.add_songs_to_playlist(playlist_id, fresh, None);
-                }
-            }
             PromptAction::RequestAlbum { connection, album, title } => self.request_album(connection, album, title),
             PromptAction::AddArtist { connection, artist, name } => self.add_artist(connection, artist, name),
             PromptAction::RequestMissing(connection) => self.request_missing(connection),
@@ -1476,7 +1469,7 @@ impl Controller {
                 self.sidebar_changing();
                 self.request(
                     move |client| {
-                        let playlist = client.create_playlist(&name, &ids)?;
+                        let playlist = crate::playlists::create(client, &name, &ids)?;
                         if let Some(observed) = &observed {
                             observed.playlist(crate::journal::recap::PlaylistChange::Created, &playlist.id, Some(&name), None);
                             observed.playlist_songs(crate::journal::recap::SongsChange::Added, &playlist.id, Some(&name), ids.iter().map(String::as_str));
@@ -1609,7 +1602,7 @@ impl Controller {
         true
     }
 
-    /// Adds songs to a playlist, first asking what to do about any that are already in it.
+    /// Adds songs to a playlist, but for those that are in it already: it holds a song once.
     pub fn add_to_playlist(self: &Rc<Self>, playlist_id: String, songs: Vec<Song>) {
         if self.refuse_playlist_edit_offline() {
             return;
@@ -1628,42 +1621,30 @@ impl Controller {
                 if !ctl.edit_still_waits(number) {
                     return;
                 }
-                // If the playlist can't be read, add without the check: the add itself will
-                // report whatever is wrong.
-                let Ok(playlist) = result else { return ctl.add_songs_to_playlist(playlist_id, songs, Some(number)) };
+                // If the playlist can't be read, add without the check: the add reads it
+                // itself, and will report whatever is wrong.
+                let Ok(playlist) = result else { return ctl.add_songs_to_playlist(playlist_id, songs, None, Some(number)) };
                 // Note what's in it now, so the songs about to be added can be told apart.
                 ctl.notice_added(&playlist_id, &playlist.songs);
-                let present: std::collections::HashSet<&str> = playlist.songs.iter().map(|s| s.id.as_str()).collect();
-                let fresh: Vec<Song> = songs.iter().filter(|s| !present.contains(s.id.as_str())).cloned().collect();
-                let repeats = songs.len() - fresh.len();
-                if repeats == 0 {
-                    return ctl.add_songs_to_playlist(playlist_id, songs, Some(number));
+                let now: Vec<String> = playlist.songs.iter().map(|song| song.id.clone()).collect();
+                let mut fresh = crate::playlists::not_in(&now, songs.iter().map(|song| song.id.as_str()));
+                if fresh.is_empty() {
+                    ctl.edit_answered(number, &format!("playlist:{playlist_id}"));
+                    return ctl.toast(crate::playlists::ALREADY);
                 }
-                // (A question now: the add begins again from its answer.)
-                ctl.edit_answered(number, &format!("playlist:{playlist_id}"));
-                let name = &playlist.name;
-                // The cautious answer is the highlighted one, as it is in Spotify.
-                let (title, message, add, skip) = match (songs.len(), fresh.len()) {
-                    (1, _) => ("Already added", format!("This is already in your “{name}” playlist."), "Add anyway", "Don't add"),
-                    (_, 0) => ("Already added", format!("These are already in your “{name}” playlist."), "Add anyway", "Don't add"),
-                    _ => (
-                        "Some already added",
-                        format!("{repeats} of these {} songs are already in your “{name}” playlist.", songs.len()),
-                        "Add all",
-                        "Add new ones",
-                    ),
-                };
-                *ctl.prompt.borrow_mut() = Some(PromptAction::AddDuplicates { playlist_id, all: songs, fresh });
-                ctl.open_prompt(title, &message, skip, None, false);
-                ctl.ui.global::<ui::Prompt>().set_cancel_label(add.into());
+                let mut new = songs;
+                // (Each once, where it is chosen first.)
+                new.retain(|song| fresh.iter().position(|id| *id == song.id).map(|at| fresh.remove(at)).is_some());
+                ctl.add_songs_to_playlist(playlist_id, new, Some(now), Some(number));
             },
         );
     }
 
     /// The songs go in at once, wherever the playlist is shown, and the server is told (B2).
+    /// `read`: what the playlist holds, if that was just read; else songs may be in it already.
     /// Not answered by the limit (`limit`, begun at the press, or now), they come out again with
     /// words (C66).
-    fn add_songs_to_playlist(self: &Rc<Self>, playlist_id: String, songs: Vec<Song>, limit: Option<u64>) {
+    fn add_songs_to_playlist(self: &Rc<Self>, playlist_id: String, songs: Vec<Song>, read: Option<Vec<String>>, limit: Option<u64>) {
         if self.refuse_playlist_edit_offline() {
             if let Some(number) = limit {
                 self.edit_answered(number, &format!("playlist:{playlist_id}"));
@@ -1695,17 +1676,23 @@ impl Controller {
         };
         self.request(
             move |client| {
-                client.add_to_playlist(&playlist_id, &ids)?;
-                if let Some(observed) = &observed {
-                    observed.playlist_songs(crate::journal::recap::SongsChange::Added, &playlist_id, known_name.as_deref(), ids.iter().map(String::as_str));
+                let put = crate::playlists::add(client, &playlist_id, read, &ids)?;
+                if let Some(observed) = observed.as_ref().filter(|_| !put.is_empty()) {
+                    observed.playlist_songs(crate::journal::recap::SongsChange::Added, &playlist_id, known_name.as_deref(), put.iter().map(String::as_str));
                 }
-                Ok((playlist_id, ids))
+                let mut there = ids;
+                there.retain(|id| !put.contains(id));
+                Ok((playlist_id, put, there))
             },
             move |ctl, result| match result {
-                Ok((playlist_id, ids)) => {
-                    if let Some(songs) = keep { ctl.added_to_kept(&playlist_id, songs); }
+                Ok((playlist_id, ids, there)) => {
+                    if let Some(mut songs) = keep {
+                        songs.retain(|song| ids.contains(&song.id));
+                        ctl.added_to_kept(&playlist_id, songs);
+                    }
                     let at = chrono::Utc::now().timestamp();
                     let hinted = playlist_id.clone();
+                    let nothing = ids.is_empty();
                     ctl.change_added(move |added| {
                         added.record(&playlist_id, &ids, at);
                         true
@@ -1716,8 +1703,12 @@ impl Controller {
                     if !ctl.edit_answered(number, &key) {
                         return;
                     }
+                    if !there.is_empty() {
+                        // Shown twice since the press: once again.
+                        ctl.playlist_edited_here(&hinted, crate::controller::own_lists::ListEdit::Unappend(there));
+                    }
                     ctl.list_changed(&key);
-                    ctl.toast(format!("Added to “{name}”"));
+                    ctl.toast(if nothing { crate::playlists::ALREADY.into() } else { format!("Added to “{name}”") });
                     // The playlist as kept (with the songs in) stays, and is asked for again:
                     // on screen, what else changed is taken in without a jump (C59).
                     ctl.list_outdated(&key);
@@ -1726,7 +1717,14 @@ impl Controller {
                 Err(e) => {
                     if ctl.edit_answered(number, &key) {
                         let (playlist_id, ids) = undo;
-                        ctl.not_added(&playlist_id, ids, &key, &name, &e.to_string());
+                        let gone = matches!(e, crate::subsonic::ApiError::Server { code: 70, .. });
+                        let why = if gone { "That playlist is no longer on your server.".to_owned() } else { e.to_string() };
+                        ctl.not_added(&playlist_id, ids, &key, &name, &why);
+                        if gone {
+                            ctl.playlist_gone(&key);
+                            // (Said last: its page says that it was deleted.)
+                            ctl.toast(format!("Not added to “{name}”. {why}"));
+                        }
                     }
                 }
             },
@@ -2031,13 +2029,8 @@ impl Controller {
         });
         prompt.on_cancelled(|| {
             with(|ctl| {
-                let action = ctl.prompt.borrow_mut().take();
+                drop(ctl.prompt.borrow_mut().take());
                 ctl.close_prompt();
-                // For this question the second button is an answer, not a way out: add them
-                // all, repeats included.
-                if let Some(PromptAction::AddDuplicates { playlist_id, all, .. }) = action {
-                    ctl.add_songs_to_playlist(playlist_id, all, None);
-                }
             });
         });
         prompt.on_dismissed(|| {
@@ -2114,7 +2107,7 @@ mod recap_tests {
         *ctl.prompt.borrow_mut() = Some(PromptAction::RenamePlaylist("p".into()));
         ctl.prompt_confirmed("Renamed");
         assert_eq!(kinds(take(1)), ["playlist_renamed"]);
-        ctl.add_songs_to_playlist("p".into(), vec![song("added")], None);
+        ctl.add_songs_to_playlist("p".into(), vec![song("added")], None, None);
         assert_eq!(take(1)[0]["song_ids"], serde_json::json!(["added"]));
         let expected = vec!["present".into()];
         ctl.edit_playlist("p".into(), expected.clone(),

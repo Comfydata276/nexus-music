@@ -1237,7 +1237,7 @@ impl Controller {
         self: &Rc<Self>, id: String, expected: Vec<String>, mut edit: crate::playlists::Edit,
         dates: Option<Vec<crate::added::UndoDate>>, removing: Option<(Vec<(String, usize)>, Vec<crate::added::UndoDate>)>,
     ) {
-        use crate::playlists::{Edit, Outcome, carry_out};
+        use crate::playlists::{Done, Edit, carry_out};
         let Some(client) = self.client() else { return };
         let key = format!("playlist:{id}");
         let is_remove = removing.is_some();
@@ -1277,7 +1277,7 @@ impl Controller {
         });
         self.playlist_pool.spawn(move || {
             let result = carry_out(&client, &id, &expected, &edit);
-            if let (Ok(Outcome::Done { before, changed: true, .. }), Some(observed)) = (&result, &observed) {
+            if let (Ok(Done { before, changed: true, .. }), Some(observed)) = (&result, &observed) {
                 match &edit {
                     Edit::Remove(spots) => {
                         let rows = crate::playlists::positions(before, spots);
@@ -1298,7 +1298,7 @@ impl Controller {
                 if !late && !is_remove {
                     ctl.list_changed(&key);
                 }
-                if let Ok(Outcome::Done { before, changed: true, .. }) = &result {
+                if let Ok(Done { before, changed: true, .. }) = &result {
                     ctl.link_playlist_settled(Some(&id));
                     let (id, before, at) = (id.clone(), before.clone(), chrono::Utc::now().timestamp());
                     ctl.change_added(move |added| match dates {
@@ -1310,7 +1310,7 @@ impl Controller {
                     return;
                 }
                 match result {
-                    Ok(Outcome::Done { changed, .. }) => {
+                    Ok(Done { changed, .. }) => {
                         if let Some(undo_dates) = remove_dates {
                             let Some((_, spots, undo_wanted)) = ctl.finish_pending_remove(number) else { return };
                             if !changed {
@@ -1350,28 +1350,12 @@ impl Controller {
                         }
                         ctl.list_outdated(&key);
                     }
-                    Ok(Outcome::HidesSongs) => {
+                    // Gone, or somebody else's now.
+                    Err(crate::subsonic::ApiError::Server { code: 70, .. }) => {
                         if is_remove {
                             ctl.finish_pending_remove(number);
-                            ctl.sync_removing();
                             ctl.list_changed(&key);
-                            ctl.sidebar_changed();
                         }
-                        let showing = ctl.current_route() == Some(Route::Playlist(id.clone()));
-                        let mut undo = ctl.undo.borrow_mut();
-                        if undo.as_ref().is_some_and(|(_, undo)| undo.playlist() == Some(id.as_str())) {
-                            *undo = None;
-                        }
-                        drop(undo);
-                        ctl.invalidate(&key);
-                        ctl.toast(crate::playlists::HIDES_SONGS);
-                        if showing {
-                            ctl.refresh();
-                        }
-                    }
-                    Err(crate::subsonic::ApiError::Server { code: 70, .. }) if is_remove => {
-                        ctl.finish_pending_remove(number);
-                        ctl.list_changed(&key);
                         ctl.sidebar_changed();
                         ctl.playlist_gone(&key);
                     }
@@ -2885,16 +2869,12 @@ impl Controller {
                 for (id, name, songs) in by_list {
                     let ids: Vec<String> = songs.iter().map(|(song, _)| song.clone()).collect();
                     let (id, songs) = if id.is_empty() {
-                        (client.create_playlist(&name, &ids)?.id, songs)
+                        (crate::playlists::create(client, &name, &ids)?.id, songs)
                     } else {
                         // Not ones the playlist has already: gained some other way in the
                         // meantime, or put there by an earlier go at this that was cut short.
-                        let have: HashSet<String> = client.playlist(&id)?.songs.into_iter().map(|song| song.id).collect();
-                        let new: Vec<(String, i64)> = songs.into_iter().filter(|(song, _)| !have.contains(song)).collect();
-                        if !new.is_empty() {
-                            let ids: Vec<String> = new.iter().map(|(song, _)| song.clone()).collect();
-                            client.add_to_playlist(&id, &ids)?;
-                        }
+                        let put = crate::playlists::add(client, &id, None, &ids)?;
+                        let new = songs.into_iter().filter(|(song, _)| put.contains(song)).collect();
                         (id, new)
                     };
                     done.push((id, name, songs));

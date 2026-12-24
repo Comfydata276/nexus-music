@@ -3,61 +3,100 @@
 //! The page shows a copy of a playlist as it was when the page loaded. Another device, or
 //! another app, can add or remove songs after that. So a change made on the page is never
 //! sent as "song number 7" or as the page's whole list: it's described by the songs
-//! themselves, and carried out on the playlist as the server has it at that moment.
+//! themselves, and carried out on the playlist as the server has it at that moment. It is sent
+//! as core works it out (`nexus_core::playlists::sending`), never as a whole new list, which
+//! would lose the songs that Aurral leaves out of its answer.
 
 // How a change is described, and what it makes of a playlist as it is now, are the library's.
-pub use nexus_core::playlists::{Edit, apply, hides_songs, moving, positions, restoring, spot};
+pub use nexus_core::playlists::{Edit, apply, moving, positions, restoring, spot};
+use nexus_core::playlists::{Sending, Step, sending};
 
-use crate::subsonic::{ApiResult, Client};
+use crate::subsonic::{ApiError, ApiResult, Client, Playlist};
 
-/// What the person is told when a change to a playlist can't be made by position.
-pub const HIDES_SONGS: &str = "Some songs in this playlist are missing from your library, so it can't be changed from here.";
+/// Said for a song that is in the playlist: Aurral keeps a song once in each.
+pub const ALREADY: &str = "Already in this playlist";
 
 /// How a change to a playlist went on the server.
 #[derive(Debug, Clone, PartialEq)]
-pub enum Outcome {
-    /// Carried out (or there was nothing to do). `elsewhere` is whether the playlist had
-    /// changed since the page took its copy; `before` is the playlist as the change was
-    /// worked out from; `changed` is whether a write was actually sent to the server.
-    Done { elsewhere: bool, before: Vec<String>, changed: bool },
-    /// Nothing was sent: the playlist holds songs the server doesn't show, so a position or
-    /// a whole new list would be taken to mean something other than what the page meant.
-    HidesSongs,
+pub struct Done {
+    /// Whether the playlist had changed since the page took its copy.
+    pub elsewhere: bool,
+    /// The playlist as the change was worked out from.
+    pub before: Vec<String>,
+    /// Whether anything had to be sent.
+    pub changed: bool,
 }
 
 /// Carries out an edit on the playlist as the server has it now. `expected` is what the page
-/// took it to hold before the change. Removing goes by positions and moving or putting back
-/// replaces the whole list, so neither is sent for a playlist that hides songs; that is
-/// decided on the same read the change is worked out from.
-pub fn carry_out(client: &Client, id: &str, expected: &[String], edit: &Edit) -> ApiResult<Outcome> {
-    let playlist = client.playlist(id)?;
-    if hides_songs(&playlist, &client.playlists()?) {
-        return Ok(Outcome::HidesSongs);
-    }
-    let now: Vec<String> = playlist.songs.into_iter().map(|song| song.id).collect();
-    let changed = match edit {
-        Edit::Remove(spots) => {
-            let places = positions(&now, spots);
-            if !places.is_empty() {
-                client.remove_many_from_playlist(id, &places)?;
-                true
-            } else {
-                false
-            }
-        }
-        _ => {
-            let next = apply(&now, edit);
-            if next != now {
-                client.replace_playlist(id, &next)?;
-                true
-            } else {
-                false
-            }
-        }
-    };
+/// took it to hold before the change.
+pub fn carry_out(client: &Client, id: &str, expected: &[String], edit: &Edit) -> ApiResult<Done> {
+    let before = listed(client, id)?;
+    let next = apply(&before, edit);
     // (What the change did is worked out from `before` and the change itself, not read
     // back afterwards: a later read can show another device's change as well.)
-    Ok(Outcome::Done { elsewhere: now != expected, before: now, changed })
+    let changed = send(client, id, before.clone(), sending(&before, &next))?;
+    Ok(Done { elsewhere: before != expected, before, changed })
+}
+
+/// Puts songs at the end of a playlist, but for those that are in it, and gives the ones that
+/// were put in. `read`: what it holds, if that was read just now.
+pub fn add(client: &Client, id: &str, read: Option<Vec<String>>, songs: &[String]) -> ApiResult<Vec<String>> {
+    let now = match read {
+        Some(now) => now,
+        None => listed(client, id)?,
+    };
+    let new = not_in(&now, songs.iter().map(String::as_str));
+    let next = [now.clone(), new.clone()].concat();
+    send(client, id, now.clone(), sending(&now, &next))?;
+    Ok(new)
+}
+
+/// Makes a playlist of these songs, in as many calls as they need.
+pub fn create(client: &Client, name: &str, songs: &[String]) -> ApiResult<Playlist> {
+    let mut sending = sending(&[], songs);
+    let first = sending.step(&[]).unwrap_or_default().add;
+    let made = client.create_playlist(name, &first)?;
+    if first.len() < not_in(&[], songs.iter().map(String::as_str)).len() {
+        send(client, &made.id, listed(client, &made.id)?, sending)?;
+    }
+    Ok(made)
+}
+
+/// `songs` without those that are in `now`, each once.
+pub fn not_in<'a>(now: &[String], songs: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut there: std::collections::HashSet<&str> = now.iter().map(String::as_str).collect();
+    songs.filter(|id| there.insert(id)).map(str::to_owned).collect()
+}
+
+fn listed(client: &Client, id: &str) -> ApiResult<Vec<String>> {
+    Ok(client.playlist(id)?.songs.into_iter().map(|song| song.id).collect())
+}
+
+/// Sends a change call by call, `now` being the list as just read. Whether there was anything
+/// to send.
+fn send(client: &Client, id: &str, mut now: Vec<String>, mut sending: Sending) -> ApiResult<bool> {
+    let mut changed = false;
+    while let Some(step) = sending.step(&now) {
+        if let Err(refused) = client.change_playlist(id, &step) {
+            // "Not found" is said of the playlist and of a song alike: it is the song if the
+            // playlist can still be read.
+            let song = matches!(refused, ApiError::Server { code: 70, .. }) && !step.add.is_empty() && listed(client, id).is_ok();
+            return Err(if song { ApiError::SongGone } else { refused });
+        }
+        changed = true;
+        // Between two calls the list is read again; after the last there is nothing to read it for.
+        if sending.clone().step(&carried(&now, &step)).is_none() {
+            break;
+        }
+        now = listed(client, id)?;
+    }
+    Ok(changed)
+}
+
+/// What a call makes of the list, if nothing else happens to it.
+fn carried(now: &[String], step: &Step) -> Vec<String> {
+    let kept = now.iter().enumerate().filter(|(place, _)| !step.remove.contains(place)).map(|(_, id)| id.clone());
+    kept.chain(step.add.iter().cloned()).collect()
 }
 
 /// A playlist as a spreadsheet file: one line per song, with the column names Spotify
@@ -99,77 +138,126 @@ mod tests {
         text.split_whitespace().map(str::to_string).collect()
     }
 
-    /// A pretend Navidrome holding one playlist, "p1": its songs as stored, each with whether
-    /// it's missing from the library, and the changes it was sent.
+    /// A pretend Aurral holding one playlist, "p1": its songs as stored, each with whether its
+    /// file is missing, and the changes it was sent. It leaves the missing ones out of its
+    /// answer and of the places it counts by, keeps a song once, and lists the missing ones
+    /// again, under another name, at any change.
     struct Stored {
         songs: Vec<(String, bool)>,
-        writes: Vec<String>,
+        writes: Vec<(Vec<usize>, Vec<String>)>,
+        reads: usize,
     }
 
-    fn navidrome(songs: &[(&str, bool)]) -> (Client, std::sync::Arc<std::sync::Mutex<Stored>>) {
+    fn aurral(songs: &[(&str, bool)]) -> (Client, std::sync::Arc<std::sync::Mutex<Stored>>) {
         use crate::subsonic::fake;
         let stored = std::sync::Arc::new(std::sync::Mutex::new(Stored {
-            songs: songs.iter().map(|(id, missing)| (id.to_string(), *missing)).collect(),
-            writes: Vec::new(),
+            songs: songs.iter().map(|(id, missing)| (id.to_string(), *missing)).collect(), writes: Vec::new(), reads: 0,
         }));
         let held = stored.clone();
         let address = fake::server(move |target, _, stream| {
             let (path, query) = target.split_once('?').unwrap_or((target, ""));
             let pairs: Vec<(&str, &str)> = query.split('&').filter_map(|pair| pair.split_once('=')).collect();
-            let all = |name: &str| pairs.iter().filter(|(key, _)| *key == name).map(|(_, value)| value.to_string()).collect::<Vec<_>>();
+            let all = |name: &str| pairs.iter().filter(|(key, _)| *key == name).map(|(_, value)| value.replace("%3A", ":")).collect::<Vec<_>>();
             let mut stored = held.lock().unwrap();
-            let entries = |stored: &Stored| {
-                let shown: Vec<String> =
-                    stored.songs.iter().filter(|(_, missing)| !missing).map(|(id, _)| format!(r#"{{"id":"{id}","title":"Song {id}"}}"#)).collect();
-                format!(r#""songCount":{},"entry":[{}]"#, shown.len(), shown.join(","))
+            let refused = |stream: &mut std::net::TcpStream| {
+                use std::io::Write;
+                let body = r#"{"subsonic-response":{"status":"failed","error":{"code":70,"message":"Not found"}}}"#;
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
             };
             match path {
-                "/rest/getPlaylist" => fake::ok(stream, &format!(r#""playlist":{{"id":"p1","name":"Mine",{}}}"#, entries(&stored))),
-                "/rest/getPlaylists" => {
-                    fake::ok(stream, &format!(r#""playlists":{{"playlist":[{{"id":"p1","name":"Mine","songCount":{}}}]}}"#, stored.songs.len()))
+                "/rest/getPlaylist" if all("id") != ["p1"] => refused(stream),
+                "/rest/getPlaylist" => {
+                    stored.reads += 1;
+                    let shown: Vec<String> = stored.songs.iter().filter(|(_, missing)| !missing).map(|(id, _)| format!(r#"{{"id":"{id}","title":"Song {id}"}}"#)).collect();
+                    fake::ok(stream, &format!(r#""playlist":{{"id":"p1","name":"Mine","songCount":{},"entry":[{}]}}"#, shown.len(), shown.join(",")));
                 }
-                "/rest/updatePlaylist" | "/rest/createPlaylist" => {
-                    stored.writes.push(path.trim_start_matches("/rest/").to_string());
-                    // Positions count every stored song, the missing ones too.
-                    let mut gone: Vec<usize> = all("songIndexToRemove").iter().map(|at| at.parse().unwrap()).collect();
-                    gone.sort_unstable();
-                    for at in gone.into_iter().rev() {
-                        stored.songs.remove(at);
+                "/rest/updatePlaylist" => {
+                    let (gone, added) = (all("songIndexToRemove"), all("songIdToAdd"));
+                    if added.iter().any(|id| id == "unknown") {
+                        return refused(stream);
                     }
-                    stored.songs.extend(all("songIdToAdd").into_iter().map(|id| (id, false)));
-                    if path == "/rest/createPlaylist" {
-                        stored.songs = all("songId").into_iter().map(|id| (id, false)).collect();
+                    let mut gone: Vec<usize> = gone.iter().map(|at| at.parse().unwrap()).collect();
+                    gone.sort_unstable();
+                    stored.writes.push((gone.clone(), added.clone()));
+                    let places: Vec<usize> = stored.songs.iter().enumerate().filter(|(_, (_, missing))| !missing).map(|(at, _)| at).collect();
+                    for at in gone.into_iter().rev() {
+                        stored.songs.remove(places[at]);
+                    }
+                    for id in added {
+                        if !stored.songs.iter().any(|(there, _)| *there == id) { stored.songs.push((id, false)); }
+                    }
+                    for (id, missing) in &mut stored.songs {
+                        if std::mem::take(missing) { *id = format!("shared-song:p1:{id}"); }
                     }
                     fake::ok(stream, "");
                 }
-                _ => fake::ok(stream, ""),
+                _ => panic!("{path}"),
             }
         });
         (Client::new(&address, "someone", "secret"), stored)
     }
 
-    #[test]
-    fn a_playlist_hiding_a_missing_song_is_not_changed_by_position() {
-        let (client, stored) = navidrome(&[("x", true), ("a", false), ("b", false), ("c", false)]);
-        let held = |stored: &std::sync::Mutex<Stored>| stored.lock().unwrap().songs.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>();
-        let shown = list("a b c");
-        // Taking out "b" as shown would have taken out "a"; moving "c" to the top, or putting
-        // back a removed song, would have thrown "x" away. None of them is sent.
-        for edit in [Edit::Remove(vec![spot(&shown, 1).unwrap()]), moving(&shown, 2, 0), restoring(&list("a b c d"), &[3])] {
-            assert_eq!(carry_out(&client, "p1", &shown, &edit).unwrap(), Outcome::HidesSongs, "{edit:?}");
-        }
-        assert!(stored.lock().unwrap().writes.is_empty());
-        assert_eq!(held(&stored), list("x a b c"));
-        // Adding is by the song and goes at the end, so it still goes.
-        client.add_to_playlist("p1", &["d".to_string()]).unwrap();
-        assert_eq!(held(&stored), list("x a b c d"));
+    fn held(stored: &std::sync::Mutex<Stored>) -> Vec<String> {
+        stored.lock().unwrap().songs.iter().map(|(id, _)| id.clone()).collect()
+    }
 
-        // With the song back in the library, the same removal takes out "b".
-        stored.lock().unwrap().songs[0].1 = false;
-        let shown = list("x a b c d");
-        let outcome = carry_out(&client, "p1", &shown, &Edit::Remove(vec![spot(&shown, 2).unwrap()])).unwrap();
-        assert_eq!(outcome, Outcome::Done { elsewhere: false, before: list("x a b c d"), changed: true });
-        assert_eq!(held(&stored), list("x a c d"));
+    #[test]
+    fn every_change_keeps_a_song_whose_file_is_missing_and_changes_what_was_meant() {
+        let shown = list("a b c");
+        let edits = [
+            (Edit::Remove(vec![spot(&shown, 1).unwrap()]), list("shared-song:p1:x a c")),
+            (moving(&shown, 2, 0), list("shared-song:p1:x c a b")),
+            (restoring(&list("a d b c"), &[1]), list("shared-song:p1:x a d b c")),
+        ];
+        for (edit, after) in edits {
+            let (client, stored) = aurral(&[("x", true), ("a", false), ("b", false), ("c", false)]);
+            let done = carry_out(&client, "p1", &shown, &edit).unwrap();
+            assert_eq!(done, Done { elsewhere: false, before: shown.clone(), changed: true }, "{edit:?}");
+            assert_eq!(held(&stored), after, "{edit:?}");
+            let stored = stored.lock().unwrap();
+            assert_eq!((stored.writes.len(), stored.reads), (1, 1), "one call is enough: {edit:?}");
+        }
+        // Changed elsewhere meanwhile, and nothing left to do: nothing is sent.
+        let (client, stored) = aurral(&[("a", false), ("c", false)]);
+        let done = carry_out(&client, "p1", &shown, &Edit::Remove(vec![spot(&shown, 1).unwrap()])).unwrap();
+        assert_eq!((done.elsewhere, done.changed, stored.lock().unwrap().writes.len()), (true, false, 0));
+    }
+
+    /// More than one call: the list is read again between them, since the first can have put a
+    /// missing song back into the list and so moved every place after it.
+    #[test]
+    fn a_long_change_is_read_again_between_its_calls() {
+        let long = |n: usize| format!("{}{n:04}", "s".repeat(200));
+        let all: Vec<String> = (0..900).map(long).collect();
+        let songs: Vec<(&str, bool)> = std::iter::once(("x", true)).chain(all.iter().map(|id| (id.as_str(), false))).collect();
+        let (client, stored) = aurral(&songs);
+        // The last to the top: Aurral only adds at the end, so every other goes out and in again.
+        carry_out(&client, "p1", &all, &moving(&all, 899, 0)).unwrap();
+        let mut after = vec!["shared-song:p1:x".to_owned(), all[899].clone()];
+        after.extend_from_slice(&all[..899]);
+        assert_eq!(held(&stored), after);
+        let stored = stored.lock().unwrap();
+        assert!(stored.writes.len() > 1);
+        assert_eq!(stored.reads, stored.writes.len(), "once before each call");
+    }
+
+    #[test]
+    fn a_song_that_is_there_is_not_added_again() {
+        let (client, stored) = aurral(&[("a", false), ("b", false)]);
+        assert_eq!(add(&client, "p1", None, &list("b c c a d")).unwrap(), list("c d"));
+        assert_eq!(held(&stored), list("a b c d"));
+        assert_eq!(add(&client, "p1", Some(list("a b c d")), &list("d a")).unwrap(), Vec::<String>::new());
+        assert_eq!(stored.lock().unwrap().writes.len(), 1);
+    }
+
+    #[test]
+    fn not_found_is_told_apart_for_the_playlist_and_for_a_song() {
+        let (client, _stored) = aurral(&[("a", false)]);
+        let gone = add(&client, "p2", None, &list("b")).unwrap_err();
+        assert!(matches!(gone, ApiError::Server { code: 70, .. }), "{gone}");
+        let gone = add(&client, "p2", Some(list("a")), &list("unknown")).unwrap_err();
+        assert!(matches!(gone, ApiError::Server { code: 70, .. }), "{gone}");
+        assert!(matches!(add(&client, "p1", None, &list("unknown")).unwrap_err(), ApiError::SongGone));
     }
 
     #[test]

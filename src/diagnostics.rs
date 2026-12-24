@@ -164,7 +164,7 @@ pub(crate) fn connection_shape(error: &crate::subsonic::ApiError) -> FaultShape 
     match error {
         crate::subsonic::ApiError::Network(_) | crate::subsonic::ApiError::Lost | crate::subsonic::ApiError::Gateway(_) => FaultShape::Connection,
         crate::subsonic::ApiError::NotSubsonic(_) => FaultShape::UnexpectedAnswer,
-        crate::subsonic::ApiError::Server { .. } | crate::subsonic::ApiError::Busy(_) => FaultShape::Refused,
+        crate::subsonic::ApiError::Server { .. } | crate::subsonic::ApiError::SongGone | crate::subsonic::ApiError::Busy(_) => FaultShape::Refused,
     }
 }
 

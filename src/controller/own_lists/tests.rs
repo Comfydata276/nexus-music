@@ -168,10 +168,12 @@ impl Library {
                         self.playlist.remove(at);
                     }
                 }
-                self.playlist.extend(params(query, "songIdToAdd").iter().map(|id| id.to_string()));
-            }
-            "/rest/createPlaylist" if !params(query, "playlistId").is_empty() => {
-                self.playlist = params(query, "songId").iter().map(|id| id.to_string()).collect();
+                // (Aurral keeps a song once.)
+                for id in params(query, "songIdToAdd") {
+                    if !self.playlist.iter().any(|there| there == id) {
+                        self.playlist.push(id.to_string());
+                    }
+                }
             }
             "/rest/deletePlaylist" => self.deleted = true,
             _ => {}
@@ -2093,6 +2095,32 @@ fn c59_d1_only_the_add_not_taken_is_undone_and_one_done_after_all_comes_back_onc
     assert_eq!(rig.kept(key), Some(ids(&["alder", "cedar", "dogwood"])));
 }
 
+/// Aurral keeps a song once: one that is in the playlist is said to be, and nothing is sent; of
+/// several, the others go in; and "not found" on an add says that the playlist is gone.
+#[test]
+fn an_add_leaves_out_what_the_playlist_has() {
+    let rig = Rig::new(&[], &["alder", "birch"]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Playlist("p".into()), &["alder", "birch"]);
+    ctl.add_to_playlist("p".into(), vec![song("birch")]);
+    rig.until("told", |_| rig.toast() == "Already in this playlist");
+    rig.settle();
+    assert_eq!((rig.asked("/rest/updatePlaylist"), rig.shown()), (0, ids(&["alder", "birch"])));
+
+    ctl.add_to_playlist("p".into(), vec![song("cedar"), song("alder"), song("cedar")]);
+    rig.until("told", |_| rig.toast().starts_with("Added to"));
+    rig.settle();
+    assert_eq!(rig.lib().playlist, ids(&["alder", "birch", "cedar"]));
+    assert_eq!(rig.shown(), ids(&["alder", "birch", "cedar"]));
+
+    rig.hold("/rest/updatePlaylist", 1);
+    ctl.add_to_playlist("p".into(), vec![song("dogwood")]);
+    let write = rig.held("/rest/updatePlaylist");
+    rig.lib().deleted = true;
+    rig.release(write, Release::Refuse(70));
+    rig.until("told", |_| rig.toast().contains("That playlist is no longer on your server."));
+}
+
 /// D1 / C71 R3: a removal the server does not take un-dims the row, keeps counts and copies
 /// intact, and tells the person; no Undo was ever armed.
 #[test]
@@ -3636,41 +3664,37 @@ fn c71_m3_play_on_full_online_artist_page_fails_loudly_without_partial_queue_whi
     assert_eq!(rig.asked("/rest/getAlbum"), album_asks, "offline fallback must not call getAlbum");
 }
 
-/// C71 S1: a second remove of the same song id while the first waits is ignored; a zero-write
+/// C71 S1: a second remove of a song while the first waits is ignored; a zero-write
 /// outcome (song already gone elsewhere) un-dims and re-reads without "Removed" or Undo.
 #[test]
-fn c71_s1_duplicate_song_ignored_while_waiting_and_zero_write_ends_without_removed_toast() {
-    let rig = Rig::new(&[], &["alder", "birch", "alder", "cedar"]);
+fn c71_s1_second_remove_ignored_while_waiting_and_zero_write_ends_without_removed_toast() {
+    let rig = Rig::new(&[], &["alder", "birch", "cedar"]);
     let ctl = &rig.ctl;
-    rig.open_read(Route::Playlist("p".into()), &["alder", "birch", "alder", "cedar"]);
-
-    let alder_rows: Vec<usize> = ctl.tracks_model.iter().enumerate().filter_map(|(r, t)| (t.id == "alder").then_some(r)).collect();
-    assert_eq!(alder_rows.len(), 2, "two copies of alder shown");
+    rig.open_read(Route::Playlist("p".into()), &["alder", "birch", "cedar"]);
 
     rig.hold("/rest/updatePlaylist", 1);
-    ctl.open_track_menu(alder_rows[0], 0., 0.);
+    let alder = rig.row_of("alder");
+    ctl.open_track_menu(alder, 0., 0.);
     ctl.menu_activated("remove-playlist");
     let write = rig.held("/rest/updatePlaylist");
-    assert!(ctl.tracks_model.row_data(alder_rows[0]).unwrap().removing);
+    assert!(ctl.tracks_model.row_data(alder).unwrap().removing);
 
-    // Second remove of the other copy of "alder" while the first waits is ignored.
     let writes_before = rig.asked("/rest/updatePlaylist");
-    ctl.open_track_menu(alder_rows[1], 0., 0.);
+    ctl.open_track_menu(alder, 0., 0.);
     ctl.menu_activated("remove-playlist");
     rig.settle();
-    assert!(!ctl.tracks_model.row_data(alder_rows[1]).unwrap().removing, "second copy of same song must be ignored while first waits");
     rig.release(write, Release::Answer);
-    rig.until("one alder removed", |_| rig.shown().len() == 3);
-    assert_eq!(rig.asked("/rest/updatePlaylist"), writes_before, "no second write for ignored duplicate");
-    assert_eq!(rig.lib().playlist.iter().filter(|id| id.as_str() == "alder").count(), 1, "surviving alder untouched on server");
+    rig.until("alder removed", |_| rig.shown() == ids(&["birch", "cedar"]));
+    assert_eq!(rig.asked("/rest/updatePlaylist"), writes_before, "no second write");
+    assert_eq!(rig.lib().playlist, ids(&["birch", "cedar"]));
 
     // Zero-write outcome: another device already removed "birch" on server before our worker reads it.
     *ctl.undo.borrow_mut() = None;
     ctl.toast("Ready");
-    rig.lib().playlist = ids(&["alder", "cedar"]);
+    rig.lib().playlist = ids(&["cedar"]);
     ctl.open_track_menu(rig.row_of("birch"), 0., 0.);
     ctl.menu_activated("remove-playlist");
-    rig.until("page re-read to server truth", |_| rig.shown() == ids(&["alder", "cedar"]));
+    rig.until("page re-read to server truth", |_| rig.shown() == ids(&["cedar"]));
     rig.settle();
     assert!(!rig.toast().contains("Removed"), "zero-write must not claim Removed: {}", rig.toast());
     assert!(ctl.undo.borrow().is_none(), "zero-write must not arm Undo");

@@ -249,29 +249,22 @@ pub fn run(
         if !found.is_empty() {
             match existing.get(&name_of(&list.name)) {
                 Some(id) => {
-                    let have: std::collections::HashSet<String> =
-                        client.playlist(id).map_err(|e| e.to_string())?.songs.into_iter().map(|song| song.id).collect();
-                    let mut new: Vec<(String, i64)> = Vec::new();
-                    for (song, at) in found {
-                        if !have.contains(&song) && !new.iter().any(|(other, _)| *other == song) {
-                            new.push((song, at));
-                        }
-                    }
-                    if !new.is_empty() {
-                        let ids: Vec<String> = new.iter().map(|(id, _)| id.clone()).collect();
-                        client.add_to_playlist(id, &ids).map_err(|e| e.to_string())?;
-                    }
+                    let ids: Vec<String> = found.iter().map(|(id, _)| id.clone()).collect();
+                    let mut put = crate::playlists::add(client, id, None, &ids).map_err(|e| e.to_string())?;
+                    found.retain(|(song, _)| put.iter().position(|id| id == song).map(|at| put.remove(at)).is_some());
                     report.playlist = id.clone();
                     report.existed = true;
-                    report.added = new.len();
-                    report.dated = new;
+                    report.added = found.len();
+                    report.dated = found;
                 }
                 None => {
+                    let mut there = std::collections::HashSet::new();
+                    found.retain(|(song, _)| there.insert(song.clone()));
                     let ids: Vec<String> = found.iter().map(|(id, _)| id.clone()).collect();
                     if let Some(kept) = nexus_core::playlists::kept_name(&list.name, false) {
                         return Err(kept.to_string());
                     }
-                    report.playlist = client.create_playlist(&list.name, &ids).map_err(|e| e.to_string())?.id;
+                    report.playlist = crate::playlists::create(client, &list.name, &ids).map_err(|e| e.to_string())?.id;
                     report.added = found.len();
                     report.dated = found;
                 }

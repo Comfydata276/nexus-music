@@ -30,6 +30,8 @@ pub enum ApiError {
     /// The person's devices together asked for more than the server allows them (429), so this
     /// was not done: nothing goes for that many seconds, and then it does again.
     Busy(u64),
+    /// A song that was to go into a playlist is no longer in the library.
+    SongGone,
     /// The server understood the request and refused it.
     Server { code: i64, message: String },
 }
@@ -61,6 +63,7 @@ impl fmt::Display for ApiError {
             _ if self.not_accepted() => f.write_str(REFUSED),
             ApiError::Network(m) => write!(f, "Can't reach the server. {m}"),
             ApiError::Lost => write!(f, "The server didn't answer."),
+            ApiError::SongGone => write!(f, "One of the songs is no longer in your library."),
             ApiError::Busy(seconds) => write!(f, "Your music server has been asked for too much at once. Try again {}.", in_minutes(*seconds)),
             ApiError::Gateway(status) => write!(f, "Your music server isn't answering (HTTP status {status})."),
             ApiError::NotSubsonic(m) => {
@@ -1321,24 +1324,12 @@ impl Client {
             .map(drop)
     }
 
-    pub fn add_to_playlist(&self, id: &str, song_ids: &[String]) -> ApiResult<()> {
+    /// One call of a change to a playlist, as `crate::playlists` sends them.
+    pub fn change_playlist(&self, id: &str, step: &nexus_core::playlists::Step) -> ApiResult<()> {
+        let places: Vec<String> = step.remove.iter().map(|place| place.to_string()).collect();
         let mut params = vec![("playlistId", id)];
-        params.extend(song_ids.iter().map(|s| ("songIdToAdd", s.as_str())));
-        self.call::<serde_json::Value>("updatePlaylist", &params, None).map(drop)
-    }
-
-    /// Replaces a playlist's songs with `song_ids`, in that order.
-    pub fn replace_playlist(&self, id: &str, song_ids: &[String]) -> ApiResult<()> {
-        let mut params = vec![("playlistId", id)];
-        params.extend(song_ids.iter().map(|s| ("songId", s.as_str())));
-        self.call::<serde_json::Value>("createPlaylist", &params, None).map(drop)
-    }
-
-    /// Removes the songs at these positions from a playlist, in one request.
-    pub fn remove_many_from_playlist(&self, id: &str, positions: &[usize]) -> ApiResult<()> {
-        let positions: Vec<String> = positions.iter().map(|p| p.to_string()).collect();
-        let mut params = vec![("playlistId", id)];
-        params.extend(positions.iter().map(|p| ("songIndexToRemove", p.as_str())));
+        params.extend(places.iter().map(|place| ("songIndexToRemove", place.as_str())));
+        params.extend(step.add.iter().map(|song| ("songIdToAdd", song.as_str())));
         self.call::<serde_json::Value>("updatePlaylist", &params, None).map(drop)
     }
 
@@ -1721,7 +1712,7 @@ fn network_hint(err: &ureq::Error) -> String {
 /// A pretend music server for tests.
 #[cfg(test)]
 pub(crate) mod fake {
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::Arc;
 
@@ -1743,7 +1734,7 @@ pub(crate) mod fake {
                     if lines.read_line(&mut first).unwrap_or(0) == 0 {
                         return;
                     }
-                    let mut from = None;
+                    let (mut from, mut form) = (None, 0);
                     loop {
                         let mut line = String::new();
                         if lines.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
@@ -1752,8 +1743,19 @@ pub(crate) mod fake {
                         if let Some(value) = line.to_lowercase().strip_prefix("range: bytes=") {
                             from = value.split('-').next().and_then(|n| n.trim().parse().ok());
                         }
+                        if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                            form = value.trim().parse().unwrap_or(0);
+                        }
                     }
-                    let target = first.split_whitespace().nth(1).unwrap_or_default().to_string();
+                    let mut target = first.split_whitespace().nth(1).unwrap_or_default().to_string();
+                    // A long request's parameters come in its body: given as if in the address.
+                    if form > 0 {
+                        let mut body = vec![0; form];
+                        if lines.read_exact(&mut body).is_err() {
+                            return;
+                        }
+                        target = format!("{target}?{}", String::from_utf8_lossy(&body));
+                    }
                     answer(&target, from, &mut stream);
                 });
             }
@@ -1964,102 +1966,6 @@ mod tests {
         assert!(Client::from_pair(&address, "someone", "salt-proven", "token").ping().is_ok());
         let again = Client::from_pair(&address, "someone", "salt-proven", "token");
         assert!(again.inner.gate.proof.state.lock().unwrap().proven);
-    }
-
-    /// Against a Navidrome of its own, never one whose playlists matter: makes a song go
-    /// missing from the library while a playlist holds it, and shows that the app's way of
-    /// changing a playlist sends no removal, move or Undo then, but still adds. Run by hand:
-    ///
-    /// ```sh
-    /// NEXUS_TEST_SERVER=http://127.0.0.1:<port> NEXUS_TEST_USER=<name> NEXUS_TEST_PASSWORD=<password> \
-    /// NEXUS_TEST_MISSING_FILE=<one song's file in that server's music folder> \
-    ///   cargo test missing_song -- --ignored --nocapture
-    /// ```
-    ///
-    /// The file is renamed for a while (and the library scanned) to make its song missing, and
-    /// put back afterwards, even if the test fails.
-    #[test]
-    #[ignore = "needs a Navidrome of its own; see the comment"]
-    fn a_playlist_holding_a_missing_song_is_refused_on_navidrome() {
-        use crate::playlists::{Edit, Outcome, carry_out, moving, restoring, spot};
-        let env = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
-        let client = Client::new(&env("NEXUS_TEST_SERVER"), &env("NEXUS_TEST_USER"), &env("NEXUS_TEST_PASSWORD"));
-        let file = std::path::PathBuf::from(env("NEXUS_TEST_MISSING_FILE"));
-        let aside = file.with_extension("away");
-
-        let scan = || {
-            client.call::<serde_json::Value>("startScan", &[("fullScan", "true")], None).unwrap();
-            std::thread::sleep(Duration::from_secs(1));
-            while client.scan_status().unwrap().scanning {
-                std::thread::sleep(Duration::from_millis(300));
-            }
-            std::thread::sleep(Duration::from_secs(1));
-        };
-        let library = || -> std::collections::HashSet<String> { client.library_page(0, 0, 5000, 0).unwrap().songs.into_iter().map(|song| song.id).collect() };
-        struct PutBack<'a>(&'a std::path::Path, &'a std::path::Path);
-        impl Drop for PutBack<'_> {
-            fn drop(&mut self) {
-                if self.1.exists() {
-                    let _ = std::fs::rename(self.1, self.0);
-                }
-            }
-        }
-        let _put_back = PutBack(&file, &aside);
-        let away = || std::fs::rename(&file, &aside).unwrap();
-        let back = || std::fs::rename(&aside, &file).unwrap();
-
-        // Which song the file is: the one that goes when it does.
-        let all = library();
-        away();
-        scan();
-        let gone: Vec<String> = all.difference(&library()).cloned().collect();
-        assert_eq!(gone.len(), 1, "one song goes with the file: {gone:?}");
-        let x = gone[0].clone();
-        back();
-        scan();
-
-        // The playlist [X, A, B, C], and D to add: songs of the same album.
-        let album = client.album(&client.song(&x).unwrap().album_id).unwrap();
-        let others: Vec<String> = album.songs.iter().map(|song| song.id.clone()).filter(|id| *id != x).collect();
-        assert!(others.len() >= 4, "an album of at least five songs");
-        let (a, b, c, d) = (others[0].clone(), others[1].clone(), others[2].clone(), others[3].clone());
-        let id = client.create_playlist("Missing song test", &[x.clone(), a.clone(), b.clone(), c.clone()]).unwrap().id;
-        let counted = || client.playlists().unwrap().into_iter().find(|p| p.id == id).map(|p| p.song_count);
-        let shown = || -> Vec<String> { client.playlist(&id).unwrap().songs.into_iter().map(|song| song.id).collect() };
-
-        away();
-        scan();
-        let page = shown();
-        println!("X missing: the playlist shows {} songs, the list of playlists counts {:?}", page.len(), counted());
-        assert_eq!(page, [a.clone(), b.clone(), c.clone()]);
-        assert_eq!(counted(), Some(4));
-        // Remove B as shown, move C to the top, and the Undo of a removal of D.
-        let edits = [
-            ("remove", Edit::Remove(vec![spot(&page, 1).unwrap()])),
-            ("move", moving(&page, 2, 0)),
-            ("undo", restoring(&[a.clone(), b.clone(), c.clone(), d.clone()], &[3])),
-        ];
-        for (what, edit) in &edits {
-            let outcome = carry_out(&client, &id, &page, edit).unwrap();
-            println!("{what}: {outcome:?}; shown after {}, counted {:?}", shown().len(), counted());
-            assert_eq!(outcome, Outcome::HidesSongs, "{what}");
-            assert_eq!(shown(), page, "{what}");
-            assert_eq!(counted(), Some(4), "{what}");
-        }
-        client.add_to_playlist(&id, std::slice::from_ref(&d)).unwrap();
-        println!("add: shown after {}, counted {:?}", shown().len(), counted());
-        assert_eq!(shown(), [a.clone(), b.clone(), c.clone(), d.clone()]);
-        assert_eq!(counted(), Some(5));
-
-        // X back: everything kept, and the same removal now takes out B.
-        back();
-        scan();
-        let page = shown();
-        println!("X back: the playlist shows {} songs, the list of playlists counts {:?}", page.len(), counted());
-        assert_eq!(page, [x.clone(), a.clone(), b.clone(), c.clone(), d.clone()]);
-        assert!(matches!(carry_out(&client, &id, &page, &Edit::Remove(vec![spot(&page, 2).unwrap()])).unwrap(), Outcome::Done { elsewhere: false, .. }));
-        assert_eq!(shown(), [x, a, c, d]);
-        client.delete_playlist(&id).unwrap();
     }
 
     #[test]
