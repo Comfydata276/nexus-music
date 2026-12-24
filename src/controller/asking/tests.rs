@@ -1106,14 +1106,14 @@ fn a_file_that_needs_a_check_is_decided_on_from_its_row() {
     // "Listen": the server says that it has moved on, and the button is as before.
     let of = |title: &str| files().iter().position(|file| file == title).unwrap() as i32;
     let mark = |title: &str| view.get_held().row_data(of(title) as usize).unwrap().mark;
-    view.invoke_held_listen(of("Isobar"));
+    ctl.held_pressed(of("Isobar"), HeldPress::Listen);
     assert_eq!((mark("Isobar"), mark("Fog")), (1, 0));
     run(&|| mark("Isobar") == 0);
     assert_eq!(page.note().0, Refusal::NotNow.sentence());
 
-    view.invoke_held_keep(of("Slow Rain"));
+    ctl.held_pressed(of("Slow Rain"), HeldPress::Keep);
     run(&|| page.note().0 == "Kept “Slow Rain”.");
-    view.invoke_held_another(of("Fog"));
+    ctl.held_pressed(of("Fog"), HeldPress::Another);
     run(&|| page.note().0 == "Looking for another “Fog”.");
     assert_eq!(*calls.lock().unwrap(), ["listen job-1 of 2", "keep job-2 of 2", "another job-3 of 1"]);
     assert_eq!(files(), Vec::<String>::new(), "their rows are on their way again");
@@ -1162,16 +1162,16 @@ fn an_album_s_files_stay_listed_while_one_of_them_is_decided_on() {
 
     // One is asked for to be heard, and the other is kept.
     let other = Sampled::Held(ctl.page.borrow().held[1].this.clone());
-    view.invoke_held_listen(1);
-    view.invoke_held_keep(0);
+    ctl.held_pressed(1, HeldPress::Listen);
+    ctl.held_pressed(0, HeldPress::Keep);
     ctl.sampling_tick();
     page.settle();
     assert_eq!(shown(), [file("Isobar", ui::Deciding::Keep), file("Slow Rain", ui::Deciding::Waits)]);
     assert_eq!(ctl.sample_mark(&other), SampleMark::Asking, "it is still on the page, with its Stop");
     page.picture("asks-check-asking");
     // Pressed again, and the album's row: nothing is asked twice, and the list goes and comes.
-    view.invoke_held_keep(0);
-    view.invoke_held_another(1);
+    ctl.held_pressed(0, HeldPress::Keep);
+    ctl.held_pressed(1, HeldPress::Another);
     ctl.play_page_track(0);
     assert_eq!((shown(), ctl.current_route()), (vec![], Some(Route::Requests)));
     ctl.play_page_track(0);
