@@ -10,6 +10,8 @@ use crate::{
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Belongs to the adopted account/device profile across sessions and restore numbers.
+/// An app that stores one writes it anew when [`Outbox::carry`] takes the profile to
+/// another device number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct SeedMark {
     #[serde(serialize_with = "wire::write_backend")]
@@ -94,10 +96,16 @@ impl Outbox {
     pub fn scope(&self) -> Scope {
         self.scope
     }
-    /// Rebind only the FIFO intentions to a verified later restore of this profile.
-    /// Open the shared Stream for new_scope; old reservations no longer authorize a send.
+    /// Rebind only the FIFO intentions to a verified later restore of this profile, or to a
+    /// new device number of the same account: this device lost the secret its number was found
+    /// by, or the server lost the number. The number says nothing of whose the choices are:
+    /// that is the account's to say. Each keeps its item and its date, and a later one
+    /// made anywhere wins as always; one the server had under the old number changes nothing.
+    /// Open the shared Stream and Replica for new_scope; old reservations no longer authorize
+    /// a send.
     pub fn carry(&mut self, new_scope: Scope) -> Result<(), BadMessage> {
-        if SeedMark::from(self.scope) != SeedMark::from(new_scope) || new_scope.restore < self.scope.restore {
+        let whose = |scope: Scope| (scope.backend, scope.account);
+        if whose(self.scope) != whose(new_scope) || new_scope.restore < self.scope.restore {
             return Err(BadMessage::Form);
         }
         if new_scope != self.scope {

@@ -1127,7 +1127,6 @@ fn restore_restarts_the_replica_and_carries_pending_edits_into_the_new_history_o
     out.push(edit.clone());
     let mut old_stream = Stream::restore(old, 10, None).unwrap();
     let original = out.prepare(&mut old_stream).unwrap().unwrap();
-    assert!(out.carry(scope(2)).is_err());
     out.carry(new).unwrap();
     assert!(out.prepare(&mut old_stream).is_err());
     replica.reset(new);
@@ -1381,5 +1380,93 @@ fn snapshot_makes_progress_during_a_seed_and_revisits_a_key_only_after_it_change
         assert!(catch.take(Page::from_rows(last, rows).unwrap(), &mut replica).unwrap());
         assert_eq!(order(&replica.items), ["fern", "birch"]);
         assert_eq!(replica.revision, Some(5));
+    }
+}
+
+/// A device that lost the secret its number was found by gets another number at its next sign-in.
+#[test]
+fn a_new_device_number_of_the_same_account_carries_what_waits_with_its_dates() {
+    let old = scope(1);
+    let new = scope(2);
+    let mut out = Outbox::new(old);
+    let mut waiting = pin("fern", Some(0), 20);
+    waiting.retry_of = Some(n(7));
+    for edit in [waiting, theme("Dusk", 30), pin("moss", Some(1), 31)] {
+        out.push(edit);
+    }
+    let mut old_stream = Stream::restore(old, 10, None).unwrap();
+    let sent = out.prepare(&mut old_stream).unwrap().unwrap();
+
+    // Another person's, another server's, or a history older than the one held: nothing changes.
+    for other in [
+        Scope { account: AccountId::new(8).unwrap(), ..new },
+        Scope { backend: BackendId::from_bytes([18; 16]), ..new },
+        Scope { restore: old.restore - 1, ..new },
+        Scope { account: AccountId::new(8).unwrap(), ..old },
+    ] {
+        let before = out.clone();
+        assert!(out.carry(other).is_err());
+        assert_eq!(out, before);
+    }
+
+    out.carry(new).unwrap();
+    assert_eq!(out.scope(), new);
+    let edits = [pin("fern", Some(0), 20), theme("Dusk", 30), pin("moss", Some(1), 31)];
+    assert!(out.pending().iter().eq(&edits), "in their order, with their dates, and tied to no old number");
+    assert!(out.prepare(&mut old_stream).is_err());
+
+    // The server had the first one under the old number, its answer lost; and another theme was
+    // chosen since, on another device.
+    let mut stored = BTreeMap::new();
+    stored.insert(Key::Pin("fern".into()), version(edits[0].clone(), 1, sent.number.get()));
+    let (mut stream, mut replica) = (Stream::new(new), Replica::new(new));
+    let elsewhere = version(theme("Noon", 40), 3, 90);
+    stored.insert(Key::Theme, elsewhere.clone());
+    for (at, edit) in (1..).zip(&edits) {
+        let write = out.prepare(&mut stream).unwrap().unwrap();
+        assert_eq!((write.scope, write.number, &write.payload), (new, n(at), edit));
+        let old_answer = WriteAnswer {
+            identity: sent.identity().unwrap(),
+            floor: 11,
+            revision: 5,
+            outcome: Outcome::Winner(stored[&Key::Pin("fern".into())].clone()),
+        };
+        assert!(out.finish(&mut stream, &mut replica, old_answer).is_err());
+        let key = edit.item().key();
+        let done = change(&ask(new, at, edit.clone(), 50), 50, stored.get(&key), stored.len(), Horizon::default()).unwrap();
+        let Outcome::Winner(actual) = done.outcome.clone() else { panic!("{:?}", done.outcome) };
+        stored.insert(key, actual);
+        let answer = WriteAnswer { identity: write.identity().unwrap(), floor: at, revision: 100 + at, outcome: done.outcome };
+        assert_eq!(out.finish(&mut stream, &mut replica, answer), Ok(Disposition::Confirmed));
+    }
+    assert!(out.pending().is_empty());
+    assert_eq!(stored[&Key::Pin("fern".into())].edit, edits[0], "sent twice, and the same");
+    assert_eq!(stored[&Key::Theme], elsewhere, "the later choice stands");
+    assert_eq!(order(&stored), ["fern", "moss"]);
+    assert_eq!(out.visible(&Key::Theme, replica.items.get(&Key::Theme)), Some(theme("Noon", 40).item()));
+}
+
+/// An old copy of the profile's file put back beside a number that was used since: the numbers go on
+/// from where the server has them, and what waited in the copy still goes by its date.
+#[test]
+fn a_profile_carried_to_a_number_already_used_goes_on_from_the_servers_floor() {
+    let new = scope(2);
+    let mut out = Outbox::new(scope(1));
+    out.push(theme("Dusk", 30));
+    out.carry(new).unwrap();
+    let (mut stream, mut replica) = (Stream::new(new), Replica::new(new));
+    let write = out.prepare(&mut stream).unwrap().unwrap();
+    let id = write.identity().unwrap();
+    assert_eq!(decide::<()>(&id, new, 40, None, 50), Decision::TooOld);
+    let refused = WriteAnswer { identity: id, floor: 40, revision: 9, outcome: Outcome::Refused(Refused::TooOld) };
+    assert_eq!(out.finish(&mut stream, &mut replica, refused), Ok(Disposition::ReserveAgain));
+    let again = out.prepare(&mut stream).unwrap().unwrap();
+    assert_eq!(again.number, n(41));
+    for (since, stands) in [(20, "Dusk"), (35, "Noon")] {
+        let current = version(theme("Noon", since), 2, 40);
+        let request = WriteRequest { head: ask(new, 1, theme("Dusk", 30), 50).head, write: again.clone(), sent_at: 50 };
+        let done = change(&request, 50, Some(&current), 1, Horizon::default()).unwrap();
+        let Outcome::Winner(actual) = done.outcome else { panic!() };
+        assert_eq!(actual.edit, theme(stands, if stands == "Dusk" { 30 } else { since }));
     }
 }
