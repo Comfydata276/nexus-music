@@ -173,6 +173,19 @@ mod tests {
     }
 
     #[test]
+    fn a_title_without_the_bracket_after_it() {
+        assert_eq!(base("Lonely No More (Acoustic)"), "Lonely No More");
+        assert_eq!(base("(What's the Story) Morning Glory?"), "(What's the Story) Morning Glory?");
+        assert_eq!(base("Plain"), "Plain");
+    }
+
+    #[test]
+    fn the_same_words_however_they_are_written() {
+        assert!(same_words("Mr. Brightside", "mr brightside"));
+        assert!(!same_words("Mr. Brightside", "brightside"));
+    }
+
+    #[test]
     fn encodes_query_values() {
         assert_eq!(encode("Marrow & Pine"), "Marrow%20%26%20Pine");
         assert_eq!(encode("Études"), "%C3%89tudes");
