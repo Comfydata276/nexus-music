@@ -316,10 +316,14 @@ impl Full {
     /// come, in order, and `in_all` how many of them there are: **no more of `coming` is
     /// looked at than is sent**, and the rest are counted from `in_all`, so that this
     /// costs what a tell holds whatever the length of the queue.
+    ///
+    /// A song whose id is too long to be named to another device would have the
+    /// whole state refused there. Playing, it is not said; to come, the list ends before it and
+    /// the rest are counted, so that every place in it stays true.
     #[allow(clippy::too_many_arguments)]
     pub fn fitted(position: f64, now: Option<Entry>, coming: impl Iterator<Item = Entry>, in_all: usize, context: &str, shuffle: bool, repeat: u8, volume: f64) -> Full {
         let (mut queue, mut used) = (Vec::new(), 0usize);
-        for entry in coming.take(MOST_SHOWN) {
+        for entry in coming.take(MOST_SHOWN).take_while(|entry| id_ok(&entry.id)) {
             let cost = entry.value().to_string().len() + 1;
             if used + cost > MOST_SHOWN_BYTES {
                 break;
@@ -328,7 +332,7 @@ impl Full {
             queue.push(entry);
         }
         let more = in_all.saturating_sub(queue.len()) as u64;
-        Full { position: if position.is_finite() && position > 0.0 { position } else { 0.0 }, now, queue, more, context: text::cut(context, MOST_CONTEXT), shuffle, repeat: repeat.min(2), volume: if volume.is_finite() { volume.clamp(0.0, 1.0) } else { 1.0 } }
+        Full { position: if position.is_finite() && position > 0.0 { position } else { 0.0 }, now: now.filter(|now| id_ok(&now.id)), queue, more, context: text::cut(context, MOST_CONTEXT), shuffle, repeat: repeat.min(2), volume: if volume.is_finite() { volume.clamp(0.0, 1.0) } else { 1.0 } }
     }
 
     fn value(&self) -> Value {
@@ -844,6 +848,16 @@ mod tests {
         // Nothing playing: nothing to carry on with, and a tell all the same.
         let empty = Tell { queue: Some(Handed::fitted(&[], 0, 0.0, "")), ..tell() };
         assert_eq!(read_tell(empty.text().as_bytes()).and_then(|tell| tell.queue).map(|queue| queue.songs.len()), Some(0));
+    }
+
+    /// One such song in the queue made the device unreadable to every other.
+    #[test]
+    fn a_song_that_cannot_be_named_does_not_cost_the_whole_state() {
+        let long = || Entry { id: "x".repeat(crate::ids::LONGEST + 1), ..entry(9) };
+        let full = Full::fitted(1.0, Some(long()), [entry(1), entry(2), long(), entry(3)].into_iter(), 4, "", false, 0, 1.0);
+        assert_eq!((full.now.as_ref(), full.queue.as_slice(), full.more), (None, [entry(1), entry(2)].as_slice(), 2));
+        let told = Tell { full: Some(full), ..tell() };
+        assert_eq!(read_tell(told.text().as_bytes()), Some(told));
     }
 
     #[test]
