@@ -8,7 +8,7 @@ use std::time::Duration;
 use slint::platform::Key;
 use slint::ComponentHandle;
 
-use crate::config::{Paths, Settings};
+use crate::config::Paths;
 use crate::controller::Controller;
 use crate::keyboard::{button_with_the_keyboard, tests::Shown};
 use crate::ui;
@@ -156,42 +156,70 @@ fn that_it_starts_fresh_is_not_said_again_after_a_sign_in() {
 
 /// Who closes the app before signing in is told again at the next start, and at every one until
 /// somebody has signed in. After that at none, signed out or not.
+///
+/// Each start is a process of its own on one home, as whether a run is the first over 0.x is found
+/// once for a whole process. It ends with nothing saved but what was saved on the way, as when the
+/// app is killed.
 #[test]
 fn that_it_starts_fresh_is_said_at_every_start_until_somebody_has_signed_in() {
-    let _loop = crate::controller::test_loop::take();
-    let home = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-fresh-until")));
-    let paths = Paths::in_dir(&home);
-    let kept = || Settings::load_checked(&paths.settings).0.starts_fresh;
-    // One start of the app, to its end: whether it is said on the sign-in screen, before and after.
-    // It ends with nothing saved but what was saved on the way, as when it is killed.
-    let start = |sign_in: bool| {
-        let ctl = Controller::test_window(paths.clone());
+    const START: &str = "NEXUS_FRESH_START_CHILD";
+    if let Some(sign_in) = std::env::var_os(START).map(|how| how == "sign in") {
+        let paths = Paths::new();
+        let _loop = crate::controller::test_loop::take();
+        let ctl = Controller::test_window(paths);
         let app = ctl.ui.global::<ui::App>();
-        let before = app.get_starts_fresh();
+        // (The test's own thread is the window's, and has flushed nothing before.)
+        println!("[said {}, flushed {}]", app.get_starts_fresh(), crate::config::window_flushes());
         if sign_in {
             // In Offline mode nothing is sent to the made-up music server.
             ctl.settings.borrow_mut().offline = true;
             ctl.enter(crate::subsonic::Client::from_pair("https://music.example.org", "ada", "salt", "token"), None, false);
             ctl.leave("");
+            println!("[then said {}]", app.get_starts_fresh());
         }
-        let after = app.get_starts_fresh();
         assert!(ctl.saver.flush());
         ctl.release_test_window();
-        (before, after)
-    };
-    assert_eq!(start(false), (false, false), "a PC that never had 0.x");
-
-    // The first run over 0.x, as it is found.
-    Settings::load_checked(&paths.settings).0.settle_fresh(true, &paths.settings);
-    assert!(kept(), "kept as soon as it is known");
-    // A later run finds nothing by itself, and takes nothing back.
-    Settings::load_checked(&paths.settings).0.settle_fresh(false, &paths.settings);
-    for again in ["the second start", "the third"] {
-        assert_eq!(start(false), (true, true), "{again}, nobody signed in yet");
+        return;
     }
-    assert_eq!(start(true), (true, false), "signed in, then out");
-    assert!(!kept());
-    assert_eq!(start(false), (false, false), "the start after it");
+
+    let home = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-fresh-until")));
+    let start = |how: &str| {
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture", "controller::update_offer_tests::that_it_starts_fresh_is_said_at_every_start_until_somebody_has_signed_in"])
+            .env(START, how)
+            .env("NEXUS_MUSIC_HOME", &home)
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&child.stdout).into_owned();
+        assert!(child.status.success(), "{how}: {said}{}", String::from_utf8_lossy(&child.stderr));
+        said
+    };
+    let kept = || {
+        let text = std::fs::read_to_string(home.join("config/v1/settings.json")).unwrap_or_default();
+        serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|settings| settings["starts_fresh"].as_bool())
+    };
+    let has = |said: String, words: &str, what: &str| assert!(said.contains(words), "{what}: {words} is not in {said}");
+
+    for new in ["a new PC", "its second start"] {
+        has(start("look"), "[said false, flushed 0]", new);
+    }
+    std::fs::remove_dir_all(&home).unwrap();
+
+    // 0.x was here.
+    let old = home.join("config/settings.json");
+    std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+    std::fs::write(&old, r#"{"volume":0.3}"#).unwrap();
+    has(start("look"), "[said true, flushed 1]", "the first start over 0.x, kept on the disk at once");
+    assert_eq!(kept(), Some(true));
+    for again in ["the second start", "the third"] {
+        has(start("look"), "[said true, flushed 0]", again);
+    }
+    let signed_in = start("sign in");
+    has(signed_in.clone(), "[said true, flushed 0]", "nobody signed in yet");
+    has(signed_in, "[then said false]", "signed in, then out");
+    assert_eq!(kept(), Some(false));
+    has(start("look"), "[said false, flushed 0]", "the start after it");
+    assert_eq!(std::fs::read_to_string(&old).unwrap(), r#"{"volume":0.3}"#);
     let _ = std::fs::remove_dir_all(&home);
 }
 

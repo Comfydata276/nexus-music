@@ -476,12 +476,12 @@ impl Settings {
         }
     }
 
-    /// Keeps that this first run is over 0.x, at once: no later run can tell, and this one may end
-    /// before the settings are next saved.
+    /// Keeps that this first run is over 0.x, at once and flushed to the disk: no later run can
+    /// tell, and this one may end before the settings are next saved.
     pub fn settle_fresh(&mut self, first_over_an_older: bool, path: &Path) {
         if first_over_an_older {
             self.starts_fresh = true;
-            self.save_in_passing(path);
+            self.save(path);
         }
     }
 
