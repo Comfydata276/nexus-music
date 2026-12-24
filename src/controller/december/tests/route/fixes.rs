@@ -3,6 +3,7 @@ use slint::private_unstable_api::re_exports::LogicalRect;
 
 mod first_song;
 mod period_keys;
+mod pictures;
 mod ranks;
 mod stats_keys;
 mod stats_notice;
