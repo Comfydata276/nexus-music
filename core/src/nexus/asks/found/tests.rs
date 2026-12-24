@@ -144,6 +144,21 @@ fn the_shelf_of_an_artist_holds_what_the_page_does_not_list() {
     assert_eq!((all_albums(9).as_deref(), all_albums(1)), (Some("Request all 9 albums"), None));
 }
 
+/// A page left open with the server away for a night of eight hours.
+#[test]
+fn a_page_left_open_overnight_does_not_ask_once_a_minute() {
+    let looks = |hours: u64| {
+        let mut left = hours * 3_600_000;
+        (1..).take_while(|failures| {
+            let wait = look_again_ms(Some(Trouble::NoAnswer), *failures).unwrap();
+            let within = wait <= left;
+            left = left.saturating_sub(wait);
+            within
+        }).count()
+    };
+    assert_eq!((looks(1), looks(8)), (62, 104));
+}
+
 /// The server goes away with a pasted link on screen, and comes back: the song comes by itself.
 #[test]
 fn what_could_not_be_looked_for_is_looked_for_again_while_it_is_on_screen() {
@@ -151,7 +166,7 @@ fn what_could_not_be_looked_for_is_looked_for_again_while_it_is_on_screen() {
     for why in [None, Some(Trouble::NoAnswer), Some(Trouble::Busy { wait_ms: 1_000 }), refused(Refusal::Unreachable), refused(Refusal::Busy), refused(Refusal::LinkNotReached)] {
         let waits: Vec<u64> = (1..=6).map(|failures| look_again_ms(why, failures).unwrap() / 1_000).collect();
         assert_eq!(waits, [5, 10, 20, 40, 60, 60], "{why:?}");
-        assert_eq!(look_again_ms(why, u32::MAX), Some(60_000));
+        assert_eq!(look_again_ms(why, u32::MAX), Some(600_000), "it goes on, however long it was away");
     }
     assert_eq!(look_again_ms(Some(Trouble::Busy { wait_ms: 90_000 }), 1), Some(90_000), "never before the server said");
     // Offline, typed on, or signed out; and what would only be said again.

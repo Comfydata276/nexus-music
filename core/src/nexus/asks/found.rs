@@ -88,9 +88,12 @@ pub struct UnderAlbum {
 }
 
 /// Between two looks for the same thing where the one before came to nothing: after the first, and
-/// twice as long each time, up to the longest.
+/// twice as long each time, up to once a minute. After so many of them, about an hour, whatever is
+/// wrong will not be over in a minute: a page left open overnight looks every ten.
 const AGAIN_MS: u64 = 5_000;
 const AGAIN_LONGEST_MS: u64 = 60_000;
+const AGAIN_WITHIN_THE_HOUR: u32 = 62;
+const AGAIN_LATER_MS: u64 = 10 * 60_000;
 
 /// A search beyond the library, a pasted link, or the page of an artist or an album that is not
 /// here came to nothing: how long until it is looked for again **by itself**, for as long as it
@@ -98,7 +101,8 @@ const AGAIN_LONGEST_MS: u64 = 60_000;
 ///
 /// `why`: None where there was an answer, and it said that the server could not look
 /// ([`Found::looked`] is false). `failures`: how many looks for this same thing have come to
-/// nothing in a row, with this one; "Try again" pressed begins at one again.
+/// nothing in a row, with this one; "Try again" pressed begins at one again, and so does somebody
+/// coming back to the app. It never ends: after the longest outage the page still comes by itself.
 ///
 /// The words and "Try again" stay meanwhile: nothing goes grey for a look nobody asked for.
 /// (The app need not know that the server is back: the status it asks for now and then may not
@@ -111,7 +115,10 @@ pub fn look_again_ms(why: Option<Trouble>, failures: u32) -> Option<u64> {
         Some(Trouble::Busy { wait_ms }) => wait_ms,
         _ => 0,
     };
-    let wait = AGAIN_MS.saturating_mul(1 << failures.saturating_sub(1).min(10)).min(AGAIN_LONGEST_MS);
+    let wait = match failures {
+        0..=AGAIN_WITHIN_THE_HOUR => (AGAIN_MS << failures.saturating_sub(1).min(10)).min(AGAIN_LONGEST_MS),
+        _ => AGAIN_LATER_MS,
+    };
     Some(wait.max(least))
 }
 
