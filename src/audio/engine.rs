@@ -50,9 +50,6 @@ pub struct TrackRequest {
     pub url: String,
     /// True when the server sends the original file, which supports byte ranges.
     pub ranged: bool,
-    /// When asking for a conversion: the size of the song's file on the server (0 if not
-    /// known). An answer of exactly that many bytes, with byte ranges, is the file itself.
-    pub size: u64,
     /// File extension, to help format detection.
     pub suffix: String,
     /// Linear gain applied while decoding (volume normalisation).
@@ -1378,7 +1375,7 @@ fn open_failure_words(network: bool, fetched: Option<String>, probe: &SymError) 
     }
 }
 
-fn open_deck(client: Client, mut request: TrackRequest, dir: &std::path::Path, interrupt: Arc<Interrupt>) -> Result<Deck, OpenError> {
+fn open_deck(client: Client, request: TrackRequest, dir: &std::path::Path, interrupt: Arc<Interrupt>) -> Result<Deck, OpenError> {
     let fail = |message: String, unsupported: bool, shape| OpenError { message, unsupported, network: false, silent: false, shape };
     let (source, download): (Box<dyn symphonia::core::io::MediaSource>, Option<Download>) = match &request.local {
         Some(path) => {
@@ -1391,7 +1388,6 @@ fn open_deck(client: Client, mut request: TrackRequest, dir: &std::path::Path, i
                 client,
                 request.url.clone(),
                 request.ranged,
-                request.size,
                 request.live,
                 request.after_silence,
                 dir,
@@ -1415,12 +1411,6 @@ fn open_deck(client: Client, mut request: TrackRequest, dir: &std::path::Path, i
             (Box::new(reader), Some(download))
         }
     };
-    if !request.ranged && download.as_ref().is_some_and(Download::ranged) {
-        // A conversion was asked for, starting `base_secs` in, and the server sent the whole
-        // file as it is, from its start: so the seek to there is made in the file.
-        request.start_secs += request.base_secs;
-        request.base_secs = 0.0;
-    }
     let stream = MediaSourceStream::new(source, Default::default());
     let mut hint = Hint::new();
     if !request.suffix.is_empty() {
@@ -1856,7 +1846,6 @@ mod tests {
             live: false,
             url: String::new(),
             ranged: true,
-            size: 0,
             suffix: name.rsplit('.').next().unwrap().to_string(),
             gain: 1.0,
             start_secs: 0.0,
@@ -1939,30 +1928,21 @@ mod tests {
         Box::leak(MP3[182..].repeat(4).into_boxed_slice())
     }
 
-    /// A server that answers every request for a song with `song`: as the file itself (its
-    /// length, byte ranges taken), or as a conversion (neither).
-    fn mp3_server(as_itself: bool, song: &'static [u8]) -> Client {
-        let address = crate::subsonic::fake::server(move |_, from, stream| {
+    /// A server that answers every request for a song with `song`, as a conversion (no length,
+    /// no byte ranges).
+    fn converting_server(song: &'static [u8]) -> Client {
+        let address = crate::subsonic::fake::server(move |_, _, stream| {
             use std::io::Write;
-            let _ = match (as_itself, from) {
-                (true, Some(from)) => {
-                    let (from, last) = (from as usize, song.len() - 1);
-                    write!(stream, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {from}-{last}/{}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n", song.len(), song.len() - from)
-                        .and_then(|_| stream.write_all(&song[from..]))
-                }
-                (true, None) => write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n", song.len())
-                    .and_then(|_| stream.write_all(song)),
-                (false, _) => write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n").and_then(|_| stream.write_all(song)),
-            };
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n").and_then(|_| stream.write_all(song));
         });
         Client::new(&address, "someone", "secret")
     }
 
     /// A conversion asked for, as a streaming quality below lossless does, starting `from`
-    /// seconds in, of a song whose file on the server is `song`.
-    fn conversion(client: &Client, from: f64, song: &[u8]) -> TrackRequest {
+    /// seconds in.
+    fn conversion(client: &Client, from: f64) -> TrackRequest {
         let url = client.stream_url("song-1", 320, from as u32);
-        TrackRequest { local: None, url, ranged: false, size: song.len() as u64, suffix: "mp3".into(), base_secs: from, duration_secs: 2.0, ..track(1, "g.mp3", MP3) }
+        TrackRequest { local: None, url, ranged: false, suffix: "mp3".into(), base_secs: from, duration_secs: 2.0, ..track(1, "g.mp3", MP3) }
     }
 
     /// Waits for the track to be heard, and gives where it was then.
@@ -2006,39 +1986,16 @@ mod tests {
     }
 
     #[test]
-    fn a_conversion_the_server_sent_as_the_file_itself_is_sought_in_where_it_is() {
-        // Seeking: in the file, by the engine, as for a file asked for as itself.
-        let client = mp3_server(true, MP3);
-        let mut landed = 0.0;
-        let frames = played_from("as-itself", client.clone(), conversion(&client, 0.0, MP3), |engine| {
-            heard_from(engine);
-            assert!(engine.seeks_in_place(1));
-            landed = sought(engine, 0.25);
-        });
-        assert_plays_on_from(landed, frames.len());
-        // Asked to start a second in, the server sent it from the start, taking no notice:
-        // the app goes there in the file itself (a packet or two early, as a seek in an MP3
-        // does), and plays the rest of the song's 2.19 seconds.
-        let song = longer_mp3();
-        let client = mp3_server(true, song);
-        let frames = played_from("as-itself-later", client.clone(), conversion(&client, 1.0, song), |engine| {
-            let at = heard_from(engine);
-            assert!((0.9..1.1).contains(&at), "heard from {at}");
-        });
-        assert!((55_000..=62_000).contains(&frames.len()), "{} frames came out", frames.len());
-    }
-
-    #[test]
-    fn a_real_conversion_is_asked_for_again_to_seek() {
-        let client = mp3_server(false, MP3);
-        played_from("converted", client.clone(), conversion(&client, 0.0, MP3), |engine| {
+    fn a_conversion_is_asked_for_again_to_seek() {
+        let client = converting_server(MP3);
+        played_from("converted", client.clone(), conversion(&client, 0.0), |engine| {
             heard_from(engine);
             assert!(!engine.seeks_in_place(1), "a conversion has to be asked for again from where a seek lands");
         });
         // Asked for from a second in, what comes is taken to start there, and all of it plays.
         let song = longer_mp3();
-        let client = mp3_server(false, song);
-        let frames = played_from("converted-later", client.clone(), conversion(&client, 1.0, song), |engine| {
+        let client = converting_server(song);
+        let frames = played_from("converted-later", client.clone(), conversion(&client, 1.0), |engine| {
             let at = heard_from(engine);
             assert!((1.0..1.1).contains(&at), "heard from {at}");
         });
@@ -2053,7 +2010,7 @@ mod tests {
         let client = Client::new(&address, "someone", "secret");
         let url = if live { format!("{address}/station") } else { client.stream_url("song-1", if ranged { 0 } else { 320 }, 0) };
         let request = TrackRequest {
-            local: None, url, live, ranged, size: 0, suffix: "mp3".into(), duration_secs: 240.0,
+            local: None, url, live, ranged, suffix: "mp3".into(), duration_secs: 240.0,
             ..track(1, &format!("{name}.mp3"), MP3)
         };
         let dir = std::env::temp_dir().join(format!("nexus-engine-test-{}-{name}", std::process::id()));

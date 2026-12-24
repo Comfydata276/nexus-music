@@ -123,12 +123,8 @@ struct State {
 struct Shared {
     client: Client,
     url: String,
-    /// Raw files can be range-requested; transcoded streams can't. Set as well when a
-    /// conversion was asked for and the server sent the file itself (see `size`).
-    ranged: AtomicBool,
-    /// When a conversion is asked for: the size of the song's file on the server, if known.
-    /// An answer exactly that long that takes byte ranges is the file itself, not converted.
-    size: u64,
+    /// Raw files can be range-requested; transcoded streams can't.
+    ranged: bool,
     /// An internet radio stream: endless, kept in memory, and it may announce song titles.
     live: bool,
     title: Arc<Mutex<String>>,
@@ -155,10 +151,6 @@ struct Shared {
 }
 
 impl Shared {
-    fn ranged(&self) -> bool {
-        self.ranged.load(Ordering::Relaxed)
-    }
-
     /// Looks at whether the download has gone quiet, and does something about it: a file
     /// that can be asked for from the middle is asked for again from where it stopped, and
     /// anything else is given up on so that whoever plays it can start it over.
@@ -173,12 +165,12 @@ impl Shared {
         // STALL_GIVE_UP for its first bytes, and keeps it on a first try. Asked for again after a
         // try that went silent, it has STALL_RESTART too (PD1f).
         if !state.brought {
-            if self.ranged() || self.after_silence || quiet >= STALL_GIVE_UP {
+            if self.ranged || self.after_silence || quiet >= STALL_GIVE_UP {
                 self.end_try(state);
             }
             return;
         }
-        if self.ranged() && state.restarts < STALL_RESTARTS {
+        if self.ranged && state.restarts < STALL_RESTARTS {
             state.attempt += 1;
             state.restarts += 1;
             state.progressed = Instant::now();
@@ -188,7 +180,7 @@ impl Shared {
                 return;
             }
         }
-        if self.ranged() || quiet >= STALL_GIVE_UP {
+        if self.ranged || quiet >= STALL_GIVE_UP {
             self.end_try(state);
         }
     }
@@ -213,7 +205,6 @@ impl Download {
         client: Client,
         url: String,
         ranged: bool,
-        size: u64,
         live: bool,
         after_silence: bool,
         dir: &std::path::Path,
@@ -225,8 +216,7 @@ impl Download {
         let shared = Arc::new(Shared {
             client,
             url,
-            ranged: AtomicBool::new(ranged),
-            size,
+            ranged,
             live,
             title: Arc::new(Mutex::new(String::new())),
             path,
@@ -271,9 +261,8 @@ impl Download {
     }
 
     /// Whether the file can be asked for by byte range, which is what seeking in it needs.
-    /// Known once `reader` has given a reader.
     pub fn ranged(&self) -> bool {
-        self.shared.ranged()
+        self.shared.ranged
     }
 
     /// Whether what went wrong with this track was fetching it.
@@ -380,13 +369,13 @@ fn download_loop(shared: &Arc<Shared>, attempt: u64) {
             return finish(shared, attempt, Some(format!("Couldn't buffer the track: {e}")));
         }
         let range = (offset > 0).then_some((offset, None));
-        let (mut body, length, ranges) = match shared.client.open_stream_ranges(&shared.url, range, IDLE) {
+        let (mut body, length) = match shared.client.open_stream_idle(&shared.url, range, IDLE) {
             Ok(v) => v,
             Err(e) => {
                 failures += 1;
                 // Before anything has come at all there's no point lingering: whoever asked
                 // for the track decides whether to ask again, and tells the listener.
-                if failures > 4 || offset == 0 || !shared.ranged() {
+                if failures > 4 || offset == 0 || !shared.ranged {
                     return finish(shared, attempt, Some(e.to_string()));
                 }
                 pause_before_retry(shared, failures);
@@ -400,13 +389,7 @@ fn download_loop(shared: &Arc<Shared>, attempt: u64) {
             }
             if !state.opened {
                 state.opened = true;
-                // Asked for a conversion, the server sent the file as it is, as Navidrome does
-                // when it's already within the limit: then it's played like a file asked for
-                // as itself, sought in by byte range. Anything less clear, and it isn't.
-                if shared.size > 0 && length == Some(shared.size) && ranges {
-                    shared.ranged.store(true, Ordering::Relaxed);
-                }
-                state.total = if shared.ranged() { length } else { None };
+                state.total = if shared.ranged { length } else { None };
             }
             state.progressed = Instant::now();
             state.brought = false;
@@ -440,7 +423,7 @@ fn download_loop(shared: &Arc<Shared>, attempt: u64) {
                 }
                 Err(e) => {
                     failures += 1;
-                    if failures > 4 || !shared.ranged() {
+                    if failures > 4 || !shared.ranged {
                         // The idle limit ending a connection that went silent is not a drop.
                         return finish_as(shared, attempt, Some(format!("The connection dropped: {e}")), timed_out(&e));
                     }
@@ -529,7 +512,7 @@ fn finish_as(shared: &Shared, attempt: u64, error: Option<String>, silent: bool)
             let least = shared.keep.as_ref().map_or(0, |(_, least)| *least);
             let whole = state.downloaded > 0
                 && state.total.is_none_or(|total| total == state.downloaded)
-                && (shared.ranged() || state.downloaded >= least);
+                && (shared.ranged || state.downloaded >= least);
             state.done = true;
             state.total = Some(state.downloaded);
             if let (true, false, Some((keep, _))) = (whole, shared.live, &shared.keep) {
@@ -724,7 +707,7 @@ impl Read for SourceReader {
                 if self.pos >= total {
                     return Ok(0);
                 }
-                if self.shared.ranged() && self.pos - state.downloaded > SIDE_THRESHOLD {
+                if self.shared.ranged && self.pos - state.downloaded > SIDE_THRESHOLD {
                     drop(state);
                     return self.read_side(buf, total);
                 }
@@ -771,12 +754,12 @@ impl Seek for SourceReader {
 
 impl MediaSource for SourceReader {
     fn is_seekable(&self) -> bool {
-        self.shared.ranged() && !self.shared.seek_held.load(Ordering::Relaxed)
+        self.shared.ranged && !self.shared.seek_held.load(Ordering::Relaxed)
     }
 
     fn byte_len(&self) -> Option<u64> {
         let state = self.shared.state.lock().unwrap();
-        if self.shared.ranged() || state.done { state.total } else { None }
+        if self.shared.ranged || state.done { state.total } else { None }
     }
 }
 
@@ -857,44 +840,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nexus-source-test-{}-{}", std::process::id(), NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed)));
         fs::create_dir_all(&dir).unwrap();
         let client = Client::new("http://127.0.0.1:9", "someone", "secret");
-        (Download::start(client, url, ranged, 0, false, false, &dir, keep, interrupt), dir)
-    }
-
-    #[test]
-    fn a_conversion_is_taken_for_the_file_itself_only_when_the_answer_says_so() {
-        // What a server sends when asked for a conversion of a file of 1,000 bytes: how long
-        // it says the answer is, whether it takes byte ranges, and the size the app was told.
-        let cases = [
-            // The file as it is: its own length, and ranges taken.
-            (Some(1000), true, 1000, true),
-            // A conversion with a length estimated, or one kept by the server: no ranges, or
-            // another length.
-            (Some(1000), false, 1000, false),
-            (Some(900), true, 1000, false),
-            // No length said, or no size known: as before, a conversion.
-            (None, true, 1000, false),
-            (None, false, 1000, false),
-            (Some(1000), true, 0, false),
-        ];
-        for (length, ranges, size, whole) in cases {
-            let url = server(move |_, _, stream| {
-                let said = length.map(|n| format!("Content-Length: {n}\r\n")).unwrap_or_default();
-                let ranges = if ranges { "bytes" } else { "none" };
-                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\n{said}Accept-Ranges: {ranges}\r\nConnection: close\r\n\r\n");
-                let _ = stream.write_all(&song(length.unwrap_or(1000)));
-            });
-            let dir = std::env::temp_dir().join(format!("nexus-source-test-{}-{}", std::process::id(), NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed)));
-            fs::create_dir_all(&dir).unwrap();
-            let client = Client::new("http://127.0.0.1:9", "someone", "secret");
-            let download = Download::start(client, url, false, size, false, false, &dir, None, Arc::default());
-            let mut reader = download.reader().unwrap();
-            assert_eq!(download.ranged(), whole, "{length:?}, ranges {ranges}, size {size}");
-            let mut all = Vec::new();
-            reader.read_to_end(&mut all).unwrap();
-            assert_eq!(all.len(), length.unwrap_or(1000));
-            drop(download);
-            let _ = fs::remove_dir_all(&dir);
-        }
+        (Download::start(client, url, ranged, false, false, &dir, keep, interrupt), dir)
     }
 
     #[test]
@@ -1003,7 +949,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nexus-source-test-{}-{}", std::process::id(), NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed)));
         fs::create_dir_all(&dir).unwrap();
         let client = Client::new("http://127.0.0.1:9", "someone", "secret");
-        let download = Download::start(client, url, false, 0, true, false, &dir, None, Arc::default());
+        let download = Download::start(client, url, false, true, false, &dir, None, Arc::default());
         let mut reader = download.reader().unwrap();
         let mut got = vec![0u8; 20_000];
         reader.read_exact(&mut got).unwrap();
@@ -1118,7 +1064,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let client = Client::new("http://127.0.0.1:9", "someone", "secret");
         // The first connection: nothing at all.
-        let silent = Download::start(client.clone(), url.clone(), false, 0, true, false, &dir, None, Arc::default());
+        let silent = Download::start(client.clone(), url.clone(), false, true, false, &dir, None, Arc::default());
         let mut reader = silent.reader().unwrap();
         let began = Instant::now();
         let mut got = vec![0u8; 1000];
@@ -1126,7 +1072,7 @@ mod tests {
         assert!(error.to_string().contains("went quiet"), "{error}");
         assert!(began.elapsed() < (STALL_RESTART + STALL_GIVE_UP) / 2, "took {:?}", began.elapsed());
         // The second: it has played, then goes quiet.
-        let playing = Download::start(client, url, false, 0, true, false, &dir, None, Arc::default());
+        let playing = Download::start(client, url, false, true, false, &dir, None, Arc::default());
         let mut reader = playing.reader().unwrap();
         let mut got = vec![0u8; 20_000];
         reader.read_exact(&mut got).unwrap();
@@ -1149,7 +1095,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nexus-source-test-{}-{}", std::process::id(), NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed)));
         fs::create_dir_all(&dir).unwrap();
         let client = Client::new("http://127.0.0.1:9", "someone", "secret");
-        (Download::start(client, url, false, 0, false, after_silence, &dir, keep, Arc::default()), dir)
+        (Download::start(client, url, false, false, after_silence, &dir, keep, Arc::default()), dir)
     }
 
     /// Waits until the download's own thread has finished with it (only `download` and
@@ -1311,7 +1257,7 @@ mod tests {
             fs::create_dir_all(&dir).unwrap();
             let keep = dir.join("kept.320.mp3");
             let client = Client::new("http://127.0.0.1:9", "someone", "secret");
-            let download = Download::start(client, url, false, 0, false, false, &dir, Some((keep.clone(), 40_000)), Arc::default());
+            let download = Download::start(client, url, false, false, false, &dir, Some((keep.clone(), 40_000)), Arc::default());
             let mut reader = download.reader().unwrap();
             // Some audio in hand: the reader is behind what has arrived.
             let mut got = vec![0u8; 5_000];
@@ -1438,7 +1384,7 @@ mod tests {
             let keep = dir.join("kept.320.mp3");
             let client = Client::new("http://127.0.0.1:9", "someone", "secret");
             // The whole song would come to at least 50,000 bytes.
-            let download = Download::start(client, url, false, 0, false, false, &dir, Some((keep.clone(), 50_000)), Arc::default());
+            let download = Download::start(client, url, false, false, false, &dir, Some((keep.clone(), 50_000)), Arc::default());
             let mut got = Vec::new();
             download.reader().unwrap().read_to_end(&mut got).unwrap();
             assert!(got == content);

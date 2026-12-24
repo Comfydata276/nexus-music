@@ -1487,18 +1487,7 @@ impl Client {
         url: &str,
         range: Option<(u64, Option<u64>)>,
     ) -> ApiResult<(Box<dyn Read + Send>, Option<u64>)> {
-        self.open_stream_following(url, range, 3, None, None).map(|(body, length, _)| (body, length))
-    }
-
-    /// `open_stream_idle`, and whether the server says it takes byte ranges at this address
-    /// ("Accept-Ranges: bytes").
-    pub fn open_stream_ranges(
-        &self,
-        url: &str,
-        range: Option<(u64, Option<u64>)>,
-        idle: Duration,
-    ) -> ApiResult<(Box<dyn Read + Send>, Option<u64>, bool)> {
-        self.open_stream_following(url, range, 3, None, Some(idle))
+        self.open_stream_following(url, range, 3, None, None)
     }
 
     /// The same as `open_stream`, given up by itself when the connection brings nothing for
@@ -1510,7 +1499,7 @@ impl Client {
         range: Option<(u64, Option<u64>)>,
         idle: Duration,
     ) -> ApiResult<(Box<dyn Read + Send>, Option<u64>)> {
-        self.open_stream_following(url, range, 3, None, Some(idle)).map(|(body, length, _)| (body, length))
+        self.open_stream_following(url, range, 3, None, Some(idle))
     }
 
     /// Opens an internet radio stream. Stations that announce what they're playing have
@@ -1522,7 +1511,7 @@ impl Client {
         title: &std::sync::Arc<std::sync::Mutex<String>>,
         idle: Duration,
     ) -> ApiResult<(Box<dyn Read + Send>, Option<u64>)> {
-        self.open_stream_following(url, None, 3, Some(title), Some(idle)).map(|(body, length, _)| (body, length))
+        self.open_stream_following(url, None, 3, Some(title), Some(idle))
     }
 
     /// `hops` is how many playlist files may be followed before giving up: radio stations
@@ -1534,7 +1523,7 @@ impl Client {
         hops: u8,
         live: Option<&std::sync::Arc<std::sync::Mutex<String>>>,
         idle: Option<Duration>,
-    ) -> ApiResult<(Box<dyn Read + Send>, Option<u64>, bool)> {
+    ) -> ApiResult<(Box<dyn Read + Send>, Option<u64>)> {
         // (Only the music server's own addresses wait for, and prove, the sign-in: a radio
         // station's stream does neither.)
         let ours = url.starts_with(&self.inner.base);
@@ -1553,7 +1542,7 @@ impl Client {
         hops: u8,
         live: Option<&std::sync::Arc<std::sync::Mutex<String>>>,
         idle: Option<Duration>,
-    ) -> ApiResult<(Box<dyn Read + Send>, Option<u64>, bool)> {
+    ) -> ApiResult<(Box<dyn Read + Send>, Option<u64>)> {
         let mut request = self.inner.agent.get(url);
         if live.is_some() {
             // Asks the station to include "now playing" announcements in the stream.
@@ -1623,11 +1612,6 @@ impl Client {
             };
         }
         let length = response.body().content_length();
-        let ranges = response
-            .headers()
-            .get("accept-ranges")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("bytes"));
         let interval = response
             .headers()
             .get("icy-metaint")
@@ -1637,9 +1621,9 @@ impl Client {
         let body = response.into_body().into_reader();
         Ok(match (live, interval) {
             (Some(title), Some(interval)) => {
-                (Box::new(IcyReader { inner: body, interval, until_note: interval, title: title.clone() }), None, false)
+                (Box::new(IcyReader { inner: body, interval, until_note: interval, title: title.clone() }), None)
             }
-            _ => (Box::new(body), length, ranges),
+            _ => (Box::new(body), length),
         })
     }
 }
