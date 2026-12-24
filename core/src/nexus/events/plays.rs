@@ -2144,7 +2144,7 @@ mod tests {
         let t0 = 1_784_900_000_000;
         let mut facts_dl = StartFacts::default();
         facts_dl.from_downloads = true;
-        facts_dl.downloads_id = Some("dl-road".into());
+        facts_dl.downloads_id = Some("genre:Road Songs".into());
         facts_dl.source_name = Some("Road Mix".into());
         facts_dl.car_connected = None;
         facts_dl.offline_mode = Some(true);
@@ -2164,7 +2164,7 @@ mod tests {
         assert_eq!(
             plays[0].from,
             Some(Source::Downloads {
-                id: Some("dl-road".into()),
+                id: Some("genre:Road Songs".into()),
                 name: Some("Road Mix".into()),
             })
         );
@@ -2520,9 +2520,9 @@ mod tests {
             ),
             (
                 4,
-                PlayedFrom::Mix { id: "mx-1".into() },
+                PlayedFrom::Mix { id: "genre:Post Rock".into() },
                 Some("Morning Mix"),
-                Source::Mix { id: "mx-1".into(), name: Some("Morning Mix".into()) },
+                Source::Mix { id: "genre:Post Rock".into(), name: Some("Morning Mix".into()) },
             ),
             (
                 5,

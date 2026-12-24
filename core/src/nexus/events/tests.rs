@@ -927,3 +927,42 @@ fn a_start_survives_bad_genre_shapes_on_upload() {
         assert!(placed.line().unwrap().len() <= EVENT_BYTES + 1);
     }
 }
+
+/// A mix is the app's own, not the music server's, and is named by its genre as people write it
+/// (`src/mixes.rs`, `Mixes.kt`).
+#[test]
+fn a_play_from_a_genre_mix_is_recorded_with_its_mix() {
+    for mix in ["genre:Jazz", "genre:Post Rock", "genre:Chanson fran\u{e7}aise", "genre:Drum \"n\" Bass", "genre:\u{6b4c}\u{8b20}", "rule:17", "on-repeat"] {
+        let from = PlayedFrom::Mix { id: mix.to_owned() };
+        let made = Record::new(id(1), 1_785_700_000_000, start_from(from.clone())).and_then(|record| record.place(3));
+        let placed = made.unwrap_or_else(|wrong| panic!("{mix}: the play is thrown away: {wrong:?}"));
+        let line = placed.line().unwrap();
+        for read in [Placed::read(&line), Placed::read_stored(&line)] {
+            let read = read.unwrap();
+            assert!(matches!(read.record().kind(), Kind::Start { from: kept, .. } if *kept == from), "{mix}");
+        }
+        let sent = Batch::prefix(head(), 1, &[placed.clone()], BATCH_BYTES).unwrap().write().unwrap();
+        assert_eq!(IncomingBatch::read(sent.bytes()).unwrap().events, [(id(1), Ok(placed))], "{mix}: the server takes it");
+    }
+}
+
+#[test]
+fn where_a_play_came_from_never_costs_the_play() {
+    let long = "a".repeat(crate::ids::LONGEST + 1);
+    for from in [
+        PlayedFrom::Album { id: "not an id".into() }, PlayedFrom::Playlist { id: long }, PlayedFrom::Artist { id: String::new() },
+        PlayedFrom::Radio { id: "Evening Radio".into() }, PlayedFrom::Mix { id: "genre:\n".into() }, PlayedFrom::Mix { id: "m".repeat(TEXT_CHARS + 1) },
+    ] {
+        let placed = Record::new(id(1), 1_785_700_000_000, start_from(from)).and_then(|record| record.place(3)).expect("the play is kept");
+        // What both apps say of a list they cannot name.
+        assert!(matches!(placed.record().kind(), Kind::Start { from: PlayedFrom::Queue, .. }));
+        assert!(Placed::read(&placed.line().unwrap()).is_ok());
+    }
+}
+
+fn start_from(from: PlayedFrom) -> Kind {
+    Kind::Start {
+        genres: Vec::new(), song_id: crate::ids::samples::SONG.into(), title: "Isobar".into(), artist: "Brindle Hollow".into(),
+        album: "Cartography of Rain".into(), from, began: Began::PressedHere, sound: Sound::Streamed, position_ms: 0,
+    }
+}

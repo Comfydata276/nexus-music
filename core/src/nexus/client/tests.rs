@@ -4524,3 +4524,32 @@ fn lyrics_search_cancellation_is_not_a_report_about_the_server() {
         assert!(matches!(rig.client.live.as_ref().unwrap().reach, Reach::Down { .. }));
     }
 }
+
+/// The requests page of both apps asks through here.
+#[test]
+fn a_requests_call_is_sent_and_its_answer_read() {
+    use crate::nexus::{asks as wants, proto::SPEAKS};
+    let mut rig = Rig::new(DeviceKind::Pc);
+    let opening = rig.start(kept_signed_in(1));
+    let scope = rig.client.app_session().unwrap().scope;
+    let body = wants::write_call(&wants::Message { head: scope.head(), call: wants::Call::Mine { before: None, which: wants::Which::All } }).unwrap();
+    let send = |rig: &mut Rig, number| feature_post(rig, number, scope, wants::PATH, &body);
+    rig.reply(ask_to(&opening, proto::HELLO).id, hello_from(backend(), &[proto::HAS_ACCOUNTS, "asks"]));
+    let out = send(&mut rig, 1);
+    assert_eq!(app_result(&out, 1), Some(AppResult::Checked), "it is on its way");
+    let ask = only_ask(&out);
+    assert!(ask.url.ends_with("/nexus/api/asks"));
+    assert_eq!((ask.within_ms, ask.max_body), (REQUESTS_WITHIN_MS, crate::nexus::wire::BODY_MAX_BYTES));
+    let id = ask.id;
+    let answer = |answer| Reply::Done { result: answer, receipt: receipt(1) };
+    let out = rig.reply(id, reply(answer(wants::Answer::Mine { rows: Vec::new(), more: false })));
+    assert_eq!(app_result(&out, 1), Some(AppResult::Checked));
+    let id = only_ask(&send(&mut rig, 2)).id;
+    assert_eq!(app_result(&rig.reply(id, (200, b"{}".to_vec())), 2), Some(AppResult::Invalid));
+    // A server that has no requests is not asked.
+    let capabilities = Hello::new(Version { major: 0, minor: 2, patch: 0 }, backend(), SPEAKS, &[proto::HAS_ACCOUNTS]).unwrap();
+    rig.client.heard_search_and_overview_hello(NEXUS, &capabilities);
+    let out = send(&mut rig, 3);
+    assert!(asks(&out).is_empty());
+    assert_eq!(app_result(&out, 3), Some(AppResult::NotAvailable));
+}
