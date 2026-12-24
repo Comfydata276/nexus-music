@@ -1277,6 +1277,8 @@ impl Controller {
         let mut downloads = self.downloads.borrow_mut();
         if !downloads.collections.iter().any(|id| id == list) { return false; }
         self.forget_cancellations(&mut downloads, songs.iter().map(|s| &s.id));
+        // (One that is here for a flow is the person's own from now on.)
+        self.asked_for_themselves(&mut downloads, songs, crate::config::Durable::InPassing);
         true
     }
 

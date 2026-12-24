@@ -9,8 +9,9 @@
 //! says which flow each was fetched for. Without that note (lost, damaged, or never made) it
 //! stays. It is never made for a song that is here already, and is taken back when the person asks
 //! for the song (by itself, among others, or with its album), or if its file turns out to be in the
-//! folder already. One that another kept list has stays while it has it. Nothing goes on an answer
-//! that says nothing: a list that couldn't be read, or a flow with no songs, which is one being
+//! folder already; and when the song leaves the flow while a kept list of the person's own has it,
+//! or is put into one here. One that another kept flow has stays while it has it. Nothing goes on an
+//! answer that says nothing: a list that couldn't be read, or a flow with no songs, which is one being
 //! filled.
 //!
 //! **A wanted song must never be left looking like a flow's.** So the note is taken back on the
@@ -83,6 +84,17 @@ impl Flows {
             (flow.is_empty() || kept.contains(flow) && self.believed(flow).is_some())
                 && !queued.contains(song.as_str())
                 && !self.heard.values().flatten().any(|songs| songs.contains(*song))
+        }).map(|(song, _)| song.clone()).collect()
+    }
+
+    /// Those that have left the flow they were fetched for while a kept list of the person's own has
+    /// them: that list's from now on, and they stay as its other songs do.
+    fn passed_on(&self, kept: &[String]) -> Vec<String> {
+        let own: Vec<&HashSet<String>> = kept.iter().filter(|list| !nexus_core::playlists::read_only(list))
+            .filter_map(|list| self.heard.get(list)?.as_ref()).collect();
+        self.songs.iter().filter(|(song, flow)| {
+            let left = flow.is_empty() || self.believed(flow).is_some_and(|songs| !songs.contains(*song));
+            left && own.iter().any(|songs| songs.contains(*song))
         }).map(|(song, _)| song.clone()).collect()
     }
 
@@ -173,8 +185,8 @@ impl Controller {
             return;
         }
         let mut new = false;
-        // (One that waits for the server and is not noted was asked for by itself.)
-        let asked: HashSet<String> = downloads.held.iter().map(|song| song.id.clone())
+        // (One that waits for the server, or failed, and is not noted was asked for by itself.)
+        let asked: HashSet<String> = downloads.held.iter().chain(downloads.failed.iter().map(|(song, _)| song)).map(|song| song.id.clone())
             .filter(|id| !downloads.flows.songs.contains_key(id)).collect();
         for song in songs.iter().filter(|song| !asked.contains(&song.id)) {
             new |= downloads.flows.songs.insert(song.id.clone(), list.into()).as_deref() != Some(list);
@@ -222,6 +234,14 @@ impl Controller {
     /// Takes off this PC what may go (`Flows::leaving`), if all is known by now.
     pub(super) fn let_go(self: &Rc<Self>) {
         if self.downloads_held(Asked::Removal, true) { return; }
+        {
+            let mut downloads = self.downloads.borrow_mut();
+            let passed_on = downloads.flows.passed_on(&downloads.collections);
+            if !passed_on.is_empty() {
+                downloads.flows.songs.retain(|song, _| !passed_on.contains(song));
+                self.save_flows(&downloads, Durable::InPassing);
+            }
+        }
         let ids = {
             let (downloads, playback) = (self.downloads.borrow(), self.playback.borrow());
             if downloads.unreadable { return; }
