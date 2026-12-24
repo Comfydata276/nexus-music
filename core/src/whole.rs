@@ -1,5 +1,5 @@
-//! Whether what came of a song is the whole of it, so that it may be kept, or saved as a
-//! download. One rule for every app: a song taken for cut short that is not is fetched for
+//! How a song is asked for, to be played or saved as a download, and whether what came of it is
+//! the whole song, so that it may be kept. One rule for every app: a song taken for cut short that is not is fetched for
 //! nothing, again and again; one taken for whole that is not ends early for as long as it is kept.
 //!
 //! A file as it is has a size: that decides, whatever is in it. **What the server converts has
@@ -10,7 +10,20 @@
 //! MP3 of 320 kbps from an Opus file of 128 if it is asked to.
 use std::io::{Read, Seek, SeekFrom};
 
-/// How the song was asked for.
+/// The file of a song at the music server. 0: not known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct File {
+    /// This app can play a file of that kind as it is.
+    pub plays: bool,
+    pub kbps: u32,
+    pub size: u64,
+    pub seconds: u32,
+}
+
+/// The rate of a conversion where there is no limit: the most an MP3 can have.
+const MOST_KBPS: u32 = 320;
+
+/// How a song is asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Asked {
     /// As the server has it. `size`: in bytes, as the library gives it. 0: not known, as with
@@ -32,6 +45,17 @@ pub enum Came {
 }
 
 impl Asked {
+    /// `limit`: the most kbps the person wants, for playing on this network or for downloads. 0:
+    /// none. A file that is known to be within it is taken as it is, **whatever kind it is**:
+    /// converted it would be bigger and no better.
+    pub fn within(limit: u32, file: File) -> Self {
+        if file.plays && (limit == 0 || (1..=limit).contains(&file.kbps)) {
+            Self::AsItIs { size: file.size }
+        } else {
+            Self::Converted { seconds: file.seconds, kbps: if limit == 0 { MOST_KBPS } else { limit } }
+        }
+    }
+
     /// About how many bytes will come, to show how far it is. `came_at`: from [`mp3_kbps`], once
     /// the beginning is there. 0: nobody knows. (A length the server states goes before it.)
     pub fn expected(self, came_at: Option<u32>) -> u64 {
@@ -132,6 +156,25 @@ mod tests {
 
     fn converted(seconds: u32, kbps: u32, came: u64, of: &[([u8; 4], usize)]) -> Came {
         Asked::Converted { seconds, kbps }.came(came, None, Cursor::new(frames(of)))
+    }
+
+    #[test]
+    fn a_file_is_converted_only_if_it_must_be() {
+        let as_it_is = Asked::AsItIs { size: 9 };
+        let at = |kbps| Asked::Converted { seconds: 200, kbps };
+        for (what, plays, kbps, limit, asked) in [
+            ("no limit", true, 2_890, 0, as_it_is),
+            ("over the limit", true, 2_890, 320, at(320)),
+            ("an M4A or an MP3 within it", true, 256, 320, as_it_is),
+            ("just within it", true, 192, 192, as_it_is),
+            ("just over it", true, 193, 192, at(192)),
+            ("nobody knows its rate", true, 0, 192, at(192)),
+            ("the same, with no limit", true, 0, 0, as_it_is),
+            ("of a kind the app can't play", false, 128, 0, at(320)),
+            ("the same, with a limit", false, 128, 192, at(192)),
+        ] {
+            assert_eq!(Asked::within(limit, File { plays, kbps, size: 9, seconds: 200 }), asked, "{what}");
+        }
     }
 
     #[test]
