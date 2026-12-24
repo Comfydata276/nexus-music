@@ -13,7 +13,7 @@ pub(crate) const ROOT_REDIRECT: &str = "/";
 const DOCUMENT: &str = include_str!("../admin/index.html");
 const CSP: &str = concat!(
     "default-src 'none'; ",
-    "script-src 'sha256-tcTH87IuIvRxzOw8zYvhYWsstHw5QRgdjl2kdGGL+sE='; ",
+    "script-src 'sha256-Ynjm7IZAUjdWH6zjk0hIKfYR3LcMw0/4RNBhQXztK1I='; ",
     "style-src 'sha256-xuLxy4+H/QsynPO/QR5Xt993J/6JVx21pe1E6oTh790='; ",
     // The page's two typefaces are subsets written into its hashed stylesheet: fonts may come
     // from data: and from nowhere else.

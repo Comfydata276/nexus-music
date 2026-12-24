@@ -271,6 +271,9 @@ impl Asks {
                     rows::hold(tx, row.account, now + wait)?
                 }
                 Err(trouble) => match after_trouble(*trouble, row.tries) {
+                    // What Aurral took up once it goes on looking for by itself.
+                    After::Failed(Why::NotTaken) if row.album.is_some() || !rows::jobs(tx, row.row)?.is_empty() =>
+                        rows::step(tx, row.row, State::Asked, State::Failed, Some(Why::NotFound), now)?,
                     After::Failed(why) => rows::step(tx, row.row, State::Asked, State::Failed, Some(why), now)?,
                     After::Again(wait) => rows::later(tx, row.row, None, row.tries + 1, now + wait)?,
                 },
@@ -616,10 +619,9 @@ fn after_trouble(trouble: Trouble, tries: u32) -> After {
         Trouble::NotAllowed | Trouble::NotYours => return After::Failed(Why::NotAllowed),
         Trouble::Unclear => return After::Failed(Why::Unclear),
         Trouble::Missing => return After::Failed(Why::NotFound),
-        Trouble::NoCatalogue => Why::NotFound,
         Trouble::Login => Why::NotAllowed,
         // It never took it up, and will not look for it by itself.
-        _ => Why::Gone,
+        _ => Why::NotTaken,
     };
     AGAIN_AFTER.get(tries as usize).map_or(After::Failed(last), |wait| After::Again(*wait))
 }

@@ -131,7 +131,8 @@ otherwise not at all.
 
 Nexus keeps its own list of what was asked for. **Something is "In the library" only when Aurral's
 library has it**, not when a download has ended. An album Aurral has no details for yet is asked for
-again after 1, 5 and 30 minutes, and then has failed. A person can have 500 unfinished requests, and
+again after 1, 5 and 30 minutes, and then has failed: nobody looks for that one until somebody
+tries again. A person can have 500 unfinished requests, and
 everybody together 2,000. A finished one stays on the list for 30 days.
 
 A song that could not be had, or an album that is only partly here, isn't finished: Aurral looks

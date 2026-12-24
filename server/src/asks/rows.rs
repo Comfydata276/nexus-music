@@ -27,6 +27,8 @@ pub(super) struct Kept {
     pub of: u32,
     pub tries: u32,
     pub next_ms: u64,
+    /// When it came to the state it is in.
+    pub changed_ms: u64,
 }
 
 /// Failed, or partly here, and still looked for: Aurral tries again by itself about once a day,
@@ -41,7 +43,7 @@ pub(super) const STILL_EVERY: u64 = 55 * 60_000;
 /// So many of them at one look, the rest at the next.
 const STILL_AT_ONCE: usize = 20;
 
-const FIELDS: &str = "id, account, what, asked_ms, state, why, album, here, total, tries, next_ms";
+const FIELDS: &str = "id, account, what, asked_ms, state, why, album, here, total, tries, next_ms, changed_ms";
 
 /// The one word serde has for it: the wire's and the table's are the same.
 fn word<T: Serialize>(value: T) -> String {
@@ -72,6 +74,7 @@ fn kept(row: &rusqlite::Row<'_>) -> Result<Kept> {
         of: small(8)?,
         tries: small(9)?,
         next_ms: unsigned(row, 10)?,
+        changed_ms: unsigned(row, 11)?,
     })
 }
 
@@ -90,7 +93,7 @@ impl Kept {
             What::Album(album) => (false, Some(&album.album_id)),
         };
         Row {
-            row: self.row, what: self.what.clone(), picture: album.and_then(cover), asked_ms: self.asked_ms, arrived_ms: None,
+            row: self.row, what: self.what.clone(), picture: album.and_then(cover), asked_ms: self.asked_ms, arrived_ms: (self.state == State::Here).then_some(self.changed_ms),
             state: self.state, why: self.why,
             here: if song { u32::from(self.state == State::Here) } else { self.here },
             of: if song { 1 } else { self.of },

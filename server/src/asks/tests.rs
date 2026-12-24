@@ -984,7 +984,8 @@ fn an_album_without_details_is_asked_for_again_after_1_5_and_30_minutes_and_then
         rig.bench.advance(1);
         rig.told();
     }
-    assert_eq!((asked(&rig), rig.state(1)), (4, (State::Failed, Some(Why::NotFound))));
+    assert_eq!((asked(&rig), rig.state(1)), (4, (State::Failed, Some(Why::NotTaken))));
+    assert_eq!(rig.look(), Pace::Never, "nobody looks for it, and it does not say so");
 }
 
 #[test]
@@ -1015,8 +1016,43 @@ fn what_goes_wrong_inside_aurral_four_times_is_not_said_to_be_looked_for() {
         rig.bench.advance(wait);
     }
     let row = rig.mine(1).remove(0);
-    assert_eq!((row.state, row.why, row.may_try_again), (State::Failed, Some(Why::Gone), true));
+    assert_eq!((row.state, row.why, row.may_try_again), (State::Failed, Some(Why::NotTaken), true));
     assert_eq!(rig.look(), Pace::Never);
+}
+
+#[test]
+fn what_aurral_took_up_once_is_still_looked_for_when_asking_again_goes_wrong() {
+    let mut rig = Rig::new("inside-again");
+    let row = rig.ask(1, song("Isobar"));
+    rig.told();
+    rig.world().set("Isobar", "failed");
+    rig.look();
+    rig.call(1, Call::Again { row: row.row });
+    for wait in [MINUTE, 5 * MINUTE, 30 * MINUTE, 0] {
+        rig.world().refuse.push(("/api/playlists/jobs/", 500, "{\"error\":\"Failed\"}"));
+        rig.told();
+        rig.bench.advance(wait);
+    }
+    assert_eq!(rig.state(1), (State::Failed, Some(Why::NotFound)));
+    assert_ne!(rig.look(), Pace::Never);
+}
+
+#[test]
+fn a_row_says_when_it_came_and_that_does_not_move() {
+    let mut rig = Rig::new("arrived");
+    rig.ask(1, song("Isobar"));
+    rig.told();
+    assert_eq!(rig.mine(1)[0].arrived_ms, None);
+    rig.bench.advance(MINUTE);
+    rig.world().arrive("Isobar");
+    rig.look();
+    let row = rig.mine(1).remove(0);
+    let came = row.arrived_ms.unwrap();
+    assert!(row.state == State::Here && came >= row.asked_ms + MINUTE);
+    rig.bench.advance(DAY);
+    rig.look();
+    rig.ask(1, song("Isobar"));
+    assert_eq!(rig.mine(1).iter().find(|other| other.row == row.row).unwrap().arrived_ms, Some(came));
 }
 
 #[test]
