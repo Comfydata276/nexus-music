@@ -1205,6 +1205,15 @@ fn home_asks_once_for_the_artists_somebody_might_like() {
     assert_eq!(shelves(), [SUGGESTED_TITLE]);
     ctl.look_when_due();
     assert_eq!(ASKED.load(Ordering::SeqCst), 1);
+
+    // Home was opened from another page and is still coming, or got no answer.
+    ctl.nav.borrow_mut().history[0].route = Route::OutsideArtist(scene::mbid(1).as_str().into());
+    ctl.apply_page(beyond::artist(ON, &scene::artist(1, "Brindle Hollow"), Vec::new(), Beside::default(), None), 0.0);
+    ctl.nav.borrow_mut().history[0].route = Route::Home;
+    ctl.asks_more_changed();
+    assert_eq!(shelves(), Vec::<String>::new(), "the page that was left gets no shelf");
+    page.leave();
+    assert_eq!(shelves(), [SUGGESTED_TITLE]);
     scene::end(false);
     ctl.asking_changed();
     assert_eq!(shelves(), Vec::<String>::new(), "another account's are not shown");

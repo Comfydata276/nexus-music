@@ -293,7 +293,8 @@ impl Controller {
     }
 
     pub(super) fn redraw_suggested(self: &Rc<Self>) {
-        if self.current_route() == Some(Route::Home) && !self.ui.global::<ui::View>().get_loading() {
+        // (Not while Home is still coming, or got no answer: the page kept is another's then.)
+        if self.current_route() == Some(Route::Home) && *self.asking.drawn.borrow() == Some(Route::Home) {
             let page = self.page.borrow().clone();
             self.apply_if_changed(page);
         }
