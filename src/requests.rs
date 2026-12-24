@@ -211,10 +211,6 @@ fn still_asking(session: Option<Context>, selection: Option<&Selection>) -> bool
         .is_none_or(|choice| matches!(choice.route, None | Some(Route::Unavailable)))
 }
 
-pub(crate) fn unreachable(context: Context) -> bool {
-    selected().is_some_and(|choice| choice.session.same_session(context) && choice.unreachable)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

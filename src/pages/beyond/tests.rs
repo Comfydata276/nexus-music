@@ -142,7 +142,7 @@ fn marks_follow_the_requests_without_another_search() {
     let laid_out = page.offers.len();
     let mut requests = known(Vec::new());
     let what = What::Song(song(8, "Slow Rain").song);
-    let whole = What::Album(album_of(100, "").album);
+    let whole = What::Album(album_of(100, "Cartography").album);
     requests.press(what.clone(), RequestId::new(1).unwrap());
     requests.press(whole.clone(), RequestId::new(2).unwrap());
     mark(&mut page, &requests);

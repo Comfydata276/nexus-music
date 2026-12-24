@@ -74,7 +74,6 @@ pub(super) struct ImportMissing {
 /// What was pressed on a row of the Requests page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RowPress {
-    Open,
     Play,
     TakeOff,
     TryNow,
@@ -438,7 +437,6 @@ impl Controller {
             RowPress::TakeOff if asked.may_take_back => self.take_back(asked.row),
             RowPress::TryNow if asked.may_try_again => self.ask_again(asked.row),
             RowPress::TakeOff | RowPress::TryNow => {}
-            RowPress::Open => self.open_asked(&asked),
         }
     }
 

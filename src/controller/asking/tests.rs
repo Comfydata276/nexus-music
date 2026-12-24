@@ -496,11 +496,14 @@ fn a_menu_offers_what_can_be_asked_for_and_the_album_opened_shows_the_song() {
     ctl.open_outside_card_menu(scene::mbid(9).as_str(), 0.0, 0.0);
     assert_eq!(menu(), ["Request album", "Open album", "Go to artist"]);
     let whole = |state: State| {
-        let mut known = ctl.asking.known.borrow_mut();
-        known.select(0);
-        known.select(ON);
-        let look = known.look(clock()).unwrap();
-        known.took(look, vec![scene::row(4, What::Album(scene::album(100, "Cartography of Rain").album), state)], false, clock());
+        {
+            let mut known = ctl.asking.known.borrow_mut();
+            known.select(0);
+            known.select(ON);
+            let look = known.look(clock()).unwrap();
+            known.took(look, vec![scene::row(4, What::Album(scene::album(100, "Cartography of Rain").album), state)], false, clock());
+        }
+        ctl.asked_changed();
     };
     whole(State::Failed);
     assert_eq!(of(2), ["Request song", "Request the whole album", "Open album", "Go to artist"], "it failed before: it can be asked for again");

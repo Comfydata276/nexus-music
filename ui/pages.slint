@@ -977,11 +977,13 @@ component OffersBlock inherits VerticalLayout {
     // One answer comes for all of it, so these are the only rows that are ever taken away.
     if View.looking-outside: SkeletonRows { rows: 4; }
 
-    if !View.looking-outside && View.outside-search && View.offers-title != "" && !View.offers-retry && View.offers.length == 0 && View.tail.length == 0: Text {
-        x: Theme.page-pad;
-        text: "No matches";
-        color: Theme.muted;
-        font-size: 13px;
+    if !View.looking-outside && View.outside-search && View.offers-title != "" && !View.offers-retry && View.offers.length == 0 && View.tail.length == 0: HorizontalLayout {
+        padding-left: Theme.page-pad;
+        Text {
+            text: "No matches";
+            color: Theme.muted;
+            font-size: 13px;
+        }
     }
 
     if View.offers.length > 0: SectionTitle {
