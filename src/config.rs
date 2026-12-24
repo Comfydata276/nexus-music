@@ -51,8 +51,6 @@ pub struct Paths {
     pub songs: PathBuf,
     /// Songs saved for listening without the server.
     pub downloads: PathBuf,
-    /// Every play and when it happened (see `plays`).
-    pub plays: PathBuf,
 }
 
 impl Paths {
@@ -117,7 +115,6 @@ impl Paths {
             buffers: cache.join("buffers"),
             songs: cache.join("songs"),
             downloads: data.join("downloads"),
-            plays: config.join("plays.json"),
         }
     }
 }
@@ -963,7 +960,7 @@ pub(crate) fn clear_leftovers(dir: &Path, own: impl Fn(&str) -> bool, old: &[Str
 
 /// The settings folder's leftovers, but for each account's (`clear_account_leftovers`).
 pub fn clear_settings_leftovers(dir: &Path) {
-    const FILES: [&str; 5] = ["settings.json", "queue.json", "queue-place.json", "history.json", "plays.log"];
+    const FILES: [&str; 4] = ["settings.json", "queue.json", "queue-place.json", "history.json"];
     clear_leftovers(dir, |name| FILES.contains(&name), &[]);
 }
 
@@ -1532,16 +1529,16 @@ mod tests {
             assert_eq!(fs::read(&path).unwrap(), last, "at {at}");
             assert_eq!(names_in(&dir), ["asking.json"], "at {at}");
         }
-        // Made once (the kept copy, the start of the log): the second gives it the name
+        // Made once: the second gives it the name
         // first, and the first finds it there, and leaves it.
         fs::remove_file(&path).unwrap();
         let first = write_whole(&path, FIRST, Durable::Flushed, &ONCE_RACED);
         assert_eq!(first.map_err(|error| error.kind()), Err(std::io::ErrorKind::AlreadyExists));
         assert_eq!(fs::read(&path).unwrap(), SECOND);
         assert_eq!(names_in(&dir), ["asking.json"]);
-        // Two files of one name but for what follows the last dot, in one folder (the log of
-        // plays and the list from before it), written at once.
-        let (log, list) = (dir.join("plays.log"), dir.join("plays.json"));
+        // Two files of one name but for what follows the last dot, in one folder, written
+        // at once.
+        let (log, list) = (dir.join("kept.log"), dir.join("kept.json"));
         DEST.with(|dest| *dest.borrow_mut() = list.clone());
         assert!(write_whole(&log, FIRST, Durable::Flushed, &AT_FLUSH).is_ok());
         assert_eq!((fs::read(&log).unwrap(), fs::read(&list).unwrap()), (FIRST.to_vec(), SECOND.to_vec()));
@@ -1650,7 +1647,7 @@ mod tests {
         };
         // The settings folder: this version's names for its own files, and nothing else.
         let settings = root.join("config");
-        let cleared = ["settings.json.4242.0.tmp", "plays.log.1.17.tmp"];
+        let cleared = ["settings.json.4242.0.tmp", "settings.json.1.17.tmp"];
         let left = [
             "notes.tmp",
             "pending-server_bob.json.9.3.tmp",
@@ -1686,8 +1683,8 @@ mod tests {
     fn everything_of_1x_is_in_folders_of_its_own() {
         let home = Path::new("home");
         let paths = Paths::own(&home.join("config"), &home.join("cache"), &home.join("data"));
-        let Paths { settings, queue, queue_place, exports, crash_log, diagnostics, history, pending, covers, pages, buffers, songs, downloads, plays } = &paths;
-        for path in [settings, queue, queue_place, exports, crash_log, diagnostics, history, pending, covers, pages, buffers, songs, downloads, plays] {
+        let Paths { settings, queue, queue_place, exports, crash_log, diagnostics, history, pending, covers, pages, buffers, songs, downloads } = &paths;
+        for path in [settings, queue, queue_place, exports, crash_log, diagnostics, history, pending, covers, pages, buffers, songs, downloads] {
             let own = ["config", "cache", "data"].iter().any(|dir| path.starts_with(home.join(dir).join(OWN)));
             assert!(own, "{} is not 1.x's own", path.display());
         }
@@ -1736,8 +1733,6 @@ mod tests {
             folder(&lyrics_dir(&pages)),
             name(&crate::downloads::index_file(&paths.downloads, account)),
             name(&crate::downloads::collections_file(&paths.downloads, account)),
-            name(&crate::plays::log_file(&paths.plays)),
-            name(&crate::plays::side_file(&crate::plays::log_file(&paths.plays))),
             name(&backup_of(&paths.settings)),
             "settings.damaged-<date and time>.json".into(),
             // (`asks::suggested_file`.)
@@ -1765,9 +1760,8 @@ mod tests {
             buffers,
             songs,
             downloads,
-            plays,
         } = paths;
-        named.extend([&settings, &queue, &queue_place, &crash_log, &diagnostics, &history, &plays].map(|path| name(path)));
+        named.extend([&settings, &queue, &queue_place, &crash_log, &diagnostics, &history].map(|path| name(path)));
         named.extend([&exports, &covers, &buffers, &songs, &downloads].map(|path| folder(path)));
         named.push("pages\\".into());
         #[cfg(not(windows))]

@@ -650,8 +650,6 @@ pub struct Controller {
     /// Songs that have been played, newest first, including the one playing now.
     pub history: RefCell<Vec<config::Played>>,
     pub(crate) history_cleared_at: Cell<i64>,
-    /// Plays kept for legacy device sync while the owner is signed in.
-    pub play_log: RefCell<Option<crate::plays::PlayLog>>,
     pub history_model: Rc<VecModel<ui::Track>>,
     pub grid_model: Rc<VecModel<ui::CardRow>>,
     pub grid_columns: Cell<usize>,
@@ -874,7 +872,6 @@ impl Controller {
             menu_rule: Cell::new(None),
             said: RefCell::default(),
             startup_note: RefCell::new(startup_note),
-            play_log: RefCell::new(None),
             history: RefCell::new(config::load_history(&paths.history)),
             history_cleared_at: Cell::new(0),
             history_model: Rc::new(VecModel::default()),
@@ -2313,14 +2310,6 @@ impl Controller {
         if let Some(context) = crate::app_nexus_calls::current() {
             crate::sync::shared::expire_recent_cache(&self.paths.settings, context.scope());
         }
-        if let Some(path) = self.legacy_play_log() {
-            let recent = self.history.borrow().iter().map(|play| (play.song.id.clone(), play.at)).collect::<Vec<_>>();
-            let log = crate::plays::PlayLog::load(&path, &recent);
-            if let Some(note) = log.note() {
-                self.toast(note);
-            }
-            self.play_log.replace(Some(log));
-        }
         // Earlier versions put sidebar stats containing local history in the page cache.
         self.invalidate("stats");
         self.sync_history();
@@ -2368,11 +2357,6 @@ impl Controller {
             return None;
         }
         Some(play_files(&self.paths, &folder, self.legacy_folder.get()))
-    }
-
-    fn legacy_play_log(&self) -> Option<PathBuf> {
-        let folder = self.folder.borrow();
-        (!folder.is_empty()).then(|| legacy_play_log_path(&self.paths, &folder, self.legacy_folder.get()))
     }
 
     /// Where this person's downloads are (`downloads::account_dir`): always a folder of their
@@ -2968,8 +2952,6 @@ impl Controller {
         self.pending.borrow_mut().clear();
         self.sending.borrow_mut().clear();
         self.stop_sync();
-        self.play_log.replace(None);
-        crate::plays::release();
         self.library_timer.stop();
         self.close_preview();
         crate::search::set_current(None);
@@ -2997,11 +2979,6 @@ impl Controller {
                     self.saver.remove(path);
                 }
             }
-            if let Some(log) = self.legacy_play_log() {
-                for path in crate::plays::files(&log) {
-                    self.saver.remove(path);
-                }
-            }
         }
         self.invalidate("stats");
         self.history.borrow_mut().clear();
@@ -3021,24 +2998,6 @@ impl Controller {
         // The Jams went with it on the server.
         self.forget_past_jams();
         self.history.borrow_mut().clear();
-        self.play_log.replace(None);
-        crate::plays::release();
-        // The log is written on this thread. Forget it before reopening the
-        // path, so no queued delete can remove a new play.
-        if let Some(log) = self.legacy_play_log() {
-            let mut cleared_log = true;
-            for path in crate::plays::files(&log) {
-                if let Err(error) = std::fs::remove_file(&path)
-                    && error.kind() != std::io::ErrorKind::NotFound
-                {
-                    cleared_log = false;
-                    self.saver.remove(path);
-                }
-            }
-            if cleared_log {
-                self.play_log.replace(Some(crate::plays::PlayLog::load(&log, &[])));
-            }
-        }
         self.invalidate("stats");
         self.discard_shared_recent();
         remove_account_plays(&self.saver, &self.paths, owner, carried, Some(cleared));
@@ -3049,8 +3008,8 @@ impl Controller {
     /// C61 (K7, L2): a delete done for `owner`. What this controller has in hand is that
     /// account's (read from the controller's own folder, never the published session, which lags
     /// a life move): all of it is cleared, as [`Self::clear_history_in_hand`]. Signed out of since
-    /// (or another account in): everything this PC keeps for that account on disk goes, its older
-    /// play log included, as on the ordinary path; nothing in hand is touched (not that account's).
+    /// (or another account in): what this PC keeps of that account's plays on disk goes, as on the
+    /// ordinary path; nothing in hand is touched (not that account's).
     pub(crate) fn clear_listening_history_of(self: &Rc<Self>, owner: crate::app_nexus_calls::JournalAccount, carried: bool) {
         let backend = owner.backend_id.to_hex();
         let folder = config::person_folder(&backend, owner.account.get());
@@ -3059,14 +3018,6 @@ impl Controller {
         let carried_here = self.legacy_folder() && crate::nexus::carried_over_to(&self.paths, &backend, owner.account.get());
         if *self.folder.borrow() == folder || carried_here {
             return self.clear_history_in_hand(owner);
-        }
-        // No log is open for an account not in hand (`leave` released it).
-        for path in crate::plays::files(&legacy_play_log_path(&self.paths, &folder, carried)) {
-            if let Err(error) = std::fs::remove_file(&path)
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                self.saver.remove(path);
-            }
         }
         remove_account_plays(&self.saver, &self.paths, owner, carried, Some(chrono::Utc::now().timestamp()));
     }
@@ -6348,10 +6299,6 @@ fn play_files(paths: &config::Paths, folder: &str, carried: bool) -> (PathBuf, P
     (at("queue"), at("queue-place"), at("history"))
 }
 
-fn legacy_play_log_path(paths: &config::Paths, folder: &str, carried: bool) -> PathBuf {
-    if carried { paths.plays.clone() } else { paths.settings.with_file_name(format!("plays-{folder}.json")) }
-}
-
 /// Delete history keeps the queue and records a tombstone for the released
 /// server's legacy playlist. Sign-out removes the queue and its saved position too.
 fn remove_account_plays(
@@ -6370,9 +6317,6 @@ fn remove_account_plays(
         // Its downloads go by the name the account's folder has: carried over, the one from before.
         let named = if carried { config::load_legacy(paths).ok().map(|legacy| legacy.stem()) } else { None };
         saver.remove(crate::downloads::waiting_file(&paths.settings, named.as_ref().unwrap_or(&folder)));
-        for path in crate::plays::files(&legacy_play_log_path(paths, &folder, carried)) {
-            saver.remove(path);
-        }
     }
     saver.remove(history);
 }
@@ -6397,12 +6341,6 @@ mod account_play_tests {
             };
             let own = file_set(owner, carried);
             let another = file_set(other, false);
-            let log_files = |who: JournalAccount, legacy| {
-                let folder = config::person_folder(&who.backend_id.to_hex(), who.account.get());
-                crate::plays::files(&legacy_play_log_path(&paths, &folder, legacy))
-            };
-            let own_log = log_files(owner, carried);
-            let another_log = log_files(other, false);
             // What each still has to download, under the name its downloads go by: the one carried
             // over keeps the name from before the Nexus server (C87).
             let who = |account: JournalAccount| config::Legacy::who(&account.backend_id.to_hex(), account.account.get());
@@ -6411,7 +6349,7 @@ mod account_play_tests {
             let waits = |name: &str| crate::downloads::waiting_file(&paths.settings, name);
             let named = |account: JournalAccount| config::person_folder(&account.backend_id.to_hex(), account.account.get());
             let (own_waits, other_waits) = if carried { (waits(&legacy.stem()), waits(&named(other))) } else { (waits(&named(owner)), waits(&legacy.stem())) };
-            for path in own.iter().chain(&another).chain(&own_log).chain(&another_log).chain([&own_waits, &other_waits]) {
+            for path in own.iter().chain(&another).chain([&own_waits, &other_waits]) {
                 std::fs::write(path, b"fixture").unwrap();
             }
             remove_account_plays(&saver, &paths, owner, carried, Some(12));
@@ -6424,8 +6362,7 @@ mod account_play_tests {
             remove_account_plays(&saver, &paths, owner, carried, None);
             assert!(saver.flush());
             assert!(own.iter().all(|path| !path.exists()));
-            assert!(another.iter().chain(&another_log).all(|path| path.exists()));
-            assert!(own_log.iter().all(|path| !path.exists()));
+            assert!(another.iter().all(|path| path.exists()));
             assert!(!own_waits.exists(), "carried {carried}: signed out, and what waited would start again");
             assert!(other_waits.exists(), "carried {carried}: another account's still waits");
             std::fs::remove_dir_all(dir).unwrap();
@@ -6451,7 +6388,7 @@ mod delete_in_hand_tests {
         Song { id: id.into(), title: "Made-up Song".into(), artist: "Fictional Artist".into(), ..Default::default() }
     }
 
-    /// The song played now, as the player notes it: Recently played and the play log.
+    /// The song played now, as the player notes it: Recently played.
     fn play(ctl: &Rc<Controller>, id: &str) {
         {
             let mut playback = ctl.playback.borrow_mut();
@@ -6460,9 +6397,6 @@ mod delete_in_hand_tests {
             playback.cursor = 0;
         }
         ctl.record_played();
-        if let Some(log) = ctl.play_log.borrow_mut().as_mut() {
-            log.add(id, chrono::Utc::now().timestamp(), "");
-        }
     }
 
     /// C61 (F1): a delete done for the account signed in here clears everything of its history
@@ -6471,7 +6405,6 @@ mod delete_in_hand_tests {
     /// is empty at once, and the next song writes nothing of the deleted history back.
     #[test]
     fn a_delete_for_the_account_in_hand_clears_its_history_whether_its_folder_was_carried_over_or_not() {
-        let _plays = crate::plays::tests::turn();
         std::thread::spawn(|| {
             slint::platform::set_platform(Box::new(Software)).unwrap();
             for carried in [true, false] {
@@ -6494,8 +6427,6 @@ mod delete_in_hand_tests {
                 let ctl = Controller::test_window(paths.clone());
                 ctl.folder.replace(folder.clone());
                 ctl.legacy_folder.set(carried);
-                let log = ctl.legacy_play_log().unwrap();
-                ctl.play_log.replace(Some(crate::plays::PlayLog::load(&log, &[])));
                 for id in ["old-one", "old-two", "old-three"] {
                     play(&ctl, id);
                 }
@@ -6519,13 +6450,8 @@ mod delete_in_hand_tests {
                 assert_eq!(kept, ["new-one"], "carried {carried}: only the song after the delete is on disk");
                 let in_hand: Vec<String> = ctl.history.borrow().iter().map(|played| played.song.id.clone()).collect();
                 assert_eq!(in_hand, ["new-one"], "carried {carried}: only the song after the delete is in hand");
-                for path in crate::plays::files(&log) {
-                    let text = std::fs::read_to_string(&path).unwrap_or_default();
-                    assert!(!text.contains("old-"), "carried {carried}: nothing deleted is in {}", path.display());
-                }
                 ctl.release_test_window();
                 drop(ctl);
-                crate::plays::release();
                 let _ = std::fs::remove_dir_all(&dir);
             }
         }).join().unwrap();

@@ -40,7 +40,6 @@ mod picker;
 mod playback;
 mod requests;
 mod playlists;
-mod plays;
 mod pool;
 mod saver;
 mod search;

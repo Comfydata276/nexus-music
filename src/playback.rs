@@ -2155,11 +2155,7 @@ impl Controller {
             let threshold = if duration > 0.0 { (duration / 2.0).min(240.0) } else { 240.0 };
             let submit = (!pb.scrobbled && pb.listened >= threshold).then(|| {
                 pb.scrobbled = true;
-                // A song playing as part of a playlist counts towards that playlist too; one
-                // put in the queue by hand, or played from anywhere else, doesn't.
-                let listed = pb.order.get(pb.cursor).and_then(|&at| pb.origins.get(at).copied().flatten()).is_some();
-                let from = if listed && pb.source.starts_with("playlist:") { pb.source.clone() } else { String::new() };
-                (song.id.clone(), from)
+                song.id.clone()
             });
             let near_end = duration > 0.0 && duration - seconds <= PRELOAD_SECONDS;
             let (seamless, autoplay) = {
@@ -2207,10 +2203,7 @@ impl Controller {
             self.save_queue();
             journal::checkpoint();
         }
-        if let Some((id, from)) = submit {
-            if let Some(log) = self.play_log.borrow_mut().as_mut() {
-                log.add(&id, chrono::Utc::now().timestamp(), &from);
-            }
+        if let Some(id) = submit {
             if self.settings.borrow().scrobble {
                 // Sent now, or kept with its time and sent when the server is next reachable.
                 let at = chrono::Utc::now().timestamp_millis();

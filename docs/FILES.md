@@ -24,15 +24,12 @@ folder's sync after a rename (Linux) and a damaged file's move aside (written th
 printed. **Flushed there outside a press, by choice:** the waiting-changes file whenever it
 holds a like or a rating not yet sent (a play counted, or an answer from the network, writes
 it again: its row); the settings once as the app ends, after the window has gone; the settings
-when a move of the downloads completes; the installer finishing, which quits; the play log's
-trim; a batch of albums' file while it holds a way back (its row); `asked.json` for a request's
+when a move of the downloads completes; the installer finishing, which quits; a batch of albums' file while it holds a way back (its row); `asked.json` for a request's
 note and a take-off-the-list's answer, once each when Lidarr answers (the one record that it
 was done), and for a batch's notes once when it ends or is stopped, while what a scan finds
 (an arrival, a fill, an expiry), sign-in's tidy and a batch's notes as it runs are written in
 passing (the next look finds them again). Each is the end of something the person started,
-or a repair at the start. **Not yet so** (it
-is flushed on the window's thread outside a press): a play's line added to the log as it is
-counted.
+or a repair at the start.
 
 ## How a file is written
 
@@ -60,8 +57,8 @@ counted.
 - **By the queue's saver**: the queue's two files only, in passing, on a thread of their own
   (`src/saver.rs`), the newest content winning; a write that failed is not said to be done.
   Every other file is written by the thread that changes it, when it changes.
-- **Appended**: lines added to the end of the file and flushed. A kill or a power cut can leave the start of a line at the end: `plays::ending` is
-  the one rule, used when reading and when adding to it, for where the last record ends.
+- **Appended**: lines added to the end of the file and flushed. A kill or a power cut can
+  leave the start of a line at the end, which its reader takes for no line.
 - **In place**: written straight over the old file. A kill leaves it cut short. A power cut
   can leave it cut short, empty, or holding what was never flushed.
 - **Renamed, unflushed**: written beside its place and renamed, with no flush. A kill leaves
@@ -71,7 +68,7 @@ counted.
 ## Order, retries, and two copies at once
 
 - **One writer for each file, in order.** Each file is written by the thread that changes
-  it, when it changes: the settings, the log of plays, what waits to be sent and the rest on
+  it, when it changes: the settings, what waits to be sent and the rest on
   the window's thread; the queue's two files by the queue's saver, in the order asked, the
   newest winning; the batch's file by whichever thread changed it, copied while the batch is
   held and written after it is let go, writers taking turns, so that an older copy is never
@@ -79,15 +76,12 @@ counted.
 - **Retries.** Most writes don't say whether they failed: a failed one leaves the file as it
   was, and the file is written again at its next change. These do: a checked write (a
   shared choice, which is taken back); the list of downloads, which stays due and is
-  tried again a couple of seconds later and when the batch is over; the log of plays, whose
-  plays that couldn't be added are kept and added with the next play, and before any are
-  sent; and the queue's saver, which says a failed write wasn't done (`Saver::flush`) and
+  tried again a couple of seconds later and when the batch is over; and the queue's saver, which says a failed write wasn't done (`Saver::flush`) and
   writes the next version when the queue changes.
 - **Two copies of the app on one profile** (only possible by pointing both at one folder
   with `NEXUS_MUSIC_HOME`) are not supported. Each writes its files as if alone: one can
-  write over the other's settings, queue and lists, and plays can be lost (one copy writes
-  the log again from its own memory, over lines the other added). The README says the same
-  of keeping devices in step.
+  write over the other's settings, queue and lists. The README says the same of keeping
+  devices in step.
 
 "Settings folder" is `%APPDATA%\Nexus Music\config\v1`; "cache" is
 `%LOCALAPPDATA%\Nexus Music\cache\v1`; "data" is `%LOCALAPPDATA%\Nexus Music\data\v1`. With
@@ -104,9 +98,6 @@ counted.
 |---|---|---|---|---|---|
 | `settings.json` (settings folder) | Every setting, the server and name signed in with | Flushed in the handler of a press (a toggle, a choice, a confirmed dialog, signing out), once: Shuffle pressed while a list plays writes them once, with the list's choice; a shared choice is a checked write, taken back if it isn't made. Flushed once more as the app ends, after the window has gone (Quit itself doesn't write them), and before an update's installer is started, which can close the app before that. In passing otherwise: a new queue starting, an answer from the network (signing in, Lidarr), the update check, a slider when its drag ends, and Shuffle or Repeat from a jam's guest or a linked device (the list's choice with it still checked, but not waited for) | The old or the new | Flushed: as for "whole". In passing: within a few seconds, possibly an empty file, which is then read from the backup as below (losing what changed since the last start) | The copy from the last good start is used, and the person is told. It is copied back over `settings.json` in place: a kill during that leaves `settings.json` cut short, and the next start does the same again from the copy. With no good copy, it is moved aside as `settings.damaged-<date and time>.json` and the note names it; if it can't be moved, the note says so, and the defaults the app starts with take its place when they are next saved |
 | `settings.backup.json` | The settings as the last start found them good | Copied in place at each start | A copy cut short | A copy cut short or empty | Only read when `settings.json` can't be: then it reads as no copy, and `settings.json` is moved aside as above |
-| `plays.log` | Every play counted here, one line each | Started whole, once; appended; written again whole, flushed, when a source is told late, and when the oldest go (playback moving on, but flushed all the same: in passing, a power cut could leave the whole log empty) | Started: no log, and it is started again at the next start, from the same list. Appended: at most the start of a line, which is no play to the reader or the writer | As for a kill | Left exactly as it is and not written to; plays go to `plays.log.new` and are joined to it the next time it reads; the person is told. Damaged lines are passed over, and the log is then only ever added to. One that an earlier version left cut short as it was started is read by these rules and no more: the plays it was carrying over are not put back |
-| `plays.log.new` | Plays counted while the log couldn't be read or started | Appended | As for the log | As for the log | Its lines that read are joined, once each |
-| `plays.json` | The plays as versions before 0.26 kept them | Not written. Removed only by the run that starts the log from it, right after the log is in place and its folder synced | — | — | Unreadable: no log is started without it, and the person is told. Found beside a log that is already there: never read and never removed. It is no part of the log, and may be deleted by hand |
 | `asks-<backend>-<account>-<restore>.json` | What this PC keeps of an account's requests beside the server's own list: which playlist waits for which song, and which arrivals it has told of | Whole and flushed, off the window's thread: before the songs of an import are asked for (they are asked for only once it is written), and whenever a playlist got its songs or an arrival was told | The old or the new: after the old an arrival can be told once more, and a playlist's song is looked for in the playlist before it is put in again | As for whole | Moved aside as `settings.json` is, and it begins again with nothing: the requests themselves are the server's, and only the playlists still waiting are lost. One that can be neither read nor moved is never written over |
 | `sharing-<account>.json`, and `sharing-<account>.local.json` until it is first shared (what follows it: the folder `sharing-<account>.store`) | The pins, each list's choices, the theme and when songs were added to playlists, as that account's devices last agreed them, with what was changed here since and the queue's save under way | Whole and flushed, or a line appended and flushed, by the background saver, before a change is shown as made or sent | The old or the new; of a line, at most its start, which is no change to the reader | As for a kill | Said in Account, and nothing is shared or changed from this PC until it can be read; it is never written over |
 | `suggested-<backend>-<account>.json` | The artists the Nexus server last suggested to that account, and when they were asked for | Whole and flushed after each answer, at most once an hour | The old file or the new one | The old file or the new one | Taken for none, and they are asked for again |
@@ -138,4 +129,4 @@ counted.
 | `covers\*` (cache) | Cover pictures | Renamed, unflushed (from `….part`) | The old or the new | Possibly nothing, or part of a picture | As no picture: not shown, removed, and fetched again |
 | `songs\*` (cache) | Songs kept as they're played and fetched ahead | Renamed, unflushed (from `….fetch`, or a second name for the streamed file) | The old or nothing | Possibly an empty file, or part of a song | An empty one is not kept, and is fetched again. Any file with something in it is taken for the song: one a power cut left cut short plays short |
 | `buffers\*` (cache) | What is streaming now | In place, while it streams | — | — | Cleared at the start |
-| `<file>.<process>.<count>.tmp`, and the names 0.40.10 and before could leave (`settings.tmp`, `queue.tmp`, `queue-place.tmp`, `history.tmp`, `plays.tmp`, `asking.json.part`, `pending-<account>.tmp`; `index-<account>.tmp`, `collections-<account>.tmp` in a downloads folder) | A write under way, or left by a run killed during one | (The first step of "whole") | — | — | Never read. Cleared when the app starts (after the one-copy check, and once its settings are read, before any of these files is written), and only by exact name: in the settings and data folders, an app file's own name with this version's ending, or one of the old names above, for the account signed in; in a downloads folder, which may be the person's own, only that account's two lists'. Another account's are left until it is the one signed in when the app starts |
+| `<file>.<process>.<count>.tmp`, and the names 0.40.10 and before could leave (`settings.tmp`, `queue.tmp`, `queue-place.tmp`, `history.tmp`, `asking.json.part`, `pending-<account>.tmp`; `index-<account>.tmp`, `collections-<account>.tmp` in a downloads folder) | A write under way, or left by a run killed during one | (The first step of "whole") | — | — | Never read. Cleared when the app starts (after the one-copy check, and once its settings are read, before any of these files is written), and only by exact name: in the settings and data folders, an app file's own name with this version's ending, or one of the old names above, for the account signed in; in a downloads folder, which may be the person's own, only that account's two lists'. Another account's are left until it is the one signed in when the app starts |
