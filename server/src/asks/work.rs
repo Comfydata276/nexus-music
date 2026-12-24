@@ -425,7 +425,7 @@ impl Asks {
             let cancel = rows::cancel_of(db, &row, rows::jobs(db, id)?, row.album.clone())?;
             Ok(Some((row, cancel)))
         }).await?.ok_or(Refusal::NoSuchRow)?;
-        if !row.may_take_back() { return Err(Refusal::NotNow); }
+        if !row.state.may_take_back() { return Err(Refusal::NotNow); }
         let stopped = self.cancel(&cancel, by).await;
         // It is no news that nothing was being fetched for a row that had failed.
         if !stopped.map_err(refused)? && row.under_way() {
@@ -435,7 +435,7 @@ impl Asks {
         self.write(move |tx, now| {
             // A look may have written another state meanwhile: whichever it is, it is taken back.
             let row = rows::one(tx, id)?.unwrap_or(row);
-            let done = row.may_take_back() && rows::step(tx, id, row.state, State::TakenBack, None, now)?;
+            let done = row.state.may_take_back() && rows::step(tx, id, row.state, State::TakenBack, None, now)?;
             Ok((rows::one(tx, id)?.filter(|_| done), done))
         }).await?.ok_or(Refusal::NotNow)
     }
@@ -564,7 +564,7 @@ impl Asks {
         seen.missing.remove(&row.row);
         let late = seen.done.entry(row.row).or_insert_with(Instant::now).elapsed() >= PUT_AWAY_WITHIN;
         if late { seen.done.remove(&row.row); }
-        if late || !row.state.open() { Doing { state: State::Failed, why: Some(Why::SourceFailed), here: 0, of: 1 } }
+        if late || !row.state.open() { Doing { state: State::Failed, why: Some(Why::NotFound), here: 0, of: 1 } }
         else { Doing { state: State::Coming, why: None, here: 0, of: 1 } }
     }
 
@@ -618,7 +618,8 @@ fn after_trouble(trouble: Trouble, tries: u32) -> After {
         Trouble::Missing => return After::Failed(Why::NotFound),
         Trouble::NoCatalogue => Why::NotFound,
         Trouble::Login => Why::NotAllowed,
-        _ => Why::SourceFailed,
+        // It never took it up, and will not look for it by itself.
+        _ => Why::Gone,
     };
     AGAIN_AFTER.get(tries as usize).map_or(After::Failed(last), |wait| After::Again(*wait))
 }
@@ -630,6 +631,7 @@ pub(super) fn refused(trouble: Trouble) -> Refusal {
         Trouble::TooMany(_) => Refusal::Busy,
         Trouble::Login => Refusal::NotSetUp,
         Trouble::TooLate => Refusal::NotNow,
+        Trouble::Link(reason) => reason,
         _ => Refusal::NotDealtWith,
     }
 }

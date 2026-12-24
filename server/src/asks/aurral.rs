@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use axum::http::Method;
-use nexus_core::nexus::asks::{self, Album, AlbumJobs, FOUND_MAX, FoundAlbum, FoundArtist, FoundSong, Mbid, Picture, Song, State, Text, Why};
+use nexus_core::nexus::asks::{self, Album, AlbumJobs, FOUND_MAX, FoundAlbum, FoundArtist, FoundSong, Mbid, Picture, Refusal, Song, State, Text, Why};
 use nexus_core::nexus::music::OwnLogin;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -60,6 +60,8 @@ pub(super) enum Trouble {
     Failed,
     /// Not an answer this version gives.
     Strange,
+    /// A link leads to nothing that can be asked for: why.
+    Link(Refusal),
 }
 
 /// A song the library has.
@@ -109,13 +111,7 @@ impl Aurral<'_> {
     async fn ask(
         &self, who: Who<'_>, method: Method, path: &str, body: &[u8], ceiling: usize, within: Duration,
     ) -> Result<(u16, Vec<u8>), Trouble> {
-        // A person's own is given only for the address it was checked with.
-        let header = match who {
-            Who::Own(login) => Zeroizing::new(login.authorization(self.address).ok_or(Trouble::Login)?.to_owned()),
-            Who::Admin(login) => As::SignedIn(login).header(),
-        };
-        let (status, body, retry) = self.client.catalogue(self.address, path, method, &header, body, ceiling, within)
-            .await.ok_or(Trouble::Unreachable)?;
+        let (status, body, retry) = self.answer(who, method, path, body, ceiling, within).await?;
         match status {
             429 => return Err(Trouble::TooMany(retry.and_then(|s| s.trim().parse().ok()).map(|s: u64| Duration::from_secs(s.clamp(1, 900))))),
             401 => return Err(Trouble::Login),
@@ -136,6 +132,18 @@ impl Aurral<'_> {
             503 => Err(Trouble::NoCatalogue),
             _ => Err(Trouble::Failed),
         }
+    }
+
+    /// Its answer, whatever that is.
+    async fn answer(
+        &self, who: Who<'_>, method: Method, path: &str, body: &[u8], ceiling: usize, within: Duration,
+    ) -> Result<(u16, Option<Vec<u8>>, Option<String>), Trouble> {
+        // A person's own is given only for the address it was checked with.
+        let header = match who {
+            Who::Own(login) => Zeroizing::new(login.authorization(self.address).ok_or(Trouble::Login)?.to_owned()),
+            Who::Admin(login) => As::SignedIn(login).header(),
+        };
+        self.client.catalogue(self.address, path, method, &header, body, ceiling, within).await.ok_or(Trouble::Unreachable)
     }
 
     async fn get<T: DeserializeOwned>(&self, who: Who<'_>, path: &str, ceiling: usize, within: Duration) -> Result<T, Trouble> {
@@ -291,7 +299,7 @@ impl Aurral<'_> {
         })
     }
 
-    /// What an address of a music service is of: one song, album or artist, or nothing.
+    /// What an address of a music service is of: one song, album or artist.
     pub(super) async fn link(&self, who: Who<'_>, address: &str) -> Result<Found, Trouble> {
         #[derive(Deserialize)]
         struct Answer { artist: Named, #[serde(default)] album: Option<Titled>, #[serde(default)] track: Option<Titled> }
@@ -299,53 +307,61 @@ impl Aurral<'_> {
         struct Named { name: String, #[serde(default)] mbid: Option<String> }
         #[derive(Deserialize)]
         struct Titled { title: String, #[serde(default)] mbid: Option<String> }
-        let nothing = Found { looked: true, ..Found::default() };
+        let nothing = || Trouble::Link(Refusal::LinkNotFound);
+        let only = Found { looked: true, ..Found::default() };
         let mut query = Query::new("/api/search/link");
         query.add("url", address);
-        let answer: Answer = match self.get(who, &query.path(), SMALL_BYTES, CATALOGUE_WITHIN).await {
-            Ok(answer) => answer,
-            // Not a link it knows, or one that leads nowhere.
-            Err(Trouble::Unclear | Trouble::Missing) => return Ok(nothing),
-            // The service behind the link does not answer, or Aurral does not.
-            Err(Trouble::Unreachable) => return Ok(Found::default()),
+        #[derive(Deserialize)]
+        struct Not { code: String }
+        // A service's own trouble (even its 429 and 502) is not Aurral's.
+        let answer: Answer = match self.answer(who, Method::GET, &query.path(), &[], SMALL_BYTES, CATALOGUE_WITHIN).await {
+            Ok((200, Some(body), _)) => serde_json::from_slice(&body).map_err(|_| Trouble::Strange)?,
+            Ok((401, ..)) => return Err(Trouble::Login),
+            Ok((_, body, _)) => {
+                let code = body.and_then(|body| serde_json::from_slice::<Not>(&body).ok()).map_or_else(String::new, |not| not.code);
+                return Err(Trouble::Link(Refusal::of_link(&code)));
+            }
+            Err(Trouble::Unreachable) => return Err(Trouble::Link(Refusal::LinkNotReached)),
             Err(trouble) => return Err(trouble),
         };
         let id = |text: &Option<String>| text.as_deref().and_then(Mbid::new);
-        let Some(artist) = Text::new(&answer.artist.name) else { return Ok(nothing); };
+        let Some(artist) = Text::new(&answer.artist.name) else { return Err(nothing()); };
         let artist_id = id(&answer.artist.mbid);
         if let Some(track) = &answer.track {
-            let Some(title) = Text::new(&track.title) else { return Ok(nothing); };
+            let Some(title) = Text::new(&track.title) else { return Err(nothing()); };
             let song = Song {
                 title, artist, recording_id: id(&track.mbid), artist_id,
                 album: answer.album.as_ref().and_then(|album| Text::new(&album.title)), album_id: answer.album.as_ref().and_then(|album| id(&album.mbid)),
                 length_ms: None, track: None, disc: None,
             };
             let have = self.owned(who, &song).await?.is_some();
-            return Ok(Found { songs: vec![FoundSong { song, have, year: None, picture: None }], ..nothing });
+            return Ok(Found { songs: vec![FoundSong { song, have, year: None, picture: None }], ..only });
         }
         // An album or artist without its ID cannot be asked for: it is looked for once by name.
         let same = |a: &Text, b: &Text| a.as_str().to_lowercase() == b.as_str().to_lowercase();
         if let Some(album) = &answer.album {
-            let Some(title) = Text::new(&album.title) else { return Ok(nothing); };
+            let Some(title) = Text::new(&album.title) else { return Err(nothing()); };
             if let (Some(album_id), Some(artist_id)) = (id(&album.mbid), artist_id) {
                 let mut one = [FoundAlbum {
                     album: Album { album_id, artist_id, title, artist }, single: false, have: false, here: None, of: None, year: None, picture: None,
                 }];
                 self.mark(who, &mut one).await?;
-                return Ok(Found { albums: one.into(), ..nothing });
+                return Ok(Found { albums: one.into(), ..only });
             }
             let mut found = self.find(who, &format!("{} {}", artist.as_str(), title.as_str())).await?;
             found.albums.retain(|found| same(&found.album.title, &title) && same(&found.album.artist, &artist));
             found.albums.truncate(1);
-            return Ok(Found { looked: found.looked, albums: found.albums, ..nothing });
+            if found.looked && found.albums.is_empty() { return Err(nothing()); }
+            return Ok(Found { looked: found.looked, albums: found.albums, ..only });
         }
         if let Some(artist_id) = artist_id {
-            return Ok(Found { artists: vec![FoundArtist { artist_id, name: artist, about: None, picture: None }], ..nothing });
+            return Ok(Found { artists: vec![FoundArtist { artist_id, name: artist, about: None, picture: None }], ..only });
         }
         let mut found = self.find(who, artist.as_str()).await?;
         found.artists.retain(|found| same(&found.name, &artist));
         found.artists.truncate(1);
-        Ok(Found { looked: found.looked, artists: found.artists, ..nothing })
+        if found.looked && found.artists.is_empty() { return Err(nothing()); }
+        Ok(Found { looked: found.looked, artists: found.artists, ..only })
     }
 
     /// An artist and their albums.
@@ -604,11 +620,6 @@ impl Id {
 /// A number of Aurral's, for a job or an album: put in an address and in the table.
 fn number(id: &str) -> bool {
     !id.is_empty() && id.len() <= 128 && id.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
-}
-
-/// Whether the words are the address of a page and nothing else.
-pub(super) fn is_link(words: &str) -> bool {
-    words.get(..8).is_some_and(|start| start.eq_ignore_ascii_case("https://")) && !words.contains(char::is_whitespace)
 }
 
 /// A picture's address, if it is an outside one: Aurral's own need its sign-in.

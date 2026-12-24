@@ -127,6 +127,10 @@ fn answer(world: &Mutex<World>, method: Method, uri: Uri, headers: HeaderMap, by
     // How the admin's sign-in is found to be one, and how it ends.
     if path == "/api/users" { return say(200, json!([{"id": 1, "username": "operator", "role": "admin", "permissions": {}, "status": "active"}])); }
     if path == "/api/auth/logout" { return say(200, json!({"success": true})); }
+    // Open to anybody, and asked without a sign-in.
+    if path == "/api/health/live" {
+        return if world.lock().unwrap().away { say(502, Value::Null) } else { say(200, json!({"status": "ok"})) };
+    }
     let said = headers["authorization"].to_str().unwrap();
     let who = match said.strip_prefix("Basic ") {
         Some(pair) => String::from_utf8(base64::engine::general_purpose::STANDARD.decode(pair).unwrap()).unwrap().split_once(':').unwrap().0.to_owned(),
@@ -146,7 +150,6 @@ fn answer(world: &Mutex<World>, method: Method, uri: Uri, headers: HeaderMap, by
     let asked: BTreeMap<String, String> = url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes()).into_owned().collect();
     let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     match (method.as_str(), parts.as_slice()) {
-        ("GET", ["api", "health", "live"]) => say(200, json!({"status": "ok"})),
         ("GET", ["api", "library", "downloads", "track"]) => {
             let there = world.library.contains(&(asked["trackName"].clone(), asked["artistName"].clone()));
             say(200, json!({"owned": there.then(|| json!({"id": "1", "title": asked["trackName"], "trackMbid": ISOBAR}))}))
@@ -633,7 +636,8 @@ fn a_failed_song_is_looked_for_again_when_asked() {
     assert_eq!((row.state, row.why), (State::Asked, None));
     rig.told();
     assert_eq!(rig.state(1).0, State::Waiting);
-    assert_eq!((rig.world().jobs.len(), rig.world().jobs[0].status), (1, "pending"), "the same job goes on");
+    let jobs: Vec<_> = rig.world().jobs.iter().map(|job| job.status).collect();
+    assert_eq!(jobs, ["pending"], "the same job goes on");
 }
 
 #[test]
@@ -674,7 +678,8 @@ fn what_failed_is_asked_for_again_in_its_own_row_and_takes_no_room_meanwhile() {
     let many = Call::AskMany { request_id: account::RequestId::new(700).unwrap(), what: (0..500).map(|at| song(&format!("Song {at}"))).collect() };
     assert_eq!(rig.call(1, many), Answer::Taken { count: 500 }, "a failed one does not count");
     let again = Call::Ask { request_id: account::RequestId::new(701).unwrap(), what: song("Isobar") };
-    assert_eq!(rig.call(1, again.clone()), Answer::Refused { reason: Refusal::Busy });
+    assert_eq!(rig.call(1, again.clone()), Answer::Refused { reason: Refusal::TooManyOpen });
+    assert_eq!(rig.call(1, Call::Again { row: first.row }), Answer::Refused { reason: Refusal::TooManyOpen });
     let rows = rig.mine(1);
     rig.call(1, Call::TakeBack { row: rows[0].row });
     let Answer::Row { row } = rig.call(1, again) else { panic!() };
@@ -739,8 +744,20 @@ fn a_link_finds_the_one_thing_it_is_of() {
     // Without its ID it is looked for by its names.
     let (_, _, _, artists) = find("https://music.example.test/artist/1");
     assert_eq!((artists.len(), artists[0].name.as_str(), artists[0].about.is_some()), (1, "Tin Almanac", true));
-    assert_eq!(find("https://music.example.test/nothing"), (true, vec![], vec![], vec![]));
-    assert_eq!(find("https://music.example.test/away"), (false, vec![], vec![], vec![]), "the service did not answer");
+    let calls = rig.world().calls.len();
+    for (address, reason) in [
+        ("https://music.example.test/nothing", Refusal::LinkNotFound),
+        ("https://music.example.test/away", Refusal::LinkNotReached),
+        ("https://www.youtube.com/watch?v=a1B2c3D4e5F", Refusal::LinkNotKnown),
+        ("https://song.link:8443/s/1", Refusal::LinkNotKnown),
+    ] {
+        assert_eq!(rig.call(1, Call::Find { words: Words::new(address).unwrap(), kinds: Kinds::All }), Answer::Refused { reason }, "{address}");
+    }
+    assert_eq!(rig.world().calls.len(), calls + 3, "the last could never be one: Aurral is not asked");
+    // The service's own 429 is not Aurral's, which a mere search of ours would have to wait out.
+    rig.world().refuse.push(("/api/search/link", 429, r#"{"error":"Slow down","code":"LINK_SERVICE_RATE_LIMITED"}"#));
+    let link = Call::Find { words: Words::new("https://music.example.test/album/1").unwrap(), kinds: Kinds::All };
+    assert_eq!(rig.call(1, link), Answer::Refused { reason: Refusal::LinkNotReached });
 }
 
 #[test]
@@ -972,12 +989,30 @@ fn nothing_is_given_up_while_aurral_is_away() {
 }
 
 #[test]
+fn what_goes_wrong_inside_aurral_four_times_is_not_said_to_be_looked_for() {
+    let mut rig = Rig::new("inside");
+    rig.ask(1, song("Isobar"));
+    for wait in [MINUTE, 5 * MINUTE, 30 * MINUTE, 0] {
+        rig.world().refuse.push(("/api/library/downloads/track", 500, "{\"error\":\"Failed\"}"));
+        rig.told();
+        rig.bench.advance(wait);
+    }
+    let row = rig.mine(1).remove(0);
+    assert_eq!((row.state, row.why, row.may_try_again), (State::Failed, Some(Why::Gone), true));
+    assert_eq!(rig.look(), Pace::Never);
+}
+
+#[test]
 fn a_person_aurral_does_not_let_ask_is_told_so_and_one_with_too_many_calls_waits_alone() {
     let mut rig = Rig::new("refused");
     rig.world().refuse.push(("/api/library/downloads/track", 403, "{\"error\":\"Forbidden\"}"));
     rig.ask(1, song("Isobar"));
     rig.told();
     assert_eq!(rig.state(1), (State::Failed, Some(Why::NotAllowed)));
+    // Asked again as it is, it could only end the same way.
+    let row = rig.mine(1).remove(0);
+    assert!(row.may_take_back && !row.may_try_again);
+    assert_eq!(rig.call(1, Call::Again { row: row.row }), Answer::Refused { reason: Refusal::NotNow });
     rig.world().refuse.push(("/api/library/downloads/track", 429, "Too many requests"));
     rig.last = 0;
     rig.ask(1, song("Marsh Bell"));
@@ -1057,7 +1092,7 @@ fn a_person_has_room_for_500_and_what_is_finished_is_forgotten_after_30_days() {
     let many = |from: u64| Call::AskMany { request_id: account::RequestId::new(from).unwrap(), what: (0..400).map(|at| song(&format!("Song {from} {at}"))).collect() };
     assert_eq!(rig.call(1, many(1)), Answer::Taken { count: 400 });
     assert_eq!(rig.call(1, many(2)), Answer::Taken { count: 100 });
-    assert_eq!(rig.call(1, many(3)), Answer::Refused { reason: Refusal::Busy });
+    assert_eq!(rig.call(1, many(3)), Answer::Refused { reason: Refusal::TooManyOpen });
     let row = rig.ask(2, song("Isobar"));
     rig.call(2, Call::TakeBack { row: row.row });
     rig.bench.advance(30 * DAY);

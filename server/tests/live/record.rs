@@ -178,7 +178,7 @@ async fn app_admission_strict_bodies_and_revocation_between_head_and_write() {
         assert!(matches!(account::read_reply::<WriteAnswer>(status, &body).unwrap(),
             Reply::Refused(Refusal::Malformed)));
     }
-    for (path, limit) in [(READ, 1024), (WRITE, 4096), (RECENT, 1024)] {
+    for (path, limit) in [(READ, 1024), (WRITE, nexus_core::nexus::record::WRITE_BYTES), (RECENT, 1024)] {
         let mut page = post_head(&rig, 1, path, 1).await;
         assert_eq!(page.head().await.status, 403, "page denied before body");
         let mut oversize = post_head(&rig, 0, path, limit + 1).await;

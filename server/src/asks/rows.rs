@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::num::NonZeroU64;
 
 use nexus_core::nexus::account::{DeviceId, RequestId};
-use nexus_core::nexus::asks::{FINISHED_KEPT_MS, Mbid, OPEN_MAX, OPEN_PER_PERSON, Picture, Row, RowId, Song, State, What, Which, Why};
+use nexus_core::nexus::asks::{FINISHED_KEPT_MS, MISSING_PER_PERSON, Mbid, OPEN_MAX, OPEN_PER_PERSON, Picture, Row, RowId, Song, State, What, Which, Why};
 use rusqlite::{Connection, OptionalExtension, Result, Transaction, params, types::Type};
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -36,8 +36,6 @@ const STILL: &str = "(open = 0 AND state IN ('failed', 'part') AND why IS NOT 'g
 /// Rows that something in Aurral is still kept for: see [`STILL`].
 const WANTED: &str = "(open = 1 OR (state IN ('failed', 'part') AND why IS NOT 'gone'
     AND (album IS NOT NULL OR EXISTS (SELECT 1 FROM request_jobs WHERE request_jobs.request = requests.id))))";
-/// So many of the first kind are kept for one person; the oldest go.
-const STILL_KEPT: usize = 500;
 /// How long until one of them is looked at again: a little under the pace of the seldom looks.
 pub(super) const STILL_EVERY: u64 = 55 * 60_000;
 /// So many of them at one look, the rest at the next.
@@ -82,11 +80,6 @@ fn many(db: &Connection, rest: &str, given: impl rusqlite::Params) -> Result<Vec
 }
 
 impl Kept {
-    /// Also what failed or is partly here: it is still looked for, and this is how that ends.
-    pub(super) fn may_take_back(&self) -> bool {
-        self.state.may_take_back() || matches!(self.state, State::Failed | State::Part)
-    }
-
     /// Aurral has been told of it, and has not ended with it.
     pub(super) fn under_way(&self) -> bool { self.state.open() && self.state != State::Asked }
 
@@ -103,8 +96,8 @@ impl Kept {
             of: if song { 1 } else { self.of },
             // Aurral gives none for a download that is running.
             percent: None,
-            may_take_back: self.may_take_back(), may_try_again: self.state.may_try_again(),
-        }
+            may_take_back: false, may_try_again: false,
+        }.with_buttons()
     }
 }
 
@@ -137,6 +130,8 @@ pub(super) struct Written {
     pub first: Option<RowId>,
     /// There is something new to tell Aurral.
     pub new: bool,
+    /// Something was left out, as so many of this person's are on their way already.
+    pub too_many: bool,
 }
 
 /// Writes down what a person asked for, as far as there is room. The same press again gives the
@@ -146,34 +141,35 @@ pub(super) fn write(tx: &Transaction<'_>, account: u64, device: DeviceId, ask: R
     let there = many(tx, "WHERE account = ?1 AND (open = 1 OR state IN ('failed', 'part')) ORDER BY open DESC, id", [sql(account)?])?;
     let open = there.iter().filter(|row| row.state.open()).count();
     let total: i64 = tx.query_row("SELECT count(*) FROM requests WHERE open = 1", [], |row| row.get(0))?;
-    let mut room = OPEN_PER_PERSON.saturating_sub(open).min(OPEN_MAX.saturating_sub(total as usize));
+    let mut own = OPEN_PER_PERSON.saturating_sub(open);
+    let mut room = own.min(OPEN_MAX.saturating_sub(total as usize));
     let mut known = Known::default();
     for row in there { known.add(row.row, row.what, row.state); }
     let (device, ask, millis, now) = (sql(device.get())?, ask.get().to_be_bytes(), now, sql(now)?);
     let mut find = tx.prepare("SELECT id FROM requests WHERE account = ?1 AND device = ?2 AND ask = ?3 AND item = ?4")?;
     let mut add = tx.prepare(
         "INSERT INTO requests (account, device, ask, item, what, asked_ms, state, open, total, changed_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?6)")?;
-    let mut written = Written { count: 0, first: None, new: false };
+    let mut written = Written { count: 0, first: None, new: false, too_many: false };
     for (item, what) in what.iter().enumerate() {
         let before = find.query_row(params![sql(account)?, device, ask, item as i64], |row| unsigned(row, 0)).optional()?
             .and_then(NonZeroU64::new).map(|row| (RowId(row), State::Asked)).or_else(|| known.row(what));
         let row = match before {
             Some((row, state)) if state.open() => row,
-            Some(_) if room == 0 => continue,
+            // The rest may still be there from before.
+            Some(_) if room == 0 => { written.too_many |= own == 0; continue; }
             Some((row, state)) => {
                 if step(tx, row, state, State::Asked, None, millis)? {
-                    room -= 1;
+                    (room, own) = (room - 1, own - 1);
                     written.new = true;
                 }
                 row
             }
-            // The rest may still be there from before.
-            None if room == 0 => continue,
+            None if room == 0 => { written.too_many |= own == 0; continue; }
             None => {
                 let text = serde_json::to_string(what).map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))?;
                 let songs = i64::from(matches!(what, What::Song(_)));
                 add.execute(params![sql(account)?, device, ask, item as i64, text, now, word(State::Asked), songs])?;
-                room -= 1;
+                (room, own) = (room - 1, own - 1);
                 written.new = true;
                 let row = NonZeroU64::new(tx.last_insert_rowid() as u64).map(RowId).ok_or(rusqlite::Error::QueryReturnedNoRows)?;
                 known.add(row, what.clone(), State::Asked);
@@ -408,7 +404,7 @@ pub(super) fn forget(tx: &Transaction<'_>, now: u64) -> Result<bool> {
     let finished = tx.execute(&format!("DELETE FROM requests WHERE NOT {WANTED} AND changed_ms < ?1"), [sql(now.saturating_sub(FINISHED_KEPT_MS))?])?;
     let many = tx.execute(&format!(
         "DELETE FROM requests WHERE id IN (SELECT id FROM (SELECT id, row_number() OVER (PARTITION BY account ORDER BY id DESC) AS place FROM requests WHERE {STILL})
-         WHERE place > ?1)"), [STILL_KEPT as i64])?;
+         WHERE place > ?1)"), [MISSING_PER_PERSON as i64])?;
     Ok(finished + many != 0)
 }
 

@@ -15,7 +15,7 @@ use nexus_core::nexus::asks::{self, Answer, Call, FOUND_MAX, Kinds, LISTED_MAX, 
 use nexus_core::nexus::kept::{Access, SessionKind};
 use nexus_core::nexus::music::OwnLogin;
 
-use super::aurral::{Trouble, Who, is_link};
+use super::aurral::{Trouble, Who};
 use super::page::{admin_actor_as, admin_busy, admin_input, admin_reply};
 use super::rows::{self, Kept};
 use super::work::{By, login_of, refused};
@@ -84,9 +84,11 @@ impl Asks {
         match call {
             Call::Status => Ok(Answer::Status { on: person.on, reachable: person.set_up && self.alive().await }),
             Call::Find { words, kinds } => {
-                let link = is_link(words.as_str());
-                let found = self.looked_up(person, login, async |own| {
-                    if link { self.aurral().link(own, words.as_str()).await } else { self.aurral().find(own, words.as_str()).await }
+                let address = asks::link(words.as_str()).transpose()?;
+                let link = address.is_some();
+                let found = self.looked_up(person, login, async |own| match &address {
+                    Some(address) => self.aurral().link(own, address.as_str()).await,
+                    None => self.aurral().find(own, words.as_str()).await,
                 }).await?;
                 // A link is of one thing, whichever kind it is.
                 let of = |kind| link || kinds == Kinds::All || kinds == kind;
@@ -148,14 +150,14 @@ impl Asks {
     /// Writes down what somebody asked for, before Aurral is told of any of it.
     async fn written(&self, person: &Person, ask: account::RequestId, what: Vec<What>) -> Result<(usize, Option<Kept>), Refusal> {
         let (account, device) = (person.account, person.device);
-        let written = self.write(move |tx, now| {
+        let (count, first, new, too_many) = self.write(move |tx, now| {
             let written = rows::write(tx, account, device, ask, &what, now)?;
             let first = written.first.map(|row| rows::one(tx, row)).transpose()?.flatten();
-            Ok(((written.count, first, written.new), written.new))
+            Ok(((written.count, first, written.new, written.too_many), written.new))
         }).await?;
-        if written.2 { self.shared.wake(); }
-        if written.0 == 0 { return Err(Refusal::Busy); }
-        Ok((written.0, written.1))
+        if new { self.shared.wake(); }
+        if count == 0 { return Err(if too_many { Refusal::TooManyOpen } else { Refusal::Busy }); }
+        Ok((count, first))
     }
 
     /// A row, of `account` alone if one is named.
@@ -166,10 +168,11 @@ impl Asks {
 
     /// Asks for it again: the same row, told to Aurral once more.
     async fn again(&self, row: Kept) -> Result<Kept, Refusal> {
-        if !row.state.may_try_again() { return Err(Refusal::NotNow); }
+        if !row.shown().may_try_again { return Err(Refusal::NotNow); }
         let again = self.write(move |tx, now| {
             let (own, all) = rows::open_count(tx, row.account)?;
-            if own >= OPEN_PER_PERSON || all >= OPEN_MAX { return Ok((Err(Refusal::Busy), false)); }
+            if own >= OPEN_PER_PERSON { return Ok((Err(Refusal::TooManyOpen), false)); }
+            if all >= OPEN_MAX { return Ok((Err(Refusal::Busy), false)); }
             let done = rows::step(tx, row.row, row.state, Now::Asked, None, now)?;
             Ok((rows::one(tx, row.row)?.filter(|_| done).ok_or(Refusal::NotNow), done))
         }).await??;

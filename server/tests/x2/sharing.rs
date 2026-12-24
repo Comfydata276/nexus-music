@@ -315,7 +315,7 @@ fn sharing_queue_replays_compact_historic_authority_and_can_store_a_maximum_wind
     assert_eq!(current.authority.unwrap().queue, largest);
     assert_eq!(row_count(&keeper, "device_queues"), 2);
     let later = FROM + 91_000;
-    let newer = queue_save(alice, 2, later, later, 1, &tracks("a different queue"), false);
+    let newer = queue_save(alice, 2, later, later, 1, &tracks("a-different-queue"), false);
     assert_eq!(save(&mut keeper, 1, later, &newer).notice.unwrap().revision, 2);
     let mut turn = from_device(&mut keeper, 3, later);
     lost.clock = None;
@@ -325,7 +325,7 @@ fn sharing_queue_replays_compact_historic_authority_and_can_store_a_maximum_wind
     assert!(replay.notice.is_none());
     let read = turn.queue(|_| None).unwrap().current;
     assert_eq!((read.revision, read.sound), (2, queue::Sound::Unknown));
-    assert_eq!(read.authority.unwrap().queue.current(), "a different queue");
+    assert_eq!(read.authority.unwrap().queue.current(), "a-different-queue");
     keeper.close();
 }
 

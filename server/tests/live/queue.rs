@@ -548,7 +548,7 @@ async fn bounds_strict_reading_and_stamps() {
     }
     let mut save = Save::new(&rig, 0, 1, 0, -3);
     save.body["clock"] = json!({"min_offset": 1, "max_offset": 3, "age_seconds": 5});
-    let track = "\"".repeat(queue::MAX_ID_BYTES);
+    let track = "a".repeat(queue::MAX_ID_BYTES);
     save.body["write"]["payload"]["queue"] = json!({
         "ids": vec![track.clone(); 500], "current": track, "index": 50,
         "position_ms": 0, "queued": 449, "context": "Fixture"
