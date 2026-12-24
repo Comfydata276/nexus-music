@@ -1,6 +1,7 @@
 """The M1 set's checks (kit/checks/m1.py) against a made-up app and a made-up Aurral, right and wrong; the gate's
 second log; and what the Windows driver says of 0.x's files."""
 import http.server
+import io
 import json
 import os
 import socket
@@ -20,6 +21,7 @@ sys.path[:0] = [str(Path(__file__).resolve().parent)]
 from pretend import Timeless  # noqa: E402
 import library  # noqa: E402
 import rig  # noqa: E402
+import run as m1run  # noqa: E402
 import windows  # noqa: E402
 from checks import m1  # noqa: E402
 from config import KIT, Run  # noqa: E402
@@ -122,6 +124,23 @@ class Checks(Timeless):
         for head in (struct.pack("<III", 8, 8, 1), struct.pack("<IIII", 8, 8, 1, 0)):
             phone = m1.Phone(SimpleNamespace(phone=SimpleNamespace(adb=lambda *_: head + body)))
             self.assertEqual(phone.picture(), [(0, 0, 9), (4, 0, 9), (0, 4, 9), (4, 4, 9)])
+
+
+class PhoneAlone(unittest.TestCase):
+    """The m1 set with no Windows exe: the phone alone; any other set needs one."""
+    def told(self, *args):
+        with mock.patch("sys.stderr", new=io.StringIO()) as said, mock.patch.object(m1run, "preflight", lambda *_: ["stopped here"]):
+            try:
+                return m1run.main(list(args)), said.getvalue()
+            except SystemExit as end:
+                return end.code, said.getvalue()
+
+    def test_which_sets_go_without_windows(self):
+        self.assertEqual(self.told("--set", "m1", "--apk", "a.apk")[0], 3)
+        for args in (("--set", "m1", "--no-phone"), ("--set", "local", "--apk", "a.apk"), ("--set", "all", "--apk", "a.apk")):
+            code, said = self.told(*args)
+            self.assertEqual(code, 2)
+            self.assertIn("--windows is needed", said)
 
 
 class OldSeries(unittest.TestCase):

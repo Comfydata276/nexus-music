@@ -42,7 +42,7 @@ N = sum(1 for _ in library.songs())
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="walks/run", description=__doc__.split("\n\n")[1])
-    parser.add_argument("--windows", required=True, type=Path, help="the Windows portable exe to walk")
+    parser.add_argument("--windows", type=Path, help="the Windows portable exe to walk (left out: the m1 set walks the phone alone)")
     parser.add_argument("--apk", type=Path, help="the phone APK to walk (needed for linking and all)")
     parser.add_argument("--set", default="all", choices=["m1", "local", "linking", "presses", "all", "recap", "car", "deeds", "backend"], dest="which")
     parser.add_argument("--break", action="append", default=[], dest="breaks", choices=sorted(BREAKS),
@@ -65,10 +65,13 @@ def main(argv=None):
     only = {c.strip() for c in args.only.split(",") if c.strip()}
     skip = {c.strip() for c in args.skip.split(",") if c.strip()}
 
+    if not args.windows and (args.which != "m1" or args.no_phone):
+        parser.error("--windows is needed (only the m1 set walks the phone alone)")
     run = Run(server_image=args.server_image)
     use_phone = args.which in ("linking", "presses", "all", "car") or (args.which in ("local", "m1") and not args.no_phone)
     if use_phone and not args.apk:
         parser.error("--apk is needed for this set (or --no-phone with --set local or m1)")
+    walked = ", ".join(f"{name} {file.name}" for name, file in (("Windows", args.windows), ("phone", use_phone and args.apk)) if file)
     missing = preflight(args, run, use_phone)
     if missing:
         # Every input that is missing, in one go, before anything has started (D).
@@ -123,7 +126,7 @@ def main(argv=None):
 
     note = []
     try:
-        say(f"walk: {args.which} set, Windows {args.windows.name}" + (f", phone {args.apk.name}" if use_phone else "")
+        say(f"walk: {args.which} set, {walked}"
             + (f", breaks {', '.join(args.breaks)}" if args.breaks else "") + f"; results in {out}")
         began = time.time()
         bring_up(w, run, args, use_phone, out)
@@ -132,8 +135,8 @@ def main(argv=None):
         sets = []
         w.began = began
         if args.which == "m1":
-            sets.append(m1.server_checks(w) + m1.windows_checks(w))
-            if use_phone:
+            sets.append(m1.server_checks(w) + (m1.windows_checks(w) if w.pc else []))
+            if use_phone and w.pc:
                 sets.append(m1.linked_checks(w))
         if args.which in ("local", "all"):
             sets.append(windows_checks(w))
@@ -200,7 +203,7 @@ def main(argv=None):
     recorded = sum(r.status == "RECORD" for r in w.results)
     summary = (f"{passed} passed, {failed} failed, {not_run} not run, {rig_rows} rig, {recorded} recorded, "
                f"of {len(w.results)} checks"
-               f" — {args.which} set, Windows {args.windows.name}" + (f", phone {args.apk.name}" if use_phone else "")
+               f" — {args.which} set, {walked}"
                + (f"; broken on purpose: {', '.join(args.breaks)}" if args.breaks else "")
                + (f"; only {args.only}" if only else "") + (f", {args.repeat} times" if args.repeat > 1 else ""))
     gates = [f"Readiness: " + "; ".join(f"{k} {'ready' if v is None else 'NOT ready: ' + v}"
@@ -215,7 +218,7 @@ def preflight(args, run, use_phone):
     """Every input this run needs that is missing, as plain lines (none: all there)."""
     import subprocess
     missing = []
-    if not args.windows.is_file():
+    if args.windows and not args.windows.is_file():
         missing.append(f"the Windows exe: no such file {args.windows}")
     if args.seed and not (args.seed / "config" / "settings.json").is_file():
         missing.append(f"the kept profile: {args.seed} has no config/settings.json")
@@ -273,14 +276,15 @@ def bring_up(w, run, args, use_phone, out):
         w.gate("m1-playlist", lambda: m1.prepare(w))
     put_in(w, args, "start")                    # after rig.up, which makes the controls afresh
 
-    w.pc = Windows(run, args.windows, seed=args.seed)
-    if args.which == "m1":
-        w.pc.extra = dict(bitrate=m1.KBPS)
+    w.wine_in = bool(args.windows)
+    if args.windows:
+        w.pc = Windows(run, args.windows, seed=args.seed)
+        w.pc.extra = dict(bitrate=m1.KBPS) if args.which == "m1" else {}
     started = time.monotonic()
-    if w.gate("pc-start", lambda: w.pc.start(say=say)):
+    if w.pc and w.gate("pc-start", lambda: w.pc.start(say=say)):
         w.gates["pc-start-seen"] = f"the window drew {time.monotonic() - started:.1f} s after the container started"
         w.gate("pc", lambda: windows_ready(w.pc, "no-wait" in args.breaks, "leave" if args.which == "recap" else "accept"))
-    if args.which in ("linking", "presses", "m1") and w.gates.get("pc") is None:
+    if args.which in ("linking", "presses", "m1") and w.gates.get("pc", "no Windows") is None:
         # The linking set starts with the PC playing: Long Hours, from its first song.
         w.gate("pc-playing", lambda: pc_plays(w.pc))
         if w.gates["pc-playing"] is not None:
@@ -296,7 +300,7 @@ def bring_up(w, run, args, use_phone, out):
                 label_phone(run)
         if up:
             w.gate("phone", lambda: phone_ready(w, args.apk, "no-wait" in args.breaks))
-            if args.which in ("linking", "presses", "all", "car", "m1") and w.gates.get("pc") is None and w.gates.get("phone") is None:
+            if args.which in ("linking", "presses", "all", "car", "m1") and w.gates.get("pc", "no Windows") is None and w.gates.get("phone") is None:
                 w.gate("linked", lambda: linked(w))
             if args.which == "car" and w.gates.get("phone") is None:
                 w.gate("car", lambda: car_ready(w, args))
