@@ -186,6 +186,14 @@ pub struct Playlist {
     pub song_count: u32,
     pub duration: u32,
     pub cover_art: String,
+    /// When it last changed, as the server writes it; the same in the list of playlists as in the
+    /// playlist itself. **Only ever compared, and only for being the same**: it can go back.
+    ///
+    /// The songs known of a playlist are still its songs, in their order, if `song_count`,
+    /// `duration` and this are as they were when the songs were read. All three are needed: this
+    /// moves with an edit, a new order among them, but not when a song's file goes. It also moves
+    /// when only the name or a picture did, which costs one reading for nothing.
+    pub changed: String,
     #[serde(rename = "entry")]
     pub songs: Vec<Song>,
 }
@@ -373,6 +381,30 @@ mod tests {
         assert_eq!(song.artist_label(), "Cedar and Reed");
         song.display_artist.clear();
         assert_eq!(song.artist_label(), "Cedar");
+    }
+
+    /// As Aurral 3.5.2 answered (`updatePlaylist`, songs moved within a list; then one whose file
+    /// went).
+    #[test]
+    fn a_playlist_says_when_it_was_changed() {
+        let read = |answer: &str| serde_json::from_str::<Playlist>(answer).unwrap();
+        let known = |list: &Playlist| (list.song_count, list.duration, list.changed.clone());
+        let moving = |changed: &str, songs: &str| read(&format!(
+            r#"{{"id":"shared:e203bcab-c5e7-4d10-bc2f-7ec2afc382dd","name":"Moving","songCount":5,"duration":275,"public":false,
+                "created":"2026-12-24T02:24:24.963Z","changed":"{changed}","entry":[{songs}]}}"#));
+        let before = moving("2026-12-24T02:24:24.964Z", r#"{"title":"Marsh Bell"},{"title":"Kindling"}"#);
+        let after = moving("2026-12-24T02:24:24.980Z", r#"{"title":"Marsh Bell"},{"title":"Low Rent Satellite"}"#);
+        assert_eq!(before.changed, "2026-12-24T02:24:24.964Z");
+        assert_eq!((before.song_count, before.duration), (after.song_count, after.duration));
+        assert_ne!(known(&before), known(&after), "the order alone");
+
+        let gap = |count: u32, duration: u32| read(&format!(
+            r#"{{"id":"shared:123bf710-6aaa-4081-8a4f-e8fad950e5cd","songCount":{count},"duration":{duration},"changed":"2026-12-24T02:24:25.077Z"}}"#));
+        assert_eq!(gap(5, 245).changed, gap(4, 203).changed);
+        assert_ne!(known(&gap(5, 245)), known(&gap(4, 203)), "a file that went");
+
+        // One kept before the app read this: never taken for the one listed now.
+        assert_ne!(read(r#"{"songCount":5,"duration":275}"#).changed, before.changed);
     }
 
     fn credit(id: &str, name: &str) -> Credit {
