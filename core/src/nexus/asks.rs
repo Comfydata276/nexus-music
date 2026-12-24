@@ -30,7 +30,7 @@ mod state;
 mod suggested;
 mod trouble;
 mod words;
-pub use found::{Found, Own, Under, UnderAlbum, UnderSong, all_albums, not_shown, under};
+pub use found::{Found, Own, Under, UnderAlbum, UnderSong, all_albums, not_shown, under, look_again_ms};
 pub use held::{Deciders, Doubt, HELD_MAX, Held, HeldId, This, WHO_DECIDES};
 pub use kept::{Due, Fill, Kept, wants};
 pub use known::{ARRIVED_SHOWN_MS, Go, Known, LOOK_ELSEWHERE_MS, LOOK_MS, Left, Look, Mark, Parts};

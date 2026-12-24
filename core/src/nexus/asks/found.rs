@@ -87,6 +87,34 @@ pub struct UnderAlbum {
     pub own: Option<String>,
 }
 
+/// Between two looks for the same thing where the one before came to nothing: after the first, and
+/// twice as long each time, up to the longest.
+const AGAIN_MS: u64 = 5_000;
+const AGAIN_LONGEST_MS: u64 = 60_000;
+
+/// A search beyond the library, a pasted link, or the page of an artist or an album that is not
+/// here came to nothing: how long until it is looked for again **by itself**, for as long as it
+/// stays on screen in an app that is in front. None: not by itself.
+///
+/// `why`: None where there was an answer, and it said that the server could not look
+/// ([`Found::looked`] is false). `failures`: how many looks for this same thing have come to
+/// nothing in a row, with this one; "Try again" pressed begins at one again.
+///
+/// The words and "Try again" stay meanwhile: nothing goes grey for a look nobody asked for.
+/// (The app need not know that the server is back: the status it asks for now and then may not
+/// have been asked while it was away.)
+pub fn look_again_ms(why: Option<Trouble>, failures: u32) -> Option<u64> {
+    let least = match why {
+        // Nobody waits for it; or this server would say the same again.
+        Some(Trouble::Stopped | Trouble::Refused { reason: Refusal::NotDealtWith }) => return None,
+        Some(trouble) if !trouble.may_pass() => return None,
+        Some(Trouble::Busy { wait_ms }) => wait_ms,
+        _ => 0,
+    };
+    let wait = AGAIN_MS.saturating_mul(1 << failures.saturating_sub(1).min(10)).min(AGAIN_LONGEST_MS);
+    Some(wait.max(least))
+}
+
 /// Lays out the answer to a search. `shown`: whether the results above show this id already
 /// (compared by [`crate::ids::same`]): that is not offered again. What the library has and they
 /// do not show stays, with a tick.
