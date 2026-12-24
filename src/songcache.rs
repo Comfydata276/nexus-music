@@ -37,6 +37,11 @@ impl SongCache {
         SongCache { dir, listed: Arc::default() }
     }
 
+    /// The cache in a folder the person chose, which may hold files of their own.
+    pub fn chosen(dir: PathBuf) -> SongCache {
+        SongCache::new(dir)
+    }
+
     /// Whether a song is kept, going by a list of the folder that's at most two seconds old.
     /// For drawing long lists of songs, where asking the disk about each one adds up.
     pub fn holds(&self, path: &Path) -> bool {
@@ -320,5 +325,98 @@ mod tests {
         cache.clear();
         assert_eq!(cache.size(), 0);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A folder the person chose, with files of their own in it and the app's downloads: all of
+    /// them older than anything kept.
+    struct Chosen {
+        dir: PathBuf,
+        theirs: Vec<String>,
+        cache: SongCache,
+    }
+
+    /// Ids as Navidrome gives them: of today, and of before 0.55.
+    const SONG: &str = "2Fq7JxkP0aZs9LmWc4Tn8b";
+    const OLDER: &str = "0a1b2c3d4e5f60718293a4b5c6d7e8f9";
+
+    impl Chosen {
+        fn new(name: &str) -> Chosen {
+            let dir = std::env::temp_dir().join(crate::config::temp_for(Path::new(name)));
+            fs::create_dir_all(dir.join("Album")).unwrap();
+            fs::write(dir.join("Album").join("deep.flac"), [0u8; 1000]).unwrap();
+            let theirs: Vec<String> = [
+                "My song.flac", "01 - Track.320.mp3", "holiday.raw.jpg", "notes.fetch", "take.2.adopt", "song.128.mp3", "live-set.raw.wav",
+                "20191224.1080.mp4", "HolidayInTasmania2019a.1080.mp4",
+                // Downloads: an id, and no form.
+                "0a1b2c3d4e5f60718293a4b5c6d7e8f9.flac", "2Fq7JxkP0aZs9LmWc4Tn8b.recovered.mp3", "2Fq7JxkP0aZs9LmWc4Tn8b.mp3.7.part",
+                "index.json",
+            ].map(String::from).into();
+            let long_ago = std::time::SystemTime::now() - Duration::from_secs(1_000_000);
+            for name in &theirs {
+                fs::write(dir.join(name), [0u8; 1000]).unwrap();
+                fs::File::options().write(true).open(dir.join(name)).unwrap().set_modified(long_ago).unwrap();
+            }
+            let cache = SongCache::chosen(dir.clone());
+            Chosen { dir, theirs, cache }
+        }
+
+        /// Keeps a song, `age` seconds old.
+        fn keep(&self, song: &str, bitrate: u32, size: usize, age: u64) -> PathBuf {
+            let path = self.cache.file(song, bitrate, "mp3");
+            fs::write(&path, vec![0u8; size]).unwrap();
+            fs::File::options().write(true).open(&path).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(age)).unwrap();
+            path
+        }
+
+        fn gone(&self) -> Vec<&str> {
+            self.theirs.iter().map(String::as_str).chain(["Album/deep.flac"]).filter(|name| !self.dir.join(name).exists()).collect()
+        }
+    }
+
+    impl Drop for Chosen {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn making_room_in_a_chosen_folder_takes_only_kept_songs() {
+        let folder = Chosen::new("nexus-chosen-room");
+        assert_eq!(folder.gone(), [""; 0], "removed at the start");
+        let (old, new) = (folder.keep(OLDER, 320, 600, 900), folder.keep(SONG, 0, 600, 10));
+        folder.cache.trim(1000, &HashSet::new());
+        assert_eq!(folder.gone(), [""; 0]);
+        assert!(!old.exists() && new.exists(), "the kept song played longest ago makes room, and it alone");
+        folder.cache.trim(0, &HashSet::new());
+        assert_eq!(folder.gone(), [""; 0]);
+        assert!(!new.exists());
+    }
+
+    #[test]
+    fn a_strangers_file_does_not_count_towards_the_limit() {
+        let folder = Chosen::new("nexus-chosen-count");
+        let kept = folder.keep(SONG, 0, 600, 900);
+        assert_eq!(folder.cache.size(), 600);
+        folder.cache.trim(700, &HashSet::new());
+        assert!(kept.exists(), "within the limit, and made room for");
+    }
+
+    #[test]
+    fn clearing_a_chosen_folder_takes_only_kept_songs() {
+        let folder = Chosen::new("nexus-chosen-clear");
+        let kept = folder.keep(SONG, 0, 600, 900);
+        let arriving = [kept.with_extension("fetch"), kept.with_extension("adopt")];
+        for path in &arriving {
+            fs::write(path, [0u8; 50]).unwrap();
+        }
+        folder.cache.clear();
+        assert_eq!(folder.gone(), [""; 0]);
+        assert_eq!(folder.cache.size(), 0);
+        assert!(!kept.exists() && arriving.iter().all(|path| !path.exists()));
+        // Half-fetched when the app last closed: gone at the next start, and nothing else.
+        fs::write(&arriving[0], [0u8; 50]).unwrap();
+        SongCache::chosen(folder.dir.clone());
+        assert!(!arriving[0].exists());
+        assert_eq!(folder.gone(), [""; 0]);
     }
 }
