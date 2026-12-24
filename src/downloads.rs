@@ -1458,6 +1458,10 @@ impl Controller {
                         self.art_pool.spawn(move || { let _ = crate::covers::ensure_file(&client, &covers, &job.song.cover_art); });
                     }
                     let first = !downloads.has(id);
+                    if !fetched.created {
+                        // The file was here before: it may be the person's, on a list that was lost.
+                        self.asked_for_themselves(&mut downloads, std::slice::from_ref(&fetched.entry.song), crate::config::Durable::InPassing);
+                    }
                     downloads.batch_done += 1;
                     downloads.add(fetched.entry);
                     if downloads.cancelled.remove(id) { self.save_cancellations(&downloads); }

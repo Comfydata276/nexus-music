@@ -8,9 +8,10 @@
 //! flow's song is given an id of the library's within seconds): `downloads-for-flows-<account>.json`
 //! says which flow each was fetched for. Without that note (lost, damaged, or never made) it
 //! stays. It is never made for a song that is here already, and is taken back when the person asks
-//! for the song (by itself, among others, or with its album). One that another kept list has stays
-//! while it has it. Nothing goes on an answer that says nothing: a list that couldn't be read, or
-//! a flow with no songs, which is one being filled.
+//! for the song (by itself, among others, or with its album), or if its file turns out to be in the
+//! folder already. One that another kept list has stays while it has it. Nothing goes on an answer
+//! that says nothing: a list that couldn't be read, or a flow with no songs, which is one being
+//! filled.
 //!
 //! **A wanted song must never be left looking like a flow's.** So the note is taken back on the
 //! disk before the press does anything else; and making one, or losing one, is in passing: at
@@ -531,6 +532,33 @@ mod tests {
         let ctl = rig.start();
         rig.look(&ctl);
         assert_eq!(here(&ctl), ["one"], "and with all of it read, it goes");
+        rig.close(ctl);
+        let _ = fs::remove_dir_all(&rig.dir);
+    }
+
+    /// The list of downloads was lost, and a flow has a song the person had downloaded: its file is
+    /// taken as it is, and stays when the song has left the flow.
+    #[test]
+    fn a_song_whose_file_was_here_before_the_flow_had_it_stays() {
+        let rig = Rig::new("flow-found");
+        let ctl = rig.start();
+        let ours = "song:recording:ours".to_string();
+        ctl.download_songs(vec![song(&ours)]);
+        rig.settle(&ctl);
+        let list = { let downloads = ctl.downloads.borrow(); index_file(&downloads.dir, &downloads.account) };
+        rig.close(ctl);
+        fs::remove_file(&list).unwrap();
+
+        let ctl = rig.start();
+        assert!(ctl.downloads.borrow().is_empty());
+        let first = [ours, picked("one")];
+        rig.has(FLOW, &first);
+        rig.download_page(&ctl, &first);
+        assert_eq!(here(&ctl), ["one", "ours"]);
+        rig.has(FLOW, &[picked("new")]);
+        rig.look(&ctl);
+        assert_eq!(here(&ctl), ["new", "ours"]);
+        assert_eq!(*rig.streams.lock().unwrap(), ["ours", "one", "new"], "the file that was here was taken as it is");
         rig.close(ctl);
         let _ = fs::remove_dir_all(&rig.dir);
     }

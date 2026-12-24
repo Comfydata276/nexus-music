@@ -226,6 +226,8 @@ mod guard_callers {
             // downloaded flow are taken off this PC (`Controller::let_go`, the only removal of
             // downloads without a press).
             (".stop_downloads(", &[("src/downloads.rs", 1), ("src/downloads/flows.rs", 1)]),
+            // One download's file itself: `let_go`, and a test (two).
+            ("downloads.remove(", &[("src/downloads.rs", 2), ("src/downloads/flows.rs", 1)]),
             (".forget_collections(", &[("src/downloads.rs", 1)]),
             (".delete_playlist(", &[("src/actions.rs", 2)]),
             (".delete_mix(", &[("src/actions.rs", 1)]),
