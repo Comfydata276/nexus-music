@@ -33,9 +33,9 @@ pub struct SongCache {
 impl SongCache {
     pub fn new(dir: PathBuf) -> SongCache {
         // Whatever was half-fetched when the app last closed is no use.
-        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
-            if is_arriving(&entry.path()) {
-                let _ = fs::remove_file(entry.path());
+        for (_, path) in own_files(&dir) {
+            if is_arriving(&path) {
+                let _ = fs::remove_file(path);
             }
         }
         SongCache { dir, listed: Arc::default(), scope: Arc::default() }
@@ -76,9 +76,9 @@ impl SongCache {
         self.dir.join(format!("{scope}{}.{form}.{}", crate::ids::file_key(song), if suffix.is_empty() { "bin" } else { suffix }))
     }
 
-    /// Bytes kept.
+    /// Bytes kept, with what is still arriving.
     pub fn size(&self) -> u64 {
-        crate::config::dir_size(&self.dir)
+        own_files(&self.dir).map(|(meta, _)| meta.len()).sum()
     }
 
     /// Bytes in completed copies that a positive limit is allowed to evict.
@@ -87,16 +87,12 @@ impl SongCache {
     }
 
     fn completed_files(&self) -> impl Iterator<Item = (fs::Metadata, PathBuf)> {
-        fs::read_dir(&self.dir).into_iter().flatten().flatten().filter_map(|entry| {
-            let meta = entry.metadata().ok()?;
-            let path = entry.path();
-            (meta.is_file() && !is_arriving(&path)).then_some((meta, path))
-        })
+        own_files(&self.dir).filter(|(_, path)| !is_arriving(path))
     }
 
     pub fn clear(&self) {
-        for entry in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
-            let _ = fs::remove_file(entry.path());
+        for (_, path) in own_files(&self.dir) {
+            let _ = fs::remove_file(path);
         }
     }
 
@@ -117,6 +113,33 @@ impl SongCache {
             }
         }
     }
+}
+
+/// The files in `dir` that are this cache's, by their names. The folder may be one the person
+/// chose, and hold their own music or the app's downloads: **nothing else in it is ever counted
+/// or removed.**
+fn own_files(dir: &Path) -> impl Iterator<Item = (fs::Metadata, PathBuf)> + use<> {
+    fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|entry| {
+        if !entry.file_name().to_str().is_some_and(is_own_name) {
+            return None;
+        }
+        let meta = entry.metadata().ok()?;
+        meta.is_file().then(|| (meta, entry.path()))
+    })
+}
+
+/// Whether `name` is as [`SongCache::file`] makes them: whose it is (12 digits; none in the
+/// tests), the song's key (32), the form, the kind. A download has no form (`key.mp3`).
+fn is_own_name(name: &str) -> bool {
+    let digits = |text: &str, count: usize| text.len() == count && text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
+    let mut parts = name.split('.');
+    let (Some(stem), Some(form), Some(_), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return false };
+    let key = match stem.split_once('-') {
+        Some((whose, key)) if digits(whose, 12) => key,
+        Some(_) => return false,
+        None => stem,
+    };
+    digits(key, 32) && (form == "raw" || (!form.is_empty() && form.bytes().all(|byte| byte.is_ascii_digit())))
 }
 
 fn is_arriving(path: &Path) -> bool {
@@ -412,9 +435,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("nexus-songcache-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("half.fetch"), b"xx").unwrap();
+        let arriving = |song: &str| dir.join(format!("{}.raw.fetch", crate::ids::file_key(song)));
+        fs::write(arriving("half"), b"xx").unwrap();
         let cache = SongCache::new(dir.clone());
-        assert!(!dir.join("half.fetch").exists());
+        assert!(!arriving("half").exists());
 
         let (a, b, c) = (cache.file("song/a", 0, "flac"), cache.file("song-b", 320, "mp3"), cache.file("c", 0, ""));
         let name = |song: &str, form: &str| format!("{}.{form}", crate::ids::file_key(song));
@@ -427,7 +451,7 @@ mod tests {
             fs::File::options().write(true).open(path).unwrap().set_modified(old + std::time::Duration::from_secs(10 - age)).unwrap();
         }
         assert_eq!(cache.size(), 3000);
-        fs::write(dir.join("another.fetch"), vec![0u8; 2000]).unwrap();
+        fs::write(arriving("another"), vec![0u8; 2000]).unwrap();
         assert_eq!(cache.size(), 5000);
         assert_eq!(cache.completed_size(), 3000);
         assert!(ready(&a) && !ready(&dir.join("missing")));
@@ -437,7 +461,7 @@ mod tests {
         // Room for two: the oldest goes, unless it's being kept for playing.
         cache.trim(2000, &HashSet::from([a.clone()]));
         assert!(a.exists() && !b.exists() && c.exists());
-        assert!(dir.join("another.fetch").exists());
+        assert!(arriving("another").exists());
         // Played just now, it outlasts the other.
         touch(&a);
         cache.trim(1000, &HashSet::new());
@@ -458,6 +482,39 @@ mod tests {
         assert_ne!(cache.file("song-b", 320, "mp3"), theirs);
         cache.clear();
         assert_eq!(cache.size(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The folder chosen for kept songs may hold a person's own music, or the app's downloads:
+    /// none of it is counted, removed to make room, cleared, or tidied away at the start.
+    #[test]
+    fn nothing_but_kept_songs_is_removed_from_a_chosen_folder() {
+        let dir = std::env::temp_dir().join(crate::config::temp_for(Path::new("nexus-songcache-chosen")));
+        fs::create_dir_all(dir.join("Album")).unwrap();
+        let key = crate::ids::file_key("song-a");
+        let theirs = [
+            "My song.flac".to_string(), "01 - Track.320.mp3".into(), "holiday.raw.jpg".into(), "notes.fetch".into(), "take.2.adopt".into(),
+            // Downloads, as `downloads::fetch` names them.
+            format!("{key}.mp3"), format!("{key}.recovered.mp3"), format!("{key}.mp3.7.part"),
+        ];
+        for name in &theirs {
+            fs::write(dir.join(name), vec![0u8; 1000]).unwrap();
+        }
+        let all_there = |when: &str| for name in &theirs { assert!(dir.join(name).exists(), "{name} gone: {when}"); };
+        let cache = SongCache::new(dir.clone());
+        all_there("at the start");
+        cache.scope("nexus-7-ab\nhttps://music.example.org\nada");
+        let kept = cache.file("song-a", 0, "flac");
+        fs::write(&kept, vec![0u8; 500]).unwrap();
+        fs::write(kept.with_extension("fetch"), vec![0u8; 50]).unwrap();
+        assert_eq!((cache.size(), cache.completed_size()), (550, 500));
+        cache.trim(100, &HashSet::new());
+        assert!(!kept.exists(), "room was to be made");
+        all_there("room made");
+        fs::write(&kept, vec![0u8; 500]).unwrap();
+        cache.clear();
+        assert!(!kept.exists() && !kept.with_extension("fetch").exists());
+        all_there("cleared");
         let _ = fs::remove_dir_all(&dir);
     }
     #[test]
