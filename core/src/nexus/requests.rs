@@ -16,6 +16,8 @@ use super::admin;
 use super::events::clean_display_text;
 use super::wire::{self, BadMessage, Fields, Value, WireBody};
 pub use super::account::{RequestHead, RequestId};
+pub use super::asks::access::{APP_CHECKING, APP_DISABLED, APP_OFFLINE, APP_REVOKED, APP_SIGN_IN, APP_UNAVAILABLE, AppRoute};
+pub use super::transport::{TransportError, TransportReply};
 use crate::bulk;
 use crate::lidarr::{self, AlbumPlacement, ArtistOffer, Listed, Pending, PlacementRecovery, RequestLidarr, Single, WayBack};
 use crate::musicbrainz::MusicBrainz;
@@ -1810,20 +1812,6 @@ impl From<PendingView> for Pending {
 // --- App stand-in --------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TransportError {
-    Stopped,
-    Unreachable,
-    /// C61: written, and no answer could be read: whether it was done is not known.
-    Unconfirmed,
-    /// C61 (K6): a written delete whose answer was lost, and core's reads of the server up to
-    /// its limit still showed the life it was made under.
-    NotYet,
-    /// C61 (K6): a written delete whose answer was lost, and core's life for the session has
-    /// since moved past it: done. The life now.
-    Done { life: u64 },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestError {
     Wire(WireError),
     Transport(TransportError),
@@ -1836,21 +1824,6 @@ impl From<WireError> for RequestError {
     fn from(error: WireError) -> Self { Self::Wire(error) }
 }
 
-/// What a checked status says about the account's access to Requests.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AppRoute {
-    Server,
-    Disabled,
-    Unavailable,
-}
-
-impl AppRoute {
-    /// A temporary outage leaves the last account decision in force.
-    pub fn checked(self, previous: Option<Self>) -> Self {
-        if self == Self::Unavailable { previous.unwrap_or(self) } else { self }
-    }
-}
-
 impl RequestError {
     pub fn temporarily_unreachable(&self) -> bool {
         matches!(self, Self::Transport(TransportError::Unreachable)
@@ -1858,12 +1831,6 @@ impl RequestError {
     }
 }
 
-pub const APP_DISABLED: &str = "Requests aren’t switched on for this account. The Nexus server admin decides who can make requests.";
-pub const APP_CHECKING: &str = "Checking whether requests are available…";
-pub const APP_OFFLINE: &str = super::asks::OFFLINE;
-pub const APP_SIGN_IN: &str = "Sign in to Nexus Music to use Requests.";
-pub const APP_UNAVAILABLE: &str = "Requests can’t be reached right now. Nexus Music will retry.";
-pub const APP_REVOKED: &str = "Requests are no longer available for this account. The Nexus server admin manages access.";
 pub const APP_SINGLES_TITLE: &str = "Include singles and EPs";
 pub const APP_SINGLES_DETAIL: &str = "Show singles and EPs in search and include them when asking for music missing from an imported playlist.";
 pub const APP_EMPTY: &str = "You haven't asked for any music yet. Search for something that isn't in your library to make a request.";
@@ -2182,11 +2149,6 @@ pub enum Progress {
     Working,
     Done(Completed),
     Failed(Refusal),
-}
-
-pub struct TransportReply {
-    pub status: u16,
-    pub body: Vec<u8>,
 }
 
 /// A user stop may interrupt a read or a begin. Once a change is accepted,

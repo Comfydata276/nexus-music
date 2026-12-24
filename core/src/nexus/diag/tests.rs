@@ -556,6 +556,20 @@ fn a_far_future_attempt_cannot_block_diagnostics_after_clock_correction() {
     assert_eq!(first_use.due(corrected + FAULT_WAIT_MS, true, true), Some(Due::Fault));
 }
 
+/// Each file that is named is found by its place, and read back as itself: of two with one name
+/// the second would be taken for the first.
+#[test]
+fn every_source_file_has_a_place_and_a_name_of_its_own() {
+    for (file, place, name) in SourceFile::ALL {
+        assert_eq!(SourceFile::from_location(place, ""), *file, "{place}");
+        assert_eq!((file.text(), SourceFile::read(name)), (*name, Some(*file)), "{place}");
+        assert!(name.ends_with(".rs") && !name.contains(['/', '\\', ':', ' ']), "{name}");
+    }
+    let new = SourceFile::from_location("C:/Users/ExampleLocal/Nexus/src/controller/asking.rs", "C:/Users/ExampleLocal/Nexus");
+    let line = Line::Fault(Fault { place: FaultPlace::App, shape: FaultShape::BorrowConflict, source: Some(Source { file: new, line: 7 }) });
+    assert_eq!(line.to_string(), "Fault in app: borrow conflict at asking.rs:7");
+}
+
 #[test]
 fn a_panic_location_carries_only_the_known_basename_and_line() {
     let root = r"C:\Users\ExampleLocal\Nexus";

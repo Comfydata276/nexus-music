@@ -10,7 +10,7 @@ use super::lookback::{
 use super::stats;
 use crate::nexus::account::{self, BadMessage, Reply, WireBody};
 use crate::nexus::client::{AppScope, AppSession, app_room_wait_ms};
-use crate::nexus::requests::TransportError;
+use crate::nexus::transport::TransportError;
 
 #[derive(Clone, Copy)]
 pub struct Access {

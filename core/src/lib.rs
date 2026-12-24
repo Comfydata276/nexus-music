@@ -10,10 +10,12 @@
 pub mod address;
 pub mod asked;
 pub mod bulk;
+pub mod chosen;
 pub mod cover;
 pub mod discover;
 pub mod gate;
 pub mod handover;
+pub mod holdings;
 pub mod http;
 pub mod ids;
 pub mod library;

@@ -29,7 +29,7 @@ use crate::{
         line::{Sound, Word},
         proto::Speaks,
     },
-    requests::{AlbumRef, SongRef},
+    holdings::{AlbumRef, SongRef},
 };
 
 const NEAR_MS: u64 = 3_000;

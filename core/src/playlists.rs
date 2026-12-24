@@ -17,6 +17,18 @@
 use crate::model::Playlist;
 use std::collections::{HashMap, HashSet};
 
+/// A song a playlist asks for, in a file it is read from.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Wanted {
+    pub title: String,
+    pub artists: Vec<String>,
+    pub album: String,
+    /// Its length in seconds; 0 if the file doesn't say.
+    pub seconds: u32,
+    /// When it was added to the playlist, in seconds since 1970; 0 if the file doesn't say.
+    pub added: i64,
+}
+
 /// The playlist the secret is kept in. A name the app keeps for itself, where linking is on.
 pub const PLAYLIST_NAME: &str = "Nexus Music link";
 

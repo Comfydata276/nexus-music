@@ -1,7 +1,7 @@
 //! What the Nexus account line's player-side state machine (`live`) shares with the apps:
 //! what a device says it is playing, what a command needs found, and how one is carried out.
 
-use crate::requests::Library;
+use crate::holdings::Library;
 
 /// How long a device that was being steered may be gone from the room before the player
 /// goes back to this device.

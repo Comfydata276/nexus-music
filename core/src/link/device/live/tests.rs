@@ -25,7 +25,7 @@ use crate::{
         view::{PhoneInput, PhoneOrigin, PhoneRouting, Press},
     },
     nexus::{account::{DeviceKind, Name}, proto::Speaks},
-    requests::{AlbumRef, SongRef},
+    holdings::{AlbumRef, SongRef},
     ways::{Ways, What},
 };
 

@@ -1,5 +1,5 @@
 use super::*;
-use crate::requests::Snapshot;
+use crate::holdings::Snapshot;
 
 #[test]
 fn an_entry_is_found_where_it_was_seen_or_at_its_nearest_copy() {

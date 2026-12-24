@@ -21,7 +21,7 @@ use crate::{
         client::LineId,
         line::{self, Act, FromPeer, Nonce, Payload, PeerKind, PlaceId, PlaceList, ToPeer},
     },
-    requests::Library,
+    holdings::Library,
     ways::Who,
 };
 

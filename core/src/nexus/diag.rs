@@ -210,7 +210,8 @@ macro_rules! words {
     };
 }
 
-/// Known app source files. The display spelling is a basename, never an input path.
+/// Known app source files. The display spelling is a name of its own (a basename, with its
+/// folder before it where two are alike), never an input path.
 macro_rules! source_files {
     ($($kind:ident => $relative:literal, $basename:literal;)+) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,6 +221,9 @@ macro_rules! source_files {
         }
 
         impl SourceFile {
+            #[cfg(test)]
+            const ALL: &'static [(Self, &'static str, &'static str)] = &[$((Self::$kind, $relative, $basename),)+];
+
             /// Rust can supply a relative app path or an absolute path under the app's
             /// compile-time project root. A dependency is outside that root.
             pub fn from_location(path: &str, app_root: &str) -> Self {
@@ -287,7 +291,7 @@ source_files! {
     Media => "src/media.rs", "media.rs";
     Mixes => "src/mixes.rs", "mixes.rs";
     Musicbrainz => "src/musicbrainz.rs", "musicbrainz.rs";
-    Nexus => "src/nexus.rs", "nexus.rs";
+    Nexus => "src/nexus/mod.rs", "nexus.rs";
     Offline => "src/offline.rs", "offline.rs";
     Pages => "src/pages.rs", "pages.rs";
     Picker => "src/picker.rs", "picker.rs";
@@ -306,6 +310,61 @@ source_files! {
     NetworkTests => "src/update/network_tests.rs", "network_tests.rs";
     Update => "src/update.rs", "update.rs";
     Ways => "src/ways.rs", "ways.rs";
+    AppNexusCalls => "src/app_nexus_calls.rs", "app_nexus_calls.rs";
+    Asks => "src/asks.rs", "asks.rs";
+    AsksSound => "src/asks/sound.rs", "sound.rs";
+    DeviceName => "src/config/device_name.rs", "device_name.rs";
+    Confirmation => "src/confirmation.rs", "confirmation.rs";
+    Asking => "src/controller/asking.rs", "asking.rs";
+    ControllerDecember => "src/controller/december.rs", "controller_december.rs";
+    Habits => "src/controller/habits.rs", "habits.rs";
+    ControllerJam => "src/controller/jam.rs", "controller_jam.rs";
+    PastJams => "src/controller/jam/past.rs", "past.rs";
+    ControllerJamGuest => "src/controller/jam_guest.rs", "controller_jam_guest.rs";
+    JamGuestScreen => "src/controller/jam_guest/screen.rs", "screen.rs";
+    Likes => "src/controller/likes.rs", "likes.rs";
+    LyricSearch => "src/controller/lyric_search.rs", "lyric_search.rs";
+    OwnLists => "src/controller/own_lists.rs", "own_lists.rs";
+    Sampling => "src/controller/sampling.rs", "sampling.rs";
+    DiagnosticsPlace => "src/diagnostics/place.rs", "place.rs";
+    DiagnosticsSending => "src/diagnostics/sending.rs", "sending.rs";
+    Ids => "src/ids.rs", "ids.rs";
+    JamGuest => "src/jam_guest.rs", "jam_guest.rs";
+    RecapLane => "src/journal/writer/recap_lane.rs", "recap_lane.rs";
+    Keyboard => "src/keyboard.rs", "keyboard.rs";
+    KeyboardDeviceName => "src/keyboard/device_name.rs", "keyboard_device_name.rs";
+    KeyboardNames => "src/keyboard/names.rs", "names.rs";
+    KeyboardNotices => "src/keyboard/notices.rs", "notices.rs";
+    KeyboardPageNotice => "src/keyboard/page_notice.rs", "page_notice.rs";
+    KeyboardQueue => "src/keyboard/queue.rs", "queue.rs";
+    KeyboardRecapChoice => "src/keyboard/recap_choice.rs", "recap_choice.rs";
+    Listening => "src/listening.rs", "listening.rs";
+    ListeningReads => "src/listening/reads.rs", "reads.rs";
+    LocalTime => "src/local_time.rs", "local_time.rs";
+    NexusCall => "src/nexus/call.rs", "call.rs";
+    NexusClock => "src/nexus/clock.rs", "clock.rs";
+    NexusLive => "src/nexus/live.rs", "live.rs";
+    NexusLiveGuest => "src/nexus/live/guest.rs", "guest.rs";
+    NexusLiveWait => "src/nexus/live/wait.rs", "wait.rs";
+    NexusSignin => "src/nexus/signin.rs", "signin.rs";
+    NexusAppCalls => "src/nexus/signin/app_calls.rs", "app_calls.rs";
+    NexusBoundaries => "src/nexus/signin/boundaries.rs", "boundaries.rs";
+    NexusHeld => "src/nexus/signin/held.rs", "held.rs";
+    NexusVault => "src/nexus/vault.rs", "vault.rs";
+    Beyond => "src/pages/beyond.rs", "beyond.rs";
+    PagesDecember => "src/pages/december.rs", "pages_december.rs";
+    OutsideSearch => "src/pages/outside_search.rs", "outside_search.rs";
+    PagesStats => "src/pages/stats.rs", "stats.rs";
+    Requests => "src/requests.rs", "requests.rs";
+    Session => "src/session.rs", "session.rs";
+    SyncNetwork => "src/sync/network.rs", "network.rs";
+    SyncProfile => "src/sync/profile.rs", "profile.rs";
+    ProfileStorage => "src/sync/profile/storage.rs", "storage.rs";
+    SyncShared => "src/sync/shared.rs", "shared.rs";
+    SharedPlayer => "src/sync/shared/player.rs", "player.rs";
+    SharedRecent => "src/sync/shared/recent.rs", "recent.rs";
+    Version => "src/version.rs", "version.rs";
+    VersionForm => "src/version_form.rs", "version_form.rs";
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

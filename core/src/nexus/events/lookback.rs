@@ -1456,7 +1456,7 @@ pub fn trim_log_to_newest(existing: &str, new_line: &str, max_bytes: usize) -> S
 
 /// Classify an `/events/overview` raw transport + wire reply `(status, body)` into a [`FetchReply`].
 pub fn classify_overview_reply(
-    reply: Result<(u16, &[u8]), crate::nexus::requests::TransportError>,
+    reply: Result<(u16, &[u8]), crate::nexus::transport::TransportError>,
     accepts: impl Fn(&account::Receipt) -> bool,
 ) -> FetchReply {
     match reply {
@@ -1471,7 +1471,7 @@ pub fn classify_overview_reply(
 /// Classify an `/events/lookback` raw transport + wire reply `(status, body)` into a
 /// [`FetchReply`] and optional non-secret failure reason for diagnostic logging.
 pub fn classify_lookback_reply(
-    reply: Result<(u16, &[u8]), crate::nexus::requests::TransportError>,
+    reply: Result<(u16, &[u8]), crate::nexus::transport::TransportError>,
     accepts: impl Fn(&account::Receipt) -> bool,
 ) -> (FetchReply, Option<String>) {
     match reply {
@@ -2622,7 +2622,7 @@ mod tests {
         assert_eq!(r_ok, FetchReply::Lookback(Box::new(real_lb)));
         assert_eq!(reason, None);
 
-        let (r_unreach, reason) = classify_lookback_reply(Err(crate::nexus::requests::TransportError::Unreachable), |_| true);
+        let (r_unreach, reason) = classify_lookback_reply(Err(crate::nexus::transport::TransportError::Unreachable), |_| true);
         assert!(matches!(r_unreach, FetchReply::Unreachable));
         assert_eq!(reason.as_deref(), Some("transport Unreachable"));
 
@@ -2650,7 +2650,7 @@ mod tests {
         assert_eq!(r_timeout, FetchReply::Unavailable);
         assert_eq!(reason.as_deref(), Some("unreadable reply (status 503)"));
 
-        assert!(matches!(classify_overview_reply(Err(crate::nexus::requests::TransportError::Unreachable), |_| true), FetchReply::Unreachable));
+        assert!(matches!(classify_overview_reply(Err(crate::nexus::transport::TransportError::Unreachable), |_| true), FetchReply::Unreachable));
     }
 
     #[test]

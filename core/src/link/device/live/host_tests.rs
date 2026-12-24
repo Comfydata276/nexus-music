@@ -21,7 +21,7 @@ use crate::{
         message::Entry,
     },
     nexus::{account::{DeviceKind, Name}, proto::Speaks},
-    requests::{AlbumRef, SongRef},
+    holdings::{AlbumRef, SongRef},
 };
 
 const LINE: LineId = LineId { account_generation: 7, line_generation: 12 };

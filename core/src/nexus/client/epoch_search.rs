@@ -1094,18 +1094,17 @@ fn a_force_out_reports_success_after_a_line_loss() {
 }
 
 fn requests_add(rig: &mut Rig, request: u64) -> Vec<Do> {
-    use crate::nexus::requests::{Call, Change, Message, MusicBrainzId, REQUESTS};
+    use crate::nexus::asks::{CAPABILITY, Call, Message, PATH, Song, Text, What, write_call};
     let scope = rig.client.app_session().unwrap().scope;
-    let change = Change::AddArtist { artist: MusicBrainzId::new("c9110000-0000-4000-a000-000000000001").unwrap() };
-    let body = account::encode(&Message {
-        head: scope.head(), call: Call::Begin { request_id: account::RequestId::new(request).unwrap(), change },
-    }).unwrap();
+    let hello = proto::Hello::new(Version { major: 1, minor: 0, patch: 0 }, scope.backend, proto::SPEAKS, &[proto::HAS_ACCOUNTS, CAPABILITY]).unwrap();
+    rig.client.heard_search_and_overview_hello(NEXUS, &hello);
+    let text = |text| Text::new(text).unwrap();
+    let what = vec![What::Song(Song::named(text("Isobar"), text("Saffron Pylon")))];
+    let body = write_call(&Message { head: scope.head(), call: Call::AskMany { request_id: account::RequestId::new(request).unwrap(), what } }).unwrap();
     rig.happen_lined(Happened::AppPost {
-        request, scope, path: REQUESTS.to_owned(), body: Typed::new(std::str::from_utf8(body.bytes()).unwrap()),
+        request, scope, path: PATH.to_owned(), body: Typed::new(std::str::from_utf8(body.bytes()).unwrap()),
     })
 }
-
-type RequestsReply = crate::nexus::requests::Answer;
 
 #[test]
 fn requests_add_reports_success_after_a_line_loss() {
@@ -1113,8 +1112,8 @@ fn requests_add_reports_success_after_a_line_loss() {
     let id = only_ask(&requests_add(&mut rig, 42)).id;
     assert!(rig.client.grant_ask(id, rig.now));
     break_line(&mut rig, permit);
-    let result = RequestsReply::Done { result: crate::nexus::requests::Completed::ArtistAdded { count: 1 } };
-    let out = reply(&mut rig, id, done(result, receipt(4)), Some(backend()));
+    let taken = crate::nexus::asks::Answer::Taken { count: 1 };
+    let out = reply(&mut rig, id, done(taken, receipt(4)), Some(backend()));
     assert_eq!(app_result(&out, 42), Some(AppResult::Checked));
     assert!(!rig.client.active_confirmed());
 }

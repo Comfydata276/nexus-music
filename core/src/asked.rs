@@ -11,6 +11,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::playlists::Wanted;
 use crate::text::{same_artist, same_words};
 
 /// How long an arrival stays listed on the Requests page.
@@ -21,18 +22,6 @@ const GIVEN_UP_AFTER: i64 = 180 * 24 * 3600;
 /// were waiting for them. An album can show up in the library before all its songs have,
 /// and a playlist can fail to save.
 pub const FILLED_WITHIN: i64 = 3 * 24 * 3600;
-
-/// A song a playlist asks for.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Wanted {
-    pub title: String,
-    pub artists: Vec<String>,
-    pub album: String,
-    /// Its length in seconds; 0 if the file doesn't say.
-    pub seconds: u32,
-    /// When it was added to the playlist, in seconds since 1970; 0 if the file doesn't say.
-    pub added: i64,
-}
 
 /// A song a playlist is missing, to be put in once its album arrives.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
