@@ -2660,7 +2660,7 @@ impl Controller {
 
     /// Readies the app's own copy of the library, which search runs on: from disk at first,
     /// then from the server whenever that says the library has changed.
-    fn load_library(self: &Rc<Self>) {
+    pub(crate) fn load_library(self: &Rc<Self>) {
         let (Some(client), Some(dir)) = (self.client(), self.pages_dir()) else { return };
         if self.library_busy.replace(true) {
             return;
@@ -3147,7 +3147,7 @@ impl Controller {
     // ---- the page cache ------------------------------------------------------------------------
 
     /// Folder for this server and account's cached pages.
-    fn pages_dir(&self) -> Option<PathBuf> {
+    pub(crate) fn pages_dir(&self) -> Option<PathBuf> {
         let client = self.client()?;
         let who = format!("{}|{}", client.server(), client.username());
         Some(self.paths.pages.join(file_stem(&who)))

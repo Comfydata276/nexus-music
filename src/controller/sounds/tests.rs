@@ -135,6 +135,19 @@ fn a_copy_on_this_pc_is_not_said_to_be_the_servers_newer_file() {
     assert_eq!(said, "“Marsh Bell” is FLAC, 44.1 kHz, 24-bit. The copy kept on this PC is FLAC, 44.1 kHz, and that is what's playing.");
 }
 
+/// It is of another kind than the server's file is now: it is said to be what it is.
+#[test]
+fn a_copy_kept_on_this_pc_has_the_name_of_what_is_in_it() {
+    let _events = test_loop::take();
+    let window = Window::new("nexus-sounds-other-kind");
+    window.plays(song("flac", 0), 7);
+    let heard = Heard { codec: Codec::Mp3, hz: 44_100, bits: 0, bitrate: 256_000 };
+    window.ctl.on_engine_event(Event::Heard { token: 7, heard, size: Some(6_400_000) });
+    assert_eq!(window.line(), ("MP3".into(), false));
+    let (_, _, said) = window.says();
+    assert!(said.contains("The copy kept on this PC is MP3"), "{said}");
+}
+
 /// A downloaded copy is the server's file only if it has its ending and its size (A2's M1, S1).
 #[test]
 fn a_downloaded_copy_speaks_for_itself() {

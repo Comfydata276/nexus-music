@@ -24,6 +24,8 @@ use crate::subsonic::{Client, Song};
 use crate::ui;
 
 mod flows;
+#[cfg(test)]
+mod new_ids_tests;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Entry {

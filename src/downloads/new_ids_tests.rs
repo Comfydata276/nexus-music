@@ -1,0 +1,443 @@
+//! What the downloads do when the music server gives their files other ids (`new_ids`): a stand-in
+//! server whose library, lists and files a test changes.
+
+use super::*;
+use crate::controller::test_loop;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+const LIST: &str = "ferry";
+const FLOW: &str = "flow:6f0d2f2e";
+/// An untagged song, and what it is once matched; the copies of one recording on three albums.
+const UNTAGGED: &str = "song:name:low-tide";
+const PLAIN: &str = "song:recording:low";
+const FOUR: &str = "album-song:4:recording:low";
+const NINE: &str = "album-song:9:recording:low";
+
+/// The file of `size` bytes, as song `id`.
+fn song(id: &str, size: u64) -> Song {
+    Song {
+        id: id.into(), title: "Low tide".into(), artist: "Salt".into(), album: format!("Album of {size}"), album_id: format!("album:{size}"),
+        track: 3, duration: 200, suffix: "flac".into(), size, ..Default::default()
+    }
+}
+
+#[derive(Default)]
+struct Server {
+    library: Vec<Song>,
+    /// When it last changed.
+    changed: u64,
+    scanning: bool,
+    lists: HashMap<&'static str, Vec<Song>>,
+    /// What is sent for an id that has another file than the library says: its kind and its bytes.
+    sends: HashMap<&'static str, (&'static str, usize)>,
+    /// No song is sent while this holds.
+    hold: bool,
+    streams: Vec<String>,
+    /// How often the whole library was read.
+    reads: usize,
+}
+
+struct Rig {
+    dir: PathBuf,
+    address: String,
+    server: Arc<Mutex<Server>>,
+    events: test_loop::Loop,
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        crate::search::set_current(None);
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Rig {
+    fn new(name: &str) -> Rig {
+        let events = test_loop::take();
+        crate::search::set_current(None);
+        let dir = std::env::temp_dir().join(crate::config::temp_for(Path::new(name)));
+        let server: Arc<Mutex<Server>> = Arc::default();
+        let served = server.clone();
+        let address = crate::subsonic::fake::server(move |target, _, stream| {
+            use crate::subsonic::fake::ok;
+            let (path, query) = target.split_once('?').unwrap_or((target, ""));
+            let of = |name: &str| query.split('&').find_map(|part| part.strip_prefix(name)?.strip_prefix('=')).unwrap_or_default().replace("%3A", ":");
+            let rows = |songs: &[Song]| serde_json::to_string(songs).unwrap();
+            let mut server = served.lock().unwrap();
+            match path {
+                "/rest/getScanStatus" => ok(stream, &format!(r#""scanStatus":{{"scanning":{},"count":{}}}"#, server.scanning, server.library.len())),
+                "/rest/getIndexes" => ok(stream, &format!(r#""indexes":{{"lastModified":{}}}"#, server.changed)),
+                "/rest/search3" => {
+                    let first = of("songOffset") == "0";
+                    if first { server.reads += 1; }
+                    ok(stream, &format!(r#""searchResult3":{{"song":{}}}"#, rows(if first { &server.library[..] } else { &[] })));
+                }
+                "/rest/getPlaylist" => {
+                    let id = of("id");
+                    let songs = server.lists.get(id.as_str()).map_or(&[][..], Vec::as_slice);
+                    ok(stream, &format!(r#""playlist":{{"id":"{id}","entry":{}}}"#, rows(songs)));
+                }
+                "/rest/stream" => {
+                    let id = of("id");
+                    server.streams.push(id.clone());
+                    let size = server.library.iter().find(|song| song.id == id).map_or(5, |song| song.size as usize);
+                    let (kind, size) = server.sends.get(id.as_str()).copied().unwrap_or(("audio/flac", size));
+                    while server.hold {
+                        drop(server);
+                        std::thread::sleep(Duration::from_millis(5));
+                        server = served.lock().unwrap();
+                    }
+                    drop(server);
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n");
+                    let _ = stream.write_all(&vec![b'0' + size as u8; size]);
+                }
+                _ => ok(stream, ""),
+            }
+        });
+        Rig { dir, address, server, events }
+    }
+
+    /// The library as it is from now on. (Songs that get other ids are as many as before.)
+    fn holds(&self, songs: &[Song]) {
+        let mut server = self.server.lock().unwrap();
+        server.library = songs.to_vec();
+        server.changed += 1;
+    }
+
+    fn lists(&self, list: &'static str, songs: &[Song]) {
+        self.server.lock().unwrap().lists.insert(list, songs.to_vec());
+    }
+
+    fn hold(&self, hold: bool) {
+        self.server.lock().unwrap().hold = hold;
+    }
+
+    fn streams(&self) -> Vec<String> {
+        self.server.lock().unwrap().streams.clone()
+    }
+
+    fn start(&self) -> Rc<Controller> {
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&self.dir));
+        ctl.set_test_client(Client::new(&self.address, "walker", "made-up"));
+        ctl.load_account();
+        self.read_library(&ctl);
+        ctl
+    }
+
+    fn close(&self, ctl: Rc<Controller>) {
+        ctl.downloads.borrow_mut().save_if_due(true);
+        assert!(ctl.saver.flush());
+        ctl.turn.set(ctl.turn.get().wrapping_add(1));
+        ctl.release_test_window();
+        crate::search::set_current(None);
+    }
+
+    fn until(&self, what: &str, done: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(Instant::now() < end, "waited 10 s for: {what}");
+            if let Ok(job) = self.events.jobs.recv_timeout(Duration::from_millis(10)) { job(); }
+        }
+    }
+
+    /// Until nothing has happened for a while.
+    fn settle(&self, ctl: &Rc<Controller>) {
+        let mut quiet = Instant::now();
+        let end = quiet + Duration::from_secs(10);
+        while quiet.elapsed() < Duration::from_millis(250) || !ctl.downloads.borrow().jobs.is_empty() {
+            assert!(Instant::now() < end, "it never came to rest");
+            if let Ok(job) = self.events.jobs.recv_timeout(Duration::from_millis(10)) {
+                job();
+                quiet = Instant::now();
+            }
+        }
+    }
+
+    /// The hourly look at the library: this PC's copy is made anew.
+    fn read_library(&self, ctl: &Rc<Controller>) {
+        crate::search::set_current(None);
+        let _ = ctl.pages_dir().map(|dir| fs::remove_file(crate::config::library_file(&dir)));
+        ctl.load_library();
+        self.settle(ctl);
+    }
+
+    fn download(&self, ctl: &Rc<Controller>, songs: &[Song]) {
+        ctl.download_songs(songs.to_vec());
+        self.settle(ctl);
+    }
+
+    fn look(&self, ctl: &Rc<Controller>) {
+        ctl.sync_collections();
+        self.settle(ctl);
+    }
+}
+
+/// Each download by its id, with the size its song has, and what is in its file: by its first byte.
+/// The files in the folder are theirs, and no other.
+fn here(ctl: &Controller) -> Vec<(String, u64, u64)> {
+    let downloads = ctl.downloads.borrow();
+    let mut files: Vec<_> = fs::read_dir(&downloads.dir).unwrap().flatten().filter_map(|file| file.file_name().into_string().ok())
+        .filter(|name| !name.ends_with(".json")).collect();
+    files.sort();
+    let mut named: Vec<_> = downloads.entries.iter().map(|entry| entry.file.clone()).collect();
+    named.sort();
+    assert_eq!(files, named, "a file for each, and no other");
+    let mut all: Vec<_> = downloads.entries.iter().map(|entry| {
+        let id = &entry.song.id;
+        assert!(downloads.has(id) && downloads.added_at(id) == entry.at && downloads.path_of(id) == Some(downloads.dir.join(&entry.file)));
+        (id.clone(), entry.song.size, u64::from(fs::read(downloads.dir.join(&entry.file)).unwrap()[0] - b'0'))
+    }).collect();
+    all.sort();
+    all
+}
+
+fn is(all: &[(&str, u64)]) -> Vec<(String, u64, u64)> {
+    let mut all: Vec<_> = all.iter().map(|(id, size)| (id.to_string(), *size, *size)).collect();
+    all.sort();
+    all
+}
+
+/// What the list of downloads on the disk has: each song's id, and its file.
+fn on_disk(ctl: &Controller) -> Vec<(String, String)> {
+    let downloads = ctl.downloads.borrow();
+    let entries: Vec<Entry> = serde_json::from_slice(&fs::read(index_file(&downloads.dir, &downloads.account)).unwrap()).unwrap();
+    entries.into_iter().map(|entry| (entry.song.id, entry.file)).collect()
+}
+
+fn plays(ctl: &Controller, id: &str) -> Option<String> {
+    ctl.downloads.borrow().plays_for(id, false).map(str::to_owned)
+}
+
+/// Aurral has matched a downloaded song. The playlist kept downloaded has the new id before this
+/// PC's copy of the library does: the library is read first, and nothing is fetched. What still
+/// has the old id plays on.
+#[test]
+fn a_matched_song_is_not_fetched_again() {
+    let rig = Rig::new("ids-matched");
+    rig.holds(&[song(UNTAGGED, 5)]);
+    rig.lists(LIST, &[song(UNTAGGED, 5)]);
+    let ctl = rig.start();
+    ctl.keep_downloaded(LIST, true);
+    rig.look(&ctl);
+    assert_eq!(here(&ctl), is(&[(UNTAGGED, 5)]));
+    let file = on_disk(&ctl).remove(0).1;
+
+    // As many songs as before; and the copy here is far from an hour old.
+    rig.holds(&[song(PLAIN, 5)]);
+    rig.lists(LIST, &[song(PLAIN, 5)]);
+    let reads = rig.server.lock().unwrap().reads;
+    rig.look(&ctl);
+    assert_eq!(here(&ctl), is(&[(PLAIN, 5)]));
+    assert_eq!(on_disk(&ctl), [(PLAIN.to_string(), file)], "at once, and its file stays");
+    assert_eq!((rig.streams(), rig.server.lock().unwrap().reads), (vec![UNTAGGED.to_string()], reads + 1));
+    assert_eq!(plays(&ctl, UNTAGGED).as_deref(), Some(PLAIN), "a queue that still has the old id");
+    // Asked for under either: it is here.
+    rig.download(&ctl, &[song(UNTAGGED, 5), song(PLAIN, 5)]);
+    assert_eq!(rig.streams().len(), 1);
+    rig.close(ctl);
+
+    let ctl = rig.start();
+    rig.look(&ctl);
+    assert_eq!((here(&ctl), rig.streams().len()), (is(&[(PLAIN, 5)]), 1));
+    // Another id once more. Removed by a row that still has the last one it goes, and its list doesn't
+    // bring it back.
+    rig.holds(&[song(FOUR, 5)]);
+    rig.lists(LIST, &[song(FOUR, 5)]);
+    rig.read_library(&ctl);
+    assert_eq!(here(&ctl), is(&[(FOUR, 5)]));
+    assert!(ctl.remove_downloads(&[PLAIN.into()]));
+    rig.look(&ctl);
+    assert_eq!((here(&ctl), rig.streams().len()), (is(&[]), 1));
+    rig.close(ctl);
+}
+
+/// One that only looks like a download, and is none after the library was read: fetched then.
+/// Not before, as long as the server is reading its files.
+#[test]
+fn a_song_that_only_looks_like_a_download_is_fetched_once_that_is_known() {
+    let rig = Rig::new("ids-alike");
+    rig.holds(&[song(UNTAGGED, 5)]);
+    let ctl = rig.start();
+    rig.download(&ctl, &[song(UNTAGGED, 5)]);
+    // Another copy of as many bytes came to the library, beside it.
+    rig.holds(&[song(UNTAGGED, 5), song(PLAIN, 5)]);
+    rig.server.lock().unwrap().scanning = true;
+    ctl.download_songs(vec![song(PLAIN, 5)]);
+    rig.settle(&ctl);
+    assert!(ctl.downloads.borrow().to_come(PLAIN));
+    assert_eq!(here(&ctl), is(&[(UNTAGGED, 5)]));
+    rig.server.lock().unwrap().scanning = false;
+    ctl.load_library();
+    rig.settle(&ctl);
+    assert_eq!(here(&ctl), is(&[(UNTAGGED, 5), (PLAIN, 5)]));
+    assert_eq!(rig.streams(), [UNTAGGED, PLAIN]);
+    rig.close(ctl);
+}
+
+/// Two copies of a recording exchange their ids. Each keeps its file; what is removed or fetched
+/// after that never touches the other's, though the names are made of the other's id.
+#[test]
+fn two_downloads_exchange_their_ids_and_each_keeps_its_file() {
+    let rig = Rig::new("ids-exchange");
+    rig.holds(&[song(PLAIN, 5), song(FOUR, 7)]);
+    let ctl = rig.start();
+    // (Asked for together they could come in either order.)
+    rig.download(&ctl, &[song(PLAIN, 5)]);
+    rig.download(&ctl, &[song(FOUR, 7)]);
+    let before: HashMap<String, String> = on_disk(&ctl).into_iter().collect();
+    rig.holds(&[song(FOUR, 5), song(PLAIN, 7)]);
+    rig.read_library(&ctl);
+    assert_eq!(here(&ctl), is(&[(FOUR, 5), (PLAIN, 7)]));
+    let after: HashMap<String, String> = on_disk(&ctl).into_iter().collect();
+    assert_eq!((&after[FOUR], &after[PLAIN]), (&before[PLAIN], &before[FOUR]), "no file moved");
+    // Read again, and at the next start: not exchanged back.
+    rig.read_library(&ctl);
+    rig.close(ctl);
+    let ctl = rig.start();
+    assert_eq!(here(&ctl), is(&[(FOUR, 5), (PLAIN, 7)]));
+
+    assert!(ctl.remove_downloads(&[PLAIN.into()]));
+    assert_eq!(here(&ctl), is(&[(FOUR, 5)]));
+    // Its name of old is the other's file by now, and even as long as it.
+    rig.holds(&[song(FOUR, 5), Song { title: "High tide".into(), ..song(PLAIN, 5) }]);
+    rig.server.lock().unwrap().sends.insert(PLAIN, ("audio/flac", 5));
+    rig.read_library(&ctl);
+    rig.download(&ctl, &[Song { title: "High tide".into(), ..song(PLAIN, 5) }]);
+    assert_eq!(here(&ctl).len(), 2);
+    let files: HashMap<String, String> = on_disk(&ctl).into_iter().collect();
+    assert_ne!(files[FOUR], files[PLAIN]);
+    assert_eq!(rig.streams(), [PLAIN, FOUR, PLAIN], "fetched, not taken from the other");
+    assert!(ctl.remove_downloads(&[PLAIN.into()]));
+    assert_eq!(here(&ctl), is(&[(FOUR, 5)]));
+    rig.close(ctl);
+}
+
+/// The album of a download went, and its id passed to another download's file: it plays on, under
+/// the id that one gave up, and says what it is.
+#[test]
+fn a_download_whose_file_the_server_no_longer_has_only_gives_up_its_id() {
+    let rig = Rig::new("ids-gone");
+    rig.holds(&[song(PLAIN, 5), song(NINE, 7)]);
+    let ctl = rig.start();
+    rig.download(&ctl, &[song(PLAIN, 5), song(NINE, 7)]);
+    rig.holds(&[song(PLAIN, 7)]);
+    rig.read_library(&ctl);
+    assert_eq!(here(&ctl), is(&[(NINE, 5), (PLAIN, 7)]));
+    assert_eq!(ctl.downloads.borrow().entry(NINE).unwrap().song.album, "Album of 5");
+    rig.download(&ctl, &[song(PLAIN, 7)]);
+    assert_eq!(rig.streams().len(), 2, "one that plays is never fetched anew");
+    rig.close(ctl);
+}
+
+/// A song is on its way under an id that a download gets meanwhile: it is stopped, and what it still
+/// brings neither takes the download's place nor stays in the folder.
+#[test]
+fn a_fetch_under_an_id_that_a_download_gets_is_stopped() {
+    let rig = Rig::new("ids-fetch");
+    rig.holds(&[song(UNTAGGED, 5), song(PLAIN, 7)]);
+    let ctl = rig.start();
+    rig.download(&ctl, &[song(UNTAGGED, 5)]);
+    rig.hold(true);
+    ctl.download_songs(vec![song(PLAIN, 7)]);
+    rig.until("it is on its way", || rig.streams().len() == 2);
+    rig.holds(&[song(PLAIN, 5)]);
+    crate::search::set_current(None);
+    let _ = fs::remove_file(crate::config::library_file(&ctl.pages_dir().unwrap()));
+    ctl.load_library();
+    rig.until("the download has its id", || plays(&ctl, PLAIN).is_some());
+    assert!(!ctl.downloads.borrow().to_come(PLAIN));
+    rig.hold(false);
+    rig.settle(&ctl);
+    std::thread::sleep(Duration::from_millis(100));
+    rig.settle(&ctl);
+    assert_eq!(here(&ctl), is(&[(PLAIN, 5)]));
+    assert!(ctl.downloads.borrow().failed.is_empty());
+    rig.close(ctl);
+}
+
+/// The list of downloads can't be written: nothing has changed then, and it is done at a later look.
+#[test]
+fn new_ids_that_cannot_be_written_wait() {
+    let rig = Rig::new("ids-unwritten");
+    rig.holds(&[song(UNTAGGED, 5)]);
+    let ctl = rig.start();
+    rig.download(&ctl, &[song(UNTAGGED, 5)]);
+    let list = { let downloads = ctl.downloads.borrow(); index_file(&downloads.dir, &downloads.account) };
+    let kept = fs::read(&list).unwrap();
+    fs::remove_file(&list).unwrap();
+    fs::create_dir_all(list.join("in the way")).unwrap();
+    rig.holds(&[song(PLAIN, 5)]);
+    rig.read_library(&ctl);
+    let has = |id: &str| ctl.downloads.borrow().entries.iter().any(|entry| entry.song.id == id);
+    assert!(has(UNTAGGED) && !has(PLAIN));
+    fs::remove_dir_all(&list).unwrap();
+    fs::write(&list, kept).unwrap();
+    ctl.load_library();
+    rig.settle(&ctl);
+    assert_eq!(here(&ctl), is(&[(PLAIN, 5)]));
+    assert_eq!(on_disk(&ctl)[0].0, PLAIN);
+    rig.close(ctl);
+}
+
+/// A download is saved as the file that came, not as the list said: the server gives another
+/// album's file for an id whose album has gone. So that never gets the id of the file it isn't.
+#[test]
+fn a_download_is_saved_with_the_size_and_the_kind_that_came() {
+    let rig = Rig::new("ids-came");
+    rig.holds(&[song(PLAIN, 5)]);
+    rig.server.lock().unwrap().sends.insert(PLAIN, ("audio/mpeg", 7));
+    let ctl = rig.start();
+    rig.download(&ctl, &[song(PLAIN, 5)]);
+    let saved = ctl.downloads.borrow().entry(PLAIN).unwrap().clone();
+    assert_eq!((saved.song.size, saved.song.suffix.as_str(), saved.bytes), (7, "mp3", 7));
+    assert_eq!(saved.file, format!("{}.mp3", crate::ids::file_key(PLAIN)), "and its file is named by the kind that came");
+    // The file it was to be has another id now.
+    rig.holds(&[song(NINE, 5), song(PLAIN, 6)]);
+    rig.read_library(&ctl);
+    assert_eq!(here(&ctl), is(&[(PLAIN, 7)]));
+    // Found in the folder, as after a kill before the list was written: with the size it has.
+    let (list, folder) = { let downloads = ctl.downloads.borrow(); (index_file(&downloads.dir, &downloads.account), downloads.dir.clone()) };
+    rig.close(ctl);
+    fs::remove_file(&list).unwrap();
+    fs::write(folder.join(format!("{}.flac", crate::ids::file_key("flow-song:6f0d2f2e:a"))), "8888 888").unwrap();
+    fs::remove_file(folder.join(&saved.file)).unwrap();
+    let ctl = rig.start();
+    rig.download(&ctl, &[song("flow-song:6f0d2f2e:a", 0)]);
+    assert_eq!(here(&ctl), is(&[("flow-song:6f0d2f2e:a", 8)]));
+    rig.close(ctl);
+}
+
+/// The note that a song is here for a flow goes along with it: the song goes when the flow drops
+/// it, under whichever id. One that the person had asked for under the new id stays.
+#[test]
+fn the_note_of_a_flows_song_goes_along() {
+    let rig = Rig::new("ids-flow");
+    let (one, two) = ("flow-song:6f0d2f2e:one", "flow-song:6f0d2f2e:two");
+    let other = |id: &str, size: u64| Song { title: "High tide".into(), track: 4, ..song(id, size) };
+    let high = "song:recording:high";
+    let first = [song(one, 0), other(two, 0)];
+    rig.holds(&[]);
+    rig.lists(FLOW, &first);
+    rig.server.lock().unwrap().sends.extend([(one, ("audio/flac", 5)), (two, ("audio/flac", 6))]);
+    let ctl = rig.start();
+    ctl.keep_downloaded(FLOW, true);
+    rig.look(&ctl);
+    assert_eq!(here(&ctl), is(&[(one, 5), (two, 6)]));
+    // The second is asked for by the person as the library's song, but it has not come yet.
+    ctl.downloads.borrow_mut().held.push(other(high, 6));
+    rig.holds(&[song(PLAIN, 5), other(high, 6)]);
+    rig.lists(FLOW, &[song(PLAIN, 5), other(high, 6)]);
+    rig.read_library(&ctl);
+    rig.look(&ctl);
+    assert_eq!((here(&ctl), rig.streams().len()), (is(&[(PLAIN, 5), (high, 6)]), 2));
+    // The queue holds the first by its old id.
+    ctl.playback.borrow_mut().queue = vec![song(one, 0)];
+    rig.lists(FLOW, &[song(NINE, 9)]);
+    rig.look(&ctl);
+    assert_eq!(here(&ctl), is(&[(PLAIN, 5), (high, 6), (NINE, 5)]));
+    ctl.playback.borrow_mut().queue.clear();
+    rig.look(&ctl);
+    assert_eq!(here(&ctl), is(&[(NINE, 5), (high, 6)]));
+    rig.close(ctl);
+}
