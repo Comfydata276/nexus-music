@@ -23,6 +23,8 @@ use crate::songcache::Least;
 use crate::subsonic::{Client, Song};
 use crate::ui;
 
+mod flows;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Entry {
     pub song: Song,
