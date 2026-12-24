@@ -121,7 +121,7 @@ impl SessionCache {
             let login = self.login(api, name, password).await;
             self.refused = matches!(login, Err(LoginRefused)).then(|| (revision, Instant::now()));
             let login = login?;
-            api.check_admin(&login).await?;
+            if let Err(reason) = api.check_admin(&login).await { api.sign_out(&login).await; return Err(reason); }
             self.signed_in = Some((revision, Instant::now(), login));
         }
         Ok(&self.signed_in.as_ref().expect("a checked login").2)

@@ -84,16 +84,16 @@ Brisbane time. It checks missing lyrics after 05:15 and recent misses again afte
 A newly added sidecar may first need Aurral's normal scan. A changed file can be picked
 up without a change to the song itself, so the worker revisits existing lyrics over 60 days.
 
-Exclude `lyrics-index.db` and its SQLite companions from backups. They live beside
+Exclude `lyric-search.db` and its SQLite companions from backups. They live beside
 `nexus.db` and contain song IDs, lyric text, search postings and refresh state. The files
 can be recreated. Removing the reader mount stops lookups but leaves the cache on disk.
 
 **Recovering a damaged lyric index**
 
 1. Stop the Nexus server. Leave Aurral, `nexus.db`, its copies and the state folder alone.
-2. Make a private folder outside the data and state folders. Move `lyrics-index.db` from
-   `NEXUS_DATA` into it along with any `lyrics-index.db-wal`, `lyrics-index.db-shm` and
-   `lyrics-index.db-journal` files. Keep them together. They contain library data.
+2. Make a private folder outside the data and state folders. Move `lyric-search.db` from
+   `NEXUS_DATA` into it along with any `lyric-search.db-wal`, `lyric-search.db-shm` and
+   `lyric-search.db-journal` files. Keep them together. They contain library data.
 3. Check free space and that the Nexus service user can write to `NEXUS_DATA`. Restart
    Nexus with the reader file mounted. Under **Aurral → Lyric search**, refresh the
    status and check the count rises and then reaches **Up to date**. Allow for the pause
@@ -116,8 +116,10 @@ People ask for a song or an album in the apps, and Aurral looks for it. Requests
    stops what they asked for and hasn't been sent to Aurral yet.
 
 A person asks with their own Aurral account: Nexus makes that login for the one call and does not
-keep it. If their account in Aurral may not ask, the request says so. The admin sign-in is used only
-to see how the requests stand and to cancel or retry them, for one look that serves everybody: every
+keep it. If their account in Aurral may not ask, the request says so. They cancel and retry with it
+too. The admin sign-in is used only to see how the requests stand, to stop or retry a download that
+Aurral has in another person's name, to stop Aurral looking for an album, and for what you do on the
+admin page. How the requests stand is one look that serves everybody: every
 10 seconds while somebody has Requests open, every minute while anything is unfinished, and
 otherwise not at all.
 
@@ -442,7 +444,7 @@ for a session already ended ends nothing more; a force-out names the session it 
 again after that device has signed in afresh it ends nothing; a password change sent again is
 refused, because the password it proves is no longer the present one; a sign-in is never
 answered twice, and a lost answer is a new sign-in.
-The id is made at random at first start and kept for as long as `NEXUS_STATE/id` is: a
+The id is made at random at first start and kept for as long as `NEXUS_STATE/backend-id` is: a
 device asks its person again if it ever changes. Two copies started at once on the same
 store end with one id, which both serve.
 

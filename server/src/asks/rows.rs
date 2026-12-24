@@ -1,7 +1,7 @@
 //! What people asked for, as the data keeps it. SQL only: nothing here asks Aurral, and every
 //! change says the state it changes from, so that a late answer never overwrites a newer step.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::num::NonZeroU64;
 
 use nexus_core::nexus::account::{DeviceId, RequestId};
@@ -30,17 +30,17 @@ pub(super) struct Kept {
 }
 
 /// Failed, or partly here, and still looked for: Aurral tries again by itself about once a day,
-/// so a song may come days later. One that Aurral no longer knows is not.
-const STILL: &str = "(open = 0 AND state IN ('failed', 'part') AND why IS NOT 'gone')";
-/// Rows that something in Aurral is still kept for.
-const WANTED: &str = "(open = 1 OR (state IN ('failed', 'part') AND why IS NOT 'gone'))";
+/// so a song may come days later. One that Aurral never took up, or no longer knows, is not.
+const STILL: &str = "(open = 0 AND state IN ('failed', 'part') AND why IS NOT 'gone'
+    AND (album IS NOT NULL OR EXISTS (SELECT 1 FROM request_jobs WHERE request_jobs.request = requests.id)))";
+/// Rows that something in Aurral is still kept for: see [`STILL`].
+const WANTED: &str = "(open = 1 OR (state IN ('failed', 'part') AND why IS NOT 'gone'
+    AND (album IS NOT NULL OR EXISTS (SELECT 1 FROM request_jobs WHERE request_jobs.request = requests.id))))";
 /// So many of the first kind are kept for one person; the oldest go.
 const STILL_KEPT: usize = 500;
 /// How long until one of them is looked at again: a little under the pace of the seldom looks.
 pub(super) const STILL_EVERY: u64 = 55 * 60_000;
-/// "Do we have it" is a call for each: so many of them at one look, the rest at the next. With
-/// as many of the others and a look every 10 seconds, that is inside the 5,000 calls Aurral
-/// allows one account in 15 minutes.
+/// So many of them at one look, the rest at the next.
 const STILL_AT_ONCE: usize = 20;
 
 const FIELDS: &str = "id, account, what, asked_ms, state, why, album, here, total, tries, next_ms";
@@ -78,7 +78,7 @@ fn kept(row: &rusqlite::Row<'_>) -> Result<Kept> {
 }
 
 fn many(db: &Connection, rest: &str, given: impl rusqlite::Params) -> Result<Vec<Kept>> {
-    db.prepare_cached(&format!("SELECT {FIELDS} FROM requests {rest}"))?.query_map(given, kept)?.collect()
+    db.prepare(&format!("SELECT {FIELDS} FROM requests {rest}"))?.query_map(given, kept)?.collect()
 }
 
 impl Kept {
@@ -143,15 +143,15 @@ pub(super) struct Written {
 /// same rows, and what the person has open already is that row and not a second one. So is what
 /// failed before: it is asked for again.
 pub(super) fn write(tx: &Transaction<'_>, account: u64, device: DeviceId, ask: RequestId, what: &[What], now: u64) -> Result<Written> {
-    let there = many(tx, &format!("WHERE account = ?1 AND {WANTED} ORDER BY open DESC, id"), [sql(account)?])?;
+    let there = many(tx, "WHERE account = ?1 AND (open = 1 OR state IN ('failed', 'part')) ORDER BY open DESC, id", [sql(account)?])?;
     let open = there.iter().filter(|row| row.state.open()).count();
     let total: i64 = tx.query_row("SELECT count(*) FROM requests WHERE open = 1", [], |row| row.get(0))?;
     let mut room = OPEN_PER_PERSON.saturating_sub(open).min(OPEN_MAX.saturating_sub(total as usize));
     let mut known = Known::default();
     for row in there { known.add(row.row, row.what, row.state); }
     let (device, ask, millis, now) = (sql(device.get())?, ask.get().to_be_bytes(), now, sql(now)?);
-    let mut find = tx.prepare_cached("SELECT id FROM requests WHERE account = ?1 AND device = ?2 AND ask = ?3 AND item = ?4")?;
-    let mut add = tx.prepare_cached(
+    let mut find = tx.prepare("SELECT id FROM requests WHERE account = ?1 AND device = ?2 AND ask = ?3 AND item = ?4")?;
+    let mut add = tx.prepare(
         "INSERT INTO requests (account, device, ask, item, what, asked_ms, state, open, total, changed_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?6)")?;
     let mut written = Written { count: 0, first: None, new: false };
     for (item, what) in what.iter().enumerate() {
@@ -230,7 +230,7 @@ pub(super) fn unsent_at(db: &Connection) -> Result<Option<u64>> {
 }
 
 pub(super) fn jobs(db: &Connection, row: RowId) -> Result<Vec<String>> {
-    db.prepare_cached("SELECT job FROM request_jobs WHERE request = ?1 ORDER BY job")?.query_map([sql(row.0.get())?], |row| row.get(0))?.collect()
+    db.prepare("SELECT job FROM request_jobs WHERE request = ?1 ORDER BY job")?.query_map([sql(row.0.get())?], |row| row.get(0))?.collect()
 }
 
 /// Aurral was told: what it said, and its numbers in place of any from before.
@@ -246,7 +246,7 @@ pub(super) fn told(
     )? == 1;
     if changed {
         tx.execute("DELETE FROM request_jobs WHERE request = ?1", [id])?;
-        let mut add = tx.prepare_cached("INSERT OR IGNORE INTO request_jobs (request, job) VALUES (?1, ?2)")?;
+        let mut add = tx.prepare("INSERT OR IGNORE INTO request_jobs (request, job) VALUES (?1, ?2)")?;
         for job in jobs { add.execute(params![id, job])?; }
     }
     Ok(changed)
@@ -269,7 +269,7 @@ fn next_look(state: State, now: u64) -> u64 {
 
 /// These were looked at, and are again in an hour.
 pub(super) fn looked_at(tx: &Transaction<'_>, rows: &[RowId], now: u64) -> Result<()> {
-    let mut set = tx.prepare_cached("UPDATE requests SET next_ms = ?2 WHERE id = ?1 AND open = 0")?;
+    let mut set = tx.prepare("UPDATE requests SET next_ms = ?2 WHERE id = ?1 AND open = 0")?;
     for row in rows { set.execute(params![sql(row.0.get())?, sql(now + STILL_EVERY)?])?; }
     Ok(())
 }
@@ -323,8 +323,10 @@ pub(super) fn followed(db: &Connection, now: u64) -> Result<Vec<(Kept, Vec<Strin
 /// How soon a look is worth having.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Pace {
-    /// Something is on its way, or it is time for some that failed.
+    /// Something is on its way.
     Often,
+    /// Only some that failed, whose hour has come: at no faster a pace, whoever is watching.
+    Steady,
     /// Only what is not out yet, or has failed.
     Seldom,
     Never,
@@ -333,7 +335,8 @@ pub(super) enum Pace {
 pub(super) fn pace(db: &Connection, now: u64) -> Result<Pace> {
     let any = |rest: &str, given: &[i64]| db.query_row(&format!("SELECT EXISTS (SELECT 1 FROM requests WHERE {rest})"),
         rusqlite::params_from_iter(given), |row| row.get::<_, bool>(0));
-    Ok(if any("open = 1 AND state NOT IN ('asked', 'not_out')", &[])? || any(&format!("{STILL} AND next_ms <= ?1"), &[sql(now)?])? { Pace::Often }
+    Ok(if any("open = 1 AND state NOT IN ('asked', 'not_out')", &[])? { Pace::Often }
+        else if any(&format!("{STILL} AND next_ms <= ?1"), &[sql(now)?])? { Pace::Steady }
         else if any("open = 1 AND state = 'not_out'", &[])? || any(STILL, &[])? { Pace::Seldom }
         else { Pace::Never })
 }
@@ -343,47 +346,60 @@ pub(super) fn pace(db: &Connection, now: u64) -> Result<Pace> {
 pub(super) enum Cancel {
     /// Nothing: Aurral was not told, or somebody else still wants all of it.
     Nothing,
-    Album(String),
+    /// The whole album, with those of its jobs that this row follows.
+    Album { album: String, jobs: Vec<Job> },
     /// An album nothing is being fetched of: it is no longer to be looked for.
     Unwatch(String),
-    Jobs(Vec<String>),
+    Jobs(Vec<Job>),
 }
 
-pub(super) fn cancel_of(db: &Connection, row: &Kept) -> Result<Cancel> {
-    let id = sql(row.row.0.get())?;
-    let same_album = match &row.album {
-        Some(album) => db.query_row(
-            &format!("SELECT EXISTS (SELECT 1 FROM requests WHERE album = ?1 AND id <> ?2 AND {WANTED})"), params![album, id], |row| row.get(0))?,
-        None => false,
-    };
-    if same_album { return Ok(Cancel::Nothing); }
-    let own = jobs(db, row.row)?;
-    let shared: HashSet<String> = db.prepare_cached(&format!(
-        "SELECT DISTINCT mine.job FROM request_jobs AS mine JOIN request_jobs AS other ON other.job = mine.job AND other.request <> mine.request
-         JOIN requests ON requests.id = other.request WHERE mine.request = ?1 AND {WANTED}"))?
-        .query_map([id], |row| row.get(0))?.collect::<Result<_>>()?;
-    // Aurral's album cancel stops every job of the album, whoever asked for the song.
-    Ok(match &row.album {
-        Some(album) if shared.is_empty() && row.under_way() => Cancel::Album(album.clone()),
-        Some(album) if shared.is_empty() => Cancel::Unwatch(album.clone()),
-        _ => match own.into_iter().filter(|job| !shared.contains(job)).collect::<Vec<_>>() {
-            jobs if jobs.is_empty() => Cancel::Nothing,
-            jobs => Cancel::Jobs(jobs),
-        },
-    })
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Job {
+    pub id: String,
+    /// Another person has asked for it too, so that it may be in their name.
+    pub shared: bool,
 }
 
-/// Whether any row that still waits for it follows one of `jobs`, or the album.
-pub(super) fn wanted(db: &Connection, jobs: &[String], album: Option<&str>) -> Result<bool> {
-    let mut find = db.prepare_cached(&format!(
-        "SELECT EXISTS (SELECT 1 FROM request_jobs JOIN requests ON requests.id = request_jobs.request WHERE request_jobs.job = ?1 AND {WANTED})"))?;
+/// `jobs` and `album` are what Aurral has for the row.
+///
+/// Stopping an album in Aurral, or no longer watching it, stops every song of it, whoever asked
+/// for the song. So it is done only where no other row is about that album or a song of it; also
+/// not one that Aurral has yet to be told of.
+pub(super) fn cancel_of(db: &Connection, row: &Kept, jobs: Vec<String>, album: Option<String>) -> Result<Cancel> {
+    if jobs.is_empty() && album.is_none() { return Ok(Cancel::Nothing); }
+    let others = many(db, &format!("WHERE id <> ?1 AND {WANTED}"), [sql(row.row.0.get())?])?;
+    let mut on_the_album = false;
+    for other in &others {
+        // Told already, it follows a job, and that says better than a name what it is.
+        let untold = other.state == State::Asked || self::jobs(db, other.row)?.is_empty();
+        match (&row.what, &other.what) {
+            (What::Album(_), What::Album(_)) if other.what.same(&row.what) => return Ok(Cancel::Nothing),
+            (What::Song(_), What::Song(_)) if untold && other.what.same(&row.what) => return Ok(Cancel::Nothing),
+            (What::Song(song), What::Album(album)) if song.album_id.as_ref() == Some(&album.album_id) => return Ok(Cancel::Nothing),
+            // One asked for without its album is not Aurral's to stop with it, but by its job.
+            (What::Album(album), What::Song(song)) => on_the_album |= song.album_id.as_ref() == Some(&album.album_id),
+            _ => {}
+        }
+    }
+    let mut wanted = db.prepare(&format!(
+        "SELECT EXISTS (SELECT 1 FROM request_jobs JOIN requests ON requests.id = request_jobs.request WHERE job = ?1 AND requests.id <> ?2 AND {WANTED})"))?;
+    let mut shared = db.prepare(
+        "SELECT EXISTS (SELECT 1 FROM request_jobs JOIN requests ON requests.id = request_jobs.request WHERE job = ?1 AND requests.account <> ?2)")?;
+    let (id, account) = (sql(row.row.0.get())?, sql(row.account)?);
+    let mut own = Vec::new();
     for job in jobs {
-        if find.query_row([job], |row| row.get(0))? { return Ok(true); }
+        if wanted.query_row(params![job, id], |row| row.get(0))? { on_the_album = true; continue; }
+        let shared = shared.query_row(params![job, account], |row| row.get(0))?;
+        own.push(Job { id: job, shared });
     }
-    match album {
-        Some(album) => db.query_row(&format!("SELECT EXISTS (SELECT 1 FROM requests WHERE album = ?1 AND {WANTED})"), [album], |row| row.get(0)),
-        None => Ok(false),
-    }
+    Ok(match album {
+        // One that is not out has nothing to stop and would be fetched on its day; one that is
+        // about to be asked for again had failed.
+        Some(album) if !on_the_album && (!row.state.open() || matches!(row.state, State::NotOut | State::Asked)) => Cancel::Unwatch(album),
+        Some(album) if !on_the_album => Cancel::Album { album, jobs: own },
+        _ if own.is_empty() => Cancel::Nothing,
+        _ => Cancel::Jobs(own),
+    })
 }
 
 /// Finished ones go after 30 days. One that is still looked for does not, unless its owner has

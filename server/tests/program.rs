@@ -101,7 +101,7 @@ fn stop(mut child: Child) -> String {
 }
 
 fn kept_id(state: &Path) -> String {
-    std::fs::read_to_string(state.join("id")).unwrap().trim_end().to_string()
+    std::fs::read_to_string(state.join("backend-id")).unwrap().trim_end().to_string()
 }
 
 /// A switch whose value is not text at all is no "not given": it stops, as any other wrong word does.
@@ -298,7 +298,7 @@ fn it_serves_its_id_kept_across_starts_and_says_it_is_healthy() {
     // An id that the check does not find kept is not healthy.
     let child = serve(&settings);
     healthy(&settings);
-    std::fs::write(folders.state().join("id"), "ffffffffffffffffffffffffffffffff\n").unwrap();
+    std::fs::write(folders.state().join("backend-id"), "ffffffffffffffffffffffffffffffff\n").unwrap();
     let output = health(&settings);
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("an id other than the one kept"));
@@ -367,7 +367,7 @@ fn two_started_at_once_on_one_backends_folders_one_serves_and_the_other_says_so_
         assert!(written.contains("is in use by another Nexus server"), "round {round}: {written}");
         let mut names: Vec<_> = std::fs::read_dir(folders.state()).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
         names.sort();
-        assert_eq!(names, ["id", "kept", "lock"], "round {round}");
+        assert_eq!(names, ["backend-id", "kept", "lock"], "round {round}");
         let id = kept_id(&folders.state());
         let written = stop(serving.pop().unwrap());
         assert!(written.contains(&format!("with id {id} (made now)")), "round {round}: {written}");
@@ -377,13 +377,13 @@ fn two_started_at_once_on_one_backends_folders_one_serves_and_the_other_says_so_
 #[test]
 fn a_kept_id_that_is_not_an_id_stops_it_and_is_left() {
     let folders = Folders::new("wrong-id");
-    std::fs::write(folders.state().join("id"), "not an id\n").unwrap();
+    std::fs::write(folders.state().join("backend-id"), "not an id\n").unwrap();
     let (_lease, at) = loopback::child();
     let settings = settings_for(&folders, at);
     let output = command(&borrowed(&settings), &[]).output().unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("is not a backend id"));
-    assert_eq!(std::fs::read_to_string(folders.state().join("id")).unwrap(), "not an id\n");
+    assert_eq!(std::fs::read_to_string(folders.state().join("backend-id")).unwrap(), "not an id\n");
 }
 
 #[test]

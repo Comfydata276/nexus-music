@@ -5,14 +5,14 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 use std::time::{Duration, Instant};
 
-use nexus_core::nexus::asks::{Refusal, RowId, State, What, Why};
+use nexus_core::nexus::asks::{Mbid, Refusal, RowId, State, What, Why};
 use nexus_core::nexus::kept::Account;
 use nexus_core::nexus::music::{OwnLogin, SealingKey, own_login};
 use tokio::sync::Notify;
 
 use super::Asks;
 use super::aurral::{Aurral, Doing, Told, Trouble, Who};
-use super::rows::{self, Cancel, Kept, Pace};
+use super::rows::{self, Cancel, Job, Kept, Pace};
 use crate::accounts::rows as account_rows;
 use crate::music::aurral::Login;
 use crate::store::keeper::Keeper;
@@ -34,8 +34,13 @@ const AWAY: [u64; 4] = [5, 15, 30, 60];
 const NO_JOB_EVERY: u64 = 10 * MINUTE;
 /// How long Aurral may take to put a finished download in its library.
 const PUT_AWAY_WITHIN: Duration = Duration::from_secs(60 * 60);
-/// "Do we have it" is a call for each song: so many at one look, the rest at the next.
+/// "Do we have it" is a call for each song: so many at one look, the rest at the next. With the
+/// handful of others and a look every 10 seconds that is about half of the 5,000 calls Aurral
+/// allows one account in 15 minutes.
 const OWNED_AT_ONCE: usize = 20;
+/// Between two things Aurral is told of: a long list leaves the person's own apps their share of
+/// those 5,000.
+const BETWEEN_SENDS: Duration = Duration::from_millis(250);
 /// Seven wrong passwords and Aurral refuses even the right one for some 13 minutes, so that the
 /// person's own apps stop too. One that was refused is therefore not tried again for this long,
 /// or until they have another.
@@ -56,8 +61,9 @@ pub(super) struct Shared {
     seen: Mutex<Seen>,
     /// Whose login Aurral refused: which one of theirs, and until when it is not tried.
     away: Mutex<HashMap<u64, (u64, u64)>>,
-    /// Aurral has had enough of the admin's calls until then.
-    quiet: Mutex<u64>,
+    /// No look until then, and how many have failed running: Aurral does not answer, has had
+    /// enough of the admin's calls, or refuses the admin.
+    quiet: Mutex<(u64, usize)>,
 }
 
 /// What a look remembers of those before it. Lost with a restart, which only starts the
@@ -108,13 +114,33 @@ pub(super) fn login_of(keeper: &Keeper, account: &Account, internal: &str) -> Op
     own_login(state, install.as_ref(), &SealingKey::new(keeper.seal_key()), internal)
 }
 
+/// A person, for as long as one call takes that they asked for.
+struct Own { account: u64, count: u64, login: OwnLogin }
+
+/// Who takes a row back.
+#[derive(Clone, Copy)]
+pub(super) enum By { Person(u64), Admin }
+
+/// One thing done to what Aurral has. `false` from it: there was nothing left to do it to.
+#[derive(Clone, Copy)]
+enum Step<'a> { Stop(&'a str), Again(&'a str), StopAlbum(&'a str), Unwatch(&'a str), Lacks(&'a str) }
+
+/// What a look has found so far: kept also where a later question has no answer.
+#[derive(Default)]
+struct Looked {
+    changes: Vec<(Kept, Doing)>,
+    arrived: Vec<(Kept, Option<Mbid>)>,
+    /// Those of the failed ones that were looked at.
+    still: Vec<RowId>,
+}
+
 /// What the row to be told next needs, from the thread that writes.
 enum Next {
     /// Nothing to do until then, if at all.
     Wait(Option<u64>),
     /// Settled without asking.
     Settled(u64),
-    Tell { row: Box<Kept>, jobs: Vec<String>, login: OwnLogin, count: u64 },
+    Tell { row: Box<Kept>, jobs: Vec<String>, own: Own },
 }
 
 pub(super) enum Sent {
@@ -135,7 +161,10 @@ impl Asks {
                 let sent = asks.send_one(after, &mut away).await;
                 drop(asks);
                 match sent {
-                    Sent::One(account) => after = account,
+                    Sent::One(account) => {
+                        after = account;
+                        tokio::time::sleep(BETWEEN_SENDS).await;
+                    }
                     Sent::Wait(wait) => { let _ = tokio::time::timeout(wait, shared.send.notified()).await; }
                 }
             }
@@ -153,7 +182,7 @@ impl Asks {
                 loop {
                     let wait = match pace {
                         Pace::Often if shared.is_watched() => LOOK_WATCHED,
-                        Pace::Often => LOOK_OFTEN,
+                        Pace::Often | Pace::Steady => LOOK_OFTEN,
                         Pace::Seldom | Pace::Never => LOOK_SELDOM,
                     };
                     let left = wait.saturating_sub(looked.elapsed());
@@ -168,7 +197,7 @@ impl Asks {
         });
     }
 
-    async fn write<T: Send + 'static>(
+    pub(super) async fn write<T: Send + 'static>(
         &self, step: impl FnOnce(&rusqlite::Transaction<'_>, u64) -> rusqlite::Result<(T, bool)> + Send + 'static,
     ) -> Result<T, Refusal> {
         let clock = self.accounts.clock.clone();
@@ -178,7 +207,7 @@ impl Asks {
         }).await.map_err(|_| Refusal::Busy)?
     }
 
-    async fn read<T: Send + 'static>(
+    pub(super) async fn read<T: Send + 'static>(
         &self, step: impl FnOnce(&rusqlite::Connection, u64) -> rusqlite::Result<T> + Send + 'static,
     ) -> Result<T, Refusal> {
         let clock = self.accounts.clock.clone();
@@ -186,7 +215,7 @@ impl Asks {
             .await.map_err(|_| Refusal::Busy)?
     }
 
-    fn aurral(&self) -> Aurral<'_> {
+    pub(super) fn aurral(&self) -> Aurral<'_> {
         Aurral { client: &self.accounts.music.client, address: &self.accounts.music.internal }
     }
 
@@ -210,19 +239,19 @@ impl Asks {
         };
         // The thread that writes is busy, or the data could not be read or written.
         let Ok(Ok(next)) = next else { return Sent::Wait(Duration::from_secs(5)); };
-        let (row, jobs, login, count) = match next {
+        let (row, jobs, own) = match next {
             Next::Wait(None) => return Sent::Wait(LOOK_SELDOM),
             Next::Wait(Some(at)) => {
                 let wait = at.saturating_sub((self.accounts.clock)()).clamp(1_000, HOUR);
                 return Sent::Wait(Duration::from_millis(wait));
             }
             Next::Settled(account) => return Sent::One(account),
-            Next::Tell { row, jobs, login, count } => (row, jobs, login, count),
+            Next::Tell { row, jobs, own } => (row, jobs, own),
         };
-        let told = self.tell(&row, &jobs, &login).await;
-        drop(login);
+        let told = self.tell(&row, &jobs, &own).await;
+        let (account, count) = (own.account, own.count);
+        drop(own);
         self.shared.heard(&told);
-        let account = row.account;
         if told == Err(Trouble::Unreachable) {
             let _ = self.write(|tx, _| Ok(((), rows::unreachable(tx)?))).await;
             let wait = AWAY[(*away).min(AWAY.len() - 1)];
@@ -235,7 +264,7 @@ impl Asks {
             self.shared.turn_away(account, count, (self.accounts.clock)());
             return Sent::One(after);
         }
-        let result = told.clone();
+        let (result, asked) = (told.clone(), row.clone());
         let written = self.write(move |tx, now| {
             let changed = match &result {
                 Ok(Told::Here(recording)) => {
@@ -260,7 +289,7 @@ impl Asks {
         match (written, told) {
             // Taken back while Aurral was being told, or its answer could not be kept: what
             // Aurral has now is wanted by nobody, unless another row follows it.
-            (Ok(false), Ok(Told::Under { jobs, album, .. })) => self.not_wanted(jobs, album).await,
+            (Ok(false), Ok(Told::Under { jobs, album, .. })) => self.not_wanted(*asked, jobs, album).await,
             // Kept as not told: the row is told again, which Aurral takes for the same.
             (Err(_), _) => return Sent::Wait(Duration::from_secs(5)),
             (Ok(true), Ok(Told::Under { .. })) => self.shared.look.notify_one(),
@@ -270,8 +299,8 @@ impl Asks {
         Sent::One(account)
     }
 
-    async fn tell(&self, row: &Kept, jobs: &[String], login: &OwnLogin) -> Result<Told, Trouble> {
-        let (aurral, own) = (self.aurral(), Who::Own(login));
+    async fn tell(&self, row: &Kept, jobs: &[String], person: &Own) -> Result<Told, Trouble> {
+        let (aurral, own) = (self.aurral(), Who::Own(&person.login));
         let song = match &row.what {
             What::Album(album) => return aurral.album(own, album).await,
             What::Song(song) => song,
@@ -279,95 +308,133 @@ impl Asks {
         if let Some(owned) = aurral.owned(own, song).await? { return Ok(Told::Here(owned.recording)); }
         // Asked for before, and it failed or was taken back: the same job goes on.
         if let [job] = jobs {
-            let again = match aurral.retry_job(own, job).await {
-                Err(Trouble::NotAllowed) => self.retry_as_admin(job).await,
-                other => other,
-            };
-            match again {
-                Ok(()) => return Ok(Told::Under { jobs: jobs.to_vec(), album: None, group: None }),
-                Err(trouble @ (Trouble::Unreachable | Trouble::TooMany(_) | Trouble::Login)) => return Err(trouble),
+            match self.as_person(person, Step::Again(job)).await {
+                Ok(_) => return Ok(Told::Under { jobs: jobs.to_vec(), album: None, group: None }),
+                Err(trouble @ (Trouble::Unreachable | Trouble::TooMany(_) | Trouble::Login | Trouble::NotAllowed)) => return Err(trouble),
                 Err(_) => {}
             }
         }
         aurral.song(own, song).await
     }
 
-    /// For a job in another person's name. What is wrong with the admin's sign-in is not said of
-    /// the person's.
-    async fn retry_as_admin(&self, job: &str) -> Result<(), Trouble> {
-        let tried = async {
-            let login = self.admin().await?;
-            let tried = self.aurral().retry_job(Who::Admin(&login), job).await;
-            if tried == Err(Trouble::Login) { self.accounts.aurral_admin_ended(&login).await; }
-            tried
-        }.await;
-        tried.map_err(|trouble| if trouble == Trouble::Login { Trouble::Failed } else { trouble })
-    }
-
-    async fn not_wanted(&self, jobs: Vec<String>, album: Option<String>) {
-        let (of, at) = (jobs.clone(), album.clone());
-        if self.read(move |db, _| rows::wanted(db, &of, at.as_deref())).await != Ok(false) { return; }
-        let cancel = match album { Some(album) => Cancel::Album(album), None => Cancel::Jobs(jobs) };
-        let _ = self.cancel(&cancel).await;
-    }
-
-    /// `Ok(false)`: it had finished already, and there was nothing to stop.
-    async fn cancel(&self, what: &Cancel) -> Result<bool, Trouble> {
-        if *what == Cancel::Nothing { return Ok(true); }
-        let login = self.admin().await?;
-        let stopped = self.stop(what, &login).await;
-        if stopped == Err(Trouble::Login) { self.accounts.aurral_admin_ended(&login).await; }
-        stopped
-    }
-
-    async fn stop(&self, what: &Cancel, login: &Login) -> Result<bool, Trouble> {
-        let (aurral, admin) = (self.aurral(), Who::Admin(login));
-        match what {
-            Cancel::Nothing => Ok(true),
-            Cancel::Album(album) => match aurral.cancel_album(admin, album).await {
-                Ok(()) | Err(Trouble::Missing) => Ok(true),
-                // None of its songs is being fetched: it is all here, or none was to be had.
-                Err(Trouble::TooLate) => {
-                    let doing = aurral.albums(admin, std::slice::from_ref(album)).await?;
-                    Ok(doing.get(album).is_none_or(|doing| doing.state != State::Here))
-                }
-                Err(trouble) => Err(trouble),
-            },
-            Cancel::Unwatch(album) => match aurral.unwatch_album(admin, album).await {
-                Ok(()) | Err(Trouble::Missing) => Ok(true),
-                Err(trouble) => Err(trouble),
-            },
-            Cancel::Jobs(jobs) => {
-                let mut stopped = false;
-                for job in jobs {
-                    let mut answer = aurral.cancel_job(admin, job).await;
-                    // One that is held for somebody to look at is not stopped as it is.
-                    if answer == Err(Trouble::TooLate) && aurral.deny_job(admin, job).await.is_ok() {
-                        answer = aurral.cancel_job(admin, job).await;
-                    }
-                    match answer {
-                        Ok(()) | Err(Trouble::Missing) => stopped = true,
-                        Err(Trouble::TooLate) => {}
-                        Err(trouble) => return Err(trouble),
-                    }
-                }
-                Ok(stopped)
+    /// One thing done as the person who asked for it. Where Aurral says that it is in another
+    /// person's name, and for nothing else it may refuse, the admin does it: the row is this
+    /// person's, and a job is shared by all who want its song.
+    async fn as_person(&self, person: &Own, step: Step<'_>) -> Result<bool, Trouble> {
+        match self.step(Who::Own(&person.login), step).await {
+            Err(Trouble::NotYours) => {}
+            Err(Trouble::Login) => {
+                self.shared.turn_away(person.account, person.count, (self.accounts.clock)());
+                return Err(Trouble::Login);
             }
+            other => return other,
+        }
+        // What is wrong with the admin's sign-in is not said of the person's.
+        self.as_admin(step).await.map_err(|trouble| if trouble == Trouble::Login { Trouble::Failed } else { trouble })
+    }
+
+    async fn as_admin(&self, step: Step<'_>) -> Result<bool, Trouble> {
+        let login = self.admin().await?;
+        let done = self.step(Who::Admin(&login), step).await;
+        if done == Err(Trouble::Login) { self.accounts.aurral_admin_ended(&login).await; }
+        done
+    }
+
+    async fn step(&self, who: Who<'_>, step: Step<'_>) -> Result<bool, Trouble> {
+        let aurral = self.aurral();
+        let done = match step {
+            Step::Again(job) => return aurral.retry_job(who, job).await.map(|()| true),
+            Step::Stop(job) => {
+                let answer = aurral.cancel_job(who, job).await;
+                // One that is held for somebody to look at is not stopped as it is.
+                if answer == Err(Trouble::TooLate) && aurral.deny_job(who, job).await.is_ok() { aurral.cancel_job(who, job).await } else { answer }
+            }.map(|()| true),
+            Step::StopAlbum(album) => aurral.cancel_album(who, album).await,
+            Step::Unwatch(album) => aurral.unwatch_album(who, album).await.map(|()| true),
+            Step::Lacks(album) => {
+                let doing = aurral.albums(who, &[album.to_owned()]).await?;
+                Ok(doing.get(album).is_none_or(|doing| doing.state != State::Here))
+            }
+        };
+        match done {
+            Err(Trouble::Missing) => Ok(true),
+            Err(Trouble::TooLate) => Ok(false),
+            other => other,
         }
     }
 
+    /// A person as they are now, for one thing they asked for. Not one whose login was refused.
+    async fn own(&self, account: u64) -> Result<Own, Trouble> {
+        let (clock, internal, shared) = (self.accounts.clock.clone(), self.accounts.music.internal.clone(), self.shared.clone());
+        self.accounts.desk.ask(move |keeper| {
+            let kept = keeper.load(account).map_err(|_| Trouble::Failed)?;
+            let count = kept.state().music_login;
+            if shared.turned_away(account, count, clock()) { return Err(Trouble::Login); }
+            login_of(keeper, &kept, &internal).map(|login| Own { account, count, login }).ok_or(Trouble::Login)
+        }).await.unwrap_or(Err(Trouble::TooMany(None)))
+    }
+
+    /// What Aurral took up for a row that was taken back meanwhile.
+    async fn not_wanted(&self, row: Kept, jobs: Vec<String>, album: Option<String>) {
+        let by = By::Person(row.account);
+        let row = Kept { state: State::Waiting, ..row };
+        let Ok(cancel) = self.read(move |db, _| rows::cancel_of(db, &row, jobs, album)).await else { return; };
+        let _ = self.cancel(&cancel, by).await;
+    }
+
+    /// `Ok(false)`: it had finished already, and there was nothing to stop.
+    async fn cancel(&self, what: &Cancel, by: By) -> Result<bool, Trouble> {
+        if *what == Cancel::Nothing { return Ok(true); }
+        // Nobody but the admin may do this, whoever asked for the album.
+        if let Cancel::Unwatch(album) = what { return self.as_admin(Step::Unwatch(album)).await; }
+        let own = match by { By::Person(account) => Some(self.own(account).await?), By::Admin => None };
+        let (album, jobs) = match what {
+            Cancel::Album { album, jobs } => (album, jobs),
+            Cancel::Jobs(jobs) => return self.stop(own.as_ref(), jobs).await,
+            Cancel::Nothing | Cancel::Unwatch(_) => return Ok(true),
+        };
+        let shared: Vec<Job> = jobs.iter().filter(|job| job.shared).cloned().collect();
+        let stopped = match &own {
+            None => self.as_admin(Step::StopAlbum(album)).await?,
+            Some(own) => match self.step(Who::Own(&own.login), Step::StopAlbum(album)).await {
+                // Only what is in their name.
+                Ok(stopped) => self.stop(Some(own), &shared).await? || stopped,
+                // None of it is: what this row asked for is another's too, or has ended.
+                Err(Trouble::NotYours) if !jobs.is_empty() => self.stop(Some(own), jobs).await?,
+                // Aurral looked for it by itself, in nobody's name.
+                Err(Trouble::NotYours) => self.as_admin(Step::StopAlbum(album)).await?,
+                Err(trouble) => {
+                    if trouble == Trouble::Login { self.shared.turn_away(own.account, own.count, (self.accounts.clock)()); }
+                    return Err(trouble);
+                }
+            },
+        };
+        // Nothing of it was being fetched: it is all here, or none was to be had.
+        Ok(stopped || self.as_admin(Step::Lacks(album)).await?)
+    }
+
+    /// Job by job. Whether any of them had not ended.
+    async fn stop(&self, own: Option<&Own>, jobs: &[Job]) -> Result<bool, Trouble> {
+        let mut stopped = false;
+        for job in jobs {
+            let step = Step::Stop(&job.id);
+            stopped |= match own { Some(own) => self.as_person(own, step).await?, None => self.as_admin(step).await? };
+        }
+        Ok(stopped)
+    }
+
     /// Takes a row back: here, and in Aurral where nobody else wants it.
-    pub(super) async fn take_back(&self, row: Kept) -> Result<Kept, Refusal> {
+    pub(super) async fn take_back(&self, row: Kept, by: By) -> Result<Kept, Refusal> {
         let _turn = self.shared.turn.lock().await;
         let id = row.row;
         // As it is now, and what that means in Aurral.
         let (row, cancel) = self.read(move |db, _| {
             let Some(row) = rows::one(db, id)? else { return Ok(None); };
-            let cancel = rows::cancel_of(db, &row)?;
+            let cancel = rows::cancel_of(db, &row, rows::jobs(db, id)?, row.album.clone())?;
             Ok(Some((row, cancel)))
         }).await?.ok_or(Refusal::NoSuchRow)?;
         if !row.may_take_back() { return Err(Refusal::NotNow); }
-        let stopped = self.cancel(&cancel).await;
+        let stopped = self.cancel(&cancel, by).await;
         self.shared.heard(&stopped);
         // It is no news that nothing was being fetched for a row that had failed.
         if !stopped.map_err(refused)? && row.under_way() {
@@ -386,13 +453,18 @@ impl Asks {
     pub(super) async fn look(&self, long: bool) -> Pace {
         let followed = self.read(rows::followed).await;
         let now = (self.accounts.clock)();
-        let quiet = *self.shared.quiet.lock().unwrap() > now;
+        let quiet = self.shared.quiet.lock().unwrap().0 > now;
         if let Ok(followed) = followed && !followed.is_empty() && !quiet {
             let looked = self.look_at(followed).await;
             self.shared.heard(&looked);
-            if let Err(Trouble::TooMany(wait)) = looked {
-                *self.shared.quiet.lock().unwrap() = now + wait.map_or(MINUTE, |wait| wait.as_millis() as u64);
-            }
+            let mut quiet = self.shared.quiet.lock().unwrap();
+            let wait = match looked {
+                Ok(()) => None,
+                Err(Trouble::TooMany(wait)) => Some(wait.map_or(MINUTE, |wait| wait.as_millis() as u64)),
+                Err(Trouble::Unreachable) => Some(AWAY[quiet.1.min(AWAY.len() - 1)] * 1000),
+                Err(_) => Some(MINUTE),
+            };
+            *quiet = wait.map_or((0, 0), |wait| (now + wait, quiet.1 + 1));
         }
         if long { let _ = self.write(|tx, now| Ok(((), rows::forget(tx, now)?))).await; }
         self.read(rows::pace).await.unwrap_or(Pace::Often)
@@ -400,15 +472,23 @@ impl Asks {
 
     async fn look_at(&self, followed: Vec<(Kept, Vec<String>)>) -> Result<(), Trouble> {
         let login = self.admin().await?;
-        let looked = self.look_as(&login, followed).await;
+        let mut found = Looked::default();
+        let looked = self.look_as(&login, followed, &mut found).await;
         if looked == Err(Trouble::Login) { self.accounts.aurral_admin_ended(&login).await; }
+        let Looked { changes, arrived, still } = found;
+        let _ = self.write(move |tx, now| {
+            let mut any = false;
+            for (row, recording) in arrived { rows::learned(tx, &row, recording)?; }
+            for (row, how) in &changes { any |= rows::doing(tx, row, how, now)?; }
+            rows::looked_at(tx, &still, now)?;
+            Ok(((), any || !still.is_empty()))
+        }).await;
         looked
     }
 
-    async fn look_as(&self, login: &Login, followed: Vec<(Kept, Vec<String>)>) -> Result<(), Trouble> {
+    async fn look_as(&self, login: &Login, followed: Vec<(Kept, Vec<String>)>, found: &mut Looked) -> Result<(), Trouble> {
         let (aurral, admin) = (self.aurral(), Who::Admin(login));
         let now = (self.accounts.clock)();
-        let still: Vec<RowId> = followed.iter().filter(|(row, _)| !row.state.open()).map(|(row, _)| row.row).collect();
         let (mut songs, mut albums) = (Vec::new(), Vec::new());
         for (row, jobs) in followed {
             match (&row.what, &row.album) {
@@ -417,15 +497,14 @@ impl Asks {
                 (What::Song(_), _) => songs.push((row, jobs.into_iter().next())),
             }
         }
-        let mut changes: Vec<(Kept, Doing)> = Vec::new();
-        let mut arrived = Vec::new();
 
         let ids: Vec<String> = albums.iter().filter_map(|row| row.album.clone()).collect::<HashSet<_>>().into_iter().collect();
         if !ids.is_empty() {
             let doing = aurral.albums(admin, &ids).await?;
             for row in albums {
+                if !row.state.open() { found.still.push(row.row); }
                 let known = row.album.as_ref().and_then(|album| doing.get(album)).copied();
-                if let Some(doing) = known.or_else(|| self.gone(&row)) { changes.push((row, doing)); }
+                if let Some(doing) = known.or_else(|| self.gone(&row)) { found.changes.push((row, doing)); }
             }
         }
 
@@ -447,23 +526,23 @@ impl Asks {
             let open = row.state.open();
             if let (true, Some(how)) = (open, how) {
                 self.known(row.row);
-                changes.push((row, how));
+                found.changes.push((row, how));
                 continue;
             }
-            if open {
-                if (job.is_none() && row.next_ms > now) || asked == OWNED_AT_ONCE { continue; }
-                asked += 1;
-            }
+            if (open && job.is_none() && row.next_ms > now) || asked == OWNED_AT_ONCE { continue; }
+            asked += 1;
             let What::Song(song) = &row.what else { continue; };
-            if let Some(owned) = aurral.owned(admin, song).await? {
+            let owned = aurral.owned(admin, song).await?;
+            if !open { found.still.push(row.row); }
+            if let Some(owned) = owned {
                 self.known(row.row);
-                arrived.push((row.clone(), owned.recording));
-                changes.push((row, Doing { state: State::Here, why: None, here: 1, of: 1 }));
+                found.arrived.push((row.clone(), owned.recording));
+                found.changes.push((row, Doing { state: State::Here, why: None, here: 1, of: 1 }));
                 continue;
             }
             if let Some(how) = how {
                 self.known(row.row);
-                changes.push((row, how));
+                found.changes.push((row, how));
                 continue;
             }
             let Some(job) = job else {
@@ -478,15 +557,8 @@ impl Asks {
             } else {
                 self.gone(&row)
             };
-            if let Some(how) = how { changes.push((row, how)); }
+            if let Some(how) = how { found.changes.push((row, how)); }
         }
-        let _ = self.write(move |tx, now| {
-            let mut any = false;
-            for (row, recording) in arrived { rows::learned(tx, &row, recording)?; }
-            for (row, how) in &changes { any |= rows::doing(tx, row, how, now)?; }
-            rows::looked_at(tx, &still, now)?;
-            Ok(((), any || !still.is_empty()))
-        }).await;
         Ok(())
     }
 
@@ -532,7 +604,7 @@ fn next(keeper: &mut Keeper, shared: &Shared, after: u64, internal: &str, now: u
     let login = if allowed { login_of(keeper, &account, internal) } else { None };
     let count = account.state().music_login;
     let refused = shared.turned_away(row.account, count, now);
-    if let Some(login) = login.filter(|_| !refused) { return Ok(Next::Tell { row: Box::new(row), jobs, login, count }); }
+    if let Some(login) = login.filter(|_| !refused) { return Ok(Next::Tell { own: Own { account: row.account, count, login }, row: Box::new(row), jobs }); }
     let owner = row.account;
     keeper.write_data(now, |tx| {
         // A login may be on its way back (a new password): that is worth waiting for.
@@ -551,7 +623,7 @@ enum After { Failed(Why), Again(u64) }
 /// What a refusal means for the row: some are Aurral's last word, others may pass.
 fn after_trouble(trouble: Trouble, tries: u32) -> After {
     let last = match trouble {
-        Trouble::NotAllowed => return After::Failed(Why::NotAllowed),
+        Trouble::NotAllowed | Trouble::NotYours => return After::Failed(Why::NotAllowed),
         Trouble::Unclear => return After::Failed(Why::Unclear),
         Trouble::Missing => return After::Failed(Why::NotFound),
         Trouble::NoCatalogue => Why::NotFound,

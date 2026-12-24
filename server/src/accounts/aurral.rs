@@ -183,13 +183,22 @@ pub(super) fn prepare_cutoff(
         return Cutoff { settings: None, result: Err(SaveFailed) };
     };
     let prior = keeper.aurral().jobs.get(&id.get());
-    if !deleting && !kept.state().music_managed {
-        if let Some(work) = prior.filter(|work| matches!(work.kind, WorkKind::Create { .. })) {
-            let mut settings = keeper.aurral().clone();
-            settings.settle(work, Some(Unrecoverable), now);
-            return Cutoff { settings: Some((id, settings)), result: Err(Unrecoverable) };
+    // One being made has a password that never left this server: nobody can use it, so there is
+    // nothing to take from a person who is switched off. It goes on waiting to be finished.
+    if !deleting && !kept.state().music_managed { return Cutoff { settings: None, result: Ok(None) }; }
+    if let Some(work) = prior.filter(|work| matches!(work.kind, WorkKind::Create { .. })) {
+        let (mut work, mut settings) = (work.clone(), keeper.aurral().clone());
+        // Made at another address, or before a copy was put back: not to be found again.
+        if work.internal != internal || work.restore != keeper.restore() {
+            settings.settle(&work, Some(Unrecoverable), now);
+            return Cutoff { settings: Some((id, settings)), result: Ok(None) };
         }
-        return Cutoff { settings: None, result: Ok(None) };
+        // It never was anybody's: what there is of it goes, also where the user would be kept.
+        work.cutoff = true;
+        work.cutoff_since.get_or_insert(now);
+        work.due = 0;
+        settings.queue(work.clone());
+        return Cutoff { settings: Some((id, settings)), result: Ok(Some(work)) };
     }
     if let Some(work) = prior.filter(|work| work.closing() && work.internal != internal) {
         // A changed address is not evidence about the user at the old one.
@@ -363,7 +372,12 @@ impl Accounts {
         }).await.map_err(|_| busy())??;
         let result = match plan {
             Plan::Done => {
-                if let Ok(mut cache) = self.music.managed.try_lock() { cache.signed_in = None; }
+                let old = self.music.managed.lock().await.signed_in.take();
+                // Its token would live 30 days in Aurral.
+                if let Some((_, _, old)) = old {
+                    let api = Native { client: &self.music.client, address: &self.music.internal };
+                    let _ = tokio::time::timeout(PAGE_WAIT, api.sign_out(&old)).await;
+                }
                 applied(None, false)
             }
             Plan::Save { change, revision } => {
@@ -371,7 +385,7 @@ impl Accounts {
                 let check = async {
                     let mut cache = self.music.managed.lock().await;
                     let login = cache.login(&api, change.name.as_str(), change.password.expose()).await?;
-                    api.check_admin(&login).await?;
+                    if let Err(reason) = api.check_admin(&login).await { api.sign_out(&login).await; return Err(reason); }
                     Ok(login)
                 };
                 match tokio::time::timeout(PAGE_WAIT, check).await.unwrap_or(Err(Unreachable)) {
@@ -390,9 +404,7 @@ impl Accounts {
                                 .map_err(not_dealt_with)?;
                             Ok(revision)
                         }).await.map_err(|_| busy())??;
-                        if let Ok(mut cache) = self.music.managed.try_lock() {
-                            cache.signed_in = Some((revision, std::time::Instant::now(), login));
-                        }
+                        self.music.managed.lock().await.signed_in = Some((revision, std::time::Instant::now(), login));
                         applied(None, false)
                     }
                 }
@@ -421,7 +433,7 @@ impl Accounts {
             live_admin(keeper, &mut actor, request.head.restore, device, &hash, now)?;
             let selected = target(keeper, number, id)?;
             let state = selected.as_ref().unwrap_or(&actor).state();
-            if request.change.enabled && pending_for(keeper, id) {
+            if request.change.enabled && keeper.aurral().jobs.get(&id.get()).is_some_and(|work| !matches!(work.kind, WorkKind::Create { .. })) {
                 return Ok((Err(Pending), false));
             }
             let cutoff = if !request.change.enabled && state.status == Status::On {
@@ -471,7 +483,7 @@ impl Accounts {
             if cutoff.result == Err(Pending) {
                 return Ok((request, hash, Some(Err(Pending))));
             }
-            if exclusive && let Ok(Some(mut work)) = cutoff.result.clone() {
+            if exclusive && let Ok(Some(mut work)) = cutoff.result.clone() && !matches!(work.kind, WorkKind::Create { .. }) {
                 // Durable candidate first. A crash before Nexus removal leaves a
                 // live account whose new password the retry can install.
                 work.retain_user = false;
@@ -556,15 +568,6 @@ impl Accounts {
             for work in stale { settings.settle(&work, Some(Unrecoverable), now); }
             if startup {
                 for work in settings.jobs.values_mut().filter(|work| work.closing()) {
-                    // Older form-6 jobs lack a start time. Preserve at least the
-                    // time since their most recent attempt when it is known.
-                    if work.cutoff_since.is_none() {
-                        let index = usize::from(work.failures.saturating_sub(1)).min(RETRY_SECONDS.len() - 1);
-                        work.cutoff_since = Some(if work.due == 0 { now } else {
-                            work.due.saturating_sub(RETRY_SECONDS[index] * 1000).min(now)
-                        });
-                        changed = true;
-                    }
                     if work.internal == internal && work.due > now {
                         work.due = now;
                         changed = true;
@@ -598,6 +601,12 @@ impl Accounts {
                 return Err(UserChanged);
             };
             if !same_job(&current, &work) { return Err(UserChanged); }
+            if current.cutoff && !work.cutoff && let WorkKind::Create { user_id, .. } = &mut current.kind {
+                // Removed while it was being made: the next pass undoes it.
+                if let Ok(Some((id, _))) = &observed { *user_id = Some(id.clone()); }
+                replace(keeper, current)?;
+                return Err(StillFinishing);
+            }
             match observed {
                 Ok(Some((id, password))) => {
                     let account = keeper.load(work.account).map_err(|_| SaveFailed)?;
@@ -644,7 +653,7 @@ impl Accounts {
             if current.internal != internal { return Err(AddressChanged); }
             let account = keeper.load(current.account).map_err(|_| SaveFailed)?;
             let deleted = account.state().status == Status::Deleted;
-            if (matches!(current.kind, WorkKind::Create { .. }) && deleted)
+            if (matches!(current.kind, WorkKind::Create { .. }) && deleted != current.cutoff)
                 || (matches!(current.kind, WorkKind::Remove { .. }) && !deleted)
                 || matches!(current.kind, WorkKind::Renew { switching_off: true, .. }) && account.state().status != Status::Off {
                 return Err(UserChanged);
@@ -663,6 +672,13 @@ impl Accounts {
         };
         let remote = async {
             let id = match &mut current.kind {
+                WorkKind::Create { user_id, .. } if current.cutoff => {
+                    let candidate = password.as_deref().ok_or(SaveFailed)?;
+                    // Its answer may have been lost: only the one this server made has this password.
+                    let made = match user_id.take() { Some(id) => Some(id), None => api.whose(&current.username, candidate).await? };
+                    if let Some(id) = made { api.remove(&login, &id, &current.username).await?; }
+                    return Ok(None);
+                }
                 WorkKind::Create { user_id, .. } => {
                     let candidate = password.as_deref().ok_or(SaveFailed)?;
                     let id = match user_id.take() {

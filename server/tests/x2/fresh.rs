@@ -16,7 +16,7 @@ fn form_four(root: &Root) -> Ids {
     db.execute_batch(DEPLOYED_SQL).unwrap();
     let backend: String = db.query_row("SELECT lower(hex(backend)) FROM meta", [], |row| row.get(0)).unwrap();
     db.close().unwrap();
-    fs::write(root.state().join(identity::FILE), backend).unwrap();
+    fs::write(root.state().join("id"), backend).unwrap();
     fs::write(apart::place(&root.state()), DEPLOYED_APART).unwrap();
     fs::write(root.path.join("ids"), "1 2 3 4").unwrap();
     Ids::of(root)
@@ -97,7 +97,7 @@ fn an_older_servers_folders_are_refused_and_left_byte_for_byte() {
         // One old folder and one new: the old one alone is enough.
         let data_only = both.copied(&format!("fresh-data-{form}-{ahead}"));
         fs::remove_file(apart::place(&data_only.state())).unwrap();
-        fs::remove_file(data_only.state().join(identity::FILE)).unwrap();
+        fs::remove_file(data_only.state().join("id")).unwrap();
         refused_and_untouched(&data_only, &format!("{what}, its data alone"));
         let store_only = both.copied(&format!("fresh-store-{form}-{ahead}"));
         for file in ["nexus.db", "nexus.db-wal", "nexus.db-shm"] {
@@ -111,6 +111,31 @@ fn an_older_servers_folders_are_refused_and_left_byte_for_byte() {
         fs::copy(data::place(&both.data()), copies::folder(&copies_only.data()).join(format!("nightly-000007-{T0}.db"))).unwrap();
         fs::copy(data::place(&ours.data()), copies_only.path.join("a-1.x-copy.db")).unwrap();
         refused_and_untouched(&copies_only, &format!("{what}, its copies alone"));
+    }
+    // What is left of one once its data and its store were moved out: any one file is enough.
+    let whole = Root::new("fresh-parts");
+    older(&whole, 11, 6, false);
+    for (name, state) in [("id", true), ("lyrics-index.db", false), ("nexus.db.incoming", false)] {
+        let part = Root::new(&format!("fresh-part-{name}"));
+        let from = if state { whole.state().join("id") } else { data::place(&whole.data()) };
+        fs::copy(from, if state { part.state() } else { part.data() }.join(name)).unwrap();
+        fs::copy(data::place(&ours.data()), part.path.join("a-1.x-copy.db")).unwrap();
+        refused_and_untouched(&part, &format!("{name} alone"));
+    }
+    // And beside a 1.x server's own store or data, where one folder of two is the old one.
+    let mixed = Root::new("fresh-mixed");
+    world(&mixed);
+    fs::copy(data::place(&ours.data()), mixed.path.join("a-1.x-copy.db")).unwrap();
+    fs::write(mixed.data().join("lyrics-index.db"), b"made up").unwrap();
+    refused_and_untouched(&mixed, "an old index beside a new server's data");
+    // Anything else there is somebody's: no new server is made around it.
+    for state in [false, true] {
+        let used = Root::new(&format!("fresh-used-{state}"));
+        fs::create_dir(if state { used.state() } else { used.data() }.join("somebody's")).unwrap();
+        let before = (everything(&used.data()), everything(&used.state()));
+        let why = unlocked(|| Keeper::open(&used.state(), &used.data(), FROM)).err().unwrap().0;
+        assert!(why.contains("somebody's is there already") && why.contains("two new, empty folders"), "{why}");
+        assert!((everything(&used.data()), everything(&used.state())) == before);
     }
     // A 1.x server's copies with nothing else: no new server is made among them either.
     let left = Root::new("fresh-copies-ours");

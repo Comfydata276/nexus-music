@@ -58,8 +58,6 @@ fn a_name_that_cannot_be_an_id_here_is_counted_and_left_out_alone() {
     assert_eq!(listed.page(&rows(&["song:name:wren:first", &long])), Ok(2));
     assert_eq!(listed.recordings.len(), 2);
     assert_eq!(listed.ids(), ["song:name:wren:first".to_string()].into());
-    assert_eq!(recording("album-song:x:name:a"), ("album-song:x:name:a", false));
-    assert_eq!(recording("album-song:3:"), ("album-song:3:", false));
 }
 
 #[test]

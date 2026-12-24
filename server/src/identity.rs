@@ -11,11 +11,11 @@ use std::path::{Path, PathBuf};
 
 use nexus_core::nexus::proto::BackendId;
 
-/// The file's name inside the store kept apart.
-pub const FILE: &str = "id";
+/// The file's name inside the store kept apart. (0.x called its own `id`.)
+pub const FILE: &str = "backend-id";
 /// Each start that makes an id writes it first to a file of its own, named for it, and links
 /// that into place.
-const STAGING: &str = "id.new-";
+pub(crate) const STAGING: &str = "backend-id.new-";
 /// The most the file may be: an id, and a line's end or two.
 const FILE_MAX_BYTES: u64 = 64;
 
@@ -191,7 +191,7 @@ mod tests {
         let mut disk = Recorded { state: &state, synced: Vec::new() };
         let (id, made) = read_or_make_on(&state, || panic!("no id is made"), &mut disk).unwrap();
         assert!(!made && id.to_hex() == "0123456789abcdef0123456789abcdef");
-        assert_eq!(disk.synced, [("id".to_string(), true), ("the folder".to_string(), true)]);
+        assert_eq!(disk.synced, [(FILE.to_string(), true), ("the folder".to_string(), true)]);
         fs::remove_dir_all(&state).unwrap();
     }
 
@@ -204,7 +204,7 @@ mod tests {
         let staged = staging(&state, &id).file_name().unwrap().to_string_lossy().into_owned();
         // The staging file lasting while the id is not yet in place; then the id and its
         // folder, before the id is given back.
-        assert_eq!(disk.synced, [(staged, false), ("id".to_string(), true), ("the folder".to_string(), true)]);
+        assert_eq!(disk.synced, [(staged, false), (FILE.to_string(), true), ("the folder".to_string(), true)]);
         fs::remove_dir_all(&state).unwrap();
     }
 

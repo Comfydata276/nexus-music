@@ -179,33 +179,55 @@ fn live(code: Option<LiveCode>) -> Option<u64> {
 
 const TAKE_AS_IS: &str = "run `nexus-music-server take-as-is` to take the data as it is: every session is ended, and, since nothing then says which passwords changed, every account waits for a new one-time code (`nexus-music-server recover <email>` makes one)";
 
-/// Refuses folders a 0.x server left, before anything is written in either: not even the lock
-/// file, nor what SQLite makes beside a file it opens. A 1.x server starts afresh.
+/// Files only a 0.x server has: this one's have other names, so that none is ever taken for the
+/// other. Each is enough to know an old folder by, whatever else has been moved out of it.
+const OLDER_ID: &str = "id";
+const OLDER_INDEX: &str = "lyrics-index.db";
+
+/// Refuses folders a 0.x server left, whole or in part, before anything is written in either: not
+/// even the lock file, nor what SQLite makes beside a file it opens. A 1.x server starts afresh,
+/// and only in folders that hold nothing but what its own cut-off first start may have left.
 fn nothing_older(state: &Path, folder: &Path) -> Result<(), Refused> {
+    let old = |what: String| Err(Refused(data::older(&what)));
     let place = data::place(folder);
-    if data::is_older(&place) {
-        return Err(Refused(data::older(&format!("The data at {}", place.display()))));
+    if data::is_older(&place) { return old(format!("The data at {}", place.display())); }
+    let incoming = data::incoming(folder);
+    if data::is_older(&incoming) { return old(format!("The copy waiting at {}", incoming.display())); }
+    if apart::is_older(state) { return old(format!("The store kept apart, {},", apart::place(state).display())); }
+    for left in [state.join(OLDER_ID), folder.join(OLDER_INDEX)] {
+        if there(&left) { return old(format!("What is in {}", left.display())); }
     }
-    if apart::is_older(state) {
-        return Err(Refused(data::older(&format!("The store kept apart, {},", apart::place(state).display()))));
-    }
+    let new = !there(&place) && !there(&apart::place(state));
     // Copies alone: the nightly job would thin them out as its own.
-    let folder = copies::folder(folder);
-    let copies: Vec<PathBuf> = match fs::read_dir(&folder) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        read => read.and_then(|entries| entries.map(|entry| entry.map(|entry| entry.path())).collect())
-            .map_err(|error| Refused(format!("The folder of copies, {}, can't be read ({}). Nothing was changed.", folder.display(), error.kind())))?,
-    };
-    if let Some(copy) = copies.iter().find(|copy| data::is_older(copy)) {
-        return Err(Refused(data::older(&format!("The copy {}", copy.display()))));
-    }
-    if !copies.is_empty() && !there(&place) && !there(&apart::place(state)) {
+    let copies = within(&copies::folder(folder))?;
+    if let Some(copy) = copies.iter().find(|copy| data::is_older(copy)) { return old(format!("The copy {}", copy.display())); }
+    if new && !copies.is_empty() {
         return Err(Refused(format!(
             "{} holds copies of a Nexus server's data, and neither that data nor its store kept apart is there. A new server would clear them away in time. Nothing was changed: give it two new, empty folders as NEXUS_DATA and NEXUS_STATE.",
-            folder.display()
+            copies::folder(folder).display()
+        )));
+    }
+    if !new { return Ok(()); }
+    // (A disk of its own has a `lost+found`.)
+    let ours = |name: &str| [lock::FILE, copies::FOLDER, "lost+found"].contains(&name);
+    let first = |name: &str| ours(name) || [identity::FILE, identity::STAGING, apart::STAGING].iter().any(|start| name.starts_with(start));
+    let strange = |found: Vec<PathBuf>, known: &dyn Fn(&str) -> bool| found.into_iter().find(|path| !path.file_name().and_then(|name| name.to_str()).is_some_and(known));
+    if let Some(path) = strange(within(folder)?, &ours).or(strange(within(state)?, &first)) {
+        return Err(Refused(format!(
+            "A new Nexus server starts only in empty folders, and {} is there already. Nothing was changed: give it two new, empty folders as NEXUS_DATA and NEXUS_STATE.",
+            path.display()
         )));
     }
     Ok(())
+}
+
+/// What is in a folder, if there is one.
+fn within(folder: &Path) -> Result<Vec<PathBuf>, Refused> {
+    match fs::read_dir(folder) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        read => read.and_then(|entries| entries.map(|entry| entry.map(|entry| entry.path())).collect())
+            .map_err(|error| Refused(format!("{} can't be read ({}). Nothing was changed.", folder.display(), error.kind()))),
+    }
 }
 
 fn there(place: &Path) -> bool { fs::symlink_metadata(place).is_ok() }

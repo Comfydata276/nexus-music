@@ -23,9 +23,6 @@ use super::{data::Change, keeper::Keeper};
 #[serde(deny_unknown_fields)]
 pub(crate) struct Settings {
     pub revision: u64,
-    // Read the original single in-flight entry on an upgrade from S20's first cut.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub work: Option<Work>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub jobs: BTreeMap<u64, Work>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

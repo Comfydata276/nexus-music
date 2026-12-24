@@ -18,7 +18,7 @@ use nexus_core::nexus::music::OwnLogin;
 use super::aurral::{Trouble, Who, is_link};
 use super::page::{admin_actor_as, admin_busy, admin_input, admin_reply};
 use super::rows::{self, Kept};
-use super::work::{login_of, refused};
+use super::work::{By, login_of, refused};
 use super::Asks;
 use crate::accounts::{admit::Caller, rows as account_rows};
 use crate::events;
@@ -79,9 +79,10 @@ pub(super) async fn call(
 impl Asks {
     async fn deal(&self, person: &Person, login: Option<OwnLogin>, call: Call) -> Result<Answer, Refusal> {
         if !person.on && !matches!(call, Call::Status | Call::Mine { .. } | Call::TakeBack { .. }) { return Err(Refusal::SwitchedOff); }
-        if !person.set_up && !matches!(call, Call::Status | Call::Mine { .. }) { return Err(Refusal::NotSetUp); }
+        // Aurral may never have been told of a row that is taken back.
+        if !person.set_up && !matches!(call, Call::Status | Call::Mine { .. } | Call::TakeBack { .. }) { return Err(Refusal::NotSetUp); }
         match call {
-            Call::Status => Ok(Answer::Status { on: person.on, reachable: self.alive().await }),
+            Call::Status => Ok(Answer::Status { on: person.on, reachable: person.set_up && self.alive().await }),
             Call::Find { words, kinds } => {
                 let link = is_link(words.as_str());
                 let found = self.looked_up(person, login, async |own| {
@@ -122,7 +123,7 @@ impl Asks {
             }
             Call::TakeBack { row } => {
                 let kept = self.one_of(Some(person.account), row).await?;
-                Ok(Answer::Row { row: self.take_back(kept).await?.shown() })
+                Ok(Answer::Row { row: self.take_back(kept, By::Person(person.account)).await?.shown() })
             }
             Call::Again { row } => {
                 let kept = self.one_of(Some(person.account), row).await?;
@@ -211,7 +212,7 @@ impl Asks {
             }
             listed::Call::TakeBack(row) => {
                 let kept = self.one_of(None, row).await?;
-                self.shown_to_admin(self.take_back(kept).await?).await
+                self.shown_to_admin(self.take_back(kept, By::Admin).await?).await
             }
             listed::Call::Again(row) => {
                 let kept = self.one_of(None, row).await?;

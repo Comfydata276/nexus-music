@@ -31,7 +31,7 @@ use crate::store::crash;
 
 /// The file's name inside `NEXUS_STATE`.
 pub const FILE: &str = "kept";
-const STAGING: &str = "kept.new-";
+pub(super) const STAGING: &str = "kept.new-";
 const HEAD: &str = "nexus-music-server store kept apart 100";
 /// What every store's first line begins with, before its number: a 0.x server's is 1 to 6.
 const HEAD_BEGINS: &str = "nexus-music-server store kept apart ";
@@ -288,9 +288,6 @@ impl Store {
         let mut line = lines.next()?;
         if let Some(value) = line.strip_prefix("aurral ") {
             store.aurral = serde_json::from_slice(&unhex_any(value)?).ok()?;
-            if let Some(work) = store.aurral.work.take() {
-                store.aurral.queue(work);
-            }
             line = lines.next()?;
         }
         while let Some(rest) = line.strip_prefix("requests ") {
@@ -392,7 +389,7 @@ pub fn is_older(state: &Path) -> bool {
     if fs::File::open(place(state)).and_then(|file| file.take(HEAD_BEGINS.len() as u64 + 8).read_to_end(&mut head)).is_err() {
         return false;
     }
-    let number = String::from_utf8_lossy(&head).split('\n').next().and_then(|line| line.strip_prefix(HEAD_BEGINS)?.parse::<u32>().ok());
+    let number = String::from_utf8_lossy(&head).split('\n').next().and_then(|line| line.trim_end_matches('\r').strip_prefix(HEAD_BEGINS)?.parse::<u32>().ok());
     number.is_some_and(|number| number < 100)
 }
 

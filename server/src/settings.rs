@@ -6,7 +6,6 @@
 use std::net::SocketAddr;
 
 pub use crate::proxy::ProxySetting;
-use nexus_core::nexus::admin::InternalAddress;
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -368,7 +367,7 @@ mod tests {
             ("NEXUS_MUSIC_SERVER", "http://aurral:0"),
             ("NEXUS_MUSIC_SERVER", "http://aurral:65536"),
             ("NEXUS_MUSIC_SERVER", "http://aurral:"),
-            ("NEXUS_MUSIC_SERVER", "http://navi drome"),
+            ("NEXUS_MUSIC_SERVER", "http://aur ral"),
             ("NEXUS_MUSIC_SERVER", "http://-aurral"),
             ("NEXUS_MUSIC_SERVER", "http://[::1"),
             ("NEXUS_MUSIC_SERVER", "http://[nope]:3001"),

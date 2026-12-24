@@ -8,7 +8,8 @@ use rusqlite::{Connection, Error, OpenFlags, OptionalExtension, Result, params};
 use crate::store::{data, private};
 use nexus_core::library::Stamp;
 
-const FILE: &str = "lyrics-index.db";
+/// (0.x called its own `lyrics-index.db`.)
+const FILE: &str = "lyric-search.db";
 const MARK: i64 = 0x4e584c59; // NXLY
 // High half is the cache schema and SQLite tokeniser, low half the shared folding.
 const VERSION: i64 = (2 << 16) | lyrics::WORD_VERSION as i64;

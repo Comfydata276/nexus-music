@@ -773,25 +773,64 @@ fn abandon_grant_cannot_cross_cutoff_staging_completion_or_restart() {
     }
 }
 
+/// Its password never left the server, so there is nobody to cut off: it waits, and is finished.
 #[test]
-fn switch_off_and_reset_preserve_the_name_of_an_unfinished_create() {
+fn switch_off_and_reset_leave_an_unfinished_create_to_be_finished() {
     let mut rig = Rig::new("aur-create-cutoff", true);
     rig.save_admin();
     rig.server.lock().unwrap().reject_verification = true;
     let off = rig.add("switch-listener", "switch-listener@example.test").account;
     let reset = rig.add("reset-listener", "reset-listener@example.test").account;
     assert!(rig.pending(off) && rig.pending(reset));
-    assert_eq!(rig.switch(off, false).music, Some(MusicProblem::Unrecoverable));
+    let switched = rig.switch(off, false);
+    assert!(switched.nexus_changed && switched.music.is_none());
     assert_eq!(rig.status(off), nexus_core::nexus::kept::Status::Off);
     let result = rig.reset(reset);
-    assert!(matches!(result.code, CodeDelivery::Issued(_)));
-    assert_eq!(result.music, Some(MusicProblem::Unrecoverable));
+    assert!(matches!(result.code, CodeDelivery::Issued(_)) && result.music.is_none());
     for (id, name) in [(off, "switch-listener"), (reset, "reset-listener")] {
         let job = rig.job(id);
-        assert!(!job.waiting);
-        assert_eq!(job.problem, Some(MusicProblem::Unrecoverable));
+        assert!(job.waiting && !job.cutoff);
         assert_eq!(job.name.unwrap().as_str(), name);
     }
+    assert!(rig.switch(off, true).nexus_changed, "nor does it keep the account off");
+    rig.server.lock().unwrap().reject_verification = false;
+    for id in [off, reset] {
+        let resumed: admin::MusicApplied = rig.change(MusicChange::Resume(id));
+        assert!(resumed.music.is_none() && rig.owns(id));
+    }
+    assert_eq!(rig.server.lock().unwrap().writes, 2, "each made once");
+}
+
+/// Made in Aurral, or perhaps made, and never anybody's: whichever way the account is removed,
+/// no user is left there; and one of that name that is somebody else's is.
+#[test]
+fn removing_an_account_takes_its_half_made_user_with_it() {
+    for (case, lost_reply, with_aurral) in [("known", false, true), ("lost", true, true), ("known-kept", false, false), ("lost-kept", true, false)] {
+        let mut rig = Rig::new(&format!("aur-half-{case}"), true);
+        rig.save_admin();
+        if lost_reply { rig.server.lock().unwrap().drop_create_reply = true; } else { rig.server.lock().unwrap().reject_verification = true; }
+        let id = rig.add("half", "half@example.test").account;
+        assert!(rig.pending(id));
+        let there = |rig: &Rig| rig.server.lock().unwrap().users.iter().any(|user| user.username == "half");
+        assert!(there(&rig), "{case}");
+        // Aurral does not answer at the time: it is done when it does.
+        rig.server.lock().unwrap().unavailable = true;
+        let removed: admin::MusicApplied = if with_aurral { rig.change(MusicChange::Remove(id)) } else { rig.remove(id) };
+        assert!(removed.nexus_changed, "{case}");
+        assert_eq!(rig.status(id), nexus_core::nexus::kept::Status::Deleted);
+        rig.server.lock().unwrap().unavailable = false;
+        rig.retry(true);
+        assert!(!there(&rig) && !rig.pending(id), "{case}");
+    }
+    let mut rig = Rig::new("aur-half-never", true);
+    rig.save_admin();
+    rig.server.lock().unwrap().unavailable = true;
+    let id = rig.add("already-there", "half@example.test").account;
+    assert!(rig.pending(id));
+    rig.server.lock().unwrap().unavailable = false;
+    let removed: admin::MusicApplied = rig.change(MusicChange::Remove(id));
+    assert!(removed.nexus_changed && removed.music.is_none() && !rig.pending(id));
+    assert!(rig.server.lock().unwrap().users.iter().any(|user| user.username == "already-there"), "never made by us, and left");
 }
 
 #[test]

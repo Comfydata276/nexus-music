@@ -1,6 +1,7 @@
 //! What is asked of Aurral for requests (3.5.2), and its answers read into this server's own
-//! words. Most is asked as the person who wants it, so that Aurral has it in their name; how
-//! jobs are doing, and taking a shared one back, as the admin.
+//! words. All of it is asked as the person who wants it, so that Aurral has it in their name,
+//! but for three things that take the admin: how everybody's jobs are doing, a job that Aurral
+//! has in another person's name, and no longer watching an album.
 //!
 //! **What shapes it:**
 //! - Asking twice is harmless: Aurral gives the job there is, or says the song is there.
@@ -45,6 +46,8 @@ pub(super) enum Trouble {
     Login,
     /// Taken, but this may not be done.
     NotAllowed,
+    /// What this is about is in another person's name, or no longer runs.
+    NotYours,
     /// Aurral could not tell which one is meant, or knows no songs of it.
     Unclear,
     /// The catalogue behind Aurral gave nothing for it: it is away, or there is no such album.
@@ -127,7 +130,7 @@ impl Aurral<'_> {
         match status {
             200..=299 => Ok((status, body)),
             400 | 422 => Err(Trouble::Unclear),
-            403 => Err(Trouble::NotAllowed),
+            403 => Err(if not_theirs(&body) { Trouble::NotYours } else { Trouble::NotAllowed }),
             404 => Err(Trouble::Missing),
             409 => Err(Trouble::TooLate),
             503 => Err(Trouble::NoCatalogue),
@@ -235,28 +238,34 @@ impl Aurral<'_> {
         Ok(found)
     }
 
-    /// Takes a job back, as the admin: it may be in another person's name.
-    pub(super) async fn cancel_job(&self, admin: Who<'_>, job: &str) -> Result<(), Trouble> {
-        self.ask(admin, Method::POST, &format!("/api/playlists/jobs/{}/cancel", part(job)), b"{}", SMALL_BYTES, ASK_WITHIN).await.map(|_| ())
+    /// Takes a job back.
+    pub(super) async fn cancel_job(&self, who: Who<'_>, job: &str) -> Result<(), Trouble> {
+        self.ask(who, Method::POST, &format!("/api/playlists/jobs/{}/cancel", part(job)), b"{}", SMALL_BYTES, ASK_WITHIN).await.map(|_| ())
     }
 
-    pub(super) async fn cancel_album(&self, admin: Who<'_>, album: &str) -> Result<(), Trouble> {
-        self.ask(admin, Method::POST, &format!("/api/library/albums/{}/cancel", part(album)), b"{}", SMALL_BYTES, ASK_WITHIN).await.map(|_| ())
+    /// Stops what is being fetched of an album: as a person, only what is in their name. Whether
+    /// there was anything.
+    pub(super) async fn cancel_album(&self, who: Who<'_>, album: &str) -> Result<bool, Trouble> {
+        #[derive(Deserialize)]
+        struct Answer { #[serde(rename = "cancelledJobIds")] cancelled: Vec<String> }
+        let (_, reply) = self.ask(who, Method::POST, &format!("/api/library/albums/{}/cancel", part(album)), b"{}", PAGE_BYTES, ASK_WITHIN).await?;
+        serde_json::from_slice(&reply).map(|Answer { cancelled }| !cancelled.is_empty()).map_err(|_| Trouble::Strange)
     }
 
     /// Throws away the file a job is held for, so that it can be stopped. `Missing`: it is not held.
-    pub(super) async fn deny_job(&self, admin: Who<'_>, job: &str) -> Result<(), Trouble> {
-        self.ask(admin, Method::POST, &format!("/api/playlists/jobs/{}/deny", part(job)), b"{}", SMALL_BYTES, ASK_WITHIN).await.map(|_| ())
+    pub(super) async fn deny_job(&self, who: Who<'_>, job: &str) -> Result<(), Trouble> {
+        self.ask(who, Method::POST, &format!("/api/playlists/jobs/{}/deny", part(job)), b"{}", SMALL_BYTES, ASK_WITHIN).await.map(|_| ())
     }
 
-    /// Has Aurral no longer look for what an album lacks. What is there of it stays.
+    /// Has Aurral stop all of an album, and no longer look for what it lacks. What is there of it
+    /// stays. Only the admin may.
     pub(super) async fn unwatch_album(&self, admin: Who<'_>, album: &str) -> Result<(), Trouble> {
         self.ask(admin, Method::PUT, &format!("/api/library/albums/{}", part(album)), br#"{"monitored":false}"#, PAGE_BYTES, ASK_WITHIN).await.map(|_| ())
     }
 
     /// Has Aurral look again for a job that ended without its song.
-    pub(super) async fn retry_job(&self, admin: Who<'_>, job: &str) -> Result<(), Trouble> {
-        self.ask(admin, Method::POST, &format!("/api/playlists/jobs/{}/retry", part(job)), b"{}", SMALL_BYTES, ASK_WITHIN).await.map(|_| ())
+    pub(super) async fn retry_job(&self, who: Who<'_>, job: &str) -> Result<(), Trouble> {
+        self.ask(who, Method::POST, &format!("/api/playlists/jobs/{}/retry", part(job)), b"{}", SMALL_BYTES, ASK_WITHIN).await.map(|_| ())
     }
 
     /// Songs, albums and artists by words.
@@ -339,7 +348,7 @@ impl Aurral<'_> {
         Ok(Found { looked: found.looked, artists: found.artists, ..nothing })
     }
 
-    /// An artist and their albums. An ID nobody has gets a page of nobody's, with no albums.
+    /// An artist and their albums.
     pub(super) async fn artist(&self, who: Who<'_>, id: &Mbid) -> Result<(FoundArtist, Vec<FoundAlbum>), Trouble> {
         #[derive(Deserialize)]
         struct Page {
@@ -349,6 +358,8 @@ impl Aurral<'_> {
         }
         let page: Page = self.get(who, &format!("/api/artists/{}", part(id.as_str())), PAGE_BYTES, CATALOGUE_WITHIN).await?;
         let name = Text::new(&page.name).ok_or(Trouble::Strange)?;
+        // Its way of saying that nobody has this ID.
+        if page.groups.is_empty() && page.name == "Unknown Artist" { return Err(Trouble::Missing); }
         let mut albums: Vec<FoundAlbum> = page.groups.into_iter().filter_map(|group| group.album(Some((id, &name)))).collect();
         self.mark(who, &mut albums).await?;
         let about = page.disambiguation.as_deref().and_then(Text::new);
@@ -426,6 +437,15 @@ impl Aurral<'_> {
         }
         Ok(songs)
     }
+}
+
+/// Which 403 it is: of the two that say whose a job is, one has these words, and the other says
+/// no more than "Forbidden". Every refusal of what a person may do says which permission.
+fn not_theirs(body: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    struct Said { error: String, #[serde(default)] message: Option<String> }
+    serde_json::from_slice::<Said>(body).is_ok_and(|said|
+        said.error == "You can only cancel your own downloads" || said.error == "Forbidden" && said.message.is_none())
 }
 
 /// A job's word, as ours. One that is not known is still looked for, and said in the log.
