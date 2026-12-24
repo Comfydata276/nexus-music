@@ -83,7 +83,7 @@ async fn manage(calls: Calls, headers: HeaderMap, body: Bytes, rebuild: bool) ->
         }
         let session = bearer(&headers).ok_or(Problem::NotSignedIn(NotSignedIn::SessionEnded))?;
         let hash = Fingerprint::of(session.expose_bytes());
-        let head = admin::read::<admin::GetNavidrome>(&body).map_err(|_| Problem::Malformed)?.head;
+        let head = admin::read::<admin::GetMusicAdmin>(&body).map_err(|_| Problem::Malformed)?.head;
         calls.accounts.admin_live(&head.speaks, head.restore, &hash)?;
         let clock = calls.accounts.clock.clone();
         let service = calls.service;

@@ -6,8 +6,8 @@ use std::{collections::HashSet, sync::{Arc, Mutex}, time::Duration};
 use hmac::{Hmac, KeyInit, Mac};
 use nexus_core::nexus::{
     account::{self, AccountId, Email, GrantSecret, Name, RequestId},
-    admin::{self, Action, ChangeNavidrome, CodeDelivery, Denial, NamedChange, NavidromeChange,
-        NavidromeProblem::{self, *}, Refusal, Reply},
+    admin::{self, Action, ChangeMusicAdmin, CodeDelivery, Denial, NamedChange, MusicChange,
+        MusicProblem::{self, *}, Refusal, Reply},
     kept::{Account, GrantIntent, Status},
 };
 use sha2::Sha256;
@@ -57,11 +57,11 @@ fn scope_email() -> Email {
 // secret is derived from the browser's secret and the exact Aurral action,
 // so it cannot be spent on the base action or with a different choice.
 pub(super) fn intent(
-    keeper: &mut Keeper, actor: &Account, change: &NavidromeChange, request_id: RequestId,
+    keeper: &mut Keeper, actor: &Account, change: &MusicChange, request_id: RequestId,
 ) -> Result<GrantIntent, Refusal> {
     let action = match change {
-        NavidromeChange::Add(add) => Action::CreateAccount(add.email.clone()),
-        NavidromeChange::Remove(account) => Action::DeleteAccount(*account),
+        MusicChange::Add(add) => Action::CreateAccount(add.email.clone()),
+        MusicChange::Remove(account) => Action::DeleteAccount(*account),
         _ => Action::CreateAccount(scope_email()),
     };
     let selected = action.target_account().map(|id| target(keeper, actor.state().id.get(), id))
@@ -71,7 +71,7 @@ pub(super) fn intent(
 }
 
 pub(super) fn binding(
-    keeper: &mut Keeper, actor: &Account, address: &str, change: &NavidromeChange,
+    keeper: &mut Keeper, actor: &Account, address: &str, change: &MusicChange,
 ) -> Result<Zeroizing<[u8; 32]>, Refusal> {
     let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(Zeroizing::new(keeper.seal_key()).as_slice()).expect("HMAC key");
     mac.update(b"Nexus Aurral grant binding v1\0");
@@ -79,7 +79,7 @@ pub(super) fn binding(
     mac.update(&keeper.aurral().revision.to_be_bytes());
     if let Some(id) = change.account() {
         // A pending removal belongs to a tombstone and can still be resumed.
-        if matches!(change, NavidromeChange::Resume(_) | NavidromeChange::Abandon(_)) {
+        if matches!(change, MusicChange::Resume(_) | MusicChange::Abandon(_)) {
             let current = keeper.aurral().jobs.get(&id.get()).ok_or(Refusal::NotAllowed(Denial::Conflict))?;
             // Scheduling counters may move while a confirmation is open.
             let operation = serde_json::to_vec(&(&current.kind, &current.username, current.cutoff, current.retain_user))
@@ -111,14 +111,14 @@ pub(super) fn pending_for(keeper: &Keeper, id: AccountId) -> bool {
 
 type KnownAdmin = (u64, String, Zeroizing<String>);
 
-fn saved_admin(keeper: &Keeper, internal: &str) -> Result<KnownAdmin, NavidromeProblem> {
+fn saved_admin(keeper: &Keeper, internal: &str) -> Result<KnownAdmin, MusicProblem> {
     let settings = keeper.aurral();
     let admin = Admin::saved(keeper).map_err(|_| SaveFailed)?.filter(|admin| admin.internal == internal).ok_or(NeedsAdmin)?;
     let password = admin.open(keeper, settings.revision).ok_or(NeedsAdmin)?;
     Ok((settings.revision, admin.name.clone(), password))
 }
 
-pub(super) fn password() -> Result<Zeroizing<String>, NavidromeProblem> {
+pub(super) fn password() -> Result<Zeroizing<String>, MusicProblem> {
     // 192 random bits encoded as 48 lower-case hexadecimal characters.
     let bytes = random::<24>().ok_or(SaveFailed)?;
     let mut text = Zeroizing::new(String::with_capacity(bytes.len() * 2));
@@ -132,7 +132,7 @@ pub(super) fn password() -> Result<Zeroizing<String>, NavidromeProblem> {
 fn start_work(
     keeper: &mut Keeper, account: AccountId, internal: &str, username: String,
     kind: WorkKind,
-) -> Result<Work, NavidromeProblem> {
+) -> Result<Work, MusicProblem> {
     let kept = keeper.load(account.get()).map_err(|_| SaveFailed)?;
     let mut work = Work {
         account: account.get(), restore: keeper.restore(), count: kept.state().music_login,
@@ -148,7 +148,7 @@ fn start_work(
     Ok(work)
 }
 
-fn create_work(keeper: &mut Keeper, account: AccountId, internal: &str, username: Name) -> Result<Work, NavidromeProblem> {
+fn create_work(keeper: &mut Keeper, account: AccountId, internal: &str, username: Name) -> Result<Work, MusicProblem> {
     if pending_for(keeper, account) { return Err(Pending); }
     if !native::valid_username(username.as_str()) { return Err(InvalidName); }
     saved_admin(keeper, internal)?;
@@ -159,7 +159,7 @@ fn create_work(keeper: &mut Keeper, account: AccountId, internal: &str, username
     start_work(keeper, account, internal, username.as_str().to_ascii_lowercase(), kind)
 }
 
-fn remember(keeper: &mut Keeper, work: Work) -> Result<Work, NavidromeProblem> {
+fn remember(keeper: &mut Keeper, work: Work) -> Result<Work, MusicProblem> {
     let mut settings = keeper.aurral().clone();
     settings.queue(work.clone());
     keeper.keep_aurral(settings).map_err(|_| SaveFailed)?;
@@ -168,7 +168,7 @@ fn remember(keeper: &mut Keeper, work: Work) -> Result<Work, NavidromeProblem> {
 
 pub(super) struct Cutoff {
     pub settings: Option<(AccountId, aurral::Settings)>,
-    pub result: Result<Option<Work>, NavidromeProblem>,
+    pub result: Result<Option<Work>, MusicProblem>,
 }
 
 pub(super) fn prepare_cutoff(
@@ -236,41 +236,41 @@ pub(super) fn prepare_cutoff(
 }
 
 enum Plan {
-    Save { change: admin::NavidromeAdmin, revision: u64 },
+    Save { change: admin::MusicAdmin, revision: u64 },
     Done,
-    Work(Result<Option<Work>, NavidromeProblem>, bool),
-    Added(AccountId, account::OneTimeCode, Result<Option<Work>, NavidromeProblem>),
+    Work(Result<Option<Work>, MusicProblem>, bool),
+    Added(AccountId, account::OneTimeCode, Result<Option<Work>, MusicProblem>),
 }
 
 impl Accounts {
-    pub async fn get_aurral(&self, session: account::Session, request: admin::GetNavidrome, passive: bool) -> Answer {
+    pub async fn get_aurral(&self, session: account::Session, request: admin::GetMusicAdmin, passive: bool) -> Answer {
         let internal = self.music.internal.clone();
         let now = (self.clock)();
         self.read_admin_as(session, request.head, passive, move |keeper| {
             let saved = keeper.aurral();
             let name = Admin::saved(keeper).map_err(not_dealt_with)?.and_then(|admin| Name::new(&admin.name));
             let available = saved_admin(keeper, &internal).is_ok();
-            let jobs = saved.jobs.iter().filter_map(|(&id, work)| Some(admin::NavidromeJob {
+            let jobs = saved.jobs.iter().filter_map(|(&id, work)| Some(admin::MusicJob {
                 account: AccountId::new(id)?, name: Name::new(&work.username), waiting: true,
                 cutoff: work.closing(), retained: false,
                 trying_minutes: work.cutoff_since.map_or(0, |since| now.saturating_sub(since) / 60_000),
                 problem: if work.internal != internal { Some(AddressChanged) } else { work.last_problem },
-            })).chain(saved.outcomes.iter().filter_map(|(&id, outcome)| Some(admin::NavidromeJob {
+            })).chain(saved.outcomes.iter().filter_map(|(&id, outcome)| Some(admin::MusicJob {
                 account: AccountId::new(id)?, name: outcome.username.as_deref().and_then(Name::new),
                 waiting: false, cutoff: outcome.cutoff, retained: outcome.retained, trying_minutes: 0, problem: outcome.problem,
             }))).collect();
-            Ok(admin::NavidromeSetting { name, available, pending: admin::NavidromeJobs(jobs) })
+            Ok(admin::MusicAdminSetting { name, available, pending: admin::MusicJobs(jobs) })
         }).await
     }
 
-    pub async fn change_aurral(self: &Arc<Self>, session: account::Session, request: ChangeNavidrome) -> Answer {
+    pub async fn change_aurral(self: &Arc<Self>, session: account::Session, request: ChangeMusicAdmin) -> Answer {
         match self.changing_aurral(session, request).await {
             Ok(result) => result,
             Err(reason) => refused(reason),
         }
     }
 
-    async fn changing_aurral(self: &Arc<Self>, session: account::Session, request: ChangeNavidrome) -> Result<Answer, Refusal> {
+    async fn changing_aurral(self: &Arc<Self>, session: account::Session, request: ChangeMusicAdmin) -> Result<Answer, Refusal> {
         let hash = self.admin_hash(&session, &request.head)?;
         let internal = self.music.internal.clone();
         let head = account::RequestHead { speaks: request.head.speaks, restore: request.head.restore };
@@ -278,7 +278,7 @@ impl Accounts {
         let clock = self.clock.clone();
         let admission = self.admission.clone();
         let running = self.clone();
-        let resuming = matches!(&request.change, NavidromeChange::Resume(_));
+        let resuming = matches!(&request.change, MusicChange::Resume(_));
         let plan = self.desk.ask(move |keeper| {
             let now = clock();
             let (_, device, mut actor) = caller(keeper, &request.head, &hash)?;
@@ -287,7 +287,7 @@ impl Accounts {
             let account::GrantedChange { head, request_id, change, grant } = request;
             let grant = bound_secret(&binding, &grant);
             match change {
-                NavidromeChange::Add(add) => {
+                MusicChange::Add(add) => {
                     let request = admin::Granted { head, request_id, grant, change: admin::NewAccount { email: add.email, name: add.name } };
                     spend(keeper, &request, &hash, now, None, &admission.seen, None)?;
                     let (account, code) = make_account(keeper, &request.change, now)?;
@@ -295,7 +295,7 @@ impl Accounts {
                         .and_then(|work| remember(keeper, work)).map(Some);
                     Ok(Plan::Added(account, code, result))
                 }
-                NavidromeChange::Remove(account) => {
+                MusicChange::Remove(account) => {
                     let request = admin::Granted { head, request_id, grant, change: admin::DeleteTarget { account } };
                     let cutoff = prepare_cutoff(keeper, account, &internal, true, false, now);
                     if cutoff.result.is_err() {
@@ -313,22 +313,22 @@ impl Accounts {
                         change: admin::NewAccount { email: scope_email(), name: Name::new("Aurral").unwrap() } };
                     spend(keeper, &request, &hash, now, None, &admission.seen, None)?;
                     let result = match change {
-                        NavidromeChange::Save(change) => return Ok(Plan::Save { change, revision: keeper.aurral().revision }),
-                        NavidromeChange::Forget(_) => {
+                        MusicChange::Save(change) => return Ok(Plan::Save { change, revision: keeper.aurral().revision }),
+                        MusicChange::Forget(_) => {
                             Admin::forget(keeper, now).map_err(not_dealt_with)?;
                             return Ok(Plan::Done);
                         }
-                        NavidromeChange::Create(create) => create_work(keeper, create.account, &internal, create.username)
+                        MusicChange::Create(create) => create_work(keeper, create.account, &internal, create.username)
                             .and_then(|work| remember(keeper, work)).map(Some),
-                        NavidromeChange::Renew(account) => {
+                        MusicChange::Renew(account) => {
                             if pending_for(keeper, account) { Err(Pending) }
                             else {
                                 renewal(keeper, account, &internal)
                                     .and_then(|work| stage_renewal(keeper, work, now)).map(Some)
                             }
                         }
-                        NavidromeChange::Resume(account) => Ok(keeper.aurral().jobs.get(&account.get()).cloned()),
-                        NavidromeChange::Abandon(account) => {
+                        MusicChange::Resume(account) => Ok(keeper.aurral().jobs.get(&account.get()).cloned()),
+                        MusicChange::Abandon(account) => {
                             if running.music.running.includes(account.get()) {
                                 return Ok(Plan::Work(Err(StillFinishing), false));
                             }
@@ -337,7 +337,7 @@ impl Accounts {
                             }
                             return Ok(Plan::Work(Err(Abandoned), false));
                         }
-                        NavidromeChange::Add(_) | NavidromeChange::Remove(_) => unreachable!(),
+                        MusicChange::Add(_) | MusicChange::Remove(_) => unreachable!(),
                     };
                     Ok(Plan::Work(result, false))
                 }
@@ -380,9 +380,9 @@ impl Accounts {
                 }
             }
             Plan::Work(work, changed) => applied(self.finish_for_page(work, resuming).await.err(), changed),
-            Plan::Added(account, code, work) => answer(Reply::Done(admin::NavidromeAdded {
+            Plan::Added(account, code, work) => answer(Reply::Done(admin::MusicAdded {
                 account, code: CodeDelivery::Issued(code),
-                navidrome: self.finish_for_page(work, false).await.err(),
+                music: self.finish_for_page(work, false).await.err(),
             })),
         };
         Ok(result)
@@ -497,8 +497,8 @@ impl Accounts {
     }
 
     pub(super) async fn finish_for_page(
-        self: &Arc<Self>, work: Result<Option<Work>, NavidromeProblem>, resuming: bool,
-    ) -> Result<(), NavidromeProblem> {
+        self: &Arc<Self>, work: Result<Option<Work>, MusicProblem>, resuming: bool,
+    ) -> Result<(), MusicProblem> {
         let Some(work) = work? else { return Ok(()); };
         let Some(active) = self.music.running.claim(work.account) else { return Err(StillFinishing); };
         let accounts = self.clone();
@@ -570,7 +570,7 @@ impl Accounts {
         }
     }
 
-    async fn complete(&self, work: Work, resuming: bool, _active: Operation) -> Result<(), NavidromeProblem> {
+    async fn complete(&self, work: Work, resuming: bool, _active: Operation) -> Result<(), MusicProblem> {
         let observed = self.remote(&work, resuming).await;
         let failure = observed.as_ref().err().copied();
         let clock = self.clock.clone();
@@ -609,14 +609,14 @@ impl Accounts {
 
     async fn remote(
         &self, work: &Work, resuming: bool,
-    ) -> Result<Option<(String, Zeroizing<String>)>, NavidromeProblem> {
+    ) -> Result<Option<(String, Zeroizing<String>)>, MusicProblem> {
         let Ok(_slot) = self.music.native_slots.try_acquire() else { return Err(Busy); };
         tokio::time::timeout(WORK_WITHIN, self.remote_within(work, resuming)).await.unwrap_or(Err(Unreachable))
     }
 
     async fn remote_within(
         &self, work: &Work, resuming: bool,
-    ) -> Result<Option<(String, Zeroizing<String>)>, NavidromeProblem> {
+    ) -> Result<Option<(String, Zeroizing<String>)>, MusicProblem> {
         let snapshot = work.clone();
         let internal = self.music.internal.clone();
         let prepared = self.desk.ask(move |keeper| {
@@ -695,7 +695,7 @@ fn same_job(current: &Work, previous: &Work) -> bool {
     ) if a == b && current.account == previous.account && current.restore == previous.restore)
 }
 
-fn terminal(work: &Work, reason: NavidromeProblem) -> bool {
+fn terminal(work: &Work, reason: MusicProblem) -> bool {
     match reason {
         UserChanged | Unrecoverable => true,
         NameTaken | InvalidName | Rejected | Incompatible => !work.closing(),
@@ -703,32 +703,32 @@ fn terminal(work: &Work, reason: NavidromeProblem) -> bool {
     }
 }
 
-fn retry(work: &mut Work, now: u64, reason: NavidromeProblem) {
+fn retry(work: &mut Work, now: u64, reason: MusicProblem) {
     work.last_problem = Some(reason);
     let index = usize::from(work.failures).min(RETRY_SECONDS.len() - 1);
     work.failures = work.failures.saturating_add(1);
     work.due = now.saturating_add(RETRY_SECONDS[index] * 1000);
 }
 
-fn settle(keeper: &mut Keeper, work: &Work, reason: Option<NavidromeProblem>, now: u64) -> Result<(), NavidromeProblem> {
+fn settle(keeper: &mut Keeper, work: &Work, reason: Option<MusicProblem>, now: u64) -> Result<(), MusicProblem> {
     let mut settings = keeper.aurral().clone();
     settings.settle(work, reason, now);
     keeper.keep_aurral(settings).map_err(|_| SaveFailed)
 }
 
-fn replace(keeper: &mut Keeper, work: Work) -> Result<(), NavidromeProblem> {
+fn replace(keeper: &mut Keeper, work: Work) -> Result<(), MusicProblem> {
     let mut settings = keeper.aurral().clone();
     settings.jobs.insert(work.account, work);
     keeper.keep_aurral(settings).map_err(|_| SaveFailed)
 }
 
-fn renewal(keeper: &mut Keeper, id: AccountId, internal: &str) -> Result<Work, NavidromeProblem> {
+fn renewal(keeper: &mut Keeper, id: AccountId, internal: &str) -> Result<Work, MusicProblem> {
     saved_admin(keeper, internal)?;
     let (user_id, name) = aurral::owner(keeper, id, internal).map_err(|_| SaveFailed)?.ok_or(UserChanged)?;
     start_work(keeper, id, internal, name, WorkKind::Renew { user_id, candidate: Vec::new(), switching_off: false })
 }
 
-fn stage_renewal(keeper: &mut Keeper, work: Work, now: u64) -> Result<Work, NavidromeProblem> {
+fn stage_renewal(keeper: &mut Keeper, work: Work, now: u64) -> Result<Work, MusicProblem> {
     use nexus_core::nexus::kept::{DataChange, Effects, MusicRecovery, Update};
     let account = keeper.load(work.account).map_err(|_| SaveFailed)?;
     let mut apart = account.apart();
@@ -745,6 +745,6 @@ fn stage_renewal(keeper: &mut Keeper, work: Work, now: u64) -> Result<Work, Navi
     Ok(work)
 }
 
-fn applied(reason: Option<NavidromeProblem>, nexus_changed: bool) -> Answer {
-    answer(Reply::Done(admin::NavidromeApplied { navidrome: reason, nexus_changed }))
+fn applied(reason: Option<MusicProblem>, nexus_changed: bool) -> Answer {
+    answer(Reply::Done(admin::MusicApplied { music: reason, nexus_changed }))
 }

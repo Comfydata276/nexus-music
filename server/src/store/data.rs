@@ -87,25 +87,45 @@ fn in_memory(connection: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Form 1: what the data keeps (design 11): accounts (with C3r's state of each), one-time
-/// codes as keyed fingerprints by the number C3r gives each (C3r's `LiveCode` deadline beside
-/// its number), devices, and each device's one session as a fingerprint (with the fingerprint
-/// of the secret that can only end it, 11); and the
-/// restore number, how far its changes have got, and the latest time a step was written at.
-/// For the slices that bring them, each `REFERENCES accounts (number) ON DELETE CASCADE`, so
-/// that deleting an account takes them in the same step: an account's sealed music login,
-/// bound to the internal address it was checked at (S9; 9.4: its count is the store's, so an older one
-/// a put-back brings does not open), and the backend's music address people use
-/// (`meta.music_public`); its listening events and their count (S12, 13), deleted in the same
-/// step as the account's life moves on (a trigger) unless they are held (12.5); and its
-/// Diagnostics reports (S7, 14); and for requests (S13, written by it through `write_data`):
-/// their jobs and each job's lines, who asked for each release at which Lidarr (`binding`),
-/// with what the history shows of it and whether their ask put it on the list (`placed`, once
-/// set never cleared: only that gives the right to take it off, 16.1),
-/// and what is kept to undo an artist's setting. The switch for requests and the Lidarr key
-/// are authority, and are in the store kept apart alone. No
-/// password, code or session is kept but as a fingerprint; a music login only sealed.
-const FORM_1: &str = "
+/// The first form of the 1.x servers. The gap from 11, the last form of the 0.x servers, is on
+/// purpose: 100 is not 11's next step. An older form is never opened, changed or deleted
+/// ([`older`]); later changes add 101 and on.
+pub const FIRST_FORM: i64 = 100;
+
+/// Form 100: what the data keeps.
+/// - **Accounts** (with core's state of each) with three facts of yearly recap recording
+///   (`recap_told_ms`: when the person was last told recording is on; `recap_off_ms`: the
+///   latest switch-off, never cleared; `recap_compare_out`: 1 once they left comparisons; a
+///   history deletion keeps all three), one-time codes as keyed fingerprints, devices, and each
+///   device's one session as a fingerprint, with that of the secret that can only end it. No
+///   password, code or session is kept but as a fingerprint.
+/// - **Music:** each account's own Aurral login, only sealed, bound to the address it was
+///   checked at (`user_id`, `owner`: the Aurral user this server made for it, and the proof that
+///   it did); the admin login the server acts with, sealed; one half of the recovery key.
+/// - **Listening:** events and their count, deleted in the same step as the account's life
+///   moves on (triggers) unless they are held; each device's name as it was then; and plays kept
+///   without a listener's name, with nothing that ties them to the account that made them.
+/// - **Diagnostics reports.**
+/// - **Requests:** one row for each song or album a person asked for (`what`: its names and
+///   MusicBrainz IDs, as JSON). Written before Aurral is asked, so that a cut loses none; `ask`
+///   is the app's own number for the call and `item` the place in its list, so that a repeat
+///   adds nothing. `job` and `album` are Aurral's numbers for it once it has been asked;
+///   `next_ms` when it is next told or looked at.
+/// - **Shared settings, playlists and queues:** one numbered stream for record edits and queue
+///   saves. Numbers are unsigned eight-byte big-endian blobs. The restore number fences the old
+///   streams; keeping their floors avoids deleting a month's receipts in the restore step.
+/// - **Jams an account has hosted** (`docs/JAMS.md`): written only while a Jam that keeps a
+///   history is on, by `jam::history`, with the server's own clock; read and deleted by the host
+///   alone. `life` is the account's at the Jam's start: what comes late from before a deletion is
+///   refused by it. `complete` is 1 only once the Jam is over and nothing of it is missing.
+///   `actor` is 0 for the host and nobody's number when the player went on by itself;
+///   `participant` is whose pick it was; `pick` is the Jam's own number for it and `song` the
+///   library's. The words in `ended`, `gone` and `what` are the shared library's: one more of
+///   them needs no new form.
+///
+/// Every table of an account's is `REFERENCES accounts (number) ON DELETE CASCADE`: deleting an
+/// account takes them in the same step.
+const FORM_100: &str = "
 CREATE TABLE meta (
     one INTEGER PRIMARY KEY CHECK (one = 1),
     backend BLOB NOT NULL CHECK (length(backend) = 16),
@@ -116,7 +136,9 @@ CREATE TABLE meta (
     restored_at INTEGER,
     restored_from INTEGER,
     music_public TEXT,
-    diagnostics_default INTEGER CHECK (diagnostics_default IN (0, 1))
+    diagnostics_default INTEGER CHECK (diagnostics_default IN (0, 1)),
+    music_apps_since INTEGER NOT NULL DEFAULT 0,
+    music_apps_revision INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 CREATE TABLE accounts (
     number INTEGER PRIMARY KEY CHECK (number > 0),
@@ -140,6 +162,12 @@ CREATE TABLE accounts (
     music_recovery TEXT CHECK (music_recovery IN ('rotate', 'enter')),
     history_held INTEGER NOT NULL CHECK (history_held IN (0, 1)),
     revision INTEGER NOT NULL,
+    recap_notice_version INTEGER NOT NULL DEFAULT 0,
+    recap_notice_accepted_ms INTEGER,
+    recap_bytes INTEGER NOT NULL DEFAULT 0 CHECK (recap_bytes >= 0),
+    recap_told_ms INTEGER,
+    recap_off_ms INTEGER,
+    recap_compare_out INTEGER NOT NULL DEFAULT 0 CHECK (recap_compare_out IN (0, 1)),
     CHECK ((password IS NULL) = (password_salt IS NULL))
 ) STRICT;
 CREATE TABLE codes (
@@ -160,9 +188,13 @@ CREATE TABLE devices (
     first_signed_in INTEGER NOT NULL,
     last_heard INTEGER,
     number INTEGER NOT NULL CHECK (number >= 0),
+    music_address_revision INTEGER,
+    music_address_given_ms INTEGER,
     UNIQUE (account, secret)
 ) STRICT;
 CREATE INDEX devices_by_account ON devices (account);
+CREATE INDEX devices_by_music_address_revision ON devices (music_address_revision)
+    WHERE music_address_revision IS NOT NULL;
 CREATE TABLE sessions (
     device INTEGER PRIMARY KEY REFERENCES devices (id) ON DELETE CASCADE,
     id INTEGER NOT NULL CHECK (id > 0),
@@ -184,8 +216,21 @@ CREATE TABLE music_logins (
     count INTEGER NOT NULL CHECK (count > 0),
     name TEXT NOT NULL,
     sealed BLOB NOT NULL,
-    internal TEXT NOT NULL
+    internal TEXT NOT NULL,
+    user_id TEXT,
+    owner BLOB CHECK (length(owner) = 32)
 ) STRICT;
+CREATE TABLE music_admin (
+    revision INTEGER PRIMARY KEY CHECK (revision > 0),
+    internal TEXT NOT NULL,
+    name TEXT NOT NULL,
+    sealed BLOB NOT NULL
+) STRICT;
+CREATE TABLE music_work_key (
+    one INTEGER PRIMARY KEY CHECK (one = 1),
+    part BLOB NOT NULL CHECK (length(part) = 32)
+) STRICT;
+INSERT INTO music_work_key VALUES (1, randomblob(32));
 CREATE TABLE listening_events (
     row_id INTEGER PRIMARY KEY AUTOINCREMENT,
     account INTEGER NOT NULL REFERENCES accounts (number) ON DELETE CASCADE,
@@ -194,9 +239,17 @@ CREATE TABLE listening_events (
     at_ms INTEGER NOT NULL,
     is_start INTEGER NOT NULL CHECK (is_start IN (0, 1)),
     line TEXT NOT NULL,
+    stream_received_ms INTEGER,
+    stream_address_revision INTEGER,
+    raw_event TEXT,
+    received_ms INTEGER,
     UNIQUE (account, event_id)
 ) STRICT;
 CREATE INDEX listening_recent ON listening_events (account, at_ms DESC, row_id DESC) WHERE is_start = 1;
+CREATE INDEX listening_by_time ON listening_events (at_ms DESC, row_id DESC) WHERE is_start = 1;
+CREATE INDEX listening_stream_received
+    ON listening_events (stream_address_revision, stream_received_ms DESC)
+    WHERE stream_received_ms IS NOT NULL;
 CREATE TABLE listening_totals (
     account INTEGER PRIMARY KEY REFERENCES accounts (number) ON DELETE CASCADE,
     starts INTEGER NOT NULL
@@ -211,6 +264,32 @@ WHEN NEW.life > OLD.life AND NEW.history_held = 0 BEGIN
     DELETE FROM listening_events WHERE account = NEW.number;
     DELETE FROM listening_totals WHERE account = NEW.number;
 END;
+CREATE TABLE listening_device_labels (
+    account INTEGER NOT NULL REFERENCES accounts (number) ON DELETE CASCADE,
+    device INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('pc', 'phone')),
+    PRIMARY KEY (account, device)
+) STRICT;
+CREATE TRIGGER recap_erase_life AFTER UPDATE OF life ON accounts
+WHEN NEW.life > OLD.life AND NEW.history_held = 0 BEGIN
+    DELETE FROM listening_device_labels WHERE account = NEW.number;
+    UPDATE accounts SET recap_bytes = 0 WHERE number = NEW.number;
+END;
+CREATE TABLE removed_listeners (
+    id INTEGER PRIMARY KEY AUTOINCREMENT
+) STRICT;
+CREATE TABLE removed_plays (
+    row_id INTEGER PRIMARY KEY,
+    listener INTEGER NOT NULL REFERENCES removed_listeners (id) ON DELETE CASCADE,
+    at_ms INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    artist TEXT NOT NULL,
+    album TEXT NOT NULL,
+    genres TEXT
+) STRICT;
+CREATE INDEX removed_plays_by_listener ON removed_plays (listener, at_ms DESC, row_id DESC);
+CREATE INDEX removed_plays_by_time ON removed_plays (at_ms DESC, row_id DESC);
 CREATE TABLE diagnostic_reports (
     row_id INTEGER PRIMARY KEY AUTOINCREMENT,
     account INTEGER NOT NULL REFERENCES accounts (number) ON DELETE CASCADE,
@@ -224,101 +303,93 @@ CREATE TABLE diagnostic_reports (
 CREATE INDEX diagnostics_device ON diagnostic_reports (device, row_id DESC);
 CREATE INDEX diagnostics_account ON diagnostic_reports (account, row_id DESC);
 CREATE INDEX diagnostics_expiry ON diagnostic_reports (received_ms, row_id);
-CREATE TABLE requests_jobs (
-    id INTEGER PRIMARY KEY,
-    restore INTEGER NOT NULL,
-    account INTEGER NOT NULL,
-    session INTEGER NOT NULL,
-    request BLOB NOT NULL,
-    change BLOB NOT NULL,
-    work BLOB NOT NULL,
-    stage INTEGER NOT NULL DEFAULT 0,
-    result TEXT,
-    UNIQUE (restore, account, session, request)
-) STRICT;
-CREATE INDEX requests_jobs_stage ON requests_jobs (restore, stage, id);
-CREATE TABLE requests_owners (
-    binding BLOB NOT NULL,
+CREATE TABLE requests (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     account INTEGER NOT NULL REFERENCES accounts (number) ON DELETE CASCADE,
-    release TEXT NOT NULL,
+    ask BLOB NOT NULL CHECK (length(ask) = 8),
+    item INTEGER NOT NULL CHECK (item >= 0),
+    what TEXT NOT NULL,
     asked_ms INTEGER NOT NULL,
-    PRIMARY KEY (binding, account, release)
-) STRICT, WITHOUT ROWID;
-CREATE INDEX requests_owners_release ON requests_owners (binding, release, account);
-CREATE TABLE requests_lines (
-    job INTEGER NOT NULL REFERENCES requests_jobs (id) ON DELETE CASCADE,
-    line INTEGER NOT NULL,
-    progress TEXT NOT NULL,
-    PRIMARY KEY (job, line)
-) STRICT, WITHOUT ROWID;
-CREATE TABLE requests_way_back (
-    id INTEGER PRIMARY KEY,
-    binding BLOB NOT NULL,
-    artist INTEGER NOT NULL,
-    artist_key TEXT NOT NULL,
-    setting TEXT NOT NULL,
-    UNIQUE (binding, artist)
+    state TEXT NOT NULL,
+    open INTEGER NOT NULL CHECK (open IN (0, 1)),
+    why TEXT,
+    album TEXT,
+    group_id TEXT,
+    here INTEGER NOT NULL DEFAULT 0 CHECK (here >= 0),
+    total INTEGER NOT NULL DEFAULT 0 CHECK (total >= 0),
+    tries INTEGER NOT NULL DEFAULT 0 CHECK (tries >= 0),
+    next_ms INTEGER NOT NULL DEFAULT 0,
+    changed_ms INTEGER NOT NULL,
+    UNIQUE (account, ask, item)
 ) STRICT;
-";
-
-/// One change of form: from `form - 1` to `form`, as SQL run in one step.
-#[derive(Debug, Clone, Copy)]
-pub struct Migration {
-    pub form: i64,
-    pub sql: &'static str,
-}
-
-/// Every form this program knows, in order. A later slice adds its own at the end.
-pub const MIGRATIONS: &[Migration] = &[
-    Migration { form: 1, sql: FORM_1 },
-    Migration { form: 2, sql: FORM_2 },
-    Migration {
-        form: 3,
-        sql: "CREATE INDEX listening_by_time ON listening_events(at_ms DESC, row_id DESC) WHERE is_start = 1;",
-    },
-    Migration {
-        form: 4,
-        sql: "ALTER TABLE meta ADD COLUMN lidarr_checked_seal BLOB CHECK (length(lidarr_checked_seal) = 32);",
-    },
-    Migration { form: 5, sql: FORM_5 },
-    Migration {
-        form: 6,
-        sql: FORM_6,
-    },
-    // The event JSON now preserves Start.genres. Older writers silently drop
-    // that field when accepting a batch, so fence them before such rows exist.
-    // The JSON column already holds the payload and earlier rows need no rewrite.
-    Migration { form: 7, sql: "" },
-    Migration { form: 8, sql: FORM_8 },
-    Migration { form: 9, sql: FORM_9 },
-    Migration { form: 10, sql: FORM_10 },
-    Migration { form: 11, sql: FORM_11 },
-];
-
-/// Form 11: yearly recap recording on by default (A2, `briefs/a2-contract.md`), three facts per
-/// account and nothing else. `recap_told_ms`: when the person was last told recording is on (OK
-/// pressed on the one-time notice, set once; or switched on again, moved to then). `recap_off_ms`:
-/// the latest switch-off, never cleared. `recap_compare_out`: 1 once they left comparisons.
-/// The accepted version and time keep their meaning: pressing Accept. A history deletion keeps
-/// all three (no trigger touches them); deleting the account deletes them with its row.
-const FORM_11: &str = "
-ALTER TABLE accounts ADD COLUMN recap_told_ms INTEGER;
-ALTER TABLE accounts ADD COLUMN recap_off_ms INTEGER;
-ALTER TABLE accounts ADD COLUMN recap_compare_out INTEGER NOT NULL DEFAULT 0 CHECK (recap_compare_out IN (0, 1));
-";
-
-/// Form 10: the history of the Jams an account has hosted (`docs/JAMS.md`). One row of
-/// `jams` for each, who came and went, and what was done, in order.
-///
-/// Written only while a Jam that keeps a history is on, by `jam::history`, with the server's own
-/// clock; read and deleted by the host alone. `life` is the account's at the Jam's start: what
-/// comes late from before a deletion is refused by it. `notice` is the number of the words the
-/// host was shown. `complete` is 1 only once the Jam is over and nothing of it is missing. The
-/// words in `ended`, `gone` and `what` have no rule here: they are the shared library's, and one
-/// more of them needs no new form. `actor` is 0 for the host and nobody's number when the player
-/// went on by itself; `participant` is whose pick it was; `pick` is the Jam's own number for it,
-/// which ties its events together, and `song` the library's.
-const FORM_10: &str = "
+CREATE INDEX requests_by_account ON requests (account, id DESC);
+CREATE INDEX requests_open ON requests (next_ms, id) WHERE open = 1;
+CREATE INDEX requests_ended ON requests (changed_ms) WHERE open = 0;
+CREATE TABLE request_jobs (
+    request INTEGER NOT NULL REFERENCES requests (id) ON DELETE CASCADE,
+    job TEXT NOT NULL CHECK (length(job) BETWEEN 1 AND 128),
+    PRIMARY KEY (request, job)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX request_jobs_by_job ON request_jobs (job);
+CREATE TABLE sharing_floors (
+    account INTEGER NOT NULL REFERENCES accounts (number) ON DELETE CASCADE,
+    device INTEGER NOT NULL CHECK (device > 0),
+    restore INTEGER NOT NULL CHECK (restore >= 0),
+    floor BLOB NOT NULL CHECK (length(floor) = 8),
+    PRIMARY KEY (account, device, restore)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE sharing_receipts (
+    account INTEGER NOT NULL,
+    device INTEGER NOT NULL,
+    restore INTEGER NOT NULL,
+    number BLOB NOT NULL CHECK (length(number) = 8),
+    operation INTEGER NOT NULL CHECK (operation IN (0, 1)),
+    digest BLOB NOT NULL CHECK (length(digest) = 32),
+    committed_at INTEGER NOT NULL CHECK (committed_at >= 0),
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    outcome BLOB NOT NULL CHECK (length(outcome) BETWEEN 1 AND 1048576),
+    PRIMARY KEY (account, device, restore, number),
+    FOREIGN KEY (account, device, restore) REFERENCES sharing_floors ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+CREATE INDEX sharing_receipts_by_age ON sharing_receipts (committed_at);
+CREATE TABLE record_state (
+    account INTEGER PRIMARY KEY REFERENCES accounts (number) ON DELETE CASCADE,
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    purged_revision INTEGER NOT NULL DEFAULT 0 CHECK (purged_revision BETWEEN 0 AND revision),
+    purged_changed_at INTEGER NOT NULL DEFAULT 0 CHECK (purged_changed_at >= 0)
+) STRICT;
+CREATE TABLE record_items (
+    account INTEGER NOT NULL REFERENCES record_state (account) ON DELETE CASCADE,
+    key BLOB NOT NULL CHECK (length(key) BETWEEN 1 AND 4096),
+    revision INTEGER NOT NULL CHECK (revision > 0),
+    version BLOB NOT NULL CHECK (length(version) BETWEEN 1 AND 4224),
+    changed_at INTEGER NOT NULL CHECK (changed_at > 0),
+    tombstone_at INTEGER CHECK (tombstone_at >= 0),
+    PRIMARY KEY (account, key),
+    UNIQUE (account, revision)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX record_tombstones_by_age ON record_items (tombstone_at, account)
+    WHERE tombstone_at IS NOT NULL;
+CREATE INDEX record_tombstones_by_account ON record_items (account, tombstone_at, revision)
+    WHERE tombstone_at IS NOT NULL;
+CREATE TABLE device_queues (
+    device INTEGER PRIMARY KEY REFERENCES devices (id) ON DELETE CASCADE,
+    account INTEGER NOT NULL REFERENCES accounts (number) ON DELETE CASCADE,
+    saved_restore INTEGER NOT NULL CHECK (saved_restore >= 0),
+    sounding_at INTEGER CHECK (sounding_at > 0),
+    saved BLOB NOT NULL CHECK (length(saved) BETWEEN 1 AND 1048576)
+) STRICT;
+CREATE INDEX device_queues_by_account ON device_queues (account, saved_restore, sounding_at);
+CREATE TABLE queue_state (
+    account INTEGER PRIMARY KEY REFERENCES accounts (number) ON DELETE CASCADE,
+    revision INTEGER NOT NULL CHECK (revision >= 0),
+    device INTEGER REFERENCES device_queues (device) ON DELETE SET NULL
+) STRICT;
+CREATE INDEX queue_state_by_device ON queue_state (device);
+CREATE TRIGGER queue_authority_removed AFTER UPDATE OF device ON queue_state
+WHEN OLD.device IS NOT NULL AND NEW.device IS NULL BEGIN
+    UPDATE queue_state SET revision = revision + 1 WHERE account = NEW.account;
+END;
 CREATE TABLE jams (
     account INTEGER NOT NULL REFERENCES accounts (number) ON DELETE CASCADE,
     jam BLOB NOT NULL CHECK (length(jam) = 16),
@@ -370,150 +441,23 @@ WHEN NEW.life > OLD.life AND NEW.history_held = 0 BEGIN
 END;
 ";
 
-const FORM_9: &str = "
-ALTER TABLE listening_events ADD COLUMN raw_event TEXT;
-ALTER TABLE listening_events ADD COLUMN received_ms INTEGER;
-ALTER TABLE accounts ADD COLUMN recap_notice_version INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE accounts ADD COLUMN recap_notice_accepted_ms INTEGER;
-ALTER TABLE accounts ADD COLUMN recap_bytes INTEGER NOT NULL DEFAULT 0 CHECK (recap_bytes >= 0);
-CREATE TABLE listening_device_labels (
-    account INTEGER NOT NULL REFERENCES accounts (number) ON DELETE CASCADE,
-    device INTEGER NOT NULL,
-    name TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('pc', 'phone')),
-    PRIMARY KEY (account, device)
-) STRICT;
-CREATE TRIGGER recap_erase_life AFTER UPDATE OF life ON accounts
-WHEN NEW.life > OLD.life AND NEW.history_held = 0 BEGIN
-    DELETE FROM listening_device_labels WHERE account = NEW.number;
-    UPDATE accounts SET recap_bytes = 0 WHERE number = NEW.number;
-END;
-";
+/// One change of form, as SQL run in one step.
+#[derive(Debug, Clone, Copy)]
+pub struct Migration {
+    pub form: i64,
+    pub sql: &'static str,
+}
 
-// Archived plays have no foreign key or other mapping to the account that made them.
-const FORM_8: &str = "
-CREATE TABLE removed_listeners (
-    id INTEGER PRIMARY KEY AUTOINCREMENT
-) STRICT;
-CREATE TABLE removed_plays (
-    row_id INTEGER PRIMARY KEY,
-    listener INTEGER NOT NULL REFERENCES removed_listeners (id) ON DELETE CASCADE,
-    at_ms INTEGER NOT NULL,
-    title TEXT NOT NULL,
-    artist TEXT NOT NULL,
-    album TEXT NOT NULL,
-    genres TEXT
-) STRICT;
-CREATE INDEX removed_plays_by_listener ON removed_plays (listener, at_ms DESC, row_id DESC);
-CREATE INDEX removed_plays_by_time ON removed_plays (at_ms DESC, row_id DESC);
-ALTER TABLE meta ADD COLUMN music_apps_since INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE meta ADD COLUMN music_apps_revision INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE devices ADD COLUMN music_address_revision INTEGER;
-ALTER TABLE devices ADD COLUMN music_address_given_ms INTEGER;
-CREATE INDEX devices_by_music_address_revision ON devices (music_address_revision)
-    WHERE music_address_revision IS NOT NULL;
-ALTER TABLE listening_events ADD COLUMN stream_received_ms INTEGER;
-ALTER TABLE listening_events ADD COLUMN stream_address_revision INTEGER;
-CREATE INDEX listening_stream_received
-    ON listening_events (stream_address_revision, stream_received_ms DESC)
-    WHERE stream_received_ms IS NOT NULL;
-";
+/// Every form this program knows, in order. A later slice adds its own at the end, each one
+/// more than the last.
+pub const MIGRATIONS: &[Migration] = &[Migration { form: FIRST_FORM, sql: FORM_100 }];
 
-// Form 6 keeps managed ownership, sealed admin logins, and one half of the recovery key.
-const FORM_6: &str = "
-ALTER TABLE music_logins ADD COLUMN aurral_id TEXT;
-ALTER TABLE music_logins ADD COLUMN aurral_owner BLOB CHECK (length(aurral_owner) = 32);
-CREATE TABLE aurral_admin (
-    revision INTEGER PRIMARY KEY CHECK (revision > 0),
-    internal TEXT NOT NULL,
-    name TEXT NOT NULL,
-    sealed BLOB NOT NULL
-) STRICT;
-CREATE TABLE aurral_work_key (
-    one INTEGER PRIMARY KEY CHECK (one = 1),
-    part BLOB NOT NULL CHECK (length(part) = 32)
-) STRICT;
-INSERT INTO aurral_work_key VALUES (1, randomblob(32));
-";
-
-/// Form 2 (S13, for the audit's B-M1): the asked history keeps what it shows of each release
-/// (`metadata`) and whether this person's ask put it on the list (`placed`, once set never
-/// cleared). From form 1, as `4097756` made it: rows asked before have empty metadata and no
-/// placement (so no one may take those off by their own right).
-const FORM_2: &str = "
-ALTER TABLE requests_owners ADD COLUMN metadata BLOB NOT NULL DEFAULT x'';
-ALTER TABLE requests_owners ADD COLUMN placed INTEGER NOT NULL DEFAULT 0 CHECK (placed IN (0, 1));
-CREATE TRIGGER requests_owners_placed_stays BEFORE UPDATE OF placed ON requests_owners
-WHEN OLD.placed = 1 AND NEW.placed = 0 BEGIN
-    SELECT RAISE(ABORT, 'a placement once recorded is never cleared');
-END;
-";
-
-/// Form 5 (S15): one numbered stream for record edits and queue saves. Numbers are
-/// unsigned eight-byte big-endian blobs. The restore number fences the old streams.
-/// Keeping their floors avoids deleting a month's receipts in the restore transaction.
-/// The backend id is implicit in the file's own meta row.
-const FORM_5: &str = "
-CREATE TABLE sharing_floors (
-    account INTEGER NOT NULL REFERENCES accounts (number) ON DELETE CASCADE,
-    device INTEGER NOT NULL CHECK (device > 0),
-    restore INTEGER NOT NULL CHECK (restore >= 0),
-    floor BLOB NOT NULL CHECK (length(floor) = 8),
-    PRIMARY KEY (account, device, restore)
-) STRICT, WITHOUT ROWID;
-CREATE TABLE sharing_receipts (
-    account INTEGER NOT NULL,
-    device INTEGER NOT NULL,
-    restore INTEGER NOT NULL,
-    number BLOB NOT NULL CHECK (length(number) = 8),
-    operation INTEGER NOT NULL CHECK (operation IN (0, 1)),
-    digest BLOB NOT NULL CHECK (length(digest) = 32),
-    committed_at INTEGER NOT NULL CHECK (committed_at >= 0),
-    revision INTEGER NOT NULL CHECK (revision >= 0),
-    outcome BLOB NOT NULL CHECK (length(outcome) BETWEEN 1 AND 262144),
-    PRIMARY KEY (account, device, restore, number),
-    FOREIGN KEY (account, device, restore) REFERENCES sharing_floors ON DELETE CASCADE
-) STRICT, WITHOUT ROWID;
-CREATE INDEX sharing_receipts_by_age ON sharing_receipts (committed_at);
-CREATE TABLE record_state (
-    account INTEGER PRIMARY KEY REFERENCES accounts (number) ON DELETE CASCADE,
-    revision INTEGER NOT NULL CHECK (revision >= 0),
-    purged_revision INTEGER NOT NULL DEFAULT 0 CHECK (purged_revision BETWEEN 0 AND revision),
-    purged_changed_at INTEGER NOT NULL DEFAULT 0 CHECK (purged_changed_at >= 0)
-) STRICT;
-CREATE TABLE record_items (
-    account INTEGER NOT NULL REFERENCES record_state (account) ON DELETE CASCADE,
-    key BLOB NOT NULL CHECK (length(key) BETWEEN 1 AND 1024),
-    revision INTEGER NOT NULL CHECK (revision > 0),
-    version BLOB NOT NULL CHECK (length(version) BETWEEN 1 AND 1152),
-    changed_at INTEGER NOT NULL CHECK (changed_at > 0),
-    tombstone_at INTEGER CHECK (tombstone_at >= 0),
-    PRIMARY KEY (account, key),
-    UNIQUE (account, revision)
-) STRICT, WITHOUT ROWID;
-CREATE INDEX record_tombstones_by_age ON record_items (tombstone_at, account)
-    WHERE tombstone_at IS NOT NULL;
-CREATE INDEX record_tombstones_by_account ON record_items (account, tombstone_at, revision)
-    WHERE tombstone_at IS NOT NULL;
-CREATE TABLE device_queues (
-    device INTEGER PRIMARY KEY REFERENCES devices (id) ON DELETE CASCADE,
-    account INTEGER NOT NULL REFERENCES accounts (number) ON DELETE CASCADE,
-    saved_restore INTEGER NOT NULL CHECK (saved_restore >= 0),
-    sounding_at INTEGER CHECK (sounding_at > 0),
-    saved BLOB NOT NULL CHECK (length(saved) BETWEEN 1 AND 262144)
-) STRICT;
-CREATE INDEX device_queues_by_account ON device_queues (account, saved_restore, sounding_at);
-CREATE TABLE queue_state (
-    account INTEGER PRIMARY KEY REFERENCES accounts (number) ON DELETE CASCADE,
-    revision INTEGER NOT NULL CHECK (revision >= 0),
-    device INTEGER REFERENCES device_queues (device) ON DELETE SET NULL
-) STRICT;
-CREATE INDEX queue_state_by_device ON queue_state (device);
-CREATE TRIGGER queue_authority_removed AFTER UPDATE OF device ON queue_state
-WHEN OLD.device IS NOT NULL AND NEW.device IS NULL BEGIN
-    UPDATE queue_state SET revision = revision + 1 WHERE account = NEW.account;
-END;
-";
+/// What is said of data a 0.x server left, which is never read, changed or deleted.
+pub fn older(what: &str) -> String {
+    format!(
+        "{what} was made by a Nexus server older than 1.0. This version starts afresh: it does not read or change older data. Give it two new, empty folders as NEXUS_DATA and NEXUS_STATE, and keep the old ones if you may go back."
+    )
+}
 
 /// The data, open, with its settings set and its form checked.
 pub struct Data {
@@ -593,6 +537,18 @@ fn mark_and_form(connection: &Connection) -> rusqlite::Result<(i64, i64)> {
     Ok((mark, form))
 }
 
+/// Whether the file at `path` is data a 0.x server left, told from its first bytes alone:
+/// SQLite is never asked, since opening a file to read can make others beside it.
+pub fn is_older(path: &Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; 72];
+    if fs::File::open(path).and_then(|mut file| file.read_exact(&mut head)).is_err() {
+        return false;
+    }
+    let number = |at: usize| i64::from(u32::from_be_bytes(head[at..at + 4].try_into().expect("four bytes")));
+    head.starts_with(b"SQLite format 3\0") && number(68) == APPLICATION_ID && (1..FIRST_FORM).contains(&number(60))
+}
+
 /// Says whether a file is the Nexus server's data in a form this program reads: before
 /// anything else is read from it.
 fn check_form(connection: &Connection, what: &str, known: &[Migration]) -> Result<i64, String> {
@@ -608,6 +564,9 @@ fn check_form(connection: &Connection, what: &str, known: &[Migration]) -> Resul
     }
     if form < 1 {
         return Err(format!("{what} is not the Nexus server's data. It is left as it is."));
+    }
+    if form < FIRST_FORM {
+        return Err(older(what));
     }
     Ok(form)
 }
@@ -735,14 +694,6 @@ impl Data {
     /// What the data says of itself.
     pub fn meta(&self) -> rusqlite::Result<Meta> {
         meta_of(&self.connection)
-    }
-
-    /// Whether the exact key seal from the separate store passed its check.
-    pub fn lidarr_checked(&self, stamp: &[u8; 32]) -> rusqlite::Result<bool> {
-        self.connection.query_row(
-            "SELECT lidarr_checked_seal IS ?1 FROM meta WHERE one = 1",
-            [stamp.as_slice()], |row| row.get(0),
-        )
     }
 
     /// Every account's email, by number.
@@ -1053,8 +1004,6 @@ pub enum Change<'a> {
     MusicPublic { address: &'a str, at: u64 },
     /// The admin's default for Diagnostics (14), backend-wide (`hello` says it). `persist` only.
     DiagnosticsDefault { on: bool },
-    /// The identifier of a checked key seal, or none after an unchecked save.
-    LidarrChecked { stamp: Option<[u8; 32]> },
 }
 
 impl std::fmt::Debug for Change<'_> {
@@ -1078,7 +1027,6 @@ impl std::fmt::Debug for Change<'_> {
             Change::MusicLogin { account, install, .. } => f.debug_struct("MusicLogin").field("account", account).field("count", &install.binding.count).finish_non_exhaustive(),
             Change::MusicPublic { .. } => f.debug_struct("MusicPublic").finish_non_exhaustive(),
             Change::DiagnosticsDefault { on } => f.debug_struct("DiagnosticsDefault").field("on", on).finish(),
-            Change::LidarrChecked { .. } => f.debug_struct("LidarrChecked").finish_non_exhaustive(),
         }
     }
 }
@@ -1322,13 +1270,13 @@ impl Change<'_> {
                 step.execute("DELETE FROM codes WHERE account = ?1 AND (?2 IS NULL OR number != ?2)", params![number(account)?, keep.map(number).transpose()?])?;
             }
             Change::ManagedMusicOwner { account, id, proof } => {
-                step.execute("UPDATE music_logins SET aurral_id = ?2, aurral_owner = ?3 WHERE account = ?1", params![number(account)?, id, proof.as_slice()])?;
+                step.execute("UPDATE music_logins SET user_id = ?2, owner = ?3 WHERE account = ?1", params![number(account)?, id, proof.as_slice()])?;
             }
             Change::MusicLogin { account, install } => {
                 let binding = &install.binding;
                 step.execute(
                     "INSERT INTO music_logins (account, count, name, sealed, internal) VALUES (?1, ?2, ?3, ?4, ?5)
-                     ON CONFLICT (account) DO UPDATE SET count = excluded.count, name = excluded.name, sealed = excluded.sealed, internal = excluded.internal, aurral_id = NULL, aurral_owner = NULL",
+                     ON CONFLICT (account) DO UPDATE SET count = excluded.count, name = excluded.name, sealed = excluded.sealed, internal = excluded.internal, user_id = NULL, owner = NULL",
                     params![number(account)?, number(binding.count)?, binding.name.as_str(), install.sealed.as_bytes(), binding.internal.as_str()],
                 )?;
             }
@@ -1341,10 +1289,6 @@ impl Change<'_> {
             }
             Change::DiagnosticsDefault { on } => {
                 step.execute("UPDATE meta SET diagnostics_default = ?1 WHERE one = 1", [i64::from(on)])?;
-            }
-            Change::LidarrChecked { stamp } => {
-                step.execute("UPDATE meta SET lidarr_checked_seal = ?1 WHERE one = 1",
-                    [stamp.as_ref().map(|bytes| bytes.as_slice())])?;
             }
             Change::Restore { restore, at, from, wall_at } => {
                 step.execute("DELETE FROM sessions", [])?;

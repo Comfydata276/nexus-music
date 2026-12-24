@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use axum::http::Method;
 use base64::Engine;
-use nexus_core::nexus::{account::MusicSalt, admin::NavidromeProblem::{self, *}, music::SaltedToken};
+use nexus_core::nexus::{account::MusicSalt, admin::MusicProblem::{self, *}, music::SaltedToken};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -91,7 +91,7 @@ pub struct SessionCache {
 }
 
 impl SessionCache {
-    pub async fn login(&mut self, api: &Native<'_>, name: &str, password: &str) -> Result<Login, NavidromeProblem> {
+    pub async fn login(&mut self, api: &Native<'_>, name: &str, password: &str) -> Result<Login, MusicProblem> {
         if self.retry_at.is_some_and(|until| Instant::now() < until) {
             return Err(Busy);
         }
@@ -104,7 +104,7 @@ impl SessionCache {
 
     pub async fn admin(
         &mut self, api: &Native<'_>, revision: u64, name: &str, password: &str,
-    ) -> Result<&Login, NavidromeProblem> {
+    ) -> Result<&Login, MusicProblem> {
         if !self.signed_in.as_ref().is_some_and(|(saved, at, _)| *saved == revision && at.elapsed() < SIGNED_IN_FOR) {
             // The last sign-in's token would live 30 days in Aurral.
             if let Some((_, _, old)) = self.signed_in.take() { api.sign_out(&old).await; }
@@ -117,7 +117,7 @@ impl SessionCache {
 }
 
 impl Native<'_> {
-    pub async fn login(&self, name: &str, password: &str) -> Result<Login, NavidromeProblem> {
+    pub async fn login(&self, name: &str, password: &str) -> Result<Login, MusicProblem> {
         #[derive(serde::Serialize)]
         struct Credentials<'a> { username: &'a str, password: &'a str }
         #[derive(Deserialize)]
@@ -151,7 +151,7 @@ impl Native<'_> {
 
     async fn request(
         &self, who: As<'_>, path: &str, method: Method, body: &[u8],
-    ) -> Result<(u16, Vec<u8>), NavidromeProblem> {
+    ) -> Result<(u16, Vec<u8>), MusicProblem> {
         match self.client.native(self.address, path, method, Some(&who.header()), body).await {
             None => Err(Unreachable),
             Some((401 | 403, _)) => Err(LoginRefused),
@@ -161,13 +161,13 @@ impl Native<'_> {
         }
     }
 
-    async fn users(&self, login: &Login) -> Result<Vec<User>, NavidromeProblem> {
+    async fn users(&self, login: &Login) -> Result<Vec<User>, MusicProblem> {
         let (status, body) = self.request(As::SignedIn(login), "/api/users", Method::GET, &[]).await?;
         if status != 200 { return Err(Incompatible); }
         serde_json::from_slice(&body).map_err(|_| Incompatible)
     }
 
-    pub async fn check_admin(&self, login: &Login) -> Result<(), NavidromeProblem> {
+    pub async fn check_admin(&self, login: &Login) -> Result<(), MusicProblem> {
         match self.users(login).await?.iter().find(|user| user.id.to_string() == login.id) {
             Some(user) if user.admin() && user.active() => Ok(()),
             _ => Err(Incompatible),
@@ -176,7 +176,7 @@ impl Native<'_> {
 
     /// Makes a user who may listen, keep playlists and ask for music, and nothing else,
     /// whatever Aurral gives a new user by itself.
-    pub async fn create(&self, login: &Login, username: &str, password: &str) -> Result<String, NavidromeProblem> {
+    pub async fn create(&self, login: &Login, username: &str, password: &str) -> Result<String, MusicProblem> {
         #[derive(serde::Serialize)]
         struct NewUser<'a> { username: &'a str, password: &'a str, role: &'static str, permissions: Value }
         let body = Zeroizing::new(serde_json::to_vec(&NewUser {
@@ -197,7 +197,7 @@ impl Native<'_> {
 
     /// Whose a name and password are, if they are anybody's: how a user this server made is
     /// known again after an answer was lost.
-    pub async fn whose(&self, username: &str, password: &str) -> Result<Option<String>, NavidromeProblem> {
+    pub async fn whose(&self, username: &str, password: &str) -> Result<Option<String>, MusicProblem> {
         #[derive(Deserialize)]
         struct Me { user: User }
         match self.request(As::Person { name: username, password }, "/api/auth/me", Method::GET, &[]).await {
@@ -213,7 +213,7 @@ impl Native<'_> {
         }
     }
 
-    async fn managed(&self, login: &Login, id: &str, name: &str) -> Result<Option<User>, NavidromeProblem> {
+    async fn managed(&self, login: &Login, id: &str, name: &str) -> Result<Option<User>, MusicProblem> {
         if id == login.id || !valid_id(id) { return Err(UserChanged); }
         match self.users(login).await?.into_iter().find(|user| user.id.to_string() == id) {
             Some(user) if user.username.eq_ignore_ascii_case(name) && !user.admin() => Ok(Some(user)),
@@ -224,7 +224,7 @@ impl Native<'_> {
 
     /// Check that the password installed through Aurral's own API actually works
     /// through the Subsonic API the apps use.
-    pub async fn verify_password(&self, username: &str, password: &str) -> Result<(), NavidromeProblem> {
+    pub async fn verify_password(&self, username: &str, password: &str) -> Result<(), MusicProblem> {
         let mut salt = [0u8; 32];
         getrandom::fill(&mut salt).map_err(|_| SaveFailed)?;
         let pair = SaltedToken::from_password(password.as_bytes(), MusicSalt::from_random(salt));
@@ -244,12 +244,12 @@ impl Native<'_> {
         Err(Uncertain)
     }
 
-    pub async fn confirm_created(&self, login: &Login, id: &str, name: &str) -> Result<(), NavidromeProblem> {
+    pub async fn confirm_created(&self, login: &Login, id: &str, name: &str) -> Result<(), MusicProblem> {
         self.managed(login, id, name).await?.map(|_| ()).ok_or(UserChanged)
     }
 
     /// A new password for a user of ours. Aurral drops its keeping of the old one with it.
-    pub async fn renew(&self, login: &Login, id: &str, name: &str, password: &str) -> Result<(), NavidromeProblem> {
+    pub async fn renew(&self, login: &Login, id: &str, name: &str, password: &str) -> Result<(), MusicProblem> {
         #[derive(serde::Serialize)]
         struct NewPassword<'a> { password: &'a str }
         self.managed(login, id, name).await?.ok_or(UserChanged)?;
@@ -267,7 +267,7 @@ impl Native<'_> {
         Ok(())
     }
 
-    pub async fn remove(&self, login: &Login, id: &str, name: &str) -> Result<(), NavidromeProblem> {
+    pub async fn remove(&self, login: &Login, id: &str, name: &str) -> Result<(), MusicProblem> {
         if self.managed(login, id, name).await?.is_none() { return Ok(()); }
         let (status, body) = self.request(As::SignedIn(login), &format!("/api/users/{id}"), Method::DELETE, &[]).await?;
         match status {
@@ -283,7 +283,7 @@ impl Native<'_> {
 /// "Download music", which its requests ask for.
 fn permissions() -> Value {
     json!({
-        "accessPlaylists": true, "accessFlows": false, "addArtist": true, "addAlbum": true,
+        "accessPlaylists": true, "accessFlows": true, "addArtist": true, "addAlbum": true,
         "changeMonitoring": false, "editArtistMetadata": false, "editAlbumMetadata": false, "shareFiles": false,
         "deleteArtist": false, "deleteAlbum": false, "deleteTrack": false,
     })

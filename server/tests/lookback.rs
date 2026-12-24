@@ -601,7 +601,6 @@ fn cache_is_evicted_immediately_on_history_delete_and_second_account_isolated() 
         clock,
         backend,
         music: MusicSide::new(MusicClient::from_this_machine().0, "http://aurral:3001".into()),
-        lidarr: None,
     });
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let (ready, bound) = std::sync::mpsc::channel();

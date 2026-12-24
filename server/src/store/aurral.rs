@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce, aead::{Aead, Payload}};
 use nexus_core::nexus::{
     account::{AccountId, Name},
-    admin::NavidromeProblem,
+    admin::MusicProblem,
     kept::{DataChange, Effects, MusicRecovery, Status, Update},
     music::{CredentialBinding, MusicInstallation, NONCE_BYTES, SealingKey},
 };
@@ -38,12 +38,12 @@ impl Settings {
         self.jobs.insert(work.account, work);
     }
 
-    pub fn settle(&mut self, work: &Work, problem: Option<NavidromeProblem>, now: u64) {
+    pub fn settle(&mut self, work: &Work, problem: Option<MusicProblem>, now: u64) {
         self.jobs.remove(&work.account);
         self.note(work.account, Some(work.username.clone()), work.closing(), work.retain_user && problem.is_none(), problem, now);
     }
 
-    pub fn note(&mut self, account: u64, username: Option<String>, cutoff: bool, retained: bool, problem: Option<NavidromeProblem>, now: u64) {
+    pub fn note(&mut self, account: u64, username: Option<String>, cutoff: bool, retained: bool, problem: Option<MusicProblem>, now: u64) {
         if self.outcomes.len() >= 100 && !self.outcomes.contains_key(&account)
             && let Some((&oldest, _)) = self.outcomes.iter().min_by_key(|(_, outcome)| outcome.at) {
             self.outcomes.remove(&oldest);
@@ -57,7 +57,7 @@ pub(crate) struct Outcome {
     pub username: Option<String>,
     pub cutoff: bool,
     pub retained: bool,
-    pub problem: Option<NavidromeProblem>,
+    pub problem: Option<MusicProblem>,
     at: u64,
 }
 
@@ -89,7 +89,7 @@ pub(crate) struct Work {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cutoff_since: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_problem: Option<NavidromeProblem>,
+    pub last_problem: Option<MusicProblem>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,7 +107,7 @@ impl Admin {
     pub fn saved(keeper: &Keeper) -> Result<Option<Self>, ()> {
         let revision = i64::try_from(keeper.aurral().revision).map_err(|_| ())?;
         keeper.data().connection().query_row(
-            "SELECT internal, name, sealed FROM aurral_admin WHERE revision = ?1", [revision],
+            "SELECT internal, name, sealed FROM music_admin WHERE revision = ?1", [revision],
             |row| Ok(Self { internal: row.get(0)?, name: row.get(1)?, sealed: row.get(2)? }),
         ).optional().map_err(|_| ())
     }
@@ -120,8 +120,8 @@ impl Admin {
         // Leave the current seal in place until the new seal is committed and
         // the apart store has published its revision.
         keeper.write_data(now, |tx| {
-            tx.execute("DELETE FROM aurral_admin WHERE revision != ?1", [old])?;
-            tx.execute("INSERT INTO aurral_admin VALUES (?1, ?2, ?3, ?4)",
+            tx.execute("DELETE FROM music_admin WHERE revision != ?1", [old])?;
+            tx.execute("INSERT INTO music_admin VALUES (?1, ?2, ?3, ?4)",
                 rusqlite::params![version, internal, name, sealed])?;
             Ok(((), true))
         }).map_err(|_| ())?;
@@ -141,7 +141,7 @@ impl Admin {
 
     fn remove_retired(keeper: &mut Keeper, current: i64, now: u64) -> Result<(), ()> {
         keeper.write_data(now, |tx| {
-            let removed = tx.execute("DELETE FROM aurral_admin WHERE revision != ?1", [current])?;
+            let removed = tx.execute("DELETE FROM music_admin WHERE revision != ?1", [current])?;
             Ok(((), removed > 0))
         }).map_err(|_| ())
     }
@@ -202,7 +202,7 @@ fn binding(keeper: &Keeper, purpose: &str, revision: u64, account: u64, internal
 // seal key are in the apart store. The other key input is in SQLite.
 fn work_key(keeper: &Keeper) -> Option<Zeroizing<[u8; 32]>> {
     let part = Zeroizing::new(keeper.data().connection().query_row(
-        "SELECT part FROM aurral_work_key WHERE one = 1", [], |row| row.get::<_, [u8; 32]>(0),
+        "SELECT part FROM music_work_key WHERE one = 1", [], |row| row.get::<_, [u8; 32]>(0),
     ).ok()?);
     let mut mac = <Hmac<Sha256> as MacKeyInit>::new_from_slice(Zeroizing::new(keeper.seal_key()).as_slice()).expect("HMAC key");
     mac.update(b"Nexus Aurral recovery key v1\0");
@@ -240,7 +240,7 @@ pub(crate) fn owner(keeper: &mut Keeper, account: AccountId, internal: &str) -> 
     let account = i64::try_from(account.get()).map_err(|_| ())?;
     let count = i64::try_from(state.music_login).map_err(|_| ())?;
     let saved: Option<(String, String, [u8; 32])> = keeper.data().connection().query_row(
-        "SELECT aurral_id, name, aurral_owner FROM music_logins WHERE account = ?1 AND count = ?2 AND internal = ?3 AND aurral_id IS NOT NULL AND aurral_owner IS NOT NULL",
+        "SELECT user_id, name, owner FROM music_logins WHERE account = ?1 AND count = ?2 AND internal = ?3 AND user_id IS NOT NULL AND owner IS NOT NULL",
         rusqlite::params![account, count, internal], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).optional().map_err(|_| ())?;
     let Some((id, name, proof)) = saved else { return Ok(None); };
@@ -416,7 +416,7 @@ mod tests {
         let work = intent(&mut keeper, account, &candidate, Some("7"));
         install(&mut keeper, &work, "7", &candidate, NOW).unwrap();
         keeper.data().connection().execute(
-            "UPDATE music_logins SET name = 'other', aurral_id = '8'", [],
+            "UPDATE music_logins SET name = 'other', user_id = '8'", [],
         ).unwrap();
         assert!(owner(&mut keeper, account, INTERNAL).unwrap().is_none());
     }

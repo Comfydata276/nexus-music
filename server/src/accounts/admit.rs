@@ -458,8 +458,8 @@ mod tests {
         }
         // Every route of the backend's is one of these; a route added later under the admin's
         // calls is the page's without saying so.
-        assert_eq!(Route::new(admin::SET_LIDARR, "POST", 1).callers, Callers::Page);
-        assert_eq!(Route::new("/nexus/api/requests/ask", "POST", 1).callers, Callers::App);
+        assert_eq!(Route::new(admin::CHANGE_MUSIC_ADMIN, "POST", 1).callers, Callers::Page);
+        assert_eq!(Route::new("/nexus/api/asks", "POST", 1).callers, Callers::App);
         assert_eq!(Route::new("/nexus/api/administer", "POST", 1).callers, Callers::App);
     }
 

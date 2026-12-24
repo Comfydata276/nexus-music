@@ -176,7 +176,6 @@ impl Rig {
             clock,
             backend,
             music: MusicSide::new(MusicClient::trusting(tokio_rustls::rustls::RootCertStore::empty()), "http://127.0.0.1:9".into()),
-            lidarr: None,
         });
         let listener = serve::listen(([127, 0, 0, 1], 0).into()).unwrap();
         if name == "jam-heard" {

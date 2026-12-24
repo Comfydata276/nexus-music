@@ -3,9 +3,6 @@
 
 use super::receipt::Purpose;
 use super::*;
-use crate::nexus::admin::{
-    InternalAddress, LIDARR_NONCE_BYTES, LidarrBinding, LidarrKey, LidarrKeyCheck, LidarrSealingKey, SealedLidarrKey,
-};
 use crate::nexus::music::{MusicInstallation, VerifiedLogin};
 use std::collections::BTreeMap;
 
@@ -132,13 +129,6 @@ pub enum DataChange {
     InstallMusicLogin(MusicInstallation),
     /// The target account's switch and its successor revision for the data write.
     SetRequestsEnabled { enabled: bool, revision: u64 },
-    /// Write the new revision and seal to the apart store with the spent grant.
-    /// The data transaction may record the check for this revision.
-    InstallLidarrKey {
-        binding: LidarrBinding,
-        sealed: SealedLidarrKey,
-        check: LidarrKeyCheck,
-    },
 }
 
 impl fmt::Debug for DataChange {
@@ -156,7 +146,6 @@ impl fmt::Debug for DataChange {
             Self::ApplyAdmin { .. } => "ApplyAdmin",
             Self::InstallMusicLogin(_) => "InstallMusicLogin",
             Self::SetRequestsEnabled { .. } => "SetRequestsEnabled",
-            Self::InstallLidarrKey { .. } => "InstallLidarrKey",
         })
     }
 }
@@ -819,16 +808,6 @@ impl MusicAuthorization {
     }
 }
 
-/// A consumed page grant for one exact key and current endpoint revision.
-pub struct LidarrAuthorization {
-    actor: Scope,
-    session: SessionId,
-    granted: u64,
-    request_id: RequestId,
-    binding: LidarrBinding,
-    fingerprint: Fingerprint,
-}
-
 impl Turn<'_> {
     pub fn check_sign_in(
         self,
@@ -1412,81 +1391,6 @@ impl Turn<'_> {
         }
     }
 
-    /// Consume the exact grant before a credential-bearing connection is made.
-    pub fn authorize_lidarr(
-        &mut self,
-        bearer: Bearer<'_>,
-        current: &LidarrBinding,
-        key: &LidarrKey,
-    ) -> Result<LidarrAuthorization, Denied> {
-        let session = self.admin_session(&bearer)?;
-        if current.backend != self.account.state.backend {
-            return Err(Denied::WrongPurpose);
-        }
-        let actor = self.account.scope(bearer.device)?;
-        let grant = self.consume_leave(
-            bearer,
-            LeaveFor::Admin {
-                action: AdminAction::lidarr(key, current),
-                target: AdminTarget::Backend,
-            },
-        )?;
-        Ok(LidarrAuthorization {
-            actor,
-            session,
-            granted: grant.granted,
-            request_id: grant.intent.request_id,
-            binding: current.clone(),
-            fingerprint: key.fingerprint().clone(),
-        })
-    }
-
-    /// Install the key only while the consumed grant's authority and endpoint
-    /// revision are still current.
-    pub fn install_lidarr(
-        mut self,
-        bearer: Bearer<'_>,
-        authorized: LidarrAuthorization,
-        current: &LidarrBinding,
-        key: &LidarrKey,
-        check: LidarrKeyCheck,
-        sealing: &LidarrSealingKey,
-        nonce: [u8; LIDARR_NONCE_BYTES],
-    ) -> Result<(), Denied> {
-        let session = self.admin_session(&bearer)?;
-        if self.account.scope(bearer.device)? != authorized.actor
-            || session != authorized.session
-            || bearer.grant.map(|grant| grant.request_id) != Some(authorized.request_id)
-            || !within(authorized.granted, self.now, PASSWORD_LEAVE_MS)
-        {
-            return Err(Denied::LeaveRequired);
-        }
-        if *current != authorized.binding || *key.fingerprint() != authorized.fingerprint {
-            return Err(Denied::WrongPurpose);
-        }
-        let binding = LidarrBinding { revision: next(current.revision)?, ..current.clone() };
-        let sealed = sealing.seal(&binding, key, nonce).ok_or(Denied::WrongPurpose)?;
-        *self.change = DataChange::InstallLidarrKey { binding, sealed, check };
-        Ok(())
-    }
-
-    /// Apply a local key installation within one writer turn. The HTTP setter
-    /// uses separate authorization and installation around its upstream check.
-    pub fn set_lidarr(
-        mut self,
-        bearer: Bearer<'_>,
-        current: &LidarrBinding,
-        key: &LidarrKey,
-        sealing: &LidarrSealingKey,
-        nonce: [u8; LIDARR_NONCE_BYTES],
-    ) -> Result<(), Denied> {
-        let authorized = self.authorize_lidarr(Bearer {
-            device: bearer.device, hash: bearer.hash,
-            grant: bearer.grant.as_ref().map(|grant| GrantUse { request_id: grant.request_id, secret: grant.secret }),
-        }, current, key)?;
-        self.install_lidarr(bearer, authorized, current, key, LidarrKeyCheck::Unreachable, sealing, nonce)
-    }
-
     /// Load the target and its current switch revision under the same writer
     /// lock used to apply the effects. A stale switch grant cannot be spent.
     pub fn set_requests_enabled(
@@ -1521,7 +1425,7 @@ impl Turn<'_> {
         self.admin_session(&bearer)?;
         if matches!(
             action,
-            AdminAction::MusicLoginChanged | AdminAction::SetLidarr { .. } | AdminAction::SetRequests { .. }
+            AdminAction::MusicLoginChanged | AdminAction::SetRequests { .. }
         ) {
             return Err(Denied::WrongPurpose);
         }
@@ -1625,26 +1529,14 @@ pub enum AdminAction {
     SetMusicAddress(MusicAddress),
     SetDiagnosticsDefault(bool),
     SetRequests { enabled: bool, revision: u64 },
-    SetLidarr {
-        fingerprint: Fingerprint,
-        address: InternalAddress,
-        revision: u64,
-    },
 }
 
 impl AdminAction {
-    pub(in crate::nexus) fn lidarr(key: &LidarrKey, current: &LidarrBinding) -> Self {
-        Self::SetLidarr {
-            fingerprint: key.fingerprint().clone(),
-            address: current.address.clone(),
-            revision: current.revision,
-        }
-    }
 
     fn matches_target(&self, target: &AdminTarget, selected: &AccountState, other: bool) -> bool {
         match self {
             Self::CreateAccount => matches!(target, AdminTarget::NewAccount(_)) && !other,
-            Self::SetMusicAddress(_) | Self::SetDiagnosticsDefault(_) | Self::SetLidarr { .. } | Self::DeleteRemovedHistory(_) => {
+            Self::SetMusicAddress(_) | Self::SetDiagnosticsDefault(_) | Self::DeleteRemovedHistory(_) => {
                 *target == AdminTarget::Backend && !other
             }
             _ => *target == selected.admin_target(),
@@ -1720,7 +1612,7 @@ fn admin_change(
             }
         }
         AdminAction::ForceOut(device) => force_out(account, device, music)?,
-        AdminAction::MusicLoginChanged | AdminAction::SetLidarr { .. } => {
+        AdminAction::MusicLoginChanged => {
             return Err(Denied::WrongPurpose);
         }
         AdminAction::SetRequests { enabled, revision } => {

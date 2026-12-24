@@ -19,6 +19,8 @@ use nexus_music_server::store::keeper::{self, Failed, Keeper, Started};
 use nexus_core::nexus::compare;
 use nexus_music_server::store::{apart, copies, crash};
 
+#[path = "x2/fresh.rs"]
+mod fresh;
 #[path = "x2/jams.rs"]
 mod jams;
 #[path = "x2/sharing.rs"]
@@ -479,7 +481,6 @@ fn run(scenario: &str, root: &Root) -> Result<(), String> {
         "a password reset" => administer(&mut keeper(), &ids, AdminAction::ResetPassword, BOB, &[Change::Code { account: BOB, number: 2, code: &[45; 32], made_at: now, until: now + CODE_LIFETIME_MS }], now).map_err(failed),
         "a device heard from" => keeper().heard(ids.b1, now + 2 * MINUTE).map_err(failed),
         "requests switched off" => switch_requests(&mut keeper(), &ids, BOB, false, now).map_err(failed),
-        "a Lidarr key set" => set_lidarr_key(&mut keeper(), &ids, LIDARR_KEY, now).map_err(failed),
         "an event kept" => an_event(&mut keeper(), BOB, ids.b1, 3, now).map(|_| ()).map_err(failed),
         "a large account made" => keeper().make_account("large@example.org", &"L".repeat(40 * 1024), false, None, now).map(|_| ()).map_err(failed),
         "an older copy found at a start" => Keeper::open(&root.state(), &root.data(), now).map(|(keeper, _)| keeper.close()).map_err(|why| why.0),
@@ -506,7 +507,6 @@ fn run(scenario: &str, root: &Root) -> Result<(), String> {
             let known: Vec<Migration> = data::MIGRATIONS.iter().copied().chain([NEXT_FORM]).collect();
             Data::open_with(&root.data(), now, &known).map(|_| ())
         }
-        "the form brought forward" | "the form 4 upgrade" => Keeper::open(&root.state(), &root.data(), now).map(|(keeper, _)| keeper.close()).map_err(|why| why.0),
         other => Err(format!("no scenario {other}")),
     }
 }
@@ -1203,12 +1203,12 @@ fn a_database_from_a_newer_version_is_refused_before_anything_else_is_read() {
     world(&root);
     {
         let connection = rusqlite::Connection::open(data::place(&root.data())).unwrap();
-        connection.execute_batch("PRAGMA user_version = 99; PRAGMA journal_mode = DELETE;").unwrap();
+        connection.execute_batch(&format!("PRAGMA user_version = {}; PRAGMA journal_mode = DELETE;", data::FORM + 1)).unwrap();
     }
     let before = fs::read(data::place(&root.data())).unwrap();
     let store_before = fs::read(apart::place(&root.state())).unwrap();
     let why = unlocked(|| Keeper::open(&root.state(), &root.data(), T0 + 5 * MINUTE)).err().unwrap();
-    assert!(why.0.contains("form 99, made by a newer Nexus server") && why.0.contains("Nothing was read from it or changed"), "{why}");
+    assert!(why.0.contains(&format!("form {}, made by a newer Nexus server", data::FORM + 1)) && why.0.contains("Nothing was read from it or changed"), "{why}");
     assert_eq!(fs::read(data::place(&root.data())).unwrap(), before);
     assert_eq!(fs::read(apart::place(&root.state())).unwrap(), store_before);
     let why = unlocked(|| keeper::put_back(&root.state(), &root.data(), &data::place(&root.data()), T0 + 5 * MINUTE)).err().unwrap();
@@ -2345,13 +2345,6 @@ fn the_owners_recovery_keeps_only_the_new_code_and_no_password() {
 
 // ---- Requests through the server (S13): the authority the store keeps apart ----
 
-const LIDARR: &str = "http://lidarr.example.test:8686";
-const LIDARR_KEY: &str = "a-made-up-lidarr-key";
-
-fn lidarr_address(text: &str) -> nexus_core::nexus::admin::InternalAddress {
-    nexus_core::nexus::admin::InternalAddress::new(text).unwrap()
-}
-
 /// The admin's grant for a change to the backend or an account, then the change; the grant
 /// was given before (`grant_for`).
 fn grant_for(keeper: &mut Keeper, ids: &Ids, action: AdminAction, target: AdminTarget, now: u64) -> Result<(), Failed> {
@@ -2368,28 +2361,6 @@ fn switch_requests(keeper: &mut Keeper, ids: &Ids, account: u64, enabled: bool, 
     root.request(restore, clock, |turn| turn.set_requests_enabled(bearer(ids.root, &held), AccountId::new(account).unwrap(), enabled, revision, Some(&mut other)))
         .apply(|effects| keeper.persist(effects, &[], now))?
         .map_err(failed)
-}
-
-/// The admin sets the Lidarr key (`NEXUS_LIDARR` is `LIDARR`), under the binding now.
-fn set_lidarr_key(keeper: &mut Keeper, ids: &Ids, key: &str, now: u64) -> Result<(), Failed> {
-    use nexus_core::nexus::admin::{LidarrKey, LidarrSealingKey};
-    let binding = keeper.lidarr(Some(&lidarr_address(LIDARR)))?.binding.unwrap();
-    let key = LidarrKey::new(key).unwrap();
-    let sealing = LidarrSealingKey::new(keeper.seal_key());
-    let held = fp(30);
-    let (restore, clock) = (keeper.restore(), keeper.clock(now));
-    let mut root = keeper.load(ROOT)?;
-    root.request(restore, clock, |turn| turn.set_lidarr(bearer(ids.root, &held), &binding, &key, &sealing, [9; 24]))
-        .apply(|effects| keeper.persist(effects, &[], now))?
-        .map_err(failed)
-}
-
-/// The key the store opens for `LIDARR` now, if any.
-fn lidarr_key(keeper: &mut Keeper) -> Option<String> {
-    use nexus_core::nexus::admin::LidarrSealingKey;
-    let found = keeper.lidarr(Some(&lidarr_address(LIDARR))).unwrap();
-    let (binding, sealed) = (found.binding?, found.sealed?);
-    LidarrSealingKey::new(keeper.seal_key()).open(&binding, &sealed).map(|key| key.expose().to_string())
 }
 
 #[test]
@@ -2429,103 +2400,7 @@ fn a_switch_for_requests_cut_at_any_point_holds_once_the_store_has_it_and_a_put_
     keeper.close();
 }
 
-#[test]
-fn the_lidarr_key_cut_at_any_point_is_kept_once_the_store_has_it_survives_a_put_back_and_dies_with_its_address() {
-    use nexus_core::nexus::admin::LidarrKey;
-    let setup = Root::new("lidarr-key");
-    let ids = world(&setup);
-    let copy = snapshot(&setup, &["nexus.db"]);
-    {
-        let mut keeper = opened(&setup, T0 + 4 * MINUTE);
-        let binding = keeper.lidarr(Some(&lidarr_address(LIDARR))).unwrap().binding.unwrap();
-        assert_eq!(binding.revision, 1, "the address first seen moves the revision on");
-        let key = LidarrKey::new(LIDARR_KEY).unwrap();
-        let action = AdminAction::SetLidarr { fingerprint: key.fingerprint().clone(), address: binding.address.clone(), revision: binding.revision };
-        grant_for(&mut keeper, &ids, action, AdminTarget::Backend, T0 + 4 * MINUTE).unwrap();
-        keeper.close();
-    }
-    at_every_point("a Lidarr key set", &setup, |root, cut| {
-        let (mut keeper, _) = settled(root, T0 + 6 * MINUTE);
-        let done = cut.took() || cut.whole();
-        assert_eq!(lidarr_key(&mut keeper).is_some(), done, "at {}", cut.at);
-        if done {
-            assert_eq!(lidarr_key(&mut keeper).as_deref(), Some(LIDARR_KEY));
-        }
-        keeper.close();
-        if cut.whole() {
-            put_by_hand(root, &copy);
-            let (mut keeper, started) = settled(root, T0 + 7 * MINUTE);
-            assert!(matches!(started, Started::Restored { .. }), "{started:?}");
-            assert_eq!(lidarr_key(&mut keeper).as_deref(), Some(LIDARR_KEY), "a put-back lost the key");
-            // The address changed, then set back: the key it had is not revived.
-            assert!(keeper.lidarr(Some(&lidarr_address("http://other.example.test:8686"))).unwrap().sealed.is_none());
-            assert_eq!(lidarr_key(&mut keeper), None, "an old key came back with its address");
-            assert!(keeper.lidarr(None).unwrap().binding.is_none());
-            keeper.close();
-        }
-    });
-}
-
-#[test]
-fn the_requests_tables_take_s13s_rows_through_the_one_writer() {
-    let root = Root::new("requests-tables");
-    world(&root);
-    let mut keeper = opened(&root, T0 + 2 * MINUTE);
-    keeper
-        .write_data(T0 + 2 * MINUTE, |tx| {
-            tx.execute("INSERT INTO requests_jobs (id, restore, account, session, request, change, work) VALUES (1, 0, ?1, 5, x'01', x'02', x'03')", [BOB as i64])?;
-            tx.execute("INSERT INTO requests_lines (job, line, progress) VALUES (1, 0, 'asked')", [])?;
-            tx.execute("INSERT INTO requests_owners (binding, account, release, asked_ms, metadata, placed) VALUES (x'aa', ?1, 'release-1', 1, x'01', 1)", [BOB as i64])?;
-            tx.execute("INSERT INTO requests_owners (binding, account, release, asked_ms, metadata) VALUES (x'bb', ?1, 'release-1', 1, x'01')", [BOB as i64])?;
-            tx.execute("INSERT INTO requests_way_back (binding, artist, artist_key, setting) VALUES (x'aa', 7, 'a-musicbrainz-id', 'monitored')", [])?;
-            Ok(((), true))
-        })
-        .unwrap();
-    let count_all = |keeper: &Keeper, table: &str| -> i64 { keeper.data().connection().query_row(&format!("SELECT count(*) FROM {table}"), [], |row| row.get(0)).unwrap() };
-    assert_eq!((count_all(&keeper, "requests_jobs"), count_all(&keeper, "requests_lines"), count_all(&keeper, "requests_owners"), count_all(&keeper, "requests_way_back")), (1, 1, 2, 1));
-    // The same artist at the same Lidarr twice is refused, all of the step with it.
-    let twice = keeper.write_data(T0 + 2 * MINUTE, |tx| {
-        tx.execute("INSERT INTO requests_lines (job, line, progress) VALUES (1, 1, 'asked')", [])?;
-        tx.execute("INSERT INTO requests_way_back (binding, artist, artist_key, setting) VALUES (x'aa', 7, 'another', 'x')", [])?;
-        Ok(((), true))
-    });
-    assert!(twice.is_err());
-    assert_eq!(count_all(&keeper, "requests_lines"), 1);
-    // A placement once recorded is ORed, never cleared: a later ask that only joined the
-    // history cannot take the right to remove away, and an attempt to clear it fails whole.
-    let placed = |keeper: &Keeper, binding: &str| -> i64 {
-        keeper.data().connection().query_row(&format!("SELECT placed FROM requests_owners WHERE binding = x'{binding}' AND account = ?1"), [BOB as i64], |row| row.get(0)).unwrap()
-    };
-    keeper
-        .write_data(T0 + 3 * MINUTE, |tx| {
-            tx.execute(
-                "INSERT INTO requests_owners (binding, account, release, asked_ms, metadata, placed) VALUES (x'aa', ?1, 'release-1', 2, x'02', 0)
-                 ON CONFLICT (binding, account, release) DO UPDATE SET placed = max(placed, excluded.placed), metadata = excluded.metadata, asked_ms = excluded.asked_ms",
-                [BOB as i64],
-            )?;
-            Ok(((), true))
-        })
-        .unwrap();
-    assert_eq!((placed(&keeper, "aa"), placed(&keeper, "bb")), (1, 0));
-    let cleared = keeper.write_data(T0 + 3 * MINUTE, |tx| {
-        tx.execute("UPDATE requests_owners SET placed = 0 WHERE binding = x'aa'", [])?;
-        Ok(((), true))
-    });
-    assert!(cleared.is_err(), "a recorded placement was cleared");
-    assert_eq!(placed(&keeper, "aa"), 1);
-
-    keeper.close();
-}
-
-// ---- The data's forms carried forward (the backend is live since `4097756`) ----
-
-/// Form 1 is exactly what the deployed `4097756` creates: its text, kept as a fixture.
-#[test]
-fn form_1_is_exactly_what_the_deployed_build_creates() {
-    let deployed = include_str!("fixtures/form-1-4097756.sql");
-    assert_eq!(data::MIGRATIONS[0].form, 1);
-    assert_eq!(format!("{}\n", data::MIGRATIONS[0].sql.trim_start_matches('\n').trim_end_matches('\n')), deployed, "form 1 was edited: add a step instead");
-}
+// ---- The data's forms: the first of 1.x is 100, and nothing older is read ----
 
 /// The form's table columns and its named objects, with index and trigger definitions.
 fn shape(connection: &rusqlite::Connection) -> Vec<String> {
@@ -2577,304 +2452,8 @@ fn form_of(root: &Root) -> i64 {
     connection.query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap()
 }
 
-/// A world as the deployed build would hold it: made, with an account's music login, events,
-/// a Diagnostics report and an asked release; then its data taken back to form 1 exactly (the
-/// shape a fresh form-1 database has, which is `4097756`'s).
-fn a_deployed_world(root: &Root) -> Ids {
-    use nexus_core::nexus::account::Name;
-    use nexus_core::nexus::kept::{DataChange, Effects, Update};
-    use nexus_core::nexus::music::{CredentialBinding, MusicInstallation, SealedCredential};
-    let ids = world(root);
-    let mut keeper = opened(root, T0 + 2 * MINUTE);
-    let loaded = keeper.load(ALICE).unwrap();
-    let (mut rows, mut apart) = (loaded.rows(), loaded.apart());
-    rows.account.music_login = 1;
-    apart.account.music_login = 1;
-    let install = MusicInstallation {
-        binding: CredentialBinding { backend: keeper.backend(), account: AccountId::new(ALICE).unwrap(), internal: "http://aurral:3001".into(), name: Name::new("alice").unwrap(), count: 1 },
-        sealed: SealedCredential::from_bytes(&[7; 64]).unwrap(),
-    };
-    let effects = Effects { high_water: keeper.clock(T0 + 2 * MINUTE).effective(), updates: vec![Update { apart_first: apart.clone(), data: rows, change: DataChange::InstallMusicLogin(install), music: None, apart_last: apart }] };
-    keeper.persist(&effects, &[], T0 + 2 * MINUTE).unwrap();
-    for n in 0..3 {
-        an_event(&mut keeper, ALICE, ids.a1, n, T0 + 2 * MINUTE).unwrap();
-    }
-    keeper
-        .write_data(T0 + 2 * MINUTE, |tx| {
-            tx.execute("INSERT INTO diagnostic_reports (account, device, restore, request_id, received_ms, text) VALUES (?1, ?2, 0, x'0102030405060708', ?3, 'a made-up report')", rusqlite::params![ALICE as i64, ids.a1 as i64, (T0 + 2 * MINUTE) as i64])?;
-            tx.execute("INSERT INTO requests_owners (binding, account, release, asked_ms, metadata) VALUES (x'aa', ?1, 'release-1', 1, x'01')", [BOB as i64])?;
-            Ok(((), true))
-        })
-        .unwrap();
-    keeper.close();
-    let connection = rusqlite::Connection::open(data::place(&root.data())).unwrap();
-    let fresh = Root::new(&format!("{}-fresh", root.path.file_name().unwrap().to_string_lossy()));
-    Data::create_with(&fresh.data(), &BackendId::from_bytes([1; 16]), T0, &data::MIGRATIONS[..1]).unwrap().close();
-    let deployed = data::place(&fresh.data());
-    connection.execute("ATTACH DATABASE ?1 AS deployed", [deployed.to_str().unwrap()]).unwrap();
-
-    // Undo additions by comparing the seeded database with form 1, rather
-    // than maintaining a second list of the changes made by each migration.
-    connection.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
-    let additions: Vec<(String, String)> = {
-        let mut query = connection.prepare(
-            "SELECT actual.type, actual.name FROM main.sqlite_schema AS actual
-             WHERE actual.name NOT LIKE 'sqlite_%'
-               AND actual.type IN ('trigger', 'view', 'index', 'table')
-               AND NOT EXISTS (SELECT 1 FROM deployed.sqlite_schema AS original
-                               WHERE original.type = actual.type AND original.name = actual.name)
-             ORDER BY CASE actual.type WHEN 'trigger' THEN 0 WHEN 'view' THEN 1 WHEN 'index' THEN 2 ELSE 3 END",
-        ).unwrap();
-        query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .unwrap().map(Result::unwrap).collect()
-    };
-    let quote = |name: &str| format!(r#""{}""#, name.replace('"', r#""""#));
-    let undo = |sql: &str| connection.execute_batch(sql)
-        .unwrap_or_else(|error| panic!("the deployed fixture cannot undo a later form: {sql}: {error}"));
-    for (kind, name) in additions {
-        undo(&format!("DROP {kind} main.{}", quote(&name)));
-    }
-
-    let columns: Vec<(String, String)> = {
-        let mut query = connection.prepare(
-            "SELECT original.name, added.name FROM deployed.sqlite_schema AS original
-             JOIN pragma_table_xinfo(original.name, 'main') AS added
-             WHERE original.type = 'table' AND original.name NOT LIKE 'sqlite_%'
-               AND NOT EXISTS (SELECT 1 FROM pragma_table_xinfo(original.name, 'deployed') AS prior
-                               WHERE prior.name = added.name)
-             ORDER BY original.name, added.cid DESC",
-        ).unwrap();
-        query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .unwrap().map(Result::unwrap).collect()
-    };
-    for (table, column) in columns {
-        undo(&format!("ALTER TABLE main.{} DROP COLUMN {}", quote(&table), quote(&column)));
-    }
-    connection.execute_batch("DETACH DATABASE deployed; PRAGMA user_version = 1; PRAGMA journal_mode = DELETE;").unwrap();
-    let made = rusqlite::Connection::open(deployed).unwrap();
-    assert_eq!(shape(&connection), shape(&made), "the fixture is not form 1's shape");
-    ids
-}
-
 fn before_form_copies(root: &Root) -> usize {
     fs::read_dir(copies::folder(&root.data())).map(|entries| entries.flatten().filter(|entry| entry.file_name().to_string_lossy().starts_with("before-form-")).count()).unwrap_or(0)
 }
 
-#[test]
-fn a_database_of_the_deployed_form_is_brought_forward_whole_and_works() {
-    let root = Root::new("deployed");
-    let ids = a_deployed_world(&root);
-    assert_eq!(form_of(&root), 1);
-    let (mut keeper, started) = settled(&root, T0 + 3 * MINUTE);
-    assert_eq!(started, Started::Ready, "the data was taken for older than the store");
-    assert_eq!(form_of(&root), data::FORM);
-    assert_eq!(before_form_copies(&root), 1, "no copy was made before the change of form");
-    // Everything is there and works.
-    assert_eq!(readers(&mut keeper, &ids, T0 + 3 * MINUTE), [30, 1, 3, 5]);
-    sign_in(&mut keeper, ALICE, 15, 12, 8, T0 + 3 * MINUTE).unwrap();
-    assert_eq!(events(&keeper, ALICE), 3);
-    assert_eq!(count(&keeper, "SELECT starts FROM listening_totals WHERE account = ?1", ALICE), 3);
-    assert_eq!(count(&keeper, "SELECT count(*) FROM diagnostic_reports WHERE account = ?1", ALICE), 1);
-    let (login, sealed): (i64, Vec<u8>) = keeper.data().connection().query_row("SELECT count, sealed FROM music_logins WHERE account = ?1", [ALICE as i64], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
-    assert_eq!((login, sealed), (1, vec![7; 64]), "the sealed music login is not as it was");
-    assert_eq!(state(&mut keeper, ALICE).unwrap().music_login, 1);
-    let (metadata, placed): (Vec<u8>, i64) = keeper.data().connection().query_row("SELECT metadata, placed FROM requests_owners WHERE account = ?1", [BOB as i64], |row| Ok((row.get(0)?, row.get(1)?))).unwrap();
-    assert_eq!((metadata, placed), (Vec::new(), 0), "a release asked before form 2 gives no right to take it off");
-    keeper.close();
-    // A second start changes nothing more.
-    let (_, again) = settled(&root, T0 + 4 * MINUTE);
-    assert_eq!((again, form_of(&root), before_form_copies(&root)), (Started::Ready, data::FORM, 1));
-}
 
-#[test]
-fn bringing_the_form_forward_cut_at_any_point_leaves_the_old_form_whole_or_the_new() {
-    let setup = Root::new("forward");
-    a_deployed_world(&setup);
-    let expected: Vec<_> = data::MIGRATIONS.iter().enumerate().map(|(index, step)| {
-        let model = Root::new(&format!("forward-form-{}", step.form));
-        Data::create_with(&model.data(), &BackendId::from_bytes([1; 16]), T0, &data::MIGRATIONS[..=index])
-            .unwrap().close();
-        let connection = rusqlite::Connection::open(data::place(&model.data())).unwrap();
-        (step.form, shape(&connection))
-    }).collect();
-    at_every_point("the form brought forward", &setup, |root, cut| {
-        let found = {
-            let connection = rusqlite::Connection::open(data::place(&root.data())).unwrap();
-            (connection.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), shape(&connection))
-        };
-        let (_, schema) = expected.iter().find(|(form, _)| *form == found.0)
-            .unwrap_or_else(|| panic!("at {}: unknown form {}", cut.at, found.0));
-        assert_eq!(&found.1, schema, "at {}: form {}, not whole", cut.at, found.0);
-        let (keeper, _) = settled(root, T0 + 20 * MINUTE);
-        assert_eq!(form_of(root), data::FORM, "at {}", cut.at);
-        assert_eq!(count(&keeper, "SELECT count(*) FROM requests_owners WHERE account = ?1", BOB), 1, "at {}", cut.at);
-        keeper.close();
-    });
-}
-
-#[test]
-fn a_copy_of_the_deployed_form_put_back_is_brought_forward_and_a_newer_one_refused() {
-    let root = Root::new("put-back-form");
-    let ids = a_deployed_world(&root);
-    let old_copy = root.path.join("deployed-copy.db");
-    fs::copy(data::place(&root.data()), &old_copy).unwrap();
-    settled(&root, T0 + 3 * MINUTE).0.close();
-    unlocked(|| keeper::put_back(&root.state(), &root.data(), &old_copy, T0 + 4 * MINUTE)).unwrap();
-    let (mut keeper, _) = settled(&root, T0 + 5 * MINUTE);
-    assert_eq!(form_of(&root), data::FORM);
-    assert_eq!(events(&keeper, ALICE), 3);
-    sign_in(&mut keeper, ALICE, 15, 12, 8, T0 + 5 * MINUTE).unwrap();
-    keeper.close();
-    // A copy of a form this program does not know: refused, nothing changed.
-    let newer = root.path.join("newer-copy.db");
-    fs::copy(&old_copy, &newer).unwrap();
-    rusqlite::Connection::open(&newer).unwrap().execute_batch(&format!("PRAGMA user_version = {};", data::FORM + 1)).unwrap();
-    let (live, store) = (fs::read(data::place(&root.data())).unwrap(), fs::read(apart::place(&root.state())).unwrap());
-    let why = unlocked(|| keeper::put_back(&root.state(), &root.data(), &newer, T0 + 6 * MINUTE)).err().unwrap();
-    assert!(why.0.contains("newer Nexus server") && why.0.contains("Nothing was changed"), "{why}");
-    assert_eq!((fs::read(data::place(&root.data())).unwrap(), fs::read(apart::place(&root.state())).unwrap()), (live, store));
-    let _ = ids;
-}
-
-#[test]
-fn form_5_music_login_survives_form_6_and_form_5_cannot_open_the_new_store() {
-    let root = Root::new("aurral-form");
-    let backend = BackendId::from_bytes([12; 16]);
-    let old = &data::MIGRATIONS[..5];
-    Data::create_with(&root.data(), &backend, T0, old).unwrap().close();
-    let path = data::place(&root.data());
-    let connection = rusqlite::Connection::open(&path).unwrap();
-    connection.execute_batch(
-        "INSERT INTO accounts (number, email, shown, life, status, password_changes, reset_required,
-            code_used, admin, music_login, music_managed, history_held, revision)
-         VALUES (1, 'listener@example.test', 'Listener', 0, 'on', 0, 0, 0, 0, 1, 0, 0, 0);
-         INSERT INTO music_logins (account, count, name, sealed, internal)
-         VALUES (1, 1, 'listener', x'012345', 'http://music.example.test');",
-    ).unwrap();
-    drop(connection);
-    let current = &data::MIGRATIONS[..6];
-    let data::Opened::Open(upgraded) = Data::open_with(&root.data(), T0 + MINUTE, current).unwrap() else { panic!("missing data"); };
-    assert_eq!(upgraded.form().unwrap(), 6);
-    let retained: (String, Vec<u8>, Option<String>, Option<Vec<u8>>) = upgraded.connection().query_row(
-        "SELECT name, sealed, aurral_id, aurral_owner FROM music_logins WHERE account = 1",
-        [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-    ).unwrap();
-    assert_eq!(retained, ("listener".into(), vec![1, 35, 69], None, None));
-    upgraded.close();
-    assert_eq!(before_form_copies(&root), 1);
-    let bytes = fs::read(&path).unwrap();
-    assert!(Data::open_with(&root.data(), T0 + 2 * MINUTE, old).is_err());
-    assert_eq!(fs::read(&path).unwrap(), bytes);
-    let data::Opened::Open(again) = Data::open_with(&root.data(), T0 + 3 * MINUTE, current).unwrap() else { panic!("missing data"); };
-    again.close();
-    assert_eq!(before_form_copies(&root), 1);
-    let compact = |sql: &str| sql.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
-    assert_eq!(compact(data::MIGRATIONS[5].sql), compact(include_str!("fixtures/form-6-aurral.sql")));
-}
-
-
-#[test]
-fn form_6_events_survive_form_7_and_form_6_refuses_the_new_store() {
-    let root = Root::new("start-genre-form");
-    let backend = BackendId::from_bytes([12; 16]);
-    let prior = &data::MIGRATIONS[..6];
-    let seven = &data::MIGRATIONS[..7];
-    Data::create_with(&root.data(), &backend, T0, prior).unwrap().close();
-    let path = data::place(&root.data());
-    let row = |db: &rusqlite::Connection| db.query_row(
-        "SELECT line FROM listening_events WHERE row_id = 1", [], |row| row.get::<_, String>(0),
-    ).unwrap();
-    let original = rusqlite::Connection::open(&path).unwrap();
-    original.execute_batch(include_str!("fixtures/form-6-listening.sql")).unwrap();
-    let line = row(&original);
-    drop(original);
-
-    let data::Opened::Open(upgraded) = Data::open_with(&root.data(), T0 + MINUTE, seven).unwrap() else { panic!("missing data"); };
-    assert_eq!(upgraded.form().unwrap(), 7);
-    assert_eq!(row(upgraded.connection()), line);
-    let event = nexus_core::nexus::events::Placed::read(line.as_bytes()).unwrap();
-    assert!(matches!(event.record().kind(), nexus_core::nexus::events::Kind::Start { genres, .. } if genres.is_empty()));
-    upgraded.close();
-    assert_eq!(before_form_copies(&root), 1);
-    let bytes = fs::read(&path).unwrap();
-    let error = Data::open_with(&root.data(), T0 + 2 * MINUTE, prior).err().unwrap();
-    assert!(error.contains("in form 7") && error.contains("knows form 6"));
-    assert_eq!(fs::read(&path).unwrap(), bytes);
-    let data::Opened::Open(again) = Data::open_with(&root.data(), T0 + 3 * MINUTE, seven).unwrap() else { panic!("missing data"); };
-    assert_eq!(row(again.connection()), line);
-    again.close();
-    assert_eq!(before_form_copies(&root), 1);
-}
-
-
-#[test]
-fn form_8_adds_empty_archives_keeps_form_7_listening_and_fences_old_writers() {
-    let root = Root::new("removed-listening-form");
-    let backend = BackendId::from_bytes([13; 16]);
-    let seven = &data::MIGRATIONS[..7];
-    let data_dir = root.data();
-    Data::create_with(&data_dir, &backend, T0, seven).unwrap().close();
-    let path = data::place(&data_dir);
-    let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute_batch(include_str!("fixtures/form-6-listening.sql")).unwrap();
-    db.execute("UPDATE listening_events SET line = json_set(line, '$.event.genres', json('[\"Rock\"]'))", []).unwrap();
-    let line = |db: &rusqlite::Connection| db.query_row(
-        "SELECT line FROM listening_events WHERE row_id = 1", [], |row| row.get::<_, String>(0),
-    ).unwrap();
-    let expected = line(&db);
-    drop(db);
-
-    let data::Opened::Open(upgraded) = Data::open_with(&data_dir, T0 + MINUTE, &data::MIGRATIONS[..8]).unwrap() else { panic!("data missing") };
-    assert_eq!(upgraded.form().unwrap(), 8);
-    assert_eq!(line(upgraded.connection()), expected);
-    let count: i64 = upgraded.connection().query_row("SELECT count(*) FROM removed_plays", [], |row| row.get(0)).unwrap();
-    assert_eq!(count, 0, "only actual removals create anonymous entries");
-    upgraded.close();
-    let copy = copies::folder(&data_dir).join(format!("before-form-8-7-{}.db", T0 + MINUTE));
-    let old_copy = rusqlite::Connection::open(copy).unwrap();
-    assert_eq!(line(&old_copy), expected);
-    assert_eq!(before_form_copies(&root), 1);
-
-    let bytes = fs::read(&path).unwrap();
-    let refusal = Data::open_with(&data_dir, T0 + 2 * MINUTE, seven).err().unwrap();
-    assert!(refusal.contains("in form 8") && refusal.contains("knows form 7"));
-    assert_eq!(fs::read(&path).unwrap(), bytes);
-    let data::Opened::Open(reopened) = Data::open_with(&data_dir, T0 + 3 * MINUTE, &data::MIGRATIONS[..8]).unwrap() else { panic!("data missing") };
-    assert_eq!(line(reopened.connection()), expected);
-    reopened.close();
-    assert_eq!(before_form_copies(&root), 1);
-}
-
-#[test]
-fn the_nightly_job_expires_migration_copies_at_seven_nights_on_the_test_clock() {
-    let root = Root::new("start-genre-copy-age");
-    let old = &data::MIGRATIONS[..6];
-    let data_dir = root.data();
-    Data::create_with(&data_dir, &BackendId::from_bytes([12; 16]), T0, old).unwrap().close();
-    let connection = rusqlite::Connection::open(data::place(&data_dir)).unwrap();
-    connection.execute_batch(include_str!("fixtures/form-6-listening.sql")).unwrap();
-    drop(connection);
-    let migrated_at = T0 + MINUTE;
-    let data::Opened::Open(upgraded) = Data::open_with(&data_dir, migrated_at, &data::MIGRATIONS[..7]).unwrap() else { panic!("missing store") };
-    assert_eq!(upgraded.form().unwrap(), 7);
-    upgraded.close();
-
-    let copy_dir = copies::folder(&data_dir);
-    let rollback = copy_dir.join(format!("before-form-7-6-{migrated_at}.db"));
-    let former = copy_dir.join(format!("before-form-6-5-{T0}.db"));
-    let other = copy_dir.join(format!("replaced-1-{T0}.db"));
-    let unknown = copy_dir.join(format!("before-form-7-5-{T0}.db"));
-    for path in [&former, &other, &unknown] {
-        fs::copy(&rollback, path).unwrap();
-    }
-
-    let expires = migrated_at + 7 * copies::EVERY_MS;
-    copies::nightly(&data_dir, T0).unwrap();
-    assert!(rollback.exists(), "a clock moving backwards must keep the rollback copy");
-    copies::nightly(&data_dir, expires - 1).unwrap();
-    assert!(rollback.exists(), "the only rollback copy remains until seven full nights");
-    assert!(!former.exists(), "older pre-migration copies are retired too");
-    copies::nightly(&data_dir, expires).unwrap();
-    assert!(!rollback.exists(), "exactly seven nights is enough to retire the pre-migration copy");
-    assert!(other.exists() && unknown.exists());
-}

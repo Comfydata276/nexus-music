@@ -47,9 +47,9 @@ pub fn router(base: Router, accounts: Arc<Accounts>, public_origin: Option<Arc<s
         .route(admin::SET_MUSIC_LOGIN, post(set_music_login))
         .route(admin::SET_MUSIC_SERVER, post(set_music_server))
         .route(admin::GET_MUSIC_SERVER, post(get_music_server))
-        .route(admin::GET_NAVIDROME, post(get_aurral))
+        .route(admin::GET_MUSIC_ADMIN, post(get_aurral))
         .route(admin::CHECK_MUSIC_SERVER, post(check_music_server))
-        .route(admin::CHANGE_NAVIDROME, post(change_aurral))
+        .route(admin::CHANGE_MUSIC_ADMIN, post(change_aurral))
         .route(admin::LIST_ACCOUNTS, post(admin_accounts))
         .route(admin::LIST_DEVICES, post(admin_devices))
         .route(admin::GET_DIAGNOSTICS_DEFAULT, post(get_diagnostics_default))
@@ -235,9 +235,9 @@ admin_call!(delete_removed_history, admin::DeleteRemovedHistory, delete_removed_
 admin_call!(set_music_login, SetMusicLogin, set_music_login);
 admin_call!(set_music_server, SetMusicServer, set_music_server);
 admin_read_call!(get_music_server, GetMusicServer, get_music_server_as);
-admin_read_call!(get_aurral, admin::GetNavidrome, get_aurral);
+admin_read_call!(get_aurral, admin::GetMusicAdmin, get_aurral);
 admin_read_call!(check_music_server, admin::CheckMusicServer, check_music_server_as);
-admin_call!(change_aurral, admin::ChangeNavidrome, change_aurral);
+admin_call!(change_aurral, admin::ChangeMusicAdmin, change_aurral);
 
 admin_read_call!(admin_accounts, admin::ListAccounts, admin_accounts_as);
 admin_read_call!(admin_devices, admin::ListDevices, admin_devices_as);

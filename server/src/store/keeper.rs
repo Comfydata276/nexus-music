@@ -29,8 +29,7 @@ use nexus_core::nexus::kept::{Account as Decided, AccountState, AdminAction, Adm
 use nexus_core::nexus::proto::BackendId;
 
 use crate::identity;
-use crate::store::apart::{self, Account, LidarrKept, Reading, Store};
-use nexus_core::nexus::admin::{InternalAddress, LidarrBinding, LidarrKeyCheck, SealedLidarrKey};
+use crate::store::apart::{self, Account, Reading, Store};
 use crate::store::copies;
 use crate::store::crash;
 use crate::store::data::{self, Change, Data, Opened, why};
@@ -58,15 +57,6 @@ impl<'a> From<Option<(&'a [u8; 32], u64)>> for First<'a> {
     fn from(code: Option<(&'a [u8; 32], u64)>) -> Self {
         code.map_or(First::Nothing, |(code, until)| First::Code(code, until))
     }
-}
-
-/// The Lidarr key as [`Keeper::lidarr`] finds it: its binding now, and its seal if the store
-/// holds one for exactly that binding.
-#[derive(Debug)]
-pub struct Lidarr {
-    pub binding: Option<LidarrBinding>,
-    pub sealed: Option<SealedLidarrKey>,
-    pub(crate) has_saved_key: bool,
 }
 
 pub use crate::store::apart::RequestsSwitch;
@@ -189,6 +179,19 @@ fn live(code: Option<LiveCode>) -> Option<u64> {
 
 const TAKE_AS_IS: &str = "run `nexus-music-server take-as-is` to take the data as it is: every session is ended, and, since nothing then says which passwords changed, every account waits for a new one-time code (`nexus-music-server recover <email>` makes one)";
 
+/// Refuses folders a 0.x server left, before anything is written in either: not even the lock
+/// file, nor what SQLite makes beside a file it opens. A 1.x server starts afresh.
+fn nothing_older(state: &Path, folder: &Path) -> Result<(), Refused> {
+    let place = data::place(folder);
+    if data::is_older(&place) {
+        return Err(Refused(data::older(&format!("The data at {}", place.display()))));
+    }
+    if apart::is_older(state) {
+        return Err(Refused(data::older(&format!("The store kept apart, {},", apart::place(state).display()))));
+    }
+    Ok(())
+}
+
 /// Whose data is in `folder`, if there is a data file: read before anything of it is
 /// changed (the review's finding 9).
 fn whose(folder: &Path) -> Result<Option<BackendId>, Refused> {
@@ -308,6 +311,7 @@ impl Keeper {
     /// Opens both stores in `state` and `folder` (`NEXUS_STATE`, `NEXUS_DATA`) at `now`, and
     /// compares them, **before anything is served** (12.3, 12.4).
     pub fn open(state: &Path, folder: &Path, now: u64) -> Result<(Keeper, Started), Refused> {
+        nothing_older(state, folder)?;
         let held = lock::hold(state, folder).map_err(Refused)?;
         private::no_links(state, folder).map_err(Refused)?;
         let id = identity::read(state).map_err(Refused)?;
@@ -886,9 +890,8 @@ impl Keeper {
         // What a music login cannot be kept without, said before anything is written: sealed
         // for its own account, this backend and the row's count (its internal address is in
         // the binding itself, core-fu2).
-        // A switch for requests, or the Lidarr key, only as the successor of what the store
-        // has now (S13): each is written in the FIRST store write, store first, and nowhere
-        // else. The data carries only non-authoritative evidence of a check.
+        // A switch for requests only as the successor of what the store has now (S13): it is
+        // written in the FIRST store write, store first, and nowhere else.
         for (update, &number) in effects.updates.iter().zip(&numbers) {
             match &update.change {
                 DataChange::InstallMusicLogin(install) => {
@@ -900,12 +903,6 @@ impl Keeper {
                 DataChange::SetRequestsEnabled { revision, .. } => {
                     if self.store.requests.get(&number).copied().unwrap_or_default().revision.checked_add(1) != Some(*revision) {
                         return Err(Failed("A switch for requests was set under another revision; nothing was kept.".into()));
-                    }
-                }
-                DataChange::InstallLidarrKey { binding, .. } => {
-                    let kept = &self.store.lidarr;
-                    if binding.backend != self.backend || kept.address.as_deref() != Some(binding.address.as_str()) || kept.revision.checked_add(1) != Some(binding.revision) {
-                        return Err(Failed("A Lidarr key was sealed for another backend, address or revision; nothing was kept.".into()));
                     }
                 }
                 DataChange::Keep
@@ -944,9 +941,6 @@ impl Keeper {
             match &update.change {
                 DataChange::SetRequestsEnabled { enabled, revision } => {
                     next.requests.insert(number, RequestsSwitch { enabled: *enabled, revision: *revision });
-                }
-                DataChange::InstallLidarrKey { binding, sealed, .. } => {
-                    next.lidarr = LidarrKept { revision: binding.revision, address: Some(binding.address.as_str().to_string()), sealed: Some(sealed.as_bytes().to_vec()) };
                 }
                 _ => {}
             }
@@ -999,16 +993,12 @@ impl Keeper {
                     (AdminAction::SetDiagnosticsDefault(on), AdminTarget::Backend) => changes.push(Change::DiagnosticsDefault { on: *on }),
                     // What these change is the account's state, in `Install` (and the store).
                     (AdminAction::SetOn(_) | AdminAction::DeleteAccount | AdminAction::ResetPassword | AdminAction::SetAdmin(_) | AdminAction::ForceOut(_) | AdminAction::MusicLoginChanged | AdminAction::CreateAccount, _) => {}
-                    // Their own effects (`SetRequestsEnabled`, `InstallLidarrKey`): the store's.
-                    (AdminAction::SetRequests { .. } | AdminAction::SetLidarr { .. }, _) => {}
+                    // Its own effect (`SetRequestsEnabled`): the store's.
+                    (AdminAction::SetRequests { .. }, _) => {}
                     (AdminAction::SetMusicAddress(_) | AdminAction::SetDiagnosticsDefault(_) | AdminAction::DeleteRemovedHistory(_), AdminTarget::Account { .. } | AdminTarget::NewAccount(_)) => {}
                 },
-                // The switch and sealed key remain in the store kept apart.
+                // The switch is in the store kept apart.
                 DataChange::SetRequestsEnabled { .. } => {}
-                DataChange::InstallLidarrKey { sealed, check, .. } => {
-                    let stamp = (*check == LidarrKeyCheck::Works).then(|| sealed.check_stamp());
-                    changes.push(Change::LidarrChecked { stamp });
-                }
             }
             changes.push(Change::Codes { account: number, keep: live(update.data.account.code) });
         }
@@ -1109,29 +1099,6 @@ impl Keeper {
             return Err(Failed("There is no such account.".into()));
         }
         Ok(self.store.requests.get(&account).copied().unwrap_or_default())
-    }
-
-    /// The Lidarr key's binding for `configured` (`NEXUS_LIDARR`, or none) and the sealed key
-    /// if the store holds one for exactly that binding (S13). If the store last saw another
-    /// address (changed, or removed), the key it holds is retired first, store first: its
-    /// revision moves on and its seal goes, so that setting the address back never revives it.
-    pub fn lidarr(&mut self, configured: Option<&InternalAddress>) -> Result<Lidarr, Failed> {
-        self.heal()?;
-        let seen = configured.map(|address| address.as_str().to_string());
-        if self.store.lidarr.address != seen {
-            let mut next = self.store.clone();
-            next.lidarr = LidarrKept {
-                revision: next.lidarr.revision.checked_add(1).ok_or_else(|| Failed("The Lidarr key's revision can go no higher.".into()))?,
-                address: seen,
-                sealed: None,
-            };
-            self.write_store(next)?;
-        }
-        let kept = &self.store.lidarr;
-        let binding = configured.map(|address| LidarrBinding { backend: self.backend, address: address.clone(), revision: kept.revision });
-        let sealed = kept.sealed.as_deref().filter(|_| binding.is_some()).and_then(SealedLidarrKey::from_bytes);
-        let has_saved_key = binding.is_some() && kept.sealed.is_some();
-        Ok(Lidarr { binding, sealed, has_saved_key })
     }
 
     /// The data, to read from (nothing is written through it).
@@ -1294,6 +1261,10 @@ fn finish_first(state: &Path, folder: &Path, held: lock::Held, store: Store, now
 ///    moved. From here a start, or the command run again, finishes it (`compare::resume`).
 /// 5. The staged copy takes the data's place; then 12.4's steps in the data.
 pub fn put_back(state: &Path, folder: &Path, copy: &Path, now: u64) -> Result<Said, Refused> {
+    nothing_older(state, folder)?;
+    if data::is_older(copy) {
+        return Err(Refused(data::older("The copy")));
+    }
     let held = lock::hold(state, folder).map_err(Refused)?;
     private::no_links(state, folder).map_err(Refused)?;
     let store = match apart::read(state) {
@@ -1394,6 +1365,7 @@ pub fn put_back(state: &Path, folder: &Path, copy: &Path, now: u64) -> Result<Sa
 /// while the backend serves, and when the store and the data agree. A readable old store
 /// stays in place until the new one is renamed over it whole (finding 2).
 pub fn take_as_is(state: &Path, folder: &Path, now: u64) -> Result<Said, Refused> {
+    nothing_older(state, folder)?;
     let held = lock::hold(state, folder).map_err(Refused)?;
     private::no_links(state, folder).map_err(Refused)?;
     let id = identity::read(state).map_err(Refused)?;
@@ -1486,9 +1458,8 @@ pub fn take_as_is(state: &Path, folder: &Path, now: u64) -> Result<Said, Refused
         .max();
     store.next_session = highest_session.map_or(1, |n| n.saturating_add(1)).max(old.map_or(1, |old| old.next_session));
     if let Some(old) = old {
-        // What only this store knows of requests: each account's switch, and the Lidarr key.
+        // What only this store knows of requests: each account's switch.
         store.requests = old.requests.clone();
-        store.lidarr = old.lidarr.clone();
         store.aurral = old.aurral.clone();
         for (&number, account) in &old.accounts {
             if !view.accounts.contains_key(&number) {

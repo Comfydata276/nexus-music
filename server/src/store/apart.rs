@@ -32,7 +32,9 @@ use crate::store::crash;
 /// The file's name inside `NEXUS_STATE`.
 pub const FILE: &str = "kept";
 const STAGING: &str = "kept.new-";
-const HEAD: &str = "nexus-music-server store kept apart 6";
+const HEAD: &str = "nexus-music-server store kept apart 100";
+/// What every store's first line begins with, before its number: a 0.x server's is 1 to 6.
+const HEAD_BEGINS: &str = "nexus-music-server store kept apart ";
 /// The most a store may be: what [`read`] reads, and so what [`write`] ever publishes.
 pub const FILE_MAX_BYTES: u64 = 16 * 1024 * 1024;
 /// The most a store may be after a write that adds an account or a device. The room above it
@@ -53,17 +55,6 @@ impl Default for RequestsSwitch {
     fn default() -> Self {
         RequestsSwitch { enabled: true, revision: 0 }
     }
-}
-
-/// The backend's Lidarr key, sealed (S13): the address it was set for (`NEXUS_LIDARR` as it
-/// was), the revision the seal is bound to, and the sealed bytes; or none. Kept here alone.
-#[derive(Clone, PartialEq, Eq, Default)]
-pub struct LidarrKept {
-    /// The revision now; a key sealed under another is never opened.
-    pub revision: u64,
-    /// The address last seen configured (`None`: unset, or never seen).
-    pub address: Option<String>,
-    pub sealed: Option<Vec<u8>>,
 }
 
 /// One account: the fingerprint of its email, and C3r's record. The record's `email` is not
@@ -97,7 +88,6 @@ pub struct Store {
     pub accounts: BTreeMap<u64, Account>,
     /// Each account's switch for requests, if it was ever set.
     pub requests: BTreeMap<u64, RequestsSwitch>,
-    pub lidarr: LidarrKept,
     pub(crate) aurral: super::aurral::Settings,
     pub pending: Option<Pending>,
 }
@@ -147,7 +137,6 @@ impl Store {
             next_session: 1,
             accounts: BTreeMap::new(),
             requests: BTreeMap::new(),
-            lidarr: LidarrKept::default(),
             aurral: super::aurral::Settings::default(),
             pending: None,
         }
@@ -217,12 +206,6 @@ impl Store {
         line(format!("next-account {}", self.next_account));
         line(format!("next-device {}", self.next_device));
         line(format!("next-session {}", self.next_session));
-        line(format!(
-            "lidarr {} {} {}",
-            self.lidarr.revision,
-            self.lidarr.address.as_deref().map_or_else(|| "-".to_string(), text_word),
-            self.lidarr.sealed.as_deref().map_or_else(|| "-".to_string(), hex)
-        ));
         if self.aurral != super::aurral::Settings::default() {
             let value = serde_json::to_vec(&self.aurral).expect("Aurral settings serialize");
             line(format!("aurral {}", hex(&value)));
@@ -300,16 +283,8 @@ impl Store {
         let next_account = number(field(next()?, "next-account")?)?;
         let next_device = number(field(next()?, "next-device")?)?;
         let next_session = number(field(next()?, "next-session")?)?;
-        let lidarr = match field(next()?, "lidarr")?.split(' ').collect::<Vec<_>>().as_slice() {
-            [revision, address, sealed] => LidarrKept {
-                revision: number(revision)?,
-                address: if *address == "-" { None } else { Some(untext(address)?) },
-                sealed: if *sealed == "-" { None } else { Some(unhex_any(sealed)?) },
-            },
-            _ => return None,
-        };
         drop(next);
-        let mut store = Store { restore, high_water, mark, mark_at, set_up, data_made, next_account, next_device, next_session, lidarr, ..Store::new(backend, key, seal, 0) };
+        let mut store = Store { restore, high_water, mark, mark_at, set_up, data_made, next_account, next_device, next_session, ..Store::new(backend, key, seal, 0) };
         let mut line = lines.next()?;
         if let Some(value) = line.strip_prefix("aurral ") {
             store.aurral = serde_json::from_slice(&unhex_any(value)?).ok()?;
@@ -409,6 +384,16 @@ pub enum Reading {
 
 pub fn place(state: &Path) -> PathBuf {
     state.join(FILE)
+}
+
+/// Whether the store in `state` is one a 0.x server left, told from its first line alone.
+pub fn is_older(state: &Path) -> bool {
+    let mut head = Vec::new();
+    if fs::File::open(place(state)).and_then(|file| file.take(HEAD_BEGINS.len() as u64 + 8).read_to_end(&mut head)).is_err() {
+        return false;
+    }
+    let number = String::from_utf8_lossy(&head).split('\n').next().and_then(|line| line.strip_prefix(HEAD_BEGINS)?.parse::<u32>().ok());
+    number.is_some_and(|number| number < 100)
 }
 
 /// Reads the store in `state`.
@@ -670,7 +655,6 @@ fn action_word(action: &AdminAction) -> String {
         AdminAction::SetMusicAddress(address) => format!("music-address.{}", text_word(address.as_str())),
         AdminAction::SetDiagnosticsDefault(on) => format!("diagnostics.{}", u8::from(*on)),
         AdminAction::SetRequests { enabled, revision } => format!("requests.{}.{revision}", u8::from(*enabled)),
-        AdminAction::SetLidarr { fingerprint, address, revision } => format!("lidarr.{}.{}.{revision}", hex(fingerprint.as_bytes()), text_word(address.as_str())),
         other => ADMIN_WORDS.iter().find(|(a, _)| a == other).map_or_else(|| "?".into(), |(_, word)| (*word).to_string()),
     }
 }
@@ -692,18 +676,6 @@ fn unaction(word: &str) -> Option<AdminAction> {
     if let Some(rest) = word.strip_prefix("requests.") {
         let (enabled, revision) = rest.split_once('.')?;
         return Some(AdminAction::SetRequests { enabled: flag(enabled)?, revision: number(revision)? });
-    }
-    if let Some(rest) = word.strip_prefix("lidarr.") {
-        let mut parts = rest.split('.');
-        let (fingerprint, address, revision) = (parts.next()?, parts.next()?, parts.next()?);
-        if parts.next().is_some() {
-            return None;
-        }
-        return Some(AdminAction::SetLidarr {
-            fingerprint: Fingerprint::from_bytes(unhex(fingerprint)?),
-            address: nexus_core::nexus::admin::InternalAddress::new(&untext(address)?)?,
-            revision: number(revision)?,
-        });
     }
     ADMIN_WORDS.iter().find(|(_, w)| *w == word).map(|(a, _)| a.clone())
 }
@@ -779,7 +751,6 @@ mod tests {
     fn full() -> Store {
         let mut store = Store::new(BackendId::from_bytes([5; 16]), [9; 32], [8; 32], 1234);
         store.requests.insert(1, RequestsSwitch { enabled: false, revision: 7 });
-        store.lidarr = LidarrKept { revision: 2, address: Some("http://lidarr:8686".into()), sealed: Some(vec![1, 2, 3, 0xff]) };
         store.restore = 3;
         store.mark = 40;
         store.mark_at = 1200;
@@ -839,11 +810,6 @@ mod tests {
             AdminAction::SetDiagnosticsDefault(true),
             AdminAction::SetDiagnosticsDefault(false),
             AdminAction::SetRequests { enabled: true, revision: 4 },
-            AdminAction::SetLidarr {
-                fingerprint: Fingerprint::of(&[5; SECRET_BYTES]),
-                address: nexus_core::nexus::admin::InternalAddress::new("http://lidarr:8686").unwrap(),
-                revision: 3,
-            },
         ];
         for action in ADMIN_WORDS.iter().map(|(a, _)| a.clone()).chain(more) {
             for target in &targets {

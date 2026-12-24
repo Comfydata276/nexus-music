@@ -103,6 +103,14 @@ impl MusicClient {
             self.within.min(Duration::from_secs(2))).await)
     }
 
+    /// A question about requests: its own ceiling and time, since a search waits on the
+    /// catalogue behind Aurral. With what a "too many" said of when to come back.
+    pub(crate) async fn catalogue(
+        &self, address: &str, path: &str, method: Method, authorization: &str, body: &[u8], ceiling: usize, within: Duration,
+    ) -> Detailed {
+        self.request(address, path, method, Some(authorization), "application/json", body, ceiling, within).await
+    }
+
     pub(crate) async fn lyric_read(&self, address: &str, path: &str, form: &[u8], ceiling: usize) -> Detailed {
         self.request(address, path, Method::POST, None, "application/x-www-form-urlencoded",
             form, ceiling, self.within).await

@@ -158,7 +158,6 @@ impl Fixture {
                 clock,
                 backend,
                 music: MusicSide::new(MusicClient::from_this_machine().0, "http://aurral:3001".into()),
-                lidarr: None,
             });
             tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap().block_on(async {
                 let listener = serve::listen(on).unwrap();
@@ -1846,20 +1845,6 @@ mod listening {
             Ok(((), true))
         }).unwrap();
         keeper.close();
-        // The store must index existing starts when it upgrades form 2.
-        let db = fixture.db();
-        db.execute_batch(include_str!("fixtures/remove-form-11-test-schema.sql")).unwrap();
-        db.execute_batch(include_str!("fixtures/remove-form-10-test-schema.sql")).unwrap();
-        db.execute_batch(include_str!("fixtures/remove-form-9-test-schema.sql")).unwrap();
-        db.execute_batch(include_str!("fixtures/remove-form-8-test-schema.sql")).unwrap();
-        db.execute_batch(include_str!("fixtures/remove-form-6-test-columns.sql")).unwrap();
-        db.execute_batch(include_str!("fixtures/remove-form-5-test-tables.sql")).unwrap();
-        db.execute_batch(
-            "ALTER TABLE meta DROP COLUMN lidarr_checked_seal;
-             DROP INDEX listening_by_time;
-             PRAGMA user_version = 2;",
-        ).unwrap();
-        drop(db);
         let clock = fixture.start_with_clock();
         let (owner, owner_stamp) = fixture.sign_in(with_code(code), 1);
         let (member, member_stamp) = fixture.sign_in(with_code(member_code), 2);
@@ -2224,39 +2209,6 @@ fn recap_allowance_cannot_exceed_the_data_budget() {
         .args(["set-up", EMAIL, "Fixture"]).output()).unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("NEXUS_RECAP_ALLOWANCE must be at or below NEXUS_DATA_BUDGET"));
-}
-
-#[test]
-fn recap_form_nine_is_atomic_at_each_schema_step_and_refused_by_the_form_eight_opener() {
-    use nexus_music_server::store::data::{Data, MIGRATIONS, Migration, Opened};
-    use nexus_core::nexus::proto::BackendId;
-    let fixture = Fixture::new("recap-form-nine");
-    let root = fixture.root.join("data");
-    let old = &MIGRATIONS[..8];
-    let steps = MIGRATIONS[8].sql.to_owned();
-    assert_eq!(MIGRATIONS[8].form, 9);
-    let backend = BackendId::from_bytes([3; 16]);
-    for end in steps.match_indices(";\n").map(|(offset, _)| offset + 1) {
-        if steps[..end].contains("BEGIN") && !steps[..end].contains("END;") { continue; }
-        let inserted_failure = format!("{}\nINSERT INTO missing_table VALUES (1);", &steps[..end]);
-        let mut withheld = old.to_vec();
-        withheld.push(Migration { form: 9, sql: inserted_failure.leak() });
-        if !root.join("nexus.db").exists() {
-            Data::create_with(&root, &backend, 1000, old).unwrap().close();
-        }
-        assert!(Data::open_with(&root, end as u64 + 3000, &withheld).is_err());
-        let Opened::Open(still_old) = Data::open_with(&root, 1000, old).unwrap() else { panic!("missing data"); };
-        assert_eq!(still_old.form().unwrap(), 8);
-        assert!(still_old.connection().prepare("SELECT raw_event FROM listening_events").is_err());
-        still_old.close();
-    }
-    let Opened::Open(new) = Data::open_with(&root, 9000, &MIGRATIONS[..9]).unwrap() else { panic!("missing data"); };
-    assert_eq!(new.form().unwrap(), 9);
-    new.close();
-    let before = std::fs::read(root.join("nexus.db")).unwrap();
-    let error = Data::open_with(&root, 10000, old).err().unwrap();
-    assert!(error.contains("newer Nexus server"));
-    assert_eq!(std::fs::read(root.join("nexus.db")).unwrap(), before);
 }
 
 fn assert_recap_outcomes(reply: (u16, Vec<u8>), expected: &[&str]) {
@@ -2861,59 +2813,6 @@ mod recap_choice {
         assert_eq!(state(choose(&fixture, &who, &stamp, Some("shown"))), ("accepted".into(), 4, 1));
         assert_recap_outcomes(recap_upload(&fixture, &who, &stamp, &[play_row(1, accepted + 1)]), &["taken"]);
         assert!(stored(&fixture, 1).0, "made while accepted, sent after the OK: kept whole");
-    }
-
-    #[test]
-    fn form_eleven_is_atomic_at_each_statement() {
-        use nexus_music_server::store::data::{Data, MIGRATIONS, Migration, Opened};
-        use nexus_core::nexus::proto::BackendId;
-        let fixture = Fixture::new("a2-form-eleven-cut");
-        let root = fixture.root.join("data");
-        let ten = &MIGRATIONS[..10];
-        let step = MIGRATIONS[10].sql;
-        Data::create_with(&root, &BackendId::from_bytes([5; 16]), 1000, ten).unwrap().close();
-        let ends: Vec<_> = step.match_indices(";\n").map(|(at, _)| at + 1).collect();
-        assert_eq!(ends.len(), 3);
-        for (n, end) in ends.into_iter().enumerate() {
-            let cut = format!("{}\nINSERT INTO missing_table VALUES (1);", &step[..end]);
-            let mut known = ten.to_vec();
-            known.push(Migration { form: 11, sql: cut.leak() });
-            let why = Data::open_with(&root, 2000 + n as u64, &known).err().unwrap();
-            assert!(why.contains("from form 10 to form 11"), "{why}");
-            let Opened::Open(still) = Data::open_with(&root, 3000, ten).unwrap() else { panic!("missing data"); };
-            assert_eq!(still.form().unwrap(), 10);
-            assert!(still.connection().prepare("SELECT recap_told_ms FROM accounts").is_err(), "statement {n} was kept");
-            still.close();
-        }
-    }
-
-    #[test]
-    fn form_eleven_adds_three_empty_facts_in_one_step_and_an_older_server_refuses_it() {
-        use nexus_music_server::store::data::{Data, MIGRATIONS, Opened};
-        use nexus_core::nexus::proto::BackendId;
-        let fixture = Fixture::new("a2-form-eleven");
-        let root = fixture.root.join("data");
-        assert_eq!(MIGRATIONS.last().unwrap().form, 11);
-        let ten = &MIGRATIONS[..10];
-        let old = Data::create_with(&root, &BackendId::from_bytes([4; 16]), 1000, ten).unwrap();
-        old.connection().execute_batch(
-            "INSERT INTO accounts (number, email, shown, life, status, password_changes, reset_required, code_used, admin,
-                music_login, music_managed, history_held, revision, recap_notice_version, recap_notice_accepted_ms)
-             VALUES (1, 'wren@example.org', 'Wren', 1, 'on', 0, 0, 0, 1, 0, 0, 0, 1, 4, 500),
-                    (2, 'finch@example.org', 'Finch', 1, 'on', 0, 0, 0, 0, 0, 0, 0, 1, 0, NULL);").unwrap();
-        old.close();
-        let Opened::Open(new) = Data::open(&root, 2000).unwrap() else { panic!("missing data"); };
-        assert_eq!(new.form().unwrap(), 11);
-        let rows: Vec<(i64, Option<i64>, Option<i64>, Option<i64>, i64)> = new.connection()
-            .prepare("SELECT recap_notice_version, recap_notice_accepted_ms, recap_told_ms, recap_off_ms, recap_compare_out FROM accounts ORDER BY number").unwrap()
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))).unwrap()
-            .collect::<Result<_, _>>().unwrap();
-        assert_eq!(rows, [(4, Some(500), None, None, 0), (0, None, None, None, 0)]);
-        new.close();
-        let before = std::fs::read(root.join("nexus.db")).unwrap();
-        let error = Data::open_with(&root, 3000, ten).err().unwrap();
-        assert!(error.contains("newer Nexus server"), "{error}");
-        assert_eq!(std::fs::read(root.join("nexus.db")).unwrap(), before);
     }
 
     /// A2-CORE: core's own client, as both apps drive it, against this tree's real server: its

@@ -329,7 +329,7 @@ impl Accounts {
         match prepared {
             Ok(Ok((code, result))) => {
                 let problem = self.finish_for_page(result, true).await.err();
-                answer(Reply::Done(admin::NavidromePasswordReset { code: CodeDelivery::Issued(code), navidrome: problem }))
+                answer(Reply::Done(admin::MusicPasswordReset { code: CodeDelivery::Issued(code), music: problem }))
             }
             Ok(Err(why)) => refused(why),
             Err(_) => refused(super::music::busy()),

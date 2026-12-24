@@ -1,12 +1,12 @@
 //! The music login, typed in by an admin, end to end (slice S9; design 9.3 to 9.5): the
 //! program itself on this machine's loopback, spoken to as the proxy speaks to it, against the
 //! TEST Aurral on this machine (never a real one; no request leaves the machine). Its
-//! address is `NEXUS_TEST_NAVIDROME` (e.g. `http://127.0.0.1:4690`, the test kit's
+//! address is `NEXUS_TEST_AURRAL` (e.g. `http://127.0.0.1:3001`, the test kit's
 //! `scripts/server --instance s9 start`), with its made-up user `tester` / `tester-pass-1`.
 //!
 //! Run by hand, one at a time (Aurral refuses a name after five wrong tries in twenty
 //! seconds):
-//! `NEXUS_TEST_NAVIDROME=http://127.0.0.1:4690 cargo test --manifest-path server/Cargo.toml --test music -- --ignored --test-threads 1`
+//! `NEXUS_TEST_AURRAL=http://127.0.0.1:3001 cargo test --manifest-path server/Cargo.toml --test music -- --ignored --test-threads 1`
 //!
 //! Between the backend and Aurral, in this process: a **forwarder** standing for the
 //! container's own address (`NEXUS_MUSIC_SERVER`, plain HTTP), which the test can switch to
@@ -57,7 +57,7 @@ fn page_headers() -> String {
 }
 
 fn aurral() -> (String, u16) {
-    let address = std::env::var("NEXUS_TEST_NAVIDROME").expect("NEXUS_TEST_NAVIDROME: the test Aurral's address, e.g. http://127.0.0.1:4690");
+    let address = std::env::var("NEXUS_TEST_AURRAL").expect("NEXUS_TEST_AURRAL: the test Aurral's address, e.g. http://127.0.0.1:3001");
     let url = url::Url::parse(&address).unwrap();
     assert!(matches!(url.host_str(), Some("127.0.0.1" | "localhost")), "the test Aurral is on this machine only");
     (url.host_str().unwrap().to_string(), url.port().unwrap())
@@ -474,7 +474,7 @@ fn refused<T: std::fmt::Debug>(reply: admin::Reply<T>) -> admin::Refusal {
 /// the salt and token in the answer. A wrong password, the music server down, and the music
 /// server answering a redirect each keep nothing and leave the working login as it was.
 #[test]
-#[ignore = "needs the test Aurral: NEXUS_TEST_NAVIDROME=http://127.0.0.1:4690"]
+#[ignore = "needs the test Aurral: NEXUS_TEST_AURRAL=http://127.0.0.1:3001"]
 fn an_admin_sets_a_music_login_and_the_person_plays_and_no_failure_touches_it() {
     let folders = Folders::new("milestone");
     let between = Between::start(&folders.root);
@@ -573,7 +573,7 @@ fn an_admin_sets_a_music_login_and_the_person_plays_and_no_failure_touches_it() 
 /// The sealed login moved or changed in the data does not open; an older copy of the data put
 /// back does not hand out the login it held; the admin typing it again makes it good again.
 #[test]
-#[ignore = "needs the test Aurral: NEXUS_TEST_NAVIDROME=http://127.0.0.1:4690"]
+#[ignore = "needs the test Aurral: NEXUS_TEST_AURRAL=http://127.0.0.1:3001"]
 fn a_sealed_login_tampered_moved_or_put_back_from_an_older_copy_is_not_handed_out() {
     let folders = Folders::new("sealed");
     let between = Between::start(&folders.root);

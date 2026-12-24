@@ -188,28 +188,19 @@ pub(super) fn live_admin_as(keeper: &mut Keeper, account: &mut nexus_core::nexus
         .map_err(said)
 }
 
-/// What an admin's grant is bound to (8.8; core-fu3 for the two of requests), on the thread
+/// What an admin's grant is bound to (8.8; core-fu3 for the switch of requests), on the thread
 /// that writes, after the caller is known to be a live admin at the page:
 /// - most actions: the account it names (at its revision) or the backend, by
 ///   `NamedChange::grant_intent`;
-/// - **`SetLidarr`**: the key's fingerprint, the configured address (`NEXUS_LIDARR`) and the
-///   key's revision in the store kept apart (`Keeper::lidarr`, which retires a key sealed to an
-///   address no longer configured), by `lidarr_grant_intent`; with no `NEXUS_LIDARR`, refused;
 /// - **`SetRequestsEnabled`**: the account it names (at its revision) and that account's switch
 ///   revision in the store kept apart (`Keeper::requests_switch`), by `requests_grant_intent`.
 ///
 /// kept binds the request's number too, and checks all of it again when the grant is spent.
-pub fn grant_intent(keeper: &mut Keeper, caller: &Account, change: &NamedChange, lidarr: Option<&InternalAddress>) -> Result<GrantIntent, Refusal> {
+pub fn grant_intent(keeper: &mut Keeper, caller: &Account, change: &NamedChange) -> Result<GrantIntent, Refusal> {
     let number = caller.state().id.get();
     let change_request_id = change.request_id;
     match &change.action {
-        Action::Navidrome(change) => super::aurral::intent(keeper, caller, change, change_request_id),
-        Action::SetLidarr(_) => {
-            // Requests are not set up here: there is nothing to bind a key to.
-            let configured = lidarr.ok_or(Refusal::NotAllowed(Denial::Denied))?;
-            let binding = keeper.lidarr(Some(configured)).map_err(not_dealt_with)?.binding.ok_or(Refusal::NotDealtWith)?;
-            change.lidarr_grant_intent(&binding).ok_or(Refusal::Malformed)
-        }
+        Action::Music(change) => super::aurral::intent(keeper, caller, change, change_request_id),
         Action::SetRequestsEnabled(asked) => {
             let other = target(keeper, number, asked.account)?;
             let selected = other.as_ref().map_or_else(|| caller.state(), |other| other.state());
@@ -313,11 +304,10 @@ impl Accounts {
     /// who asked, the change, the exact thing it is done to, that thing's revision and the
     /// request's number.
     ///
-    /// Every admin action, the two of requests included: [`grant_intent`] makes what kept binds
+    /// Every admin action, that of requests included: [`grant_intent`] makes what kept binds
     /// the grant to.
     pub async fn admin_grant(&self, bearer: account::Session, request: RequestGrant) -> Answer {
-        let lidarr = self.lidarr.clone();
-        self.admin_grant_with(bearer, request, move |keeper, caller, change| grant_intent(keeper, caller, change, lidarr.as_ref())).await
+        self.admin_grant_with(bearer, request, grant_intent).await
     }
 
     /// The same, with what the grant is bound to made by `resolve` (S13's ask of 16:07): on the
@@ -355,7 +345,7 @@ impl Accounts {
                     live_admin(keeper, &mut account, head.restore, device, &hash, now)?;
                     let intent = resolve(keeper, &account, &change)?;
                     let binding = match &change.action {
-                        Action::Navidrome(change) => Some(super::aurral::binding(keeper, &account, &internal, change)?),
+                        Action::Music(change) => Some(super::aurral::binding(keeper, &account, &internal, change)?),
                         _ => None,
                     };
                     let stored = keeper.data().password(number).map_err(not_dealt_with)?;

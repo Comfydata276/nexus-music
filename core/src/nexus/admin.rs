@@ -15,12 +15,7 @@ use serde::{Serialize, Serializer};
 use serde_json::value::RawValue;
 use zeroize::Zeroizing;
 
-mod lidarr;
 pub mod listening;
-pub use lidarr::{
-    LIDARR_KEY_MAX_BYTES, LIDARR_NONCE_BYTES, LidarrBinding, LidarrKey, LidarrSealingKey,
-    SealedLidarrKey,
-};
 
 pub const PAGE: &str = "/nexus/admin/";
 pub const LIST_ACCOUNTS: &str = "/nexus/api/admin/accounts";
@@ -37,11 +32,9 @@ pub const LIST_DEVICES: &str = "/nexus/api/admin/devices";
 pub const FORCE_OUT: &str = "/nexus/api/admin/force-out";
 pub const GET_DIAGNOSTICS_DEFAULT: &str = "/nexus/api/admin/diagnostics-default";
 pub const SET_DIAGNOSTICS_DEFAULT: &str = "/nexus/api/admin/set-diagnostics-default";
-pub const SET_LIDARR: &str = "/nexus/api/admin/set-lidarr";
-pub const GET_LIDARR_SETTING: &str = "/nexus/api/admin/lidarr";
 pub const SET_REQUESTS_ENABLED: &str = "/nexus/api/admin/set-requests-enabled";
-pub const GET_NAVIDROME: &str = "/nexus/api/admin/navidrome";
-pub const CHANGE_NAVIDROME: &str = "/nexus/api/admin/change-navidrome";
+pub const GET_MUSIC_ADMIN: &str = "/nexus/api/admin/music-admin";
+pub const CHANGE_MUSIC_ADMIN: &str = "/nexus/api/admin/change-music-admin";
 pub const REQUEST_GRANT: &str = "/nexus/api/admin/grant";
 /// A1: one bounded look at one of the music server's two addresses, for the page's "Check now".
 pub const CHECK_MUSIC_SERVER: &str = "/nexus/api/admin/check-music-server";
@@ -51,8 +44,8 @@ pub const POST_PATHS: &[&str] = &[
     LIST_ACCOUNTS, CREATE_ACCOUNT, SET_ACCOUNT_ENABLED, SET_ADMIN, DELETE_ACCOUNT, DELETE_REMOVED_HISTORY,
     RESET_PASSWORD, GET_MUSIC_SERVER, SET_MUSIC_SERVER, SET_MUSIC_LOGIN, LIST_DEVICES,
     FORCE_OUT, GET_DIAGNOSTICS_DEFAULT, SET_DIAGNOSTICS_DEFAULT, SET_REQUESTS_ENABLED,
-    GET_LIDARR_SETTING, SET_LIDARR, REQUEST_GRANT, listening::PATH,
-    GET_NAVIDROME, CHANGE_NAVIDROME, CHECK_MUSIC_SERVER,
+    REQUEST_GRANT, listening::PATH,
+    GET_MUSIC_ADMIN, CHANGE_MUSIC_ADMIN, CHECK_MUSIC_SERVER,
 ];
 
 // §7.2 bounds password-bearing calls at 4 KiB. Use that ceiling for all admin
@@ -406,81 +399,61 @@ pub fn music_answer(status: u16, body: &[u8]) -> MusicReach {
     }
 }
 object! { GetDiagnosticsDefault { head: RequestHead } }
-object! { GetLidarrSetting { head: RequestHead } }
-/// The configured container address and whether a key is saved for it.
-#[derive(Debug, PartialEq, Eq, Serialize)]
-pub struct LidarrSetting {
-    pub address: Option<InternalAddress>,
-    pub configured: bool,
-    pub checked: bool,
-}
 
-impl wire::Value for LidarrSetting {
-    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
-        let fields = Fields::read(raw)?;
-        let address: Option<InternalAddress> = fields.get("address")?;
-        let configured = fields.get("configured")?;
-        let checked = fields.0.get("checked").map(|value| bool::read(value)).transpose()?.unwrap_or(false);
-        if (configured && address.is_none()) || (checked && !configured) {
-            return Err(BadMessage::Form);
-        }
-        Ok(Self { address, configured, checked })
-    }
-}
 object! { DiagnosticsDefault { enabled: bool } }
 
 object! { NewAccount { email: Email, name: Name } }
-object! { GetNavidrome { head: RequestHead } }
-object! { NavidromeSetting { name: Option<Name>, pending: NavidromeJobs, available: bool } }
+object! { GetMusicAdmin { head: RequestHead } }
+object! { MusicAdminSetting { name: Option<Name>, pending: MusicJobs, available: bool } }
 object! {
-    NavidromeJob {
+    MusicJob {
         account: AccountId,
         name: Option<Name>,
         waiting: bool,
         cutoff: bool,
         retained: bool,
         trying_minutes: u64,
-        problem: Option<NavidromeProblem>,
+        problem: Option<MusicProblem>,
     }
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
-pub struct NavidromeJobs(pub Vec<NavidromeJob>);
+pub struct MusicJobs(pub Vec<MusicJob>);
 
-impl wire::Value for NavidromeJobs {
+impl wire::Value for MusicJobs {
     fn read(raw: &RawValue) -> Result<Self, BadMessage> {
         let rows = serde_json::from_str::<Vec<Box<RawValue>>>(raw.get()).map_err(|_| BadMessage::Form)?;
-        rows.iter().map(|row| NavidromeJob::read(row)).collect::<Result<_, _>>().map(Self)
+        rows.iter().map(|row| MusicJob::read(row)).collect::<Result<_, _>>().map(Self)
     }
 }
-object! { NavidromeAdmin { name: Name, password: MusicPassword } }
-object! { NavidromeNewAccount { email: Email, name: Name, username: Name } }
-object! { NavidromeNewUser { account: AccountId, username: Name } }
+object! { MusicAdmin { name: Name, password: MusicPassword } }
+object! { MusicNewAccount { email: Email, name: Name, username: Name } }
+object! { MusicNewUser { account: AccountId, username: Name } }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum NavidromeChange {
-    Save(NavidromeAdmin),
+pub enum MusicChange {
+    Save(MusicAdmin),
     Forget(()),
-    Add(NavidromeNewAccount),
-    Create(NavidromeNewUser),
+    Add(MusicNewAccount),
+    Create(MusicNewUser),
     Renew(AccountId),
     Remove(AccountId),
     Resume(AccountId),
     Abandon(AccountId),
 }
 
-impl wire::Value for NavidromeChange {
+impl wire::Value for MusicChange {
     fn read(raw: &RawValue) -> Result<Self, BadMessage> {
         let (tag, value) = Fields::read(raw)?.select(&[
             "save", "forget", "add", "create", "renew", "remove", "resume", "abandon",
         ])?;
         match tag {
-            "save" => NavidromeAdmin::read(value).map(Self::Save),
+            "save" => MusicAdmin::read(value).map(Self::Save),
             "forget" => plain_json::<()>(value.get()).map(Self::Forget),
-            "add" => NavidromeNewAccount::read(value).map(Self::Add),
-            "create" => NavidromeNewUser::read(value).map(Self::Create),
+            "add" => MusicNewAccount::read(value).map(Self::Add),
+            "create" => MusicNewUser::read(value).map(Self::Create),
             "renew" => AccountId::read(value).map(Self::Renew),
             "remove" => AccountId::read(value).map(Self::Remove),
             "resume" => AccountId::read(value).map(Self::Resume),
@@ -490,7 +463,7 @@ impl wire::Value for NavidromeChange {
     }
 }
 
-impl NavidromeChange {
+impl MusicChange {
     pub fn account(&self) -> Option<AccountId> {
         match self {
             Self::Create(user) => Some(user.account),
@@ -500,16 +473,16 @@ impl NavidromeChange {
     }
 }
 
-pub type ChangeNavidrome = GrantedChange<NavidromeChange>;
+pub type ChangeMusicAdmin = GrantedChange<MusicChange>;
 
 // A combined add always returns the Nexus account and its one-time code.
-object! { NavidromeAdded { account: AccountId, code: CodeDelivery, navidrome: Option<NavidromeProblem> } }
-object! { NavidromeApplied { navidrome: Option<NavidromeProblem>, nexus_changed: bool } }
-object! { NavidromePasswordReset { code: CodeDelivery, navidrome: Option<NavidromeProblem> } }
+object! { MusicAdded { account: AccountId, code: CodeDelivery, music: Option<MusicProblem> } }
+object! { MusicApplied { music: Option<MusicProblem>, nexus_changed: bool } }
+object! { MusicPasswordReset { code: CodeDelivery, music: Option<MusicProblem> } }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum NavidromeProblem {
+pub enum MusicProblem {
     LoginRefused,
     AdminRequired,
     AddressChanged,
@@ -529,7 +502,7 @@ pub enum NavidromeProblem {
     Abandoned,
 }
 
-impl wire::Value for NavidromeProblem {
+impl wire::Value for MusicProblem {
     fn read(raw: &RawValue) -> Result<Self, BadMessage> {
         read_text(raw, |tag| match tag {
             "login_refused" => Some(Self::LoginRefused),
@@ -564,45 +537,9 @@ object! {
 object! { TypedMusicLogin { account: AccountId, name: Name, password: MusicPassword } }
 object! { SessionTarget { account: AccountId, device: DeviceId, session: SessionId } }
 object! { RequestsEnabled { account: AccountId, enabled: bool } }
-/// Only the key comes from the page. The server supplies the endpoint and
-/// revision from its container settings and the store kept apart.
-#[derive(Debug, PartialEq, Eq, Serialize)]
-pub struct LidarrKeyChange {
-    pub key: LidarrKey,
-}
-
-impl wire::Value for LidarrKeyChange {
-    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
-        let fields = Fields::read(raw)?;
-        if fields.0.len() != 1 {
-            return Err(BadMessage::Form);
-        }
-        Ok(Self { key: fields.get("key")? })
-    }
-}
 
 object! { Applied {} }
 
-/// A saved key was either accepted by Lidarr or could not be checked. A refused
-/// key is a denial, with no successful save.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LidarrKeyCheck {
-    Works,
-    Unreachable,
-}
-
-impl wire::Value for LidarrKeyCheck {
-    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
-        read_text(raw, |tag| match tag {
-            "works" => Some(Self::Works),
-            "unreachable" => Some(Self::Unreachable),
-            _ => None,
-        })
-    }
-}
-
-object! { LidarrKeySaved { check: LidarrKeyCheck } }
 
 /// the design does not say how a code-bearing reply is retried without showing
 /// the code twice. Persist only the result with the code set to AlreadyShown.
@@ -651,8 +588,7 @@ pub enum Action {
     ForceOut(SessionTarget),
     SetDiagnosticsDefault(DiagnosticsDefault),
     SetRequestsEnabled(RequestsEnabled),
-    SetLidarr(LidarrKeyChange),
-    Navidrome(NavidromeChange),
+    Music(MusicChange),
 }
 
 impl Action {
@@ -666,8 +602,8 @@ impl Action {
             Self::ForceOut(change) => Some(change.account),
             Self::SetRequestsEnabled(change) => Some(change.account),
             Self::CreateAccount(_) | Self::SetMusicServer(_) | Self::SetDiagnosticsDefault(_) |
-            Self::SetLidarr(_) | Self::DeleteRemovedHistory(_) => None,
-            Self::Navidrome(change) => change.account(),
+            Self::DeleteRemovedHistory(_) => None,
+            Self::Music(change) => change.account(),
         }
     }
 
@@ -685,7 +621,7 @@ impl Action {
                 device: change.device, session: change.session,
             }),
             Self::SetDiagnosticsDefault(change) => AdminAction::SetDiagnosticsDefault(change.enabled),
-            Self::SetRequestsEnabled(_) | Self::SetLidarr(_) | Self::Navidrome(_) => return None,
+            Self::SetRequestsEnabled(_) | Self::Music(_) => return None,
         })
     }
 }
@@ -695,7 +631,7 @@ impl wire::Value for Action {
         let (action, value) = Fields::read(raw)?.select(&[
             "create_account", "set_account_enabled", "set_admin", "delete_account",
             "reset_password", "set_music_server", "set_music_login", "force_out",
-            "set_diagnostics_default", "set_requests_enabled", "set_lidarr", "navidrome", "delete_removed_history",
+            "set_diagnostics_default", "set_requests_enabled", "music", "delete_removed_history",
         ])?;
         match action {
             "create_account" => Email::read(value).map(Self::CreateAccount),
@@ -709,8 +645,7 @@ impl wire::Value for Action {
             "force_out" => SessionTarget::read(value).map(Self::ForceOut),
             "set_diagnostics_default" => DiagnosticsDefault::read(value).map(Self::SetDiagnosticsDefault),
             "set_requests_enabled" => RequestsEnabled::read(value).map(Self::SetRequestsEnabled),
-            "set_lidarr" => LidarrKeyChange::read(value).map(Self::SetLidarr),
-            "navidrome" => NavidromeChange::read(value).map(Self::Navidrome),
+            "music" => MusicChange::read(value).map(Self::Music),
             _ => Err(BadMessage::Form),
         }
     }
@@ -764,20 +699,6 @@ impl NamedChange {
         })
     }
 
-    /// Use the configured NEXUS_LIDARR address and current revision from the
-    /// apart store. The password check and grant are then issued by kept.
-    pub fn lidarr_grant_intent(&self, current: &LidarrBinding) -> Option<GrantIntent> {
-        let Action::SetLidarr(change) = &self.action else {
-            return None;
-        };
-        Some(GrantIntent {
-            request_id: self.request_id,
-            change: LeaveFor::Admin {
-                action: AdminAction::lidarr(&change.key, current),
-                target: AdminTarget::Backend,
-            },
-        })
-    }
 }
 
 pub type RequestGrant = GrantRequest<NamedChange>;
@@ -830,7 +751,6 @@ pub type SetMusicLogin = Granted<TypedMusicLogin>;
 pub type ForceOut = Granted<SessionTarget>;
 pub type SetDiagnosticsDefault = Granted<DiagnosticsDefault>;
 pub type SetRequestsEnabled = Granted<RequestsEnabled>;
-pub type SetLidarr = Granted<LidarrKeyChange>;
 
 /// the design does not say each admin denial's tag. Use fixed reasons and
 /// C7's response status classes.
@@ -843,7 +763,6 @@ pub enum Denial {
     NoSuchAccount,
     NoSuchSession,
     MusicLoginRefused,
-    LidarrLoginRefused,
     Conflict,
 }
 
@@ -856,7 +775,6 @@ impl wire::Value for Denial {
             "no_such_account" => Some(Self::NoSuchAccount),
             "no_such_session" => Some(Self::NoSuchSession),
             "music_login_refused" => Some(Self::MusicLoginRefused),
-            "lidarr_login_refused" => Some(Self::LidarrLoginRefused),
             "conflict" => Some(Self::Conflict),
             _ => None,
         })
@@ -962,7 +880,7 @@ macro_rules! read_requests {
     };
 }
 
-read_requests!(ListAccounts, ListDevices, GetMusicServer, GetDiagnosticsDefault, GetLidarrSetting, GetNavidrome, CheckMusicServer);
+read_requests!(ListAccounts, ListDevices, GetMusicServer, GetDiagnosticsDefault, GetMusicAdmin, CheckMusicServer);
 
 pub trait ResultBody: wire::Value + Serialize {
     const MAX_BYTES: usize = REPLY_MAX_BYTES;
@@ -978,12 +896,10 @@ impl ResultBody for Devices {
 }
 impl ResultBody for MusicServer {}
 impl ResultBody for MusicServerChecked {}
-impl ResultBody for NavidromeSetting { const MAX_BYTES: usize = LIST_REPLY_MAX_BYTES; }
-impl ResultBody for NavidromePasswordReset {}
-impl ResultBody for NavidromeAdded {}
-impl ResultBody for NavidromeApplied {}
-impl ResultBody for LidarrSetting {}
-impl ResultBody for LidarrKeySaved {}
+impl ResultBody for MusicAdminSetting { const MAX_BYTES: usize = LIST_REPLY_MAX_BYTES; }
+impl ResultBody for MusicPasswordReset {}
+impl ResultBody for MusicAdded {}
+impl ResultBody for MusicApplied {}
 impl ResultBody for DiagnosticsDefault {}
 impl ResultBody for GrantIssued {}
 
@@ -1055,49 +971,6 @@ mod tests {
             device: DeviceId::new(26).unwrap(),
             session: SessionId::new(28).unwrap(),
         }
-    }
-
-    #[test]
-    fn lidarr_setting_shows_only_the_configured_address_and_key_status() {
-        round_trip(GetLidarrSetting { head: head() });
-        round_trip(Reply::Done(LidarrSetting { address: None, configured: false, checked: false }));
-        let address = InternalAddress::new("http://lidarr.example.test:8686").unwrap();
-        let reply = Reply::Done(LidarrSetting { address: Some(address.clone()), configured: true, checked: true });
-        let body = encode(&reply).unwrap();
-        assert_eq!(
-            body.bytes(),
-            br#"{"done":{"address":"http://lidarr.example.test:8686","configured":true,"checked":true}}"#
-        );
-        assert_eq!(read_reply(200, body.bytes()), Ok(reply));
-        let legacy = br#"{"done":{"address":"http://lidarr.example.test:8686","configured":true}}"#;
-        assert_eq!(read_reply(200, legacy), Ok(Reply::Done(LidarrSetting {
-            address: Some(address), configured: true, checked: false,
-        })));
-        assert_eq!(
-            read_reply::<LidarrSetting>(200, br#"{"done":{"address":null,"configured":true}}"#),
-            Err(BadMessage::Form)
-        );
-    }
-
-    #[test]
-    fn lidarr_key_save_distinguishes_checked_and_unchecked_success() {
-        for (check, body) in [
-            (LidarrKeyCheck::Works, br#"{"done":{"check":"works"}}"#.as_slice()),
-            (LidarrKeyCheck::Unreachable, br#"{"done":{"check":"unreachable"}}"#.as_slice()),
-        ] {
-            let reply = Reply::Done(LidarrKeySaved { check });
-            assert_eq!(encode(&reply).unwrap().bytes(), body);
-            assert_eq!(read_reply(200, body), Ok(reply));
-        }
-        let refused = br#"{"refused":{"not_allowed":"lidarr_login_refused"}}"#;
-        assert_eq!(
-            read_reply::<LidarrKeySaved>(403, refused),
-            Ok(Reply::Refused(Refusal::NotAllowed(Denial::LidarrLoginRefused))),
-        );
-        assert_eq!(
-            read_reply::<LidarrKeySaved>(200, br#"{"done":{"check":"refused"}}"#),
-            Err(BadMessage::Form),
-        );
     }
 
     #[test]
@@ -1174,7 +1047,6 @@ mod tests {
             Refusal::NotAllowed(Denial::NoSuchAccount),
             Refusal::NotAllowed(Denial::NoSuchSession),
             Refusal::NotAllowed(Denial::MusicLoginRefused),
-            Refusal::NotAllowed(Denial::LidarrLoginRefused),
             Refusal::NotAllowed(Denial::Conflict),
             Refusal::Busy { retry_after_seconds: Wait::new(1) },
             Refusal::Busy { retry_after_seconds: None },
@@ -1406,108 +1278,6 @@ mod tests {
     }
 
     #[test]
-    fn lidarr_key_requests_are_bounded_key_only_and_redacted() {
-        let request = granted(LidarrKeyChange { key: LidarrKey::new("made-up-key").unwrap() });
-        let body = encode(&request).unwrap();
-        assert_eq!(read::<SetLidarr>(body.bytes()).as_ref(), Ok(&request));
-        assert!(!format!("{request:?}").contains("made-up-key"));
-
-        let grant = RequestGrant {
-            head: head(),
-            password: Password::presented(&"\0".repeat(account::PASSWORD_MAX_CHARS)).unwrap(),
-            change: NamedChange {
-                request_id: RequestId::new(9).unwrap(),
-                action: Action::SetLidarr(LidarrKeyChange {
-                    key: LidarrKey::new(&"\"".repeat(LIDARR_KEY_MAX_BYTES)).unwrap(),
-                }),
-            },
-        };
-        round_trip(grant);
-
-        let mut extra = serde_json::to_value(&request).unwrap();
-        extra["change"]["address"] = serde_json::json!("http://unexpected.example.test:8686");
-        assert_eq!(read::<SetLidarr>(extra.to_string().as_bytes()), Err(BadMessage::Form));
-        for invalid in ["", "has space", "line\r\nbreak", "é", &"a".repeat(LIDARR_KEY_MAX_BYTES + 1)] {
-            assert!(LidarrKey::new(invalid).is_none());
-        }
-    }
-
-    #[test]
-    fn lidarr_grants_bind_the_key_endpoint_revision_and_request_number() {
-        use kept::{Bearer, DataChange, Denied, GrantUse};
-        let (mut actor, device, hash) = signed_in_admin();
-        let current = LidarrBinding {
-            backend: actor.state().backend,
-            address: InternalAddress::new("http://lidarr.example.test:8686").unwrap(),
-            revision: 1,
-        };
-        let request_id = RequestId::new(8).unwrap();
-        let key_text = "made-up-key";
-        let key = LidarrKey::new(key_text).unwrap();
-        let named = NamedChange {
-            request_id,
-            action: Action::SetLidarr(LidarrKeyChange { key: LidarrKey::new(key_text).unwrap() }),
-        };
-        assert!(named.grant_intent(None).is_none());
-        let secret = GrantSecret::from_bytes([0x65; account::SECRET_BYTES]);
-        let intent = named.lidarr_grant_intent(&current).unwrap();
-        assert!(!format!("{intent:?} {named:?}").contains(key_text));
-        authorize(&mut actor, device, &hash, intent, &secret);
-
-        let sealing = LidarrSealingKey::new([0x66; 32]);
-        let bearer = |request_id| Bearer {
-            device, hash: &hash, grant: Some(GrantUse { request_id, secret: &secret }),
-        };
-        let other_key = LidarrKey::new("another-made-up-key").unwrap();
-        let other_address = LidarrBinding {
-            address: InternalAddress::new("http://next.example.test:8686").unwrap(),
-            ..current.clone()
-        };
-        let other_revision = LidarrBinding { revision: 2, ..current.clone() };
-        for (binding, candidate, request) in [
-            (&current, &other_key, request_id),
-            (&other_address, &key, request_id),
-            (&other_revision, &key, request_id),
-            (&current, &key, RequestId::new(9).unwrap()),
-        ] {
-            actor.request(1, kept::Clock::new(3, 3), |turn| {
-                turn.set_lidarr(bearer(request), binding, candidate, &sealing, [0x67; LIDARR_NONCE_BYTES])
-            }).apply(|effects| {
-                assert!(effects.updates.iter().all(|update| update.change == DataChange::Keep));
-                Ok::<_, std::convert::Infallible>(())
-            }).map(|answer| assert_eq!(answer, Err(Denied::LeaveRequired))).unwrap();
-        }
-
-        let authorized = actor.request(1, kept::Clock::new(3, 3), |mut turn| {
-            turn.authorize_lidarr(bearer(request_id), &current, &key)
-        }).apply(|effects| {
-            let [update] = effects.updates.as_slice() else { panic!("expected a consumed grant") };
-            assert_eq!(update.change, DataChange::Keep);
-            assert!(update.apart_first.devices.get(&device).unwrap().permit.as_ref().unwrap().leave.is_none());
-            Ok::<_, std::convert::Infallible>(())
-        }).unwrap().unwrap();
-        actor.request(1, kept::Clock::new(4, 4), |turn| {
-            turn.install_lidarr(bearer(request_id), authorized, &current, &key, LidarrKeyCheck::Works, &sealing, [0x68; LIDARR_NONCE_BYTES])
-        }).apply(|effects| {
-            let [update] = effects.updates.as_slice() else { panic!("expected one update") };
-            let DataChange::InstallLidarrKey { binding, sealed, check } = &update.change else {
-                panic!("expected the sealed key effect");
-            };
-            assert_eq!(binding, &other_revision);
-            assert_eq!(*check, LidarrKeyCheck::Works);
-            assert!(sealing.open(&current, sealed).is_none());
-            assert_eq!(sealing.open(binding, sealed).as_ref(), Some(&key));
-            assert!(update.apart_first.devices.get(&device).unwrap().permit.as_ref().unwrap().leave.is_none());
-            assert_eq!(format!("{:?}", update.change), "InstallLidarrKey");
-            Ok::<_, std::convert::Infallible>(())
-        }).unwrap().unwrap();
-        assert_eq!(
-            step(&mut actor, 4, |turn| turn.set_lidarr(bearer(request_id), &current, &key, &sealing, [0x69; LIDARR_NONCE_BYTES])),
-            Err(Denied::LeaveRequired)
-        );
-    }
-
-    #[test]
     fn requests_switch_grants_from_two_admins_cannot_both_spend_the_same_revision() {
         use kept::{Bearer, DataChange, Denied, GrantUse};
         let (mut first, first_device, first_hash) = signed_in_admin();
@@ -1689,7 +1459,7 @@ mod tests {
 
     #[test]
     fn only_a_whole_subsonic_answer_is_a_music_server() {
-        let ok = br#"{"subsonic-response":{"status":"ok","version":"1.16.1","type":"navidrome"}}"#;
+        let ok = br#"{"subsonic-response":{"status":"ok","version":"1.16.1","type":"aurral"}}"#;
         let refused = br#"{"subsonic-response":{"status":"failed","version":"1.16.1","error":{"code":10,"message":"missing"}}}"#;
         assert_eq!(music_answer(200, ok), MusicReach::MusicServer);
         assert_eq!(music_answer(200, refused), MusicReach::MusicServer);

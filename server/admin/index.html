@@ -127,8 +127,6 @@ input[aria-invalid="true"] { border-color: var(--red); }
 .secret .reveal:hover, .secret .reveal:focus-visible { color: var(--text); background: var(--hover); }
 .secret .reveal .eye-off, .secret .reveal[aria-pressed="true"] .eye { display: none; }
 .secret .reveal[aria-pressed="true"] .eye-off { display: block; }
-#lidarr-key { -webkit-text-security: disc; }
-#lidarr-key.revealed { -webkit-text-security: none; }
 .choice { display: flex; gap: .7rem; align-items: flex-start; padding: .75rem .9rem; border: 1px solid var(--line); border-radius: var(--radius); margin-top: .5rem; font-weight: 400; cursor: pointer; }
 .choice input { width: 1.1rem; height: 1.1rem; min-height: 0; margin: .15rem 0 0; flex: none; accent-color: var(--violet-bright); }
 .choice strong { display: block; font-weight: 600; }
@@ -298,7 +296,7 @@ legend { font-weight: 600; padding: 0; }
 .check-result:empty { display: none; }
 .check-result p { color: var(--muted); font-size: .88rem; margin-top: .1rem; }
 
-/* A Navidrome change that has not finished: who, how it stands, what to do. */
+/* An Aurral change that has not finished: who, how it stands, what to do. */
 .jobs { margin-top: .75rem; display: grid; gap: .6rem; }
 .jobs > li { padding: .9rem 1rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--raised); }
 .jobs > li.waiting { border-color: #6b5220; background: #f5b85c0f; }
@@ -576,7 +574,7 @@ dialog .choice { border-color: #ffffff24; }
     <nav class="nav" id="nav" aria-label="Admin areas">
       <a id="nav-guide" href="#guide" hidden><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 6h10M10 12h10M10 18h10M3.5 6l1.5 1.5L7.5 5M3.5 12l1.5 1.5 2.5-2.5M3.5 18l1.5 1.5 2.5-2.5"/></svg>Get started<span class="count" id="nav-guide-count"></span></a>
       <a id="nav-accounts" href="#accounts"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 20v-1.5a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4V20M9 11a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7ZM22 20v-1.5a4 4 0 0 0-3-3.9M16 4.1a3.5 3.5 0 0 1 0 6.8"/></svg>Accounts<span class="count" id="nav-accounts-count"></span></a>
-      <a id="nav-navidrome" href="#navidrome"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>Navidrome<span class="count" id="nav-navidrome-count"></span></a>
+      <a id="nav-aurral" href="#aurral"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>Aurral<span class="count" id="nav-aurral-count"></span></a>
       <a id="nav-requests" href="#requests"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 18V5l10-2v7M9 18a3 3 0 1 1-6 0 3 3 0 0 1 6 0ZM18 14v7M14.5 17.5h7"/></svg>Requests</a>
       <a id="nav-listening" href="#listening"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 20v-8M12 20V5M18 20v-5"/></svg>Listening</a>
       <a id="nav-diagnostics" href="#diagnostics"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h4l3-8 4 16 3-8h4"/></svg>Diagnostics</a>
@@ -603,14 +601,14 @@ dialog .choice { border-color: #ffffff24; }
       <ol id="guide-steps" class="steps">
         <li id="step-address">
           <p class="step-title">Tell the apps where your music is<span class="sr" id="step-address-sr"></span></p>
-          <p class="step-text" id="step-address-text">The address of Navidrome that works wherever people listen: the one you’d type in a browser away from home. This server checks it when you save.</p>
+          <p class="step-text" id="step-address-text">The address of Aurral that works wherever people listen: the one you’d type in a browser away from home. This server checks it when you save.</p>
           <div class="step-done" id="step-address-done"></div>
           <div class="home" id="step-address-home"></div>
           <div class="actions" id="step-address-actions"><button id="step-address-go" type="button">Set the address</button></div>
         </li>
         <li id="step-admin">
-          <p class="step-title">Let this server manage Navidrome accounts<span class="optional">Optional</span><span class="sr" id="step-admin-sr"></span></p>
-          <p class="step-text" id="step-admin-text">Type a Navidrome admin sign-in once, and adding a person here also makes their Navidrome account. Skip it, and you type each person’s existing Navidrome name and password instead.</p>
+          <p class="step-title">Let this server manage Aurral accounts<span class="optional">Optional</span><span class="sr" id="step-admin-sr"></span></p>
+          <p class="step-text" id="step-admin-text">Type an Aurral admin sign-in once, and adding a person here also makes their Aurral account, and people can ask for music. Skip it, and you type each person’s existing Aurral name and password instead.</p>
           <div class="step-done" id="step-admin-done"></div>
           <div class="home" id="step-admin-home"></div>
           <div class="actions" id="step-admin-actions">
@@ -619,12 +617,12 @@ dialog .choice { border-color: #ffffff24; }
           </div>
         </li>
         <li id="step-own">
-          <p class="step-title">Set your own Navidrome sign-in<span class="sr" id="step-own-sr"></span></p>
-          <p class="step-text" id="step-own-text">Your account here needs one too, so the apps can play music for you. It is your Navidrome user name and password, not the email and password you just signed in with.</p>
+          <p class="step-title">Set your own Aurral sign-in<span class="sr" id="step-own-sr"></span></p>
+          <p class="step-text" id="step-own-text">Your account here needs one too, so the apps can play music for you. It is your Aurral user name and password, not the email and password you just signed in with.</p>
           <div class="step-done" id="step-own-done"></div>
           <div class="actions">
-            <button id="step-own-existing" type="button">Use my Navidrome account</button>
-            <button id="step-own-make" type="button" hidden>Make me a new Navidrome account</button>
+            <button id="step-own-existing" type="button">Use my Aurral account</button>
+            <button id="step-own-make" type="button" hidden>Make me a new Aurral account</button>
           </div>
           <p class="error" id="step-own-error" role="alert"></p>
         </li>
@@ -662,18 +660,18 @@ dialog .choice { border-color: #ffffff24; }
       </div>
     </section>
 
-    <section id="area-navidrome" class="area" aria-labelledby="navidrome-area-title" hidden>
+    <section id="area-aurral" class="area" aria-labelledby="aurral-area-title" hidden>
       <div class="area-head">
         <div>
-          <h1 id="navidrome-area-title" tabindex="-1">Navidrome</h1>
-          <p>Navidrome holds your music. This Nexus server signs each person in to it, so the apps can play.</p>
+          <h1 id="aurral-area-title" tabindex="-1">Aurral</h1>
+          <p>Aurral holds your music. This Nexus server signs each person in to it, so the apps can play.</p>
         </div>
       </div>
-      <section id="navidrome-pending" class="block" aria-labelledby="pending-navidrome-title" hidden>
-        <h2 id="pending-navidrome-title">Unfinished Navidrome changes</h2>
-        <p id="pending-navidrome-lede"></p>
-        <ul id="navidrome-jobs" class="jobs"></ul>
-        <p class="error" id="navidrome-jobs-error" role="alert"></p>
+      <section id="aurral-pending" class="block" aria-labelledby="pending-aurral-title" hidden>
+        <h2 id="pending-aurral-title">Unfinished Aurral changes</h2>
+        <p id="pending-aurral-lede"></p>
+        <ul id="aurral-jobs" class="jobs"></ul>
+        <p class="error" id="aurral-jobs-error" role="alert"></p>
       </section>
       <section class="block" aria-labelledby="connection-title">
         <h2 id="connection-title">Connection</h2>
@@ -684,7 +682,7 @@ dialog .choice { border-color: #ffffff24; }
               <p class="title">Address this server uses</p>
               <p class="value" id="music-internal"></p>
               <div class="check-result" id="check-server-result" aria-live="polite"></div>
-              <p>How this server reaches Navidrome itself. It is set where the Nexus server is installed and can’t be changed here.</p>
+              <p>How this server reaches Aurral itself. It is set where the Nexus server is installed and can’t be changed here.</p>
             </div>
             <div class="actions"><button id="check-server" type="button">Check now</button></div>
           </div>
@@ -725,44 +723,44 @@ dialog .choice { border-color: #ffffff24; }
           <button id="lyrics-rebuild" type="button" hidden>Rebuild index</button>
         </div>
         <div id="lyrics-confirm" hidden>
-          <p>Read all lyrics from Navidrome again? Songs already indexed stay searchable. Allow about 45 minutes for 10,000 songs.</p>
+          <p>Read all lyrics from Aurral again? Songs already indexed stay searchable. Allow about 45 minutes for 10,000 songs.</p>
           <div class="actions">
             <button id="lyrics-go" type="button">Rebuild now</button>
             <button id="lyrics-cancel" type="button">Cancel</button>
           </div>
         </div>
       </section>
-      <section class="block" aria-labelledby="navidrome-title">
-        <h2 id="navidrome-title">Navidrome admin sign-in</h2>
-        <p>Optional. With it, adding a person here also makes their Navidrome account, and switching off or removing them cuts that account off too. Without it, you type each person’s existing Navidrome name and password.</p>
+      <section class="block" aria-labelledby="aurral-title">
+        <h2 id="aurral-title">Aurral admin sign-in</h2>
+        <p>Optional. With it, people can ask for music that isn’t here yet, adding a person here also makes their Aurral account, and switching off or removing them cuts that account off too. Without it, you type each person’s existing Aurral name and password.</p>
         <div class="rows">
           <div class="set">
             <div class="said">
-              <p id="navidrome-status" class="title" role="status"></p>
+              <p id="aurral-status" class="title" role="status"></p>
             </div>
             <div class="actions">
-              <button id="navidrome-open" type="button">Add the admin sign-in</button>
-              <button id="navidrome-forget" class="danger" type="button" hidden>Remove it</button>
+              <button id="aurral-open" type="button">Add the admin sign-in</button>
+              <button id="aurral-forget" class="danger" type="button" hidden>Remove it</button>
             </div>
-            <p class="error" id="navidrome-forget-error" role="alert"></p>
-            <div class="home" id="navidrome-home">
-              <form id="navidrome-form" class="inline-form" method="post" autocomplete="off" novalidate hidden>
+            <p class="error" id="aurral-forget-error" role="alert"></p>
+            <div class="home" id="aurral-home">
+              <form id="aurral-form" class="inline-form" method="post" autocomplete="off" novalidate hidden>
                 <div class="field">
-                  <label for="navidrome-user">Navidrome admin user name</label>
-                  <input id="navidrome-user" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="128" required aria-describedby="navidrome-user-hint">
-                  <p class="hint" id="navidrome-user-hint">A user who is an admin in Navidrome: what you type on Navidrome’s own sign-in page. Not your Nexus email and password.</p>
+                  <label for="aurral-user">Aurral admin user name</label>
+                  <input id="aurral-user" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="128" required aria-describedby="aurral-user-hint">
+                  <p class="hint" id="aurral-user-hint">A user who is an admin in Aurral: what you type on Aurral’s own sign-in page. Not your Nexus email and password.</p>
                 </div>
                 <div class="field">
-                  <label for="navidrome-password">Navidrome admin password</label>
+                  <label for="aurral-password">Aurral admin password</label>
                   <div class="secret">
-                    <input id="navidrome-password" type="password" autocomplete="new-password" maxlength="512" required>
-                    <button id="navidrome-password-reveal" class="reveal" type="button" aria-controls="navidrome-password" aria-pressed="false"><svg class="eye" width="20" height="20" aria-hidden="true"><use href="#i-eye"/></svg><svg class="eye-off" width="20" height="20" aria-hidden="true"><use href="#i-eye-off"/></svg><span class="sr" id="navidrome-password-reveal-words">Show password</span></button>
+                    <input id="aurral-password" type="password" autocomplete="new-password" maxlength="512" required>
+                    <button id="aurral-password-reveal" class="reveal" type="button" aria-controls="aurral-password" aria-pressed="false"><svg class="eye" width="20" height="20" aria-hidden="true"><use href="#i-eye"/></svg><svg class="eye-off" width="20" height="20" aria-hidden="true"><use href="#i-eye-off"/></svg><span class="sr" id="aurral-password-reveal-words">Show password</span></button>
                   </div>
                 </div>
-                <p class="error" id="navidrome-error" role="alert"></p>
+                <p class="error" id="aurral-error" role="alert"></p>
                 <div class="actions">
                   <button type="submit">Check and save</button>
-                  <button id="navidrome-cancel" type="button">Cancel</button>
+                  <button id="aurral-cancel" type="button">Cancel</button>
                 </div>
               </form>
             </div>
@@ -775,44 +773,10 @@ dialog .choice { border-color: #ffffff24; }
       <div class="area-head">
         <div>
           <h1 id="requests-title" tabindex="-1">Requests</h1>
-          <p>In the apps, Requests lets a person ask for music that isn’t in the library yet; Lidarr fetches it. You decide here who sees it: the apps have no switch of their own.</p>
+          <p>In the apps, Requests lets a person ask for music that isn’t in the library yet; Aurral looks for it. You decide here who sees it: the apps have no switch of their own.</p>
+          <p id="requests-availability" class="note" role="status"></p>
         </div>
       </div>
-      <section class="block" aria-labelledby="lidarr-title">
-        <h2 id="lidarr-title">Lidarr</h2>
-        <p id="requests-availability" class="note" role="status"></p>
-        <div id="lidarr-settings" class="rows" hidden>
-          <div class="set">
-            <div class="said">
-              <p class="title">Lidarr’s address</p>
-              <p class="value" id="lidarr-address"></p>
-              <p>Set where the Nexus server is installed. It can’t be changed here.</p>
-            </div>
-          </div>
-          <div class="set">
-            <div class="said">
-              <p class="title">Lidarr API key</p>
-              <p id="lidarr-key-status"></p>
-            </div>
-            <div class="actions"><button id="lidarr-setup-label" type="button">Add the Lidarr API key</button></div>
-            <form id="lidarr-form" class="inline-form" method="post" autocomplete="off" novalidate hidden>
-              <div class="field">
-                <label for="lidarr-key">Lidarr API key</label>
-                <div class="secret">
-                  <input id="lidarr-key" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="512" required aria-describedby="lidarr-key-hint">
-                  <button id="lidarr-key-reveal" class="reveal" type="button" aria-controls="lidarr-key" aria-pressed="false"><svg class="eye" width="20" height="20" aria-hidden="true"><use href="#i-eye"/></svg><svg class="eye-off" width="20" height="20" aria-hidden="true"><use href="#i-eye-off"/></svg><span class="sr" id="lidarr-key-reveal-words">Show key</span></button>
-                </div>
-                <p class="hint" id="lidarr-key-hint">In Lidarr: Settings, then General, then API Key. This server checks it with Lidarr before saving.</p>
-              </div>
-              <p class="error" id="lidarr-error" role="alert"></p>
-              <div class="actions">
-                <button type="submit">Check and save</button>
-                <button id="lidarr-cancel" type="button">Cancel</button>
-              </div>
-            </form>
-          </div>
-        </div>
-      </section>
       <section class="block" aria-labelledby="who-requests-title">
         <h2 id="who-requests-title">Who may request music</h2>
         <p>Switch a person off and Requests disappears from their apps. Switch them on and it comes back.</p>
@@ -824,8 +788,10 @@ dialog .choice { border-color: #ffffff24; }
         <h2>What has been asked for</h2>
         <details id="request-history">
           <summary>Show who asked for what</summary>
-          <ul id="request-history-list"></ul>
+          <label class="choice"><input id="request-history-open" type="checkbox" autocomplete="off"><span>Only what isn’t finished</span></label>
+          <ul id="request-history-list" class="rows"></ul>
           <p id="request-history-status" class="note" role="status"></p>
+          <p class="error" id="request-history-error" role="alert"></p>
           <div class="actions"><button id="request-history-more" type="button" hidden>Older requests</button></div>
         </details>
       </section>
@@ -954,8 +920,8 @@ dialog .choice { border-color: #ffffff24; }
         </div>
       </section>
       <section class="block" aria-labelledby="you-music-title">
-        <h2 id="you-music-title">Your Navidrome sign-in</h2>
-        <p>The apps play music for you with it. It is your user name and password in Navidrome, which are not the email and password you sign in with here.</p>
+        <h2 id="you-music-title">Your Aurral sign-in</h2>
+        <p>The apps play music for you with it. It is your user name and password in Aurral, which are not the email and password you sign in with here.</p>
         <div id="you-music" class="rows"></div>
       </section>
     </section>
@@ -975,20 +941,20 @@ dialog .choice { border-color: #ffffff24; }
         <p class="hint" id="create-email-hint">They sign in to the apps with this. Nothing is sent to it.</p>
       </div>
       <fieldset>
-        <legend>Their Navidrome sign-in</legend>
+        <legend>Their Aurral sign-in</legend>
         <p class="hint">The apps need it to play music for them.</p>
-        <label class="choice"><input id="create-music-make" type="radio" name="create-music" autocomplete="off"><span><strong>Make them a new Navidrome account</strong><span class="hint" id="create-make-note">This server makes it and keeps its password. Nobody has to type it.</span></span></label>
+        <label class="choice"><input id="create-music-make" type="radio" name="create-music" autocomplete="off"><span><strong>Make them a new Aurral account</strong><span class="hint" id="create-make-note">This server makes it and keeps its password. Nobody has to type it.</span></span></label>
         <div class="choice-more" id="create-make-more">
-          <label for="create-navidrome-user">Navidrome user name</label>
-          <input id="create-navidrome-user" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="64" aria-describedby="create-navidrome-user-hint">
-          <p class="hint" id="create-navidrome-user-hint">Suggested from their email. Letters, numbers, dots, dashes, underscores or plus signs.</p>
+          <label for="create-aurral-user">Aurral user name</label>
+          <input id="create-aurral-user" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="64" aria-describedby="create-aurral-user-hint">
+          <p class="hint" id="create-aurral-user-hint">Suggested from their email. Letters, numbers, dots, dashes, underscores or plus signs.</p>
         </div>
-        <label class="choice"><input id="create-music-type" type="radio" name="create-music" autocomplete="off"><span><strong>They already have a Navidrome account</strong><span class="hint">Type the user name and password they use for Navidrome. This server checks them with Navidrome.</span></span></label>
+        <label class="choice"><input id="create-music-type" type="radio" name="create-music" autocomplete="off"><span><strong>They already have an Aurral account</strong><span class="hint">Type the user name and password they use for Aurral. This server checks them with Aurral.</span></span></label>
         <div class="choice-more" id="create-type-more" hidden>
-          <label for="create-music-user">Their Navidrome user name</label>
+          <label for="create-music-user">Their Aurral user name</label>
           <input id="create-music-user" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="128" aria-describedby="create-music-user-hint">
           <p class="hint note warn" id="create-music-user-hint" hidden></p>
-          <label for="create-music-password" class="field">Their Navidrome password</label>
+          <label for="create-music-password" class="field">Their Aurral password</label>
           <div class="secret">
             <input id="create-music-password" type="password" autocomplete="new-password" maxlength="512">
             <button id="create-music-password-reveal" class="reveal" type="button" aria-controls="create-music-password" aria-pressed="false"><svg class="eye" width="20" height="20" aria-hidden="true"><use href="#i-eye"/></svg><svg class="eye-off" width="20" height="20" aria-hidden="true"><use href="#i-eye-off"/></svg><span class="sr" id="create-music-password-reveal-words">Show password</span></button>
@@ -1005,17 +971,17 @@ dialog .choice { border-color: #ffffff24; }
   </dialog>
 
   <dialog id="music-login" aria-labelledby="music-login-title">
-    <h2 id="music-login-title">Use their Navidrome account</h2>
+    <h2 id="music-login-title">Use their Aurral account</h2>
     <p id="music-login-account" class="lede"></p>
     <p id="music-login-explain"></p>
     <form id="music-login-form" method="post" autocomplete="off" novalidate>
       <div class="field">
-        <label for="music-user" id="music-user-label">Navidrome user name</label>
+        <label for="music-user" id="music-user-label">Aurral user name</label>
         <input id="music-user" name="music-service-value" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="128" required aria-describedby="music-user-hint">
         <p class="hint note warn" id="music-user-hint" hidden></p>
       </div>
       <div class="field" id="music-password-field">
-        <label for="music-password">Navidrome password</label>
+        <label for="music-password">Aurral password</label>
         <div class="secret">
           <input id="music-password" type="password" autocomplete="new-password" maxlength="512" required aria-describedby="music-login-error">
           <button id="music-password-reveal" class="reveal" type="button" aria-controls="music-password" aria-pressed="false"><svg class="eye" width="20" height="20" aria-hidden="true"><use href="#i-eye"/></svg><svg class="eye-off" width="20" height="20" aria-hidden="true"><use href="#i-eye-off"/></svg><span class="sr" id="music-password-reveal-words">Show password</span></button>
@@ -1034,9 +1000,9 @@ dialog .choice { border-color: #ffffff24; }
     <p id="grant-summary"></p>
     <p id="grant-note" class="note"></p>
     <form id="grant-form" method="post" autocomplete="off" novalidate>
-      <label id="delete-navidrome-field" class="choice delete-choice" hidden>
-        <input id="delete-navidrome" type="checkbox" autocomplete="off">
-        <span>Also delete their Navidrome account. Their playlists, favourites and play history in Navidrome are deleted with it.</span>
+      <label id="delete-aurral-field" class="choice delete-choice" hidden>
+        <input id="delete-aurral" type="checkbox" autocomplete="off">
+        <span>Also delete their Aurral account. Their playlists, favourites and play history in Aurral are deleted with it.</span>
       </label>
       <div class="field" id="grant-label">
         <label for="grant-password">Your Nexus password</label>
@@ -1148,12 +1114,10 @@ dialog .choice { border-color: #ffffff24; }
   const addDialog = byId("add-account");
   const createForm = byId("create-form");
   const addressForm = byId("address-form");
-  const navidromeForm = byId("navidrome-form");
-  let navidrome = null;
-  let navidromeTimer;
-  let navidromeRead = 0;
-  const lidarrForm = byId("lidarr-form");
-  const lidarrSettings = byId("lidarr-settings");
+  const aurralForm = byId("aurral-form");
+  let aurral = null;
+  let aurralTimer;
+  let aurralRead = 0;
   const requestsAvailability = byId("requests-availability");
   const loginForm = byId("music-login-form");
   const accountNames = new Map();
@@ -1162,17 +1126,14 @@ dialog .choice { border-color: #ffffff24; }
   const deviceRowsByAccount = new Map();
   let musicAddress = null;
   let diagnosticsEnabled = null;
-  let lidarrAddress = null;
-  let lidarrKeySet = false;
-  let uncheckedLidarrAddress = null;
   let loginAccount = null;
   let draft = null;
   let changing = false;
   let area = null;
   let serverChecked = false;
-  const areas = ["guide", "accounts", "navidrome", "requests", "listening", "diagnostics", "you"];
+  const areas = ["guide", "accounts", "aurral", "requests", "listening", "diagnostics", "you"];
   const secrets = ["password", "setup-password", "setup-confirm", "grant-password", "music-password",
-    "navidrome-password", "create-music-password", "lidarr-key"];
+    "aurral-password", "create-music-password"];
 
   function writeText(element, ...parts) {
     element.replaceChildren(...parts);
@@ -1298,9 +1259,8 @@ dialog .choice { border-color: #ffffff24; }
   function reveal(id, shown) {
     const input = byId(id);
     const button = byId(id + "-reveal");
-    if (id === "lidarr-key") input.className = shown ? "revealed" : "";
-    else input.type = shown ? "text" : "password";
-    writeText(byId(id + "-reveal-words"), (shown ? "Hide" : "Show") + (id === "lidarr-key" ? " key" : " password"));
+    input.type = shown ? "text" : "password";
+    writeText(byId(id + "-reveal-words"), (shown ? "Hide" : "Show") + " password");
     button.ariaPressed = shown ? "true" : "false";
   }
 
@@ -1311,7 +1271,7 @@ dialog .choice { border-color: #ffffff24; }
   for (const id of secrets) {
     byId(id + "-reveal").addEventListener("click", () => {
       const input = byId(id);
-      reveal(id, id === "lidarr-key" ? input.className !== "revealed" : input.type === "password");
+      reveal(id, input.type === "password");
       input.focus();
     });
   }
@@ -1421,7 +1381,7 @@ dialog .choice { border-color: #ffffff24; }
   }
 
   /* How a read stands, where its result goes: quiet while loading, an error when it failed. */
-  const statusLooks = { "navidrome-status": "title", "diagnostics-status": "", "reports-status": "", "devices-status": "" };
+  const statusLooks = { "aurral-status": "title", "diagnostics-status": "", "reports-status": "", "devices-status": "" };
 
   function say(node, text, failed = false) {
     writeText(node, text);
@@ -1470,7 +1430,7 @@ dialog .choice { border-color: #ffffff24; }
   function revoke(ended) {
     if (!ended) return;
     const requestId = crypto.getRandomValues(new BigUint64Array(1))[0] || 1n;
-    const body = '{"head":{"speaks":[1,1],"restore":' + ended.restore + '},"request_id":' + requestId + ',"revoke":null}';
+    const body = '{"head":{"speaks":[2,2],"restore":' + ended.restore + '},"request_id":' + requestId + ',"revoke":null}';
     try {
       post("/nexus/api/signout", body, undefined, ended.bearer).catch(() => {});
     } catch {}
@@ -1493,8 +1453,7 @@ dialog .choice { border-color: #ffffff24; }
     grant_required: "Your confirmation has expired. Make the change again.",
     no_such_account: "That account is no longer here. The list has been refreshed.",
     no_such_session: "That device has already signed out or signed in again. The list has been refreshed.",
-    music_login_refused: "Navidrome didn’t accept that user name and password. Use the person’s Navidrome details, not their Nexus email and password, and check both.",
-    lidarr_login_refused: "Lidarr didn’t accept that key, so it wasn’t saved. Copy it again from Lidarr. Any earlier key is still in use.",
+    music_login_refused: "Aurral didn’t accept that user name and password. Use the person’s Aurral details, not their Nexus email and password, and check both.",
     conflict: "Someone changed this already, maybe in another tab. The page now shows the current setting.",
   };
 
@@ -1506,7 +1465,7 @@ dialog .choice { border-color: #ffffff24; }
     if (session !== current || !checkIdle()) throw new Error();
     const started = Date.now();
     const response = await post(path, json({
-      head: { speaks: [1, 1], restore: current.restore }, ...fields,
+      head: { speaks: [2, 2], restore: current.restore }, ...fields,
     }), current.controller.signal, current.bearer, passive);
     if (session !== current || !checkIdle()) throw new Error();
     const reply = response.body && await readReply(response, response.status === 200 ? max : 4096).catch(error => {
@@ -1590,11 +1549,11 @@ dialog .choice { border-color: #ffffff24; }
       byId(each === "listening" ? "listening-panel" : "area-" + each).hidden = each !== name;
       byId("nav-" + each).ariaCurrent = each === name ? "page" : null;
     }
-    if (name === "navidrome") void loadLyrics(session, false, true);
+    if (name === "aurral") void loadLyrics(session, false, true);
     else byId("lyrics-confirm").hidden = true;
     if (name === "listening" && !listening) void loadListening();
     if (name === "listening" && listening?.top) armListening();
-    if (focus) byId(name === "navidrome" ? "navidrome-area-title" : name + "-title").focus();
+    if (focus) byId(name === "aurral" ? "aurral-area-title" : name + "-title").focus();
   }
 
   function go(name) {
@@ -1607,24 +1566,24 @@ dialog .choice { border-color: #ffffff24; }
     if (session && name && name !== area) showArea(name, true);
   });
 
-  /* How a person stands with Navidrome: the words on their row, whether it needs you, and the
+  /* How a person stands with Aurral: the words on their row, whether it needs you, and the
      sentence that explains it (theirs, then yours). Ready is the quiet one. */
   const musicStates = {
     none_set: ["Can’t play music yet", "warn",
-      "No Navidrome sign-in yet. They can sign in to the apps, but nothing plays until they have one.",
-      "No Navidrome sign-in yet. You can sign in to the apps, but nothing plays until you have one."],
+      "No Aurral sign-in yet. They can sign in to the apps, but nothing plays until they have one.",
+      "No Aurral sign-in yet. You can sign in to the apps, but nothing plays until you have one."],
     set: ["Ready to listen", "good",
-      "Signed in to Navidrome with their own account, typed here. If they change that password in Navidrome, type the new one here.",
-      "Signed in to Navidrome with your own account, typed here. If you change that password in Navidrome, type the new one here."],
-    type_again: ["Navidrome sign-in needs typing again", "warn",
-      "The address this server uses for Navidrome has changed, so their Navidrome user name and password must be typed again.",
-      "The address this server uses for Navidrome has changed, so type your Navidrome user name and password again."],
+      "Signed in to Aurral with their own account, typed here. If they change that password in Aurral, type the new one here.",
+      "Signed in to Aurral with your own account, typed here. If you change that password in Aurral, type the new one here."],
+    type_again: ["Aurral sign-in needs typing again", "warn",
+      "The address this server uses for Aurral has changed, so their Aurral user name and password must be typed again.",
+      "The address this server uses for Aurral has changed, so type your Aurral user name and password again."],
     managed: ["Ready to listen", "good",
-      "This server made their Navidrome account and keeps its password. Nobody needs to type it.",
-      "This server made your Navidrome account and keeps its password. Nobody needs to type it."],
-    managed_unavailable: ["Navidrome sign-in stopped working", "warn",
-      "This server made their Navidrome account, but can’t sign in to it now. Give them a new Navidrome password, or use an existing Navidrome account instead.",
-      "This server made your Navidrome account, but can’t sign in to it now. Get a new Navidrome password, or use an existing Navidrome account instead."],
+      "This server made their Aurral account and keeps its password. Nobody needs to type it.",
+      "This server made your Aurral account and keeps its password. Nobody needs to type it."],
+    managed_unavailable: ["Aurral sign-in stopped working", "warn",
+      "This server made their Aurral account, but can’t sign in to it now. Give them a new Aurral password, or use an existing Aurral account instead.",
+      "This server made your Aurral account, but can’t sign in to it now. Get a new Aurral password, or use an existing Aurral account instead."],
   };
   const canPlay = row => row.music === "set" || row.music === "managed";
 
@@ -2118,7 +2077,7 @@ dialog .choice { border-color: #ffffff24; }
 
   /* The music server's two addresses and their checks. */
   const reachWords = {
-    music_server: ["good", "Answers as a music server", "Navidrome answered from this address."],
+    music_server: ["good", "Answers as a music server", "Aurral answered from this address."],
     not_music_server: ["warn", "Something answers, but not a music server",
       "Check the address: it may lead to another page, a sign-in screen or a redirect."],
     unreachable: ["bad", "This server couldn’t reach it", ""],
@@ -2168,7 +2127,7 @@ dialog .choice { border-color: #ffffff24; }
       let [kind, text, detail] = reachWords[reply.reach];
       if (reply.reach === "unreachable") {
         if (target === "server") {
-          detail = "Check that Navidrome is running and that this address is right where the Nexus server is installed.";
+          detail = "Check that Aurral is running and that this address is right where the Nexus server is installed.";
         } else if (reply.awaiting_devices === true) {
           kind = "none";
           text = "Waiting for an app to use this address";
@@ -2294,7 +2253,7 @@ dialog .choice { border-color: #ffffff24; }
       const [kind, id] = lastFocus.split(":");
       target = kind === "account" ? controls.get("account:" + id + ":summary") : null;
       if (!target || target.isConnected === false) {
-        target = byId(area === "navidrome" ? "navidrome-area-title" : (area ?? "accounts") + "-title");
+        target = byId(area === "aurral" ? "aurral-area-title" : (area ?? "accounts") + "-title");
       }
     }
     target?.focus();
@@ -2302,7 +2261,7 @@ dialog .choice { border-color: #ffffff24; }
 
   /* The words on a person's row: can they listen, and if not, why. */
   function standing(row, job) {
-    if (job?.waiting) return ["Navidrome change waiting", "warn"];
+    if (job?.waiting) return ["Aurral change waiting", "warn"];
     if (!row.enabled) return ["Switched off", "none"];
     return musicStates[row.music];
   }
@@ -2320,11 +2279,11 @@ dialog .choice { border-color: #ffffff24; }
     const detail = standingDetails.get(account);
     const row = accountRows.get(account);
     if (!detail || !row) return;
-    const job = navidrome?.pending.find(each => each.account === account);
+    const job = aurral?.pending.find(each => each.account === account);
     const devices = (deviceRowsByAccount.get(account) ?? []).filter(device => !device.page && device.session !== null).length;
     writeText(detail, job?.waiting ? (!job.cutoff ? "" : row.enabled ? "Devices can still play with the old sign-in" :
         "Can’t sign in, but their devices can still play") :
-      !row.enabled ? "Can’t sign in" : row.music === "none_set" ? "No Navidrome sign-in" :
+      !row.enabled ? "Can’t sign in" : row.music === "none_set" ? "No Aurral sign-in" :
       !canPlay(row) || !devicesLoaded ? "" : devices === 0 ? "Not signed in on a device yet" :
       devices === 1 ? "1 device signed in" : devices + " devices signed in");
   }
@@ -2353,11 +2312,11 @@ dialog .choice { border-color: #ffffff24; }
     return button;
   }
 
-  /* A person's Navidrome sign-in: how it stands, in a sentence, and the ways to set it. */
+  /* A person's Aurral sign-in: how it stands, in a sentence, and the ways to set it. */
   function musicGroup(row, own, where, prefix) {
     const account = row.after;
-    const job = navidrome?.pending.find(item => item.account === account);
-    const group = setting("Navidrome sign-in", musicChip({ ...row, enabled: true }, job),
+    const job = aurral?.pending.find(item => item.account === account);
+    const group = setting("Aurral sign-in", musicChip({ ...row, enabled: true }, job),
       job?.waiting ? null : element("p", "", musicStates[row.music][own ? 3 : 2]));
     if (job && (job.waiting || job.cutoff || job.retained || job.problem)) {
       group.words.append(element("p", job.waiting ? "" : "note warn", ...jobWords(job)));
@@ -2366,23 +2325,23 @@ dialog .choice { border-color: #ffffff24; }
     if (job?.waiting) {
       /* Two long buttons: under the words, not beside them. */
       group.row.className = "set stack";
-      navidromeActions(buttons, job, where, prefix);
+      aurralActions(buttons, job, where, prefix);
     } else {
-      if ((row.music === "none_set" || row.music === "type_again") && navidrome?.available) {
-        buttons.append(keyedButton(prefix + ":make", own ? "Make me a Navidrome account" : "Make them a Navidrome account",
+      if ((row.music === "none_set" || row.music === "type_again") && aurral?.available) {
+        buttons.append(keyedButton(prefix + ":make", own ? "Make me an Aurral account" : "Make them an Aurral account",
           () => openLogin(account, row, true, where)));
       }
       if (row.managed) {
-        buttons.append(keyedButton(prefix + ":renew", own ? "Get a new Navidrome password" : "Give them a new Navidrome password", () => reviewNavidrome(
-          { renew: account }, "Give a new Navidrome password",
-          ["Give ", ...personParts(row), " a new Navidrome password. Their devices get it the next time they connect."],
-          { saved: result => navidromeResult(result, "New Navidrome password given."), refresh: "accounts", where },
+        buttons.append(keyedButton(prefix + ":renew", own ? "Get a new Aurral password" : "Give them a new Aurral password", () => reviewAurral(
+          { renew: account }, "Give a new Aurral password",
+          ["Give ", ...personParts(row), " a new Aurral password. Their devices get it the next time they connect."],
+          { saved: result => aurralResult(result, "New Aurral password given."), refresh: "accounts", where },
         )));
       }
       if (!row.managed || row.music === "managed_unavailable") {
         buttons.append(keyedButton(prefix + ":use", row.music === "set"
-          ? (own ? "Update my Navidrome sign-in" : "Update their Navidrome sign-in")
-          : (own ? "Use my Navidrome account" : "Use their Navidrome account"), () => openLogin(account, row, false, where)));
+          ? (own ? "Update my Aurral sign-in" : "Update their Aurral sign-in")
+          : (own ? "Use my Aurral account" : "Use their Aurral account"), () => openLogin(account, row, false, where)));
       }
     }
     return group.row;
@@ -2417,7 +2376,7 @@ dialog .choice { border-color: #ffffff24; }
     if (own) tags.append(element("span", "tag", "You"));
     if (row.admin) tags.append(element("span", "tag", "Administrator"));
     who.append(element("span", "name", outside(row.name)), tags, element("div", "email", outside(row.email)));
-    const job = navidrome?.pending.find(each => each.account === account);
+    const job = aurral?.pending.find(each => each.account === account);
     const detail = element("span", "detail");
     standingDetails.set(account, detail);
     const chevron = element("span", "chev");
@@ -2440,9 +2399,9 @@ dialog .choice { border-color: #ffffff24; }
     reset.actions.append(
       keyedButton(prefix + ":reset", "Reset password", () => reviewChange("reset-password", { account }, account, "Reset password",
         ["Sign ", ...personParts(row), " out everywhere and make a new one-time code for them.",
-          row.managed ? " This server also gives them a new Navidrome password." : ""],
-        { codeFor: row, where, selfReset: own, saved: result => result.navidrome ?
-          "Password reset. " + cutoffFeedback(result) + " " + navidromeProblem(result) : "Password reset.",
+          row.managed ? " This server also gives them a new Aurral password." : ""],
+        { codeFor: row, where, selfReset: own, saved: result => result.music ?
+          "Password reset. " + cutoffFeedback(result) + " " + aurralProblem(result) : "Password reset.",
           refresh: "accounts-and-devices" })),
     );
     rows.append(reset.row);
@@ -2493,25 +2452,25 @@ dialog .choice { border-color: #ffffff24; }
         reviewChange("set-account-enabled", body, body, switchLabel,
           [enabled ? "Let " : "Sign out ", ...personParts(row),
             enabled ? " sign in again." : " on all devices and stop them signing in.",
-            !enabled && row.managed ? " This server also gives their Navidrome account a new password, so old sign-ins stop working." : ""],
-          { saved: result => result.navidrome ?
-              (result.nexus_changed && !enabled ? "Account switched off: they can’t sign in to Nexus Music now. " + cutoffFeedback(result) + " " : "") + navidromeProblem(result) :
+            !enabled && row.managed ? " This server also gives their Aurral account a new password, so old sign-ins stop working." : ""],
+          { saved: result => result.music ?
+              (result.nexus_changed && !enabled ? "Account switched off: they can’t sign in to Nexus Music now. " + cutoffFeedback(result) + " " : "") + aurralProblem(result) :
               enabled ? "Account switched on. They can sign in again." : "Account switched off.",
             refresh: "accounts-and-devices", where });
       }, enabled ? "" : "danger"));
       rows.append(access.row);
 
       const leave = setting("Remove them", element("p", "", "Signs them out and removes the account. Their plays stay in Listening without their name." +
-        (row.managed ? " You choose whether their Navidrome account goes too." : "")));
+        (row.managed ? " You choose whether their Aurral account goes too." : "")));
       leave.actions.append(keyedButton(prefix + ":remove", "Remove account", () => reviewChange("delete-account", { account }, account, "Remove account",
         ["Remove ", ...personParts(row), " from this server. ", "If they want their plays gone, they need to delete their history in the app before you remove them."],
         { note: row.managed ?
-            "Leave the box clear to keep their Navidrome account. This server gives it a new password so their devices stop playing. You can’t undo removing the Nexus account." :
+            "Leave the box clear to keep their Aurral account. This server gives it a new password so their devices stop playing. You can’t undo removing the Nexus account." :
             "Music they downloaded stays where it was saved. You can’t undo this.",
-          deleteNavidrome: row.managed ? account : null, where,
-          saved: result => result.navidrome ?
-            (result.nexus_changed ? "Account removed. " + cutoffFeedback(result) + " " : "") + navidromeProblem(result) :
-            row.managed ? "Account removed. Their Navidrome account stays: see Navidrome for its user name." : "Account removed.",
+          deleteAurral: row.managed ? account : null, where,
+          saved: result => result.music ?
+            (result.nexus_changed ? "Account removed. " + cutoffFeedback(result) + " " : "") + aurralProblem(result) :
+            row.managed ? "Account removed. Their Aurral account stays: see Aurral for its user name." : "Account removed.",
           refresh: "accounts-and-devices" }), "danger"));
       rows.append(leave.row);
     }
@@ -2552,7 +2511,7 @@ dialog .choice { border-color: #ffffff24; }
       const summary = row.page ? ["End the other admin page session", ...person, "."] :
         ["Sign out ", outside(row.name), ...person, " from Nexus Music."];
       const note = row.page ? "This tab stays signed in." :
-        "It can still reach Navidrome until that person’s Navidrome password changes. Downloaded music stays on the device.";
+        "It can still reach Aurral until that person’s Aurral password changes. Downloaded music stays on the device.";
       reviewChange("force-out", body, body, label, summary,
         { note, saved: row.page ? "Other admin page signed out." : "Device signed out of Nexus Music.", refresh: "devices",
           where: keyed("account:" + row.after.account) });
@@ -2568,11 +2527,11 @@ dialog .choice { border-color: #ffffff24; }
     placeDevice(row);
   }
 
-  /* The owner's own slip of 29 Nov, caught as it is typed: an email where a Navidrome user name goes. */
+  /* The owner's own slip of 29 Nov, caught as it is typed: an email where an Aurral user name goes. */
   function looksLikeEmail(id, existing = true) {
     const email = existing && byId(id).value.includes("@");
     const hint = byId(id + "-hint");
-    writeText(hint, email ? "That looks like an email address. Navidrome usually wants a user name, as typed on its own sign-in page." : "");
+    writeText(hint, email ? "That looks like an email address. Aurral usually wants a user name, as typed on its own sign-in page." : "");
     hint.hidden = !email;
   }
 
@@ -2597,15 +2556,15 @@ dialog .choice { border-color: #ffffff24; }
     loginAccount = { account, person, create, where };
     byId("music-password-field").hidden = create;
     byId("music-password").disabled = create;
-    writeText(byId("music-login-title"), create ? "Make a Navidrome account" : own ? "Use my Navidrome account" : "Use their Navidrome account");
+    writeText(byId("music-login-title"), create ? "Make an Aurral account" : own ? "Use my Aurral account" : "Use their Aurral account");
     writeText(byId("music-login-review"), create ? "Make account" : "Check and save");
     writeText(byId("music-login-explain"), create
-      ? "This server makes the account in Navidrome and keeps its password, so nobody has to type one. Choose the user name " +
+      ? "This server makes the account in Aurral and keeps its password, so nobody has to type one. Choose the user name " +
         (own ? "you’ll have there." : "they’ll have there.")
-      : (own ? "Type the user name and password you use on Navidrome’s own sign-in page. They are not your Nexus email and password."
-        : "Type the user name and password this person uses on Navidrome’s own sign-in page. They are not their Nexus email and password.") +
-        " This server checks them with Navidrome before saving.");
-    writeText(byId("music-user-label"), create ? "Navidrome user name to make" : "Navidrome user name");
+      : (own ? "Type the user name and password you use on Aurral’s own sign-in page. They are not your Nexus email and password."
+        : "Type the user name and password this person uses on Aurral’s own sign-in page. They are not their Nexus email and password.") +
+        " This server checks them with Aurral before saving.");
+    writeText(byId("music-user-label"), create ? "Aurral user name to make" : "Aurral user name");
     byId("music-user").value = name ?? (create ? suggestedUsername(person.email) : "");
     looksLikeEmail("music-user", !create);
     writeText(byId("music-login-account"), "For ", ...personParts(person));
@@ -2653,8 +2612,8 @@ dialog .choice { border-color: #ffffff24; }
     grantPassword.value = "";
     reveal("grant-password", false);
     grantBusy("");
-    byId("delete-navidrome").checked = false;
-    byId("delete-navidrome-field").hidden = true;
+    byId("delete-aurral").checked = false;
+    byId("delete-aurral-field").hidden = true;
     writeText(byId("grant-summary"), "");
     writeText(byId("grant-note"), "");
     writeText(grantError, "");
@@ -2664,15 +2623,15 @@ dialog .choice { border-color: #ffffff24; }
 
   function reviewChange(path, change, target, label, summary, options) {
     if (!session || changing || draft || codeDialog.open) return;
-    const action = path === "change-navidrome" ? { navidrome: target } : { [path.replaceAll("-", "_")]: target };
+    const action = path === "change-music-admin" ? { music: target } : { [path.replaceAll("-", "_")]: target };
     draft = { path, change, action, options, label };
-    byId("delete-navidrome-field").hidden = !options.deleteNavidrome;
+    byId("delete-aurral-field").hidden = !options.deleteAurral;
     writeText(byId("grant-title"), label);
     writeText(byId("grant-commit"), label);
-    const navidromeChange = path === "change-navidrome" ? Object.keys(change)[0] : null;
+    const aurralChange = path === "change-music-admin" ? Object.keys(change)[0] : null;
     const danger = ["delete-account", "delete-removed-history", "force-out"].includes(path) ||
       (path === "set-account-enabled" && !change.enabled) || (path === "set-admin" && !change.admin) ||
-      ["abandon", "forget", "remove"].includes(navidromeChange);
+      ["abandon", "forget", "remove"].includes(aurralChange);
     byId("grant-commit").className = danger ? "danger-solid" : "";
     writeText(byId("grant-summary"), ...[summary].flat());
     writeText(byId("grant-note"), options.note ?? "");
@@ -2757,11 +2716,11 @@ dialog .choice { border-color: #ffffff24; }
     accountNames.clear();
     accountRows.clear();
     deviceHomes.clear();
-    void loadNavidrome(current, true).then(() => { if (session === current) void loadAccounts(); });
+    void loadAurral(current, true).then(() => { if (session === current) void loadAccounts(); });
   }
 
   function refreshAfter(current, view) {
-    if (view === "accounts" || view === "accounts-and-devices" || view === "address" || view === "navidrome") {
+    if (view === "accounts" || view === "accounts-and-devices" || view === "address" || view === "aurral") {
       reloadAccounts(current);
     }
     if (view === "accounts-and-devices") {
@@ -2782,7 +2741,6 @@ dialog .choice { border-color: #ffffff24; }
     }
     if (view === "address") void loadMusic(current);
     if (view === "diagnostics") void loadDiagnostics(current);
-    if (view === "lidarr") void loadLidarr(current);
   }
 
   /* One change: a grant for the password, then the change itself. */
@@ -2810,7 +2768,7 @@ dialog .choice { border-color: #ffffff24; }
       return "That email already has an account on this server. Use another email, or find them under Accounts.";
     }
     if (proposed.path === "set-music-login" && sentChange && error.reason === "unavailable") {
-      return "This server couldn’t reach Navidrome, so nothing was saved. Check Navidrome is running, then try again.";
+      return "This server couldn’t reach Aurral, so nothing was saved. Check Aurral is running, then try again.";
     }
     return error instanceof AdminProblem ? error.message : fallback;
   }
@@ -2865,11 +2823,11 @@ dialog .choice { border-color: #ffffff24; }
     event.preventDefault();
     const current = session;
     let proposed = draft;
-    if (proposed?.options.deleteNavidrome && byId("delete-navidrome").checked) {
-      const change = { remove: proposed.options.deleteNavidrome };
-      proposed = { ...proposed, path: "change-navidrome", change, action: { navidrome: change },
-        options: { ...proposed.options, saved: result => result.navidrome ?
-          (result.nexus_changed ? "Account removed. " + cutoffFeedback(result) + " " : "") + navidromeProblem(result) : "Account and Navidrome account removed." } };
+    if (proposed?.options.deleteAurral && byId("delete-aurral").checked) {
+      const change = { remove: proposed.options.deleteAurral };
+      proposed = { ...proposed, path: "change-music-admin", change, action: { music: change },
+        options: { ...proposed.options, saved: result => result.music ?
+          (result.nexus_changed ? "Account removed. " + cutoffFeedback(result) + " " : "") + aurralProblem(result) : "Account and Aurral account removed." } };
     }
     const typed = grantPassword.value;
     grantPassword.value = "";
@@ -2896,8 +2854,8 @@ dialog .choice { border-color: #ffffff24; }
       if (session !== current) return;
       const confirmation = proposed.options.saved;
       let feedback = typeof confirmation === "function" ? confirmation(saved) : confirmation;
-      /* The Nexus part done and the Navidrome part waiting is a warning, not a failure. */
-      let failed = saved.navidrome && saved.navidrome !== "still_finishing" && saved.navidrome !== "abandoned"
+      /* The Nexus part done and the Aurral part waiting is a warning, not a failure. */
+      let failed = saved.music && saved.music !== "still_finishing" && saved.music !== "abandoned"
         ? (saved.nexus_changed || saved.code ? "warn" : true) : false;
       if (then) {
         const more = await then(current, saved, kept);
@@ -2938,8 +2896,7 @@ dialog .choice { border-color: #ffffff24; }
       }
       cancelChange();
       changing = false;
-      if (proposed.path === "set-lidarr") refreshAfter(current, "lidarr");
-      if (["change-navidrome", "set-account-enabled"].includes(proposed.path) && proposed.sent) {
+      if (["change-music-admin", "set-account-enabled"].includes(proposed.path) && proposed.sent) {
         refreshAfter(current, "accounts-and-devices");
       }
       if (["no_such_account", "conflict"].includes(error.reason) && proposed.path !== "set-requests-enabled") {
@@ -2987,7 +2944,7 @@ dialog .choice { border-color: #ffffff24; }
     return email.trim().split("@")[0].replace(/[^a-zA-Z0-9._+-]/g, "-").slice(0, 64);
   }
 
-  /* Add an account, with the two ways to give them a Navidrome sign-in. */
+  /* Add an account, with the two ways to give them an Aurral sign-in. */
   function createChoice() {
     if (byId("create-music-make").checked) return "make";
     if (byId("create-music-type").checked) return "type";
@@ -2996,12 +2953,12 @@ dialog .choice { border-color: #ffffff24; }
 
   function createFields() {
     const make = byId("create-music-make");
-    make.disabled = !navidrome?.available;
-    writeText(byId("create-make-note"), navidrome?.available
+    make.disabled = !aurral?.available;
+    writeText(byId("create-make-note"), aurral?.available
       ? "This server makes it and keeps its password. Nobody has to type it."
-      : "Needs the Navidrome admin sign-in, which you can add under Navidrome.");
+      : "Needs the Aurral admin sign-in, which you can add under Aurral.");
     if (make.disabled && make.checked) byId("create-music-later").checked = true;
-    if (!createChosen) (navidrome?.available ? make : byId("create-music-later")).checked = true;
+    if (!createChosen) (aurral?.available ? make : byId("create-music-later")).checked = true;
     const choice = createChoice();
     byId("create-make-more").hidden = choice !== "make";
     byId("create-type-more").hidden = choice !== "type";
@@ -3047,9 +3004,9 @@ dialog .choice { border-color: #ffffff24; }
   let usernameEdited = false;
   let createChosen = false;
   byId("create-email").addEventListener("input", () => {
-    if (!usernameEdited) byId("create-navidrome-user").value = suggestedUsername(field("create-email"));
+    if (!usernameEdited) byId("create-aurral-user").value = suggestedUsername(field("create-email"));
   });
-  byId("create-navidrome-user").addEventListener("input", () => { usernameEdited = true; });
+  byId("create-aurral-user").addEventListener("input", () => { usernameEdited = true; });
   for (const id of ["create-music-make", "create-music-type", "create-music-later"]) {
     byId(id).addEventListener("change", () => {
       createChosen = true;
@@ -3057,72 +3014,72 @@ dialog .choice { border-color: #ffffff24; }
     });
   }
 
-  const navidromeProblems = {
-    login_refused: "Navidrome didn’t accept that user name and password. Check both: they’re the ones for Navidrome’s own page.",
-    admin_required: "That sign-in works but is not a Navidrome admin. Use a Navidrome user who is an admin.",
-    address_changed: "The address this server uses for Navidrome changed after this was started. Put the earlier address back to finish it, or abandon it.",
-    unreachable: "This server can’t reach Navidrome. Check it is running, then try again.",
-    incompatible: "Navidrome gave an answer this server doesn’t understand. Check its version, and look for an unfinished change under Navidrome.",
-    name_taken: "That Navidrome user name already exists. Choose another user name.",
-    invalid_name: "Use 1 to 64 letters, numbers, dots, underscores, plus signs or dashes for the Navidrome user name.",
-    needs_admin: "Add the Navidrome admin sign-in under Navidrome first.",
-    user_changed: "This server couldn’t confirm it made that Navidrome user. Check the user in Navidrome.",
-    pending: "An unfinished Navidrome change needs attention first. Find it under Navidrome.",
-    save_failed: "This server couldn’t finish saving the Navidrome change. Resume it under Navidrome.",
-    busy: "Navidrome is busy. Find the next step under Navidrome.",
-    still_finishing: "This server is still finishing the Navidrome change. The result will show on their row and under Navidrome.",
-    rejected: "Navidrome refused the change. Check the user in Navidrome.",
-    unrecoverable: "This server can’t finish this change. Check the user in Navidrome.",
-    uncertain: "This server couldn’t confirm what Navidrome did. Finish it under Navidrome.",
-    abandoned: "Navidrome change abandoned. See Navidrome for the user name and what to do next.",
+  const aurralProblems = {
+    login_refused: "Aurral didn’t accept that user name and password. Check both: they’re the ones for Aurral’s own page.",
+    admin_required: "That sign-in works but is not an Aurral admin. Use an Aurral user who is an admin.",
+    address_changed: "The address this server uses for Aurral changed after this was started. Put the earlier address back to finish it, or abandon it.",
+    unreachable: "This server can’t reach Aurral. Check it is running, then try again.",
+    incompatible: "Aurral gave an answer this server doesn’t understand. Check its version, and look for an unfinished change under Aurral.",
+    name_taken: "That Aurral user name already exists. Choose another user name.",
+    invalid_name: "Use 1 to 64 letters, numbers, dots, underscores, plus signs or dashes for the Aurral user name.",
+    needs_admin: "Add the Aurral admin sign-in under Aurral first.",
+    user_changed: "This server couldn’t confirm it made that Aurral user. Check the user in Aurral.",
+    pending: "An unfinished Aurral change needs attention first. Find it under Aurral.",
+    save_failed: "This server couldn’t finish saving the Aurral change. Resume it under Aurral.",
+    busy: "Aurral is busy. Find the next step under Aurral.",
+    still_finishing: "This server is still finishing the Aurral change. The result will show on their row and under Aurral.",
+    rejected: "Aurral refused the change. Check the user in Aurral.",
+    unrecoverable: "This server can’t finish this change. Check the user in Aurral.",
+    uncertain: "This server couldn’t confirm what Aurral did. Finish it under Aurral.",
+    abandoned: "Aurral change abandoned. See Aurral for the user name and what to do next.",
   };
 
-  function navidromeProblem(result) {
-    return navidromeProblems[result.navidrome] ?? "Couldn’t confirm the Navidrome change.";
+  function aurralProblem(result) {
+    return aurralProblems[result.music] ?? "Couldn’t confirm the Aurral change.";
   }
 
-  function navidromeResult(result, success) {
-    return result.navidrome ? navidromeProblem(result) : success;
+  function aurralResult(result, success) {
+    return result.music ? aurralProblem(result) : success;
   }
 
-  function reviewNavidrome(change, label, summary, options) {
-    reviewChange("change-navidrome", change, change, label, summary, options);
+  function reviewAurral(change, label, summary, options) {
+    reviewChange("change-music-admin", change, change, label, summary, options);
   }
 
-  const cutoffWords = "Their devices can still play music from Navidrome until the cut-off finishes.";
+  const cutoffWords = "Their devices can still play music from Aurral until the cut-off finishes.";
 
   function cutoffFeedback(result) {
-    return ["user_changed", "unrecoverable"].includes(result.navidrome)
-      ? "Their devices may still be able to play. Check their access in Navidrome." : cutoffWords;
+    return ["user_changed", "unrecoverable"].includes(result.music)
+      ? "Their devices may still be able to play. Check their access in Aurral." : cutoffWords;
   }
 
   function jobWords(job) {
-    const name = job.name === null ? ["This Navidrome user"] : ["Navidrome user ", outside(job.name)];
+    const name = job.name === null ? ["This Aurral user"] : ["Aurral user ", outside(job.name)];
     if (job.waiting) return [...name, " is waiting. ", job.cutoff ?
       cutoffWords + (job.problem === "address_changed" ? "" : " This server retries automatically.") :
       "Select Resume to finish it.",
       !job.cutoff ? "" : job.trying_minutes === 0n ? " Waiting less than a minute." :
         " Waiting for " + job.trying_minutes + (job.trying_minutes === 1n ? " minute." : " minutes."),
-      job.problem ? " " + navidromeProblem({ navidrome: job.problem }) : ""];
-    if (job.cutoff && !job.problem && !job.retained) return [...name, ": the old Navidrome sign-in has been cut off."];
-    if (job.retained) return [...name, " stays in Navidrome. Nobody has its password now. Set one in Navidrome if the person should keep using it there."];
-    if (!job.problem) return [...name, ": Navidrome change complete."];
+      job.problem ? " " + aurralProblem({ music: job.problem }) : ""];
+    if (job.cutoff && !job.problem && !job.retained) return [...name, ": the old Aurral sign-in has been cut off."];
+    if (job.retained) return [...name, " stays in Aurral. Nobody has its password now. Set one in Aurral if the person should keep using it there."];
+    if (!job.problem) return [...name, ": Aurral change complete."];
     if (job.problem === "abandoned" || job.problem === "unrecoverable") {
-      return [...name, " may still exist and nobody may hold its password. Set a password or delete the user in Navidrome. ",
+      return [...name, " may still exist and nobody may hold its password. Set a password or delete the user in Aurral. ",
         job.cutoff ? "Their devices may still be able to play." : ""];
     }
-    return [...name, ". ", navidromeProblem({ navidrome: job.problem }), job.cutoff ?
-      " Their devices may still be able to play. Check their access in Navidrome." : ""];
+    return [...name, ". ", aurralProblem({ music: job.problem }), job.cutoff ?
+      " Their devices may still be able to play. Check their access in Aurral." : ""];
   }
 
-  function navidromeActions(container, job, where = () => byId("navidrome-jobs-error"), prefix = "job:" + job.account) {
+  function aurralActions(container, job, where = () => byId("aurral-jobs-error"), prefix = "job:" + job.account) {
     container.append(
-      keyedButton(prefix + ":resume", "Resume Navidrome change", () => resumeNavidrome(job.account, where)),
-      keyedButton(prefix + ":abandon", "Abandon this Navidrome change", () => reviewNavidrome(
-        { abandon: job.account }, "Abandon this Navidrome change",
-        ["You can manage the account again. The Navidrome user ", outside(job.name ?? "shown here"),
-          " may still exist and nobody may hold its password. Set a password or delete the user in Navidrome."],
-        { saved: result => navidromeResult(result, "Navidrome change abandoned."), refresh: "accounts-and-devices", where },
+      keyedButton(prefix + ":resume", "Resume Aurral change", () => resumeAurral(job.account, where)),
+      keyedButton(prefix + ":abandon", "Abandon this Aurral change", () => reviewAurral(
+        { abandon: job.account }, "Abandon this Aurral change",
+        ["You can manage the account again. The Aurral user ", outside(job.name ?? "shown here"),
+          " may still exist and nobody may hold its password. Set a password or delete the user in Aurral."],
+        { saved: result => aurralResult(result, "Aurral change abandoned."), refresh: "accounts-and-devices", where },
       ), "danger"),
     );
   }
@@ -3130,17 +3087,17 @@ dialog .choice { border-color: #ffffff24; }
   let lyricsRead = 0;
   const lyricStates = {
     off: "Off. No lyric reader is configured.",
-    configuration: "Check the reader file, its permissions and the Navidrome address.",
+    configuration: "Check the reader file, its permissions and the Aurral address.",
     starting: "Checking the library…", queued: "Rebuild queued.", filling: "Reading lyrics…",
-    current: "Up to date.", scanning: "Waiting for a complete Navidrome scan.",
-    paused: "Paused for maintenance.", waiting: "Waiting for Navidrome.",
-    denied: "Check the reader sign-in. It must be a non-admin Navidrome user.",
+    current: "Up to date.", scanning: "Waiting for a complete Aurral scan.",
+    paused: "Paused for maintenance.", waiting: "Waiting for Aurral.",
+    denied: "Check the reader sign-in. It must be a non-admin Aurral user.",
     damaged: "The lyric index is damaged. Follow the recovery steps in the server README.",
     search_error: "Lyric search failed while reading the index. Check the index file and its permissions.",
     cache: "The index file couldn’t be opened or updated. Check permissions and free space.",
-    mismatch: "The song counts disagree. The reader may see fewer songs than the library holds. Check library access in Navidrome.",
-    oversized: "A single song’s entry is too large to read. Check its metadata in Navidrome.",
-    invalid: "Navidrome returned an incomplete answer.",
+    mismatch: "The song counts disagree. The reader may see fewer songs than the library holds. Check library access in Aurral.",
+    oversized: "A single song’s entry is too large to read. Check its metadata in Aurral.",
+    invalid: "Aurral returned an incomplete answer.",
   };
 
   async function loadLyrics(current, rebuild, passive) {
@@ -3195,13 +3152,13 @@ dialog .choice { border-color: #ffffff24; }
     if (!byId("lyrics-confirm").hidden) return loadLyrics(session, true, false);
   });
 
-  async function loadNavidrome(current, passive = false) {
-    clearTimeout(navidromeTimer);
-    const generation = ++navidromeRead;
-    const status = byId("navidrome-status");
+  async function loadAurral(current, passive = false) {
+    clearTimeout(aurralTimer);
+    const generation = ++aurralRead;
+    const status = byId("aurral-status");
     try {
-      const result = await readAdmin(current, "/nexus/api/admin/navidrome", {}, 1024 * 1024, passive);
-      if (session !== current || generation !== navidromeRead) return;
+      const result = await readAdmin(current, "/nexus/api/admin/music-admin", {}, 1024 * 1024, passive);
+      if (session !== current || generation !== aurralRead) return;
       if (typeof result.available !== "boolean" || (result.name !== null && typeof result.name !== "string") ||
           !Array.isArray(result.pending)) throw new Error();
       for (const job of result.pending) {
@@ -3210,34 +3167,36 @@ dialog .choice { border-color: #ffffff24; }
             typeof job.cutoff !== "boolean" || typeof job.retained !== "boolean" || !isU64(job.trying_minutes) ||
             (job.problem !== null && typeof job.problem !== "string")) throw new Error();
       }
-      navidrome = result;
+      aurral = result;
       say(status, "");
       writeText(status, ...(result.name === null ? ["Not added"] :
-        [result.available ? "Added, as Navidrome user " : "Added at an earlier address, as Navidrome user ", outside(result.name),
+        [result.available ? "Added, as Aurral user " : "Added at an earlier address, as Aurral user ", outside(result.name),
           result.available ? "" : ". Add it again to use it."]));
     } catch {
-      if (session !== current || generation !== navidromeRead) return;
-      say(status, "Couldn’t load the Navidrome admin sign-in. Reload the page to try again.", true);
+      if (session !== current || generation !== aurralRead) return;
+      say(status, "Couldn’t load the Aurral admin sign-in. Reload the page to try again.", true);
     }
-    byId("navidrome-forget").hidden = !navidrome?.name;
-    writeText(byId("navidrome-open"), navidrome?.name ? "Change the admin sign-in" : "Add the admin sign-in");
+    byId("aurral-forget").hidden = !aurral?.name;
+    writeText(byId("aurral-open"), aurral?.name ? "Change the admin sign-in" : "Add the admin sign-in");
+    writeText(requestsAvailability, aurral === null || aurral.available ? "" :
+      "Requests need the Aurral admin sign-in, which you can add under Aurral. Until then nobody can ask for music.");
     renderJobs();
     createFields();
     renderGuide();
-    if (navidrome?.pending.some(job => job.waiting)) {
-      navidromeTimer = setTimeout(async () => {
+    if (aurral?.pending.some(job => job.waiting)) {
+      aurralTimer = setTimeout(async () => {
         if (session !== current) return;
-        const prior = json(navidrome.pending);
-        const waited = navidrome.pending.filter(job => job.waiting);
-        await loadNavidrome(current, true);
-        if (session !== current || prior === json(navidrome.pending)) return;
+        const prior = json(aurral.pending);
+        const waited = aurral.pending.filter(job => job.waiting);
+        await loadAurral(current, true);
+        if (session !== current || prior === json(aurral.pending)) return;
         /* A waiting change that settles is said, not dropped quietly. */
         for (const before of waited) {
-          const after = navidrome.pending.find(job => job.account === before.account);
+          const after = aurral.pending.find(job => job.account === before.account);
           if (after?.waiting) continue;
           const who = accountNames.get(before.account);
-          const words = after ? jobWords(after) : [...(before.name === null ? ["This Navidrome user"] : ["Navidrome user ", before.name]),
-            ": Navidrome change complete."];
+          const words = after ? jobWords(after) : [...(before.name === null ? ["This Aurral user"] : ["Aurral user ", before.name]),
+            ": Aurral change complete."];
           message((who ? who + ": " : "") + words.map(part => typeof part === "string" ? part : part.textContent).join(""),
             false, Boolean(after?.problem && after.problem !== "abandoned"));
         }
@@ -3253,13 +3212,13 @@ dialog .choice { border-color: #ffffff24; }
   let drawnJobs = null;
 
   function renderJobs() {
-    const list = byId("navidrome-jobs");
-    const drawing = json((navidrome?.pending ?? []).map(job => [job, accountNames.get(job.account) ?? null]));
+    const list = byId("aurral-jobs");
+    const drawing = json((aurral?.pending ?? []).map(job => [job, accountNames.get(job.account) ?? null]));
     if (drawing === drawnJobs) return;
     drawnJobs = drawing;
     list.replaceChildren();
     let waiting = 0;
-    for (const job of navidrome?.pending ?? []) {
+    for (const job of aurral?.pending ?? []) {
       if (!job.waiting && !job.cutoff && !job.retained && !job.problem) continue;
       const who = accountNames.get(job.account);
       const line = appendRow(list, ...(who ? [element("p", "title", outside(who))] : []), element("p", "", ...jobWords(job)));
@@ -3267,16 +3226,16 @@ dialog .choice { border-color: #ffffff24; }
         waiting++;
         line.className = "waiting";
         const controls = element("div", "actions");
-        navidromeActions(controls, job);
+        aurralActions(controls, job);
         line.append(controls);
       }
     }
-    byId("navidrome-pending").hidden = !list.children.length;
-    writeText(byId("pending-navidrome-title"), waiting ? "Unfinished Navidrome changes" : "Recent Navidrome changes");
-    writeText(byId("pending-navidrome-lede"), waiting
-      ? "Something this server started in Navidrome hasn’t gone through. Resume tries it again now. Abandon stops trying and lets you manage that account again; you then finish the job in Navidrome yourself."
-      : "What happened, and anything left for you to do in Navidrome itself.");
-    writeText(byId("nav-navidrome-count"), ...(waiting ? [String(waiting), element("span", "sr", waiting === 1 ? " change waiting" : " changes waiting")] : []));
+    byId("aurral-pending").hidden = !list.children.length;
+    writeText(byId("pending-aurral-title"), waiting ? "Unfinished Aurral changes" : "Recent Aurral changes");
+    writeText(byId("pending-aurral-lede"), waiting
+      ? "Something this server started in Aurral hasn’t gone through. Resume tries it again now. Abandon stops trying and lets you manage that account again; you then finish the job in Aurral yourself."
+      : "What happened, and anything left for you to do in Aurral itself.");
+    writeText(byId("nav-aurral-count"), ...(waiting ? [String(waiting), element("span", "sr", waiting === 1 ? " change waiting" : " changes waiting")] : []));
     renderAttention();
     refocus();
   }
@@ -3307,49 +3266,49 @@ dialog .choice { border-color: #ffffff24; }
     if (giveFocus) byId(opener).focus();
   }
 
-  byId("navidrome-open").addEventListener("click", () => openPanelForm(navidromeForm, "navidrome-user", "navidrome-open", "navidrome-home"));
-  byId("step-admin-go").addEventListener("click", () => openPanelForm(navidromeForm, "navidrome-user", "step-admin-go", "step-admin-home"));
-  byId("navidrome-cancel").addEventListener("click", () => {
-    closePanelForm(navidromeForm, "navidrome-error", true);
-    reveal("navidrome-password", false);
+  byId("aurral-open").addEventListener("click", () => openPanelForm(aurralForm, "aurral-user", "aurral-open", "aurral-home"));
+  byId("step-admin-go").addEventListener("click", () => openPanelForm(aurralForm, "aurral-user", "step-admin-go", "step-admin-home"));
+  byId("aurral-cancel").addEventListener("click", () => {
+    closePanelForm(aurralForm, "aurral-error", true);
+    reveal("aurral-password", false);
   });
 
-  navidromeForm.addEventListener("submit", event => {
+  aurralForm.addEventListener("submit", event => {
     event.preventDefault();
-    const name = field("navidrome-user");
-    const password = field("navidrome-password");
-    byId("navidrome-password").value = "";
-    reveal("navidrome-password", false);
-    const error = byId("navidrome-error");
+    const name = field("aurral-user");
+    const password = field("aurral-password");
+    byId("aurral-password").value = "";
+    reveal("aurral-password", false);
+    const error = byId("aurral-error");
     if (!validName(name) || !validSecret(password)) {
-      writeText(error, "Type the Navidrome admin user name and password.");
+      writeText(error, "Type the Aurral admin user name and password.");
       return;
     }
     writeText(error, "");
-    reviewNavidrome({ save: { name, password } }, "Save the Navidrome admin sign-in",
-      ["Check ", outside(name), " with Navidrome at the address this server uses, and save it if it is a Navidrome admin."],
-      { saved: result => navidromeResult(result, "Navidrome admin sign-in saved."), refresh: "navidrome",
+    reviewAurral({ save: { name, password } }, "Save the Aurral admin sign-in",
+      ["Check ", outside(name), " with Aurral at the address this server uses, and save it if it is an Aurral admin."],
+      { saved: result => aurralResult(result, "Aurral admin sign-in saved."), refresh: "aurral",
         where: () => {
-          navidromeForm.hidden = false;
+          aurralForm.hidden = false;
           return error;
         },
-        done: result => { if (!result.navidrome) closePanelForm(navidromeForm, "navidrome-error", true); } });
+        done: result => { if (!result.music) closePanelForm(aurralForm, "aurral-error", true); } });
   });
 
-  byId("navidrome-forget").addEventListener("click", () => reviewNavidrome(
-    { forget: null }, "Remove the Navidrome admin sign-in",
-    "People keep their Navidrome sign-ins. To make Navidrome accounts or give new Navidrome passwords again, add an admin sign-in again.",
-    { saved: result => navidromeResult(result, "Navidrome admin sign-in removed."), refresh: "navidrome",
-      where: () => byId("navidrome-forget-error") },
+  byId("aurral-forget").addEventListener("click", () => reviewAurral(
+    { forget: null }, "Remove the Aurral admin sign-in",
+    "People keep their Aurral sign-ins. To make Aurral accounts or give new Aurral passwords again, add an admin sign-in again.",
+    { saved: result => aurralResult(result, "Aurral admin sign-in removed."), refresh: "aurral",
+      where: () => byId("aurral-forget-error") },
   ));
 
-  function resumeNavidrome(account, where) {
-    reviewNavidrome({ resume: account }, "Resume Navidrome change",
-      "Check the unfinished change in Navidrome and finish it.",
-      { saved: result => navidromeResult(result, "Navidrome change finished."), refresh: "accounts-and-devices", where });
+  function resumeAurral(account, where) {
+    reviewAurral({ resume: account }, "Resume Aurral change",
+      "Check the unfinished change in Aurral and finish it.",
+      { saved: result => aurralResult(result, "Aurral change finished."), refresh: "accounts-and-devices", where });
   }
 
-  /* After a new account exists, its existing Navidrome sign-in, under the same confirmation. */
+  /* After a new account exists, its existing Aurral sign-in, under the same confirmation. */
   function thenMusicLogin(person, name, password) {
     return async (current, saved, confirmed) => {
       const proposed = { path: "set-music-login", sent: false, options: {} };
@@ -3359,10 +3318,10 @@ dialog .choice { border-color: #ffffff24; }
         proposed.action = { set_music_login: account };
         if (!confirmed) throw new AdminProblem(refusalMessages.grant_required, "grant_required");
         await applyChange(current, proposed, confirmed);
-        return { text: "Their Navidrome sign-in works and is saved.", failed: false };
+        return { text: "Their Aurral sign-in works and is saved.", failed: false };
       } catch (error) {
         if (session !== current) return null;
-        return { text: "Their Navidrome sign-in wasn’t saved: " + failure(proposed, error) +
+        return { text: "Their Aurral sign-in wasn’t saved: " + failure(proposed, error) +
           " Set it from their row under Accounts.", failed: true };
       } finally {
         proposed.change = null;
@@ -3391,23 +3350,23 @@ dialog .choice { border-color: #ffffff24; }
     const origin = addOrigin;
     const options = { codeFor: person, saved: "Account added.", refresh: "accounts",
       fix: text => openAdd(text, origin), where: () => byId(addErrors[origin]), done: resetCreate };
-    if (choice === "make" && navidrome?.available) {
-      const username = field("create-navidrome-user") || suggestedUsername(email);
-      if (!validUsername(username)) return writeText(error, navidromeProblems.invalid_name);
+    if (choice === "make" && aurral?.available) {
+      const username = field("create-aurral-user") || suggestedUsername(email);
+      if (!validUsername(username)) return writeText(error, aurralProblems.invalid_name);
       closeAdd(false);
-      reviewNavidrome({ add: { name, email, username } }, "Add account",
-        ["Add ", ...personParts(person), " and make their Navidrome account, ", outside(username), "."],
-        { ...options, saved: result => result.navidrome ?
-          "Account added. " + navidromeProblem(result) :
-          "Account and Navidrome account added." });
+      reviewAurral({ add: { name, email, username } }, "Add account",
+        ["Add ", ...personParts(person), " and make their Aurral account, ", outside(username), "."],
+        { ...options, saved: result => result.music ?
+          "Account added. " + aurralProblem(result) :
+          "Account and Aurral account added." });
       return;
     }
     if (choice === "type" && (!validName(musicUser) || !validSecret(musicPassword))) {
-      return writeText(error, "Type their Navidrome user name and password, or choose Set it later.");
+      return writeText(error, "Type their Aurral user name and password, or choose Set it later.");
     }
     closeAdd(false);
     reviewChange("create-account", { name, email }, email, "Add account",
-      ["Add ", ...personParts(person), choice === "type" ? ", then check their Navidrome user name and password with Navidrome." :
+      ["Add ", ...personParts(person), choice === "type" ? ", then check their Aurral user name and password with Aurral." :
         ". They’ll be able to request music."],
       choice === "type" ? { ...options, then: thenMusicLogin(person, musicUser, musicPassword) } : options);
   });
@@ -3473,83 +3432,105 @@ dialog .choice { border-color: #ffffff24; }
     if (!selected) return;
     const error = byId("music-login-error");
     if (selected.create) {
-      if (!validUsername(name)) return writeText(error, navidromeProblems.invalid_name);
+      if (!validUsername(name)) return writeText(error, aurralProblems.invalid_name);
       closeLogin();
-      reviewNavidrome({ create: { account: selected.account, username: name } }, "Make their Navidrome account",
-        ["Make the Navidrome account ", outside(name), " for ", ...personParts(selected.person), "."],
-        { saved: result => navidromeResult(result, "Navidrome account made."), refresh: "accounts", where: selected.where });
+      reviewAurral({ create: { account: selected.account, username: name } }, "Make their Aurral account",
+        ["Make the Aurral account ", outside(name), " for ", ...personParts(selected.person), "."],
+        { saved: result => aurralResult(result, "Aurral account made."), refresh: "accounts", where: selected.where });
       return;
     }
     if (!validName(name) || !validSecret(password)) {
-      return writeText(error, "Type both the Navidrome user name and the Navidrome password.");
+      return writeText(error, "Type both the Aurral user name and the Aurral password.");
     }
     closeLogin();
     reviewChange("set-music-login", { account: selected.account, name, password }, selected.account,
-      "Check and save", ["Check the Navidrome user name and password for ", ...personParts(selected.person),
-        " with Navidrome, and save them if they work."],
-      { saved: own ? "Your Navidrome sign-in works and is saved." : "Their Navidrome sign-in works and is saved.",
+      "Check and save", ["Check the Aurral user name and password for ", ...personParts(selected.person),
+        " with Aurral, and save them if they work."],
+      { saved: own ? "Your Aurral sign-in works and is saved." : "Their Aurral sign-in works and is saved.",
         refresh: "accounts", where: selected.where,
-        words: text => own ? text.replace("the person’s Navidrome details, not their Nexus email and password",
-          "your Navidrome details, not your Nexus email and password") : text,
+        words: text => own ? text.replace("the person’s Aurral details, not their Nexus email and password",
+          "your Aurral details, not your Nexus email and password") : text,
         fix: text => openLogin(selected.account, selected.person, false, selected.where, text, name) });
   });
 
-  function showLidarrKeyStatus(configured) {
-    const unchecked = configured && lidarrAddress !== null && lidarrAddress === uncheckedLidarrAddress;
-    lidarrKeySet = Boolean(lidarrAddress) && configured;
-    writeText(byId("lidarr-key-status"), !lidarrAddress ? "" :
-      unchecked ? "Saved, but not checked: Lidarr couldn’t be reached when it was typed." :
-      configured ? "Saved. This server can ask Lidarr for music." : "Not added yet. Requests can’t work in the apps until it is.");
-    renderAttention();
-    writeText(byId("lidarr-setup-label"), unchecked ? "Type the Lidarr key again to check it" :
-      configured ? "Change the Lidarr API key" : "Add the Lidarr API key");
+  /* The states and reasons a request can have, as the apps say them. */
+  const requestStates = {
+    asked: ["Asked for", ""], waiting: ["Looking for it", ""], coming: ["Downloading", ""], check: ["Needs a check", "warn"],
+    part: ["Partly here", "warn"], not_out: ["Not released yet", ""], here: ["In the library", ""],
+    failed: ["Couldn’t get it", "warn"], taken_back: ["Cancelled", ""],
+  };
+  const requestReasons = {
+    not_found: "Nobody offers it.", source_failed: "It was found, but the download didn’t work.",
+    needs_review: "Aurral isn’t sure of the file it found. Look at it on Aurral’s own page.",
+    not_allowed: "Aurral doesn’t let this person ask for it. Check their account in Aurral.",
+    unclear: "Aurral couldn’t tell which one is meant.", unreachable: "Aurral hasn’t answered yet. This server asks again.",
+    gone: "Aurral no longer knows of it.",
+  };
+  const requestRefusals = {
+    not_set_up: "Add the Aurral admin sign-in under Aurral first.",
+    unreachable: "This server couldn’t reach Aurral. Nothing was changed. Try again in a moment.",
+    no_such_row: "That request is no longer kept here. Reload the list.",
+    not_now: "That request has moved on. The list shows how it is now.",
+    busy: "Too much is being asked for at once. Try again in a moment.",
+  };
+
+  function checkedRequest(row) {
+    const asked = row?.row;
+    const what = asked?.what?.song ?? asked?.what?.album;
+    const words = text => typeof text === "string" && bytes(text) <= 1024;
+    if (!isU64(row?.account) || typeof row.name !== "string" || bytes(row.name) > 128 || !isU64(asked?.row) || asked.row === 0n ||
+        !words(what?.title) || !words(what.artist) || !isU64(asked.asked_ms) || asked.asked_ms > 8640000000000000n ||
+        typeof asked.state !== "string" || !isU64(asked.here) || !isU64(asked.of) ||
+        typeof asked.may_take_back !== "boolean" || typeof asked.may_try_again !== "boolean") throw new Error();
+    return { name: row.name, album: Boolean(asked.what.album), title: what.title, artist: what.artist, ...asked };
   }
 
-  async function loadLidarr(current) {
-    try {
-      const result = await readAdmin(current, "/nexus/api/admin/lidarr", {}, 4096, true);
-      if (session !== current) return;
-      if (typeof result.configured !== "boolean" ||
-          (result.address !== null && typeof result.address !== "string") ||
-          (result.checked != null && typeof result.checked !== "boolean")) throw new Error();
-      lidarrAddress = result.address;
-      if (!result.configured || result.checked === true || lidarrAddress !== uncheckedLidarrAddress) {
-        uncheckedLidarrAddress = null;
-      }
-      if (result.configured && result.checked === false) uncheckedLidarrAddress = lidarrAddress;
-      lidarrSettings.hidden = !lidarrAddress;
-      requestsAvailability.hidden = Boolean(lidarrAddress);
-      writeText(byId("lidarr-address"), lidarrAddress === null ? "" : outside(lidarrAddress));
-      showLidarrKeyStatus(result.configured);
-      if (!lidarrAddress) {
-        closePanelForm(lidarrForm, "lidarr-error");
-        writeText(requestsAvailability, "Requests aren’t set up on this server yet, because it hasn’t been told where Lidarr is. Lidarr’s address is set where the Nexus server is installed (NEXUS_LIDARR on its container). After that, the key is added here.");
-      }
-    } catch {
-      if (session !== current) return;
-      lidarrAddress = null;
-      lidarrSettings.hidden = true;
-      closePanelForm(lidarrForm, "lidarr-error");
-      requestsAvailability.hidden = false;
-      writeText(byId("lidarr-address"), "");
-      showLidarrKeyStatus(false);
-      say(requestsAvailability, "Couldn’t load the Lidarr settings. Reload the page to try again.", true);
-    }
+  function drawRequest(item, row) {
+    const [state, look] = Object.hasOwn(requestStates, row.state) ? requestStates[row.state] : requestStates.waiting;
+    const songs = row.album && row.of > 0n && row.state !== "here" ? " " + row.here + " of " + row.of + " songs are here." : "";
+    const why = Object.hasOwn(requestReasons, row.why ?? "") ? " " + requestReasons[row.why] : "";
+    const said = element("div", "said",
+      element("p", "title", outside(row.title), " by ", outside(row.artist)),
+      element("p", "", (row.album ? "Album" : "Song") + ", asked for by ", outside(row.name), " on ", outside(requestDate.format(Number(row.asked_ms))), "."),
+      element("p", look === "warn" ? "warn" : "", state + "." + songs + why));
+    const actions = element("div", "actions");
+    const act = (label, call) => {
+      const button = keyedButton("request:" + row.row + ":" + call, label, () => void changeRequest(item, row, call));
+      button.ariaLabel = label + ": " + displayText(row.title);
+      actions.append(button);
+    };
+    if (row.may_take_back) act("Cancel it", "take_back");
+    if (row.may_try_again) act("Try again", "again");
+    item.replaceChildren(said, ...(actions.children.length ? [actions] : []));
   }
 
-  function requestHistoryRow(row) {
-    const asked = row?.asked;
-    if (typeof row?.name !== "string" || bytes(row.name) > 128 ||
-        typeof asked?.title !== "string" || bytes(asked.title) > 1024 ||
-        typeof asked.artist !== "string" || bytes(asked.artist) > 1024 ||
-        !isU64(asked.asked_ms) || asked.asked_ms > 8640000000000000n ||
-        (row.arrived != null && typeof row.arrived !== "boolean")) throw new Error();
-    const item = document.createElement("li");
-    const title = element("strong", "", outside(asked.title || "Unknown title"), ...(asked.artist ? [" by ", outside(asked.artist)] : []));
-    const by = element("p", "", "Asked for by ", outside(row.name), " on ", outside(requestDate.format(Number(asked.asked_ms))));
-    const arrival = element("p", "", row.arrived === true ? "It has arrived." : "Not in the library yet.");
-    item.append(title, by, arrival);
+  function requestItem(asked) {
+    const item = element("li", "set");
+    drawRequest(item, checkedRequest(asked));
     return item;
+  }
+
+  async function changeRequest(item, row, call) {
+    const current = session;
+    const error = byId("request-history-error");
+    if (!current) return;
+    writeText(error, "");
+    for (const button of item.children[1]?.children ?? []) button.disabled = true;
+    try {
+      const result = await readAdmin(current, "/nexus/api/admin/asks", { call: { [call]: row.row } }, 64 * 1024);
+      if (session !== current) return;
+      if (result.row) return drawRequest(item, checkedRequest(result.row));
+      writeText(error, Object.hasOwn(requestRefusals, result.not ?? "") ? requestRefusals[result.not] : "That didn’t work. Reload the list to see how it stands.");
+      if (result.not === "not_now" || result.not === "no_such_row") {
+        resetPage(requestHistoryPage);
+        await loadRequestHistory();
+        return;
+      }
+    } catch (failed) {
+      if (session !== current) return;
+      writeText(error, failed.reason === "busy" ? failed.message : "Couldn’t confirm that. Reload the list to see how it stands.");
+    }
+    drawRequest(item, row);
   }
 
   async function loadRequestHistory() {
@@ -3558,82 +3539,46 @@ dialog .choice { border-color: #ffffff24; }
     if (!current || !requestHistory.open || pager.more.disabled) return;
     const generation = pager.generation;
     const active = () => current === session && generation === pager.generation;
-    const after = pager.after;
+    const before = pager.after;
+    const open = byId("request-history-open").checked;
     pager.more.disabled = true;
     writeText(pager.status, "Loading…");
     try {
-      const result = await readAdmin(current, "/nexus/api/admin/request-attribution", { after }, 1024 * 1024);
+      const result = await readAdmin(current, "/nexus/api/admin/asks", { call: { list: { before, which: open ? "open" : "all" } } }, 1024 * 1024);
       if (!active()) return;
-      if (!Array.isArray(result.rows) || result.rows.length > 500) throw new Error();
-      const next = result.next;
-      if (next !== null &&
-          (!Array.isArray(next) || next.length !== 2 || !isU64(next[0]) || next[0] === 0n || !result.rows.length ||
-          next[1] !== (after?.[1] ?? 0n) + BigInt(result.rows.length) || next[1] >= 50_000n ||
-          (after && next[0] !== after[0]))) throw new Error();
-      const rows = result.rows.map(requestHistoryRow);
-      pager.list.append(...rows);
-      pager.after = next;
-      pager.more.hidden = next === null;
+      const rows = result.list?.rows;
+      if (!Array.isArray(rows) || rows.length > 100 || typeof result.list.more !== "boolean" || (result.list.more && !rows.length)) throw new Error();
+      const items = rows.map(requestItem);
+      let last = before;
+      for (const { row } of rows) {
+        if (last !== null && row.row >= last) throw new Error();
+        last = row.row;
+      }
+      pager.list.append(...items);
+      pager.after = last;
+      pager.more.hidden = !result.list.more;
       writeText(pager.more, "Older requests");
-      writeText(pager.status, pager.list.children.length ? "" : "No music requests yet.");
+      writeText(pager.status, pager.list.children.length ? "" : open ? "Nothing is being looked for now." : "No music requests yet.");
     } catch (error) {
       if (!active()) return;
-      if (error.reason === "conflict") {
-        pager.list.replaceChildren();
-        pager.after = null;
-        writeText(pager.status, "This list has expired. Load it again.");
-        writeText(pager.more, "Reload requests");
-      } else {
-        writeText(pager.status, error.reason === "busy" ? error.message : "Couldn’t load requests. Select Try again.");
-        writeText(pager.more, "Try again");
-      }
+      writeText(pager.status, error.reason === "busy" ? error.message : "Couldn’t load requests. Select Try again.");
+      writeText(pager.more, "Try again");
       pager.more.hidden = false;
     } finally {
       if (active()) pager.more.disabled = false;
     }
   }
 
+  byId("request-history-open").addEventListener("change", () => {
+    resetPage(requestHistoryPage);
+    writeText(byId("request-history-error"), "");
+    void loadRequestHistory();
+  });
   requestHistory.addEventListener("toggle", () => {
     resetPage(requestHistoryPage);
     if (requestHistory.open) void loadRequestHistory();
   });
   requestHistoryPage.more.addEventListener("click", loadRequestHistory);
-
-  function lidarrKeySaved({ check }) {
-    if (check !== "works" && check !== "unreachable") throw new Error();
-    uncheckedLidarrAddress = check === "unreachable" ? lidarrAddress : null;
-    showLidarrKeyStatus(true);
-    return check === "works" ? "The Lidarr key works and is saved." :
-      "Lidarr couldn’t be reached, so the key was saved without a check. Check Lidarr is running, then type the key again to check it.";
-  }
-
-  byId("lidarr-setup-label").addEventListener("click", () => openPanelForm(lidarrForm, "lidarr-key", "lidarr-setup-label"));
-  byId("lidarr-cancel").addEventListener("click", () => {
-    closePanelForm(lidarrForm, "lidarr-error", true);
-    reveal("lidarr-key", false);
-  });
-
-  lidarrForm.addEventListener("submit", event => {
-    event.preventDefault();
-    const key = field("lidarr-key");
-    byId("lidarr-key").value = "";
-    reveal("lidarr-key", false);
-    const error = byId("lidarr-error");
-    if (!lidarrAddress) return writeText(error, "Lidarr’s address must be set where the Nexus server is installed first.");
-    if (!key || key.length > 512 || /[^!-~]/.test(key)) {
-      return writeText(error, "That doesn’t look like a Lidarr API key. Copy it again from Lidarr: Settings, General, API Key.");
-    }
-    writeText(error, "");
-    const change = { key };
-    reviewChange("set-lidarr", change, change, "Save the Lidarr key",
-      ["Check the key with Lidarr at ", outside(lidarrAddress), " and save it."],
-      { saved: lidarrKeySaved, refresh: "lidarr",
-        where: () => {
-          lidarrForm.hidden = false;
-          return error;
-        },
-        done: () => closePanelForm(lidarrForm, "lidarr-error", true) });
-  });
 
   diagnosticsToggle.addEventListener("click", () => {
     if (diagnosticsEnabled === null) return;
@@ -3669,7 +3614,7 @@ dialog .choice { border-color: #ffffff24; }
   function guideSteps() {
     const own = session ? accountRows.get(session.account) : null;
     const listeners = [...accountRows.values()].filter(row => row.after !== session?.account);
-    const waits = account => (navidrome?.pending ?? []).some(job => job.waiting && job.account === account);
+    const waits = account => (aurral?.pending ?? []).some(job => job.waiting && job.account === account);
     const blocked = listeners.filter(row => row.enabled && (!canPlay(row) || waits(row.after)))
       .map(row => ({ row, waiting: waits(row.after) }));
     const address = Boolean(musicAddress?.public);
@@ -3677,7 +3622,7 @@ dialog .choice { border-color: #ffffff24; }
     const unverified = address && reach.apps?.reach === "unreachable" && reach.apps.kind !== "good";
     return [
       { id: "address", begun: address, done: address && !wrong && !unverified, wrong },
-      { id: "admin", begun: Boolean(navidrome?.name), done: Boolean(navidrome?.name), optional: true, skipped: kept(guideSkipKey) === "admin" },
+      { id: "admin", begun: Boolean(aurral?.name), done: Boolean(aurral?.name), optional: true, skipped: kept(guideSkipKey) === "admin" },
       { id: "own", begun: own ? canPlay(own) : false, done: own ? canPlay(own) : false },
       { id: "people", begun: listeners.length > 0, done: listeners.length > 0 && !blocked.length, others: listeners.length, blocked },
     ];
@@ -3712,7 +3657,7 @@ dialog .choice { border-color: #ffffff24; }
     const lead = (id, on) => { byId(id).className = on ? "primary" : ""; };
     const [address, admin, own, people] = steps;
 
-    /* The same address verdict and next action as on the Navidrome page. */
+    /* The same address verdict and next action as on the Aurral page. */
     const checked = reach.apps;
     byId("step-address-done").replaceChildren(...(address.begun ? [element("p", "", outside(musicAddress.public)),
       ...(checked ? [element("span", "state " + checked.kind, checked.text)] : []),
@@ -3721,8 +3666,8 @@ dialog .choice { border-color: #ffffff24; }
     writeText(byId("step-address-go"), address.begun ? "Change the address" : "Set the address");
     lead("step-address-go", current === address);
 
-    writeText(byId("step-admin-done"), ...(admin.done ? ["Added, as Navidrome user ", outside(navidrome.name), "."] :
-      admin.skipped ? ["Skipped. You’ll type each person’s Navidrome user name and password."] : []));
+    writeText(byId("step-admin-done"), ...(admin.done ? ["Added, as Aurral user ", outside(aurral.name), "."] :
+      admin.skipped ? ["Skipped. You’ll type each person’s Aurral user name and password."] : []));
     byId("step-admin-text").hidden = admin.done || admin.skipped;
     writeText(byId("step-admin-go"), admin.done ? "Change the admin sign-in" : admin.skipped ? "Add it after all" : "Add the admin sign-in");
     byId("step-admin-skip").hidden = admin.done || admin.skipped;
@@ -3730,7 +3675,7 @@ dialog .choice { border-color: #ffffff24; }
 
     byId("step-own-done").replaceChildren(...(own.done ? [element("span", "state good", "Ready to listen")] : []));
     byId("step-own-existing").hidden = own.done;
-    byId("step-own-make").hidden = own.done || !navidrome?.available;
+    byId("step-own-make").hidden = own.done || !aurral?.available;
     lead("step-own-existing", current === own);
 
     writeText(byId("step-people-done"), !people.begun ? "" : (people.others === 1 ? "1 person added." : people.others + " people added.") +
@@ -3742,13 +3687,13 @@ dialog .choice { border-color: #ffffff24; }
     if (drawing !== drawnBlocked) {
       drawnBlocked = drawing;
       byId("step-people-blocked").replaceChildren(...people.blocked.slice(0, 6).map(({ row, waiting }) => {
-        const said = waiting ? [outside(row.name), ": a Navidrome change for them hasn’t finished."] :
-          row.music === "none_set" ? [outside(row.name), " can’t play music yet: no Navidrome sign-in."] :
+        const said = waiting ? [outside(row.name), ": an Aurral change for them hasn’t finished."] :
+          row.music === "none_set" ? [outside(row.name), " can’t play music yet: no Aurral sign-in."] :
           [outside(row.name), " can’t play music: ", musicStates[row.music][0].charAt(0).toLowerCase() + musicStates[row.music][0].slice(1), "."];
-        const button = waiting ? keyedButton("guide-person:" + row.after, "See what’s waiting", () => go("navidrome")) :
-          keyedButton("guide-person:" + row.after, row.music === "none_set" ? "Give them a Navidrome sign-in" : "Open their account",
+        const button = waiting ? keyedButton("guide-person:" + row.after, "See what’s waiting", () => go("aurral")) :
+          keyedButton("guide-person:" + row.after, row.music === "none_set" ? "Give them an Aurral sign-in" : "Open their account",
             () => openPerson(row.after), "primary");
-        button.ariaLabel = (waiting ? "See what’s waiting for " : row.music === "none_set" ? "Give a Navidrome sign-in to " : "Open the account of ") + displayText(row.name);
+        button.ariaLabel = (waiting ? "See what’s waiting for " : row.music === "none_set" ? "Give an Aurral sign-in to " : "Open the account of ") + displayText(row.name);
         return element("li", "", element("p", "", ...said), element("div", "actions", button));
       }), ...(people.blocked.length > 6 ? [element("li", "", element("p", "note", "And " + (people.blocked.length - 6) + " more, under Accounts."))] : []));
     }
@@ -3813,29 +3758,25 @@ dialog .choice { border-color: #ffffff24; }
     if (!session) return;
     const items = [];
     if (reach.server?.reach === "unreachable" || reach.server?.reach === "not_music_server" ||
-        (navidrome?.pending ?? []).some(job => job.waiting && job.problem === "unreachable")) {
-      items.push({ key: "server", bad: true, title: "This server can’t reach Navidrome",
-        text: "Until it can, it can’t make, check or cut off anyone’s Navidrome account. The apps reach Navidrome at their own address, so music may still be playing.",
-        label: "Open Navidrome", area: "navidrome" });
+        (aurral?.pending ?? []).some(job => job.waiting && job.problem === "unreachable")) {
+      items.push({ key: "server", bad: true, title: "This server can’t reach Aurral",
+        text: "Until it can, it can’t make, check or cut off anyone’s Aurral account. The apps reach Aurral at their own address, so music may still be playing.",
+        label: "Open Aurral", area: "aurral" });
     }
     if (musicAddress && musicAddress.public === null) {
       items.push({ key: "address", title: "The apps don’t know where your music is",
-        text: "Set the address the apps use for Navidrome.", label: "Set the address", area: "navidrome" });
+        text: "Set the address the apps use for Aurral.", label: "Set the address", area: "aurral" });
     }
-    const unfinished = (navidrome?.pending ?? []).filter(job => job.waiting);
+    const unfinished = (aurral?.pending ?? []).filter(job => job.waiting);
     const waiting = unfinished.length;
     if (waiting) {
       const cutoffs = unfinished.filter(job => job.cutoff);
       const who = cutoffs.length === 1 ? accountNames.get(cutoffs[0].account) : null;
-      items.push({ key: "waiting", title: waiting === 1 ? "A Navidrome change hasn’t finished" : waiting + " Navidrome changes haven’t finished",
-        text: who ? displayText(who) + "’s devices can still play music from Navidrome until the cut-off goes through." :
-          cutoffs.length ? "Until a cut-off goes through, that person’s devices can still play music from Navidrome." :
-          "This server finishes it by itself when Navidrome answers. You can also resume or abandon it.",
-        label: "See what’s waiting", area: "navidrome" });
-    }
-    if (lidarrAddress && !lidarrKeySet) {
-      items.push({ key: "lidarr", title: "Requests can’t reach Lidarr yet",
-        text: "Add the Lidarr API key so people can ask for music.", label: "Add the key", area: "requests" });
+      items.push({ key: "waiting", title: waiting === 1 ? "An Aurral change hasn’t finished" : waiting + " Aurral changes haven’t finished",
+        text: who ? displayText(who) + "’s devices can still play music from Aurral until the cut-off goes through." :
+          cutoffs.length ? "Until a cut-off goes through, that person’s devices can still play music from Aurral." :
+          "This server finishes it by itself when Aurral answers. You can also resume or abandon it.",
+        label: "See what’s waiting", area: "aurral" });
     }
     const cannot = [...accountRows.values()].filter(row => row.enabled && !canPlay(row)).length;
     writeText(byId("nav-accounts-count"), cannot ? String(cannot) : "", ...(cannot ? [element("span", "sr",
@@ -3899,10 +3840,10 @@ dialog .choice { border-color: #ffffff24; }
     resetListening();
     message("");
     hideSecrets();
-    for (const formElement of [addressForm, lidarrForm, navidromeForm]) closePanelForm(formElement, null);
+    for (const formElement of [addressForm, aurralForm]) closePanelForm(formElement, null);
     formOpeners.clear();
-    for (const each of ["address-error", "lidarr-error", "navidrome-error", "diagnostics-error", "navidrome-forget-error",
-      "add-error", "code-copy-error", "step-own-error", "step-people-error", "step-people-blocked", "step-address-done", "step-admin-done", "step-own-done",
+    for (const each of ["address-error", "aurral-error", "diagnostics-error", "aurral-forget-error",
+      "add-error", "request-history-error", "code-copy-error", "step-own-error", "step-people-error", "step-people-blocked", "step-address-done", "step-admin-done", "step-own-done",
       "step-people-done", "nav-accounts-count"]) writeText(byId(each), "");
     byId("attention").replaceChildren();
     byId("attention").hidden = true;
@@ -3911,13 +3852,11 @@ dialog .choice { border-color: #ffffff24; }
     personCards.clear();
     standingDetails.clear();
     devicesLoaded = false;
-    lidarrKeySet = false;
     keptErrors.clear();
     errorBoxes.clear();
     controls.clear();
     lastFocus = null;
     drawnJobs = null;
-    lidarrSettings.hidden = true;
     requestHistory.open = false;
     for (const pager of [accountPage, devicePage, requestHistoryPage]) resetPage(pager);
     accountNames.clear();
@@ -3925,9 +3864,9 @@ dialog .choice { border-color: #ffffff24; }
     deviceHomes.clear();
     deviceRowsByAccount.clear();
     musicAddress = null;
-    navidrome = null;
-    clearTimeout(navidromeTimer);
-    navidromeRead++;
+    aurral = null;
+    clearTimeout(aurralTimer);
+    aurralRead++;
     lyricsRead++;
     say(byId("lyrics-status"), "");
     byId("lyrics-confirm").hidden = true;
@@ -3944,18 +3883,14 @@ dialog .choice { border-color: #ffffff24; }
     }
     createFields();
     diagnosticsEnabled = null;
-    lidarrAddress = null;
-    uncheckedLidarrAddress = null;
     writeText(requestsAvailability, "");
-    writeText(byId("lidarr-address"), "");
-    showLidarrKeyStatus(false);
     diagnosticsToggle.hidden = true;
     requests.replaceChildren();
     byId("you-music").replaceChildren();
-    byId("navidrome-jobs").replaceChildren();
-    byId("navidrome-pending").hidden = true;
+    byId("aurral-jobs").replaceChildren();
+    byId("aurral-pending").hidden = true;
     for (const each of [requestsStatus, internalAddress, publicAddress, musicStatus, diagnostics, changeStatus,
-      byId("you-name"), byId("you-email"), byId("navidrome-status"), byId("nav-navidrome-count"), byId("navidrome-jobs-error")]) {
+      byId("you-name"), byId("you-email"), byId("aurral-status"), byId("nav-aurral-count"), byId("aurral-jobs-error")]) {
       writeText(each, "");
     }
     clearTimeout(idleTimer);
@@ -4171,7 +4106,7 @@ dialog .choice { border-color: #ffffff24; }
       return;
     }
     byId("resume-view").hidden = true;
-    const first = [loadNavidrome(current, true).then(() => session === current ? loadAccounts() : null), loadMusic(current)];
+    const first = [loadAurral(current, true).then(() => session === current ? loadAccounts() : null), loadMusic(current)];
     void loadDevices();
     void loadDiagnostics(current);
     errorBoxes.set("guide-own", byId("step-own-error"));
@@ -4179,9 +4114,6 @@ dialog .choice { border-color: #ffffff24; }
       serverChecked = true;
       void checkMusic("server", true);
     }
-    requestsAvailability.hidden = false;
-    writeText(requestsAvailability, "Checking request settings…");
-    void loadLidarr(current);
     form.reset();
     signinView.hidden = true;
     confirmed = true;
@@ -4256,7 +4188,7 @@ dialog .choice { border-color: #ffffff24; }
       const body = JSON.stringify({
         credential: { password: { email: email.value, password: password.value } },
         device_secret: newSecret(), device_name: "Nexus admin browser", device_kind: "pc",
-        app_version: "0.1.0", speaks: [1, 1], restore: null,
+        app_version: "0.1.0", speaks: [2, 2], restore: null,
       });
       password.value = "";
       reveal("password", false);
@@ -4329,7 +4261,7 @@ dialog .choice { border-color: #ffffff24; }
     signinStatus("Signing out…");
     try {
       const requestId = crypto.getRandomValues(new BigUint64Array(1))[0] || 1n;
-      const body = '{"head":{"speaks":[1,1],"restore":' + current.restore +
+      const body = '{"head":{"speaks":[2,2],"restore":' + current.restore +
         '},"request_id":' + requestId + ',"revoke":null}';
       const response = await post("/nexus/api/signout", body, request.signal, current.bearer);
       const reply = response.status === 200 ? await readReply(response, 4096) : null;

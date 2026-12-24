@@ -118,6 +118,45 @@ fn a_switch_that_is_not_text_is_named_and_it_stops() {
     }
 }
 
+/// A 1.x program started, by mistake or in a hurry, on the folders of the 0.x server: whatever
+/// it is told to do it says so, and writes nothing there: no lock, no journal, no copy.
+#[test]
+fn a_0x_servers_folders_are_refused_by_every_command_and_nothing_is_written_there() {
+    let folders = Folders::new("older");
+    let (data, state) = (folders.data(), folders.state());
+    let mut head = b"SQLite format 3\0".to_vec();
+    head.resize(4096, 0);
+    head[60..64].copy_from_slice(&11u32.to_be_bytes());
+    head[68..72].copy_from_slice(&0x4e58_4d53u32.to_be_bytes());
+    std::fs::write(data.join("nexus.db"), &head).unwrap();
+    std::fs::write(data.join("nexus.db-wal"), b"written ahead, made up").unwrap();
+    std::fs::create_dir(data.join("copies")).unwrap();
+    // What a start would take away at once: a copy that was only half made.
+    std::fs::write(data.join("copies/.making-1.db"), b"half made").unwrap();
+    std::fs::write(state.join("kept"), b"nexus-music-server store kept apart 6\n").unwrap();
+    let everything = || {
+        let mut found = Vec::new();
+        for folder in [data.clone(), data.join("copies"), state.clone()] {
+            found.push((folder.clone(), folder.metadata().unwrap().modified().unwrap(), None));
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let (place, bytes) = entry.map(|entry| (entry.path(), std::fs::read(entry.path()).ok())).unwrap();
+                found.push((place.clone(), place.metadata().unwrap().modified().unwrap(), bytes));
+            }
+        }
+        found.sort();
+        found
+    };
+    let before = everything();
+    let copy = data.join("nexus.db").display().to_string();
+    let settings = settings_for(&folders, "127.0.0.1:9".parse().unwrap());
+    for told in [&[][..], &["put-back", &copy], &["take-as-is"], &["set-up", "someone@example.test"], &["recover", "someone@example.test"]] {
+        let output = command(&borrowed(&settings), told).output().unwrap();
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(!output.status.success() && said.contains("older than 1.0") && said.contains("two new, empty folders"), "{told:?}: {said}");
+        assert!(everything() == before, "{told:?} wrote something");
+    }
+}
+
 #[test]
 fn a_missing_or_wrong_setting_is_named_and_it_stops() {
     let folders = Folders::new("settings");
@@ -134,7 +173,6 @@ fn a_missing_or_wrong_setting_is_named_and_it_stops() {
         ("NEXUS_MUSIC_SERVER", Some("aurral:3001"), "NEXUS_MUSIC_SERVER is wrong"),
         ("NEXUS_PROXY", Some("npm:81"), "NEXUS_PROXY is wrong"),
         ("NEXUS_LISTEN", Some("everywhere"), "NEXUS_LISTEN is wrong"),
-        ("NEXUS_LIDARR", Some("lidarr:8686"), "NEXUS_LIDARR is wrong"),
         ("NEXUS_LINKING", Some("false"), "NEXUS_LINKING is wrong"),
         ("NEXUS_JAMS", Some("true"), "NEXUS_JAMS is wrong"),
         ("NEXUS_JAMS_APP", Some("true"), "NEXUS_JAMS_APP is wrong"),

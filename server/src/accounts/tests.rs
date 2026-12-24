@@ -570,12 +570,10 @@ mod requests_grants {
     use super::*;
     use crate::accounts::rows;
     use nexus_core::nexus::account::{AccountId, GrantIssued, GrantSecret, Session, SignedIn};
-    use nexus_core::nexus::admin::{self, Action, Denial, LidarrKey, LidarrKeyChange, LidarrSealingKey, NamedChange, RequestsEnabled};
+    use nexus_core::nexus::admin::{self, Action, Denial, NamedChange, RequestsEnabled};
     use nexus_core::nexus::kept::{Bearer, Denied, Fingerprint, GrantUse};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-
-    const LIDARR: &str = "http://lidarr:8686";
 
     fn copy(signed: &SignedIn) -> Session {
         Session::from_bytes(*signed.session.expose_bytes())
@@ -615,24 +613,6 @@ mod requests_grants {
         })).unwrap()
     }
 
-    /// Spends a Lidarr key grant as S13's setter does.
-    fn set_lidarr(bench: &Bench, signed: &SignedIn, request: u64, grant: GrantSecret, key: &str) -> Result<(), Denied> {
-        let (session, restore, now, key) = (copy(signed), signed.restore, bench.now.load(Ordering::SeqCst), LidarrKey::new(key).unwrap());
-        let address = admin::InternalAddress::new(LIDARR).unwrap();
-        bench.runtime.block_on(bench.accounts.desk.ask(move |keeper| {
-            let hash = Fingerprint::of(session.expose_bytes());
-            let (number, device) = rows::session_by_hash(keeper.data().connection(), hash.as_bytes()).unwrap().unwrap();
-            let mut caller = keeper.load(number).unwrap();
-            let binding = keeper.lidarr(Some(&address)).unwrap().binding.unwrap();
-            let sealing = LidarrSealingKey::new(keeper.seal_key());
-            let bearer = Bearer { device, hash: &hash, grant: Some(GrantUse { request_id: RequestId::new(request).unwrap(), secret: &grant }) };
-            caller
-                .request(restore, keeper.clock(now), |turn| turn.set_lidarr(bearer, &binding, &key, &sealing, [request as u8; 24]))
-                .apply(|effects| keeper.persist(effects, &[], now))
-                .unwrap()
-        })).unwrap()
-    }
-
     #[test]
     fn a_switch_grant_is_bound_to_the_switch_s_revision() {
         let (bench, made) = Bench::new("switch-grant", &[("admin@example.test", true), ("person@example.test", false)]);
@@ -655,39 +635,6 @@ mod requests_grants {
         assert_eq!(switch(&bench, &signed, 4, mine, made[0].number, false), Ok(()));
         let nobody = Action::SetRequestsEnabled(RequestsEnabled { account: AccountId::new(9_999).unwrap(), enabled: false });
         assert_eq!(grant(&bench, &signed, 5, nobody), Err(admin::Refusal::NotAllowed(Denial::NoSuchAccount)));
-    }
-
-    #[test]
-    fn a_lidarr_grant_is_bound_to_the_key_the_address_and_the_revision() {
-        let (bench, made) = Bench::with_lidarr("lidarr-grant", &[("admin@example.test", true)], LIDARR);
-        let signed = page(&bench, &made);
-        let key = |text: &str| Action::SetLidarr(LidarrKeyChange { key: LidarrKey::new(text).unwrap() });
-        let first = grant(&bench, &signed, 1, key("made-up-lidarr-key-1")).unwrap();
-        // Another key than the one granted: refused.
-        assert!(set_lidarr(&bench, &signed, 1, first, "made-up-lidarr-key-2").is_err());
-        let first = grant(&bench, &signed, 2, key("made-up-lidarr-key-1")).unwrap();
-        assert_eq!(set_lidarr(&bench, &signed, 2, GrantSecret::from_bytes(*first.expose_bytes()), "made-up-lidarr-key-1"), Ok(()));
-        // Spent once only; and a grant made before the key's revision moved is refused.
-        assert!(set_lidarr(&bench, &signed, 2, first, "made-up-lidarr-key-1").is_err());
-        let stale = grant(&bench, &signed, 3, key("made-up-lidarr-key-3")).unwrap();
-        let other = grant(&bench, &signed, 4, key("made-up-lidarr-key-4")).unwrap();
-        assert_eq!(set_lidarr(&bench, &signed, 4, other, "made-up-lidarr-key-4"), Ok(()));
-        assert!(set_lidarr(&bench, &signed, 3, stale, "made-up-lidarr-key-3").is_err());
-        // The key kept opens at the configured address, and is the last one set.
-        let address = admin::InternalAddress::new(LIDARR).unwrap();
-        let opened = bench.runtime.block_on(bench.accounts.desk.ask(move |keeper| {
-            let kept = keeper.lidarr(Some(&address)).unwrap();
-            LidarrSealingKey::new(keeper.seal_key()).open(&kept.binding.unwrap(), &kept.sealed.unwrap()).map(|key| key.expose().to_string())
-        })).unwrap();
-        assert_eq!(opened.as_deref(), Some("made-up-lidarr-key-4"));
-    }
-
-    #[test]
-    fn with_no_lidarr_set_up_a_key_is_not_granted() {
-        let (bench, made) = Bench::new("no-lidarr", &[("admin@example.test", true)]);
-        let signed = page(&bench, &made);
-        let action = Action::SetLidarr(LidarrKeyChange { key: LidarrKey::new("made-up-lidarr-key").unwrap() });
-        assert_eq!(grant(&bench, &signed, 1, action), Err(admin::Refusal::NotAllowed(Denial::Denied)));
     }
 
     /// `admin_grant_with`: what binds the grant is made only once the caller is known to be a

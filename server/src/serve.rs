@@ -167,7 +167,7 @@ pub struct Shell {
     response_backend: Option<HeaderValue>,
     /// Who may take a reserved slot (the backend's own; none in a shell without accounts).
     admit: Option<Arc<Admission>>,
-    requests: Option<Arc<crate::requests::Requests>>,
+    asks: Option<Arc<crate::asks::Asks>>,
     live: Option<Arc<Live>>,
     request_answers: Semaphore,
     queue_saves: crate::queue::SaveSlots,
@@ -224,7 +224,7 @@ impl Shell {
         let router = crate::accounts::routes::router(base_router(hello, accounts.desk.diagnostics.clone()), accounts.clone(), public_origin.clone());
         let admit = accounts.admission.clone();
         let _ = admit.recap_allowance.set(recap_allowance);
-        let requests = crate::requests::Requests::new(accounts.clone(), public_origin.clone());
+        let asks = crate::asks::Asks::new(accounts.clone(), public_origin.clone());
         let router = crate::accounts::lyrics::router(router, accounts.clone(), public_origin.clone(), lyrics);
         let router = crate::accounts::listening::router(router, accounts.clone(), public_origin.clone());
         let router = if live.is_some() {
@@ -233,9 +233,9 @@ impl Shell {
             router
         };
         let router = crate::events::router(router, accounts, public_origin, data_budget, recap_allowance, live.as_ref().map(|live| &live.config));
-        let router = requests.router(router);
+        let router = asks.router(router);
         let shell = Self::with_proxy(proxy, router, routes);
-        Arc::new(Shell { response_backend: Some(backend_header(hello)), admit: Some(admit), requests: Some(requests), live, ..Arc::into_inner(shell).expect("made just now") })
+        Arc::new(Shell { response_backend: Some(backend_header(hello)), admit: Some(admit), asks: Some(asks), live, ..Arc::into_inner(shell).expect("made just now") })
     }
 
     /// With other routes (the tests add some): `routes` names each path `router` answers, and
@@ -246,12 +246,12 @@ impl Shell {
 
     /// As [`Shell::with_routes`], with the proxy at an address or by a name ([`Proxy`]).
     pub fn with_proxy(proxy: impl Into<Proxy>, router: Router, routes: Vec<Route>) -> Arc<Self> {
-        Arc::new(Shell { proxy: proxy.into(), router, routes, response_backend: None, admit: None, requests: None, live: None, request_answers: Semaphore::new(REQUEST_ANSWERS), queue_saves: Default::default(), open: AtomicUsize::new(0), serving: AtomicUsize::new(0), refused: Default::default() })
+        Arc::new(Shell { proxy: proxy.into(), router, routes, response_backend: None, admit: None, asks: None, live: None, request_answers: Semaphore::new(REQUEST_ANSWERS), queue_saves: Default::default(), open: AtomicUsize::new(0), serving: AtomicUsize::new(0), refused: Default::default() })
     }
 
     #[cfg(test)]
-    pub(crate) fn requests(&self) -> Option<Arc<crate::requests::Requests>> {
-        self.requests.clone()
+    pub(crate) fn asks(&self) -> Option<Arc<crate::asks::Asks>> {
+        self.asks.clone()
     }
 
     #[cfg(test)]
@@ -381,9 +381,6 @@ pub fn listen(address: std::net::SocketAddr) -> io::Result<TcpListener> {
 /// Accepts and serves connections on `listener` for as long as the program runs. With `log`,
 /// it writes the counts of refusals every [`COUNTS_EVERY`] that there were any.
 pub async fn serve(listener: TcpListener, shell: Arc<Shell>, log: bool) {
-    if let Some(requests) = &shell.requests {
-        requests.start().await;
-    }
     if log {
         let shell = shell.clone();
         tokio::spawn(async move {
@@ -784,32 +781,9 @@ async fn answer(request: Request<Incoming>, length: usize, admitted: Admitted, c
     if queue_save && let Some(admit) = &shell.admit {
         parts.extensions.insert(crate::queue::ReceivedAt(admit.sharing_now()));
     }
-    // Requests may wait longer for an upstream search. Bound those answers
-    // independently so a slow Lidarr cannot fill the listener's sign-in reserve.
-    let requests = shell.requests.is_some() && matches!(parts.uri.path(),
-        nexus_core::nexus::requests::REQUESTS | nexus_core::nexus::requests::ADMIN_REQUESTS);
-    let _place = if requests {
-        match shell.request_answers.try_acquire() {
-            Ok(place) => Some(place),
-            Err(_) => {
-                let mut response = crate::events::respond(crate::accounts::session::refused(crate::events::busy()));
-                finish(&mut response);
-                return Ok(response);
-            }
-        }
-    } else {
-        None
-    };
-    let deadline = if requests { crate::requests::ANSWER_TIMEOUT } else { ANSWER_DEADLINE };
-    // Hyper drops this answer when its caller hangs up; the call's own task, which runs on,
-    // is told by this, so that a read waiting its turn at Lidarr gives its place up (S27).
-    let (_caller_here, hangup) = crate::requests::hangup();
-    if requests {
-        parts.extensions.insert(hangup);
-    }
     let request = Request::from_parts(parts, Body::from(bytes));
     let mut task = tokio::spawn(ADMITTED.scope(admitted, shell.router.clone().oneshot(request)));
-    let mut response = match tokio::time::timeout(deadline, &mut task).await {
+    let mut response = match tokio::time::timeout(ANSWER_DEADLINE, &mut task).await {
         Err(_) => {
             task.abort();
             shell.count(Refusal::Slow);
