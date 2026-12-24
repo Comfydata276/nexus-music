@@ -86,15 +86,17 @@ folding starts with an empty index and refills it at the usual rate.
 
 Allow about 45 minutes for 10,000 songs. The worker starts at most four calls per second
 and checks for library changes about every five minutes. It pauses from 02:00 to 04:15
-Brisbane time. It checks missing lyrics after 05:15 and recent misses again after 09:15.
+Brisbane time. It looks for missing lyrics of a song that is new after 05:15 and after 09:15 for two
+days, and then once a week after 05:15. **Rebuild index** looks for all of them at once.
 A newly added sidecar may first need Aurral's normal scan. A changed file can be picked
 up without a change to the song itself, so the worker revisits existing lyrics over 60 days.
 
 **Where the words come from is up to Aurral.** It looks for a `.lrc` beside the file, then inside
 the file. Without either, **Aurral asks lrclib.net**, a public lyrics site, with the song's artist,
-title, album and length. So filling this index makes Aurral ask that site once for each such song,
-and again about once a day for those that still have none. `.txt` files are not read. A song on
-several albums is looked for beside its first album's file, then beside up to four others.
+title, album and length. So filling this index makes Aurral ask that site for each such song, and
+again about once a week for those that still have none. A song on several albums is asked for under
+its first album, and only if that gives no words under up to four others, each a question of its
+own to that site. `.txt` files are not read.
 
 **The same login also reads what sound each file holds**, for the apps' format line and song
 details: kHz, bit depth, and whether an M4A is Apple Lossless. Without it the apps show none of

@@ -103,11 +103,16 @@ pub(crate) fn idle_seconds(now: u64, check: u64) -> u64 {
         .map_or(poll, |at| poll.min(at - local))
 }
 
+/// When a song without words is asked for again: a new one twice a day for two days, as its
+/// words may be on their way; after that once a week, as each question sends Aurral to a
+/// public lyrics site.
 fn missing_due(now: u64, added: u64) -> u64 {
     let local = (now + BRISBANE) % DAY;
-    let next = if local < MISSING {
+    let next = if now.saturating_sub(added) >= 2 * DAY {
+        MISSING + 7 * DAY
+    } else if local < MISSING {
         MISSING
-    } else if local < RECENT && now.saturating_sub(added) < 2 * DAY {
+    } else if local < RECENT {
         RECENT
     } else {
         MISSING + DAY

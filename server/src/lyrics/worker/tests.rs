@@ -14,7 +14,14 @@ fn maintenance_and_backfill_windows_use_brisbane_seconds() {
     let old = recent - 10 * DAY;
     assert_eq!(missing_due(local(4, 16), recent), local(5, 15));
     assert_eq!(missing_due(local(5, 15), recent), local(9, 15));
-    assert_eq!(missing_due(local(5, 15), old), local(5, 15) + DAY);
+    // A week on, at whatever hour an old song was asked for; the last look at a new one is a day on.
+    for (hour, minute) in [(1, 0), (5, 14), (5, 15), (9, 15), (23, 59)] {
+        assert_eq!(missing_due(local(hour, minute), old), local(5, 15) + 7 * DAY);
+    }
+    let asked = local(9, 15);
+    assert_eq!(missing_due(asked, asked - 2 * DAY + 1), local(5, 15) + DAY);
+    assert_eq!(missing_due(asked, asked - 2 * DAY), local(5, 15) + 7 * DAY);
+    assert_eq!(missing_due(asked, asked + 60), local(5, 15) + DAY, "a clock that was set back");
     assert_eq!(missing_due(local(23, 59), recent), local(5, 15) + DAY);
     assert_eq!(missing_due(local(9, 15), recent), local(5, 15) + DAY);
 }
