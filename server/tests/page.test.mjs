@@ -103,9 +103,10 @@ class Browser {
       hidden: false, getElementById: id => this.at[id], createElement: tag => new Element(tag, this), addEventListener: listen,
       get activeElement() { return browser.active; },
     };
+    this.location = { host: "jams.example.org", pathname: path, hash };
     const world = vm.createContext({
       document: this.document, addEventListener: listen,
-      location: { host: "jams.example.org", pathname: path, hash }, navigator: { userAgent: agent },
+      location: this.location, navigator: { userAgent: agent },
       localStorage: storage(kept, refuses !== false), sessionStorage: storage(session, refuses === true),
       WebSocket: Socket, TextEncoder, atob, JSON, Object,
       Math: Object.assign(Object.create(Math), { random: () => this.luck }),
@@ -3322,6 +3323,46 @@ test("come back to because nothing opened, the page says so and is otherwise the
   assert.deepEqual(Object.keys(b.kept), [SHELF]);
   // For another browser it is an address like any other; and so is any other word there.
   for (const about of [{ agent: OTHERS[1], hash: "#here" }, { agent: PIXEL, hash: "#elsewhere" }]) assert.ok(new Browser({ opens: true, ...about }).at.noapp.hidden);
+});
+
+// Chrome loads a page anew, with an empty box, where a press leads to the very address it is at.
+test("no press on it leads to the address the page is at, or is on its way to: what was typed stays", () => {
+  const at = "https://jams.example.org" + PATH;
+  /** Pressed: where the browser goes if nothing opens. The address itself changes a moment later. */
+  const pressed = b => {
+    b.at.app.onclick();
+    assert.match(b.at.app.href, /^intent:\/\/jams\.example\.org\/jam\/(0a){24}#Intent;scheme=nexusmusic;package=org\.medianexus\.music;S\.browser_fallback_url=[^;]+;end$/, "the app is asked for at every press");
+    const back = decodeURIComponent(b.at.app.href.match(/browser_fallback_url=([^;]+);/)[1]);
+    assert.ok(back.startsWith(at + "#"), "this very page: " + back);
+    return back.slice(at.length);
+  };
+  const fresh = hash => {
+    const b = new Browser({ opens: true, agent: PIXEL, hash });
+    b.at.name.value = "Sam";
+    return b;
+  };
+  for (const hash of ["", "#here", "#elsewhere"]) {
+    // One after another, each arrived before the next.
+    const slow = fresh(hash), been = [hash];
+    for (let nth = 1; nth <= 6; nth += 1) {
+      const to = pressed(slow);
+      assert.notEqual(to, slow.location.hash, `${hash}, press ${nth}`);
+      slow.location.hash = to;
+      been.push(to);
+      // Wherever it stands now, a page loaded there says that nothing opened.
+      assert.ok(!fresh(to).at.noapp.hidden, to);
+    }
+    // Two at once, before the first has arrived.
+    const quick = fresh(hash), first = pressed(quick), second = pressed(quick);
+    assert.ok(first !== hash && second !== hash && first !== second, `${hash}: ${first}, ${second}`);
+    // Pressed, back, and pressed again.
+    for (const back of been.slice(0, -1)) {
+      slow.location.hash = back;
+      assert.notEqual(pressed(slow), back, `back at ${back}`);
+    }
+    assert.equal(slow.at.name.value, "Sam");
+    assert.ok(slow.atDoor && slow.sockets.length === 0);
+  }
 });
 
 // It is part of the door, and goes and comes with it; and not while a Join is on its way, or one

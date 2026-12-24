@@ -42,7 +42,7 @@ const STYLE: &str = "sha256-xTKTH+qUvmi7Vq7Yt19owhg7HXMyC+SeUQAdqZ2n2r8=";
 /// "Open in Nexus Music", for a phone that has the app: in the page only where the owner has
 /// switched it on (`NEXUS_JAMS_APP`), with a script and a style of its own.
 const OPEN: &str = include_str!("open.html");
-const OPEN_SCRIPT: &str = "sha256-YR34jemaSepWr4rXQJkVIQVR7uqVYZWKjEghoF3Muqs=";
+const OPEN_SCRIPT: &str = "sha256-XH6dYPKjHXUSchQbEMjqna6XKRTsKTt9FtqXVEUrOuI=";
 const OPEN_STYLE: &str = "sha256-sFcxEhvumElFNmgtuKvxgNW9CDzKv7Ia4ognW8f7wyM=";
 /// What it stands before, whether that line is shown or not.
 const AFTER_JOIN: &str = "<p id=\"kept\"";
