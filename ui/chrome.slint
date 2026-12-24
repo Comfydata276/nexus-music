@@ -2234,7 +2234,7 @@ export component PlayerBar inherits Rectangle {
                 alignment: center;
                 // C58: unless the song shown is known by its id, its like is not known: the heart
                 // keeps its place, unseen, and takes no press.
-                property <bool> known: Linked.like-known;
+                property <bool> known: Linked.like-known && !Player.track.no-heart;
                 IconButton {
                     // C59: a like still on its way to the server is drawn quieter, and says so.
                     opacity: parent.known ? (Player.track.star-pending ? 0.55 : 1) : 0;

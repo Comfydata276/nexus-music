@@ -1687,7 +1687,7 @@ impl Controller {
             return;
         }
         if !self.link_steering() {
-            mini.set_can_like(true);
+            mini.set_can_like(!self.ui.global::<ui::Player>().get_track().no_heart);
         }
         let scale = mini.window().scale_factor();
         let edge = (mini.get_art_size() * scale).ceil() as i32;
@@ -1706,7 +1706,7 @@ impl Controller {
             mini.set_artist(track.artist);
             mini.set_starred(track.starred);
             mini.set_star_pending(track.star_pending);
-            mini.set_can_like(linked.get_like_known());
+            mini.set_can_like(linked.get_like_known() && !track.no_heart);
             mini.set_progress(if length > 0.0 { position / length } else { 0.0 });
             mini.set_elapsed(if details_known && player.get_has_track() { clock(position as u32).into() } else { "".into() });
             mini.set_total(if details_known && length > 0.0 { clock(length as u32).into() } else { "".into() });
@@ -1755,7 +1755,7 @@ impl Controller {
                 has_track,
                 can_press: has_track,
                 starred: track.starred,
-                can_like: !self.link_steering() || self.ui.global::<ui::Linked>().get_like_known(),
+                can_like: !track.no_heart && (!self.link_steering() || self.ui.global::<ui::Linked>().get_like_known()),
                 title: if has_track { track.title.clone() } else { "".into() },
                 artist: if has_track { track.artist.clone() } else { "".into() },
             };
@@ -4673,6 +4673,7 @@ impl Controller {
             number: SharedString::default(),
             starred: self.is_starred(song),
             star_pending: self.like_pending(&song.id),
+            no_heart: !crate::ids::may_like_or_add(song),
             section: SharedString::default(),
             sections_before: 0,
             playing: false,

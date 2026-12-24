@@ -26,6 +26,8 @@ export struct Track {
     // The like or unlike shown is on its way to the server, not yet known to be there: a quiet
     // sign beside the heart.
     star-pending: bool,
+    // Not a song to like: its heart keeps its place, unseen, and takes no press.
+    no-heart: bool,
     // Non-empty on the first track of a disc: shown as a divider above the row.
     section: string,
     // How many disc headings come at or before this row.

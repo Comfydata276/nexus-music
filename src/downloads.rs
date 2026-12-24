@@ -621,8 +621,17 @@ fn expected_bytes(song: &Song, quality: u32) -> u64 {
     let suffix = song.suffix.to_lowercase();
     let playable = NATIVE_SUFFIXES.contains(&suffix.as_str());
     let original = as_stored(playable, quality, song.bit_rate);
-    if original { song.size } else { song.duration as u64 * if quality == 0 { 320 } else { quality } as u64 * 125 }
+    let lasts = |kbps: u32| u64::from(song.duration) * u64::from(kbps) * 125;
+    match (original, song.size) {
+        (false, _) => lasts(if quality == 0 { 320 } else { quality }),
+        // (The size of a song Aurral picked for a playlist of its own is never given.)
+        (true, 0) => lasts(if song.bit_rate > 0 { song.bit_rate } else if LOSSLESS.contains(&suffix.as_str()) { 1000 } else { 320 }),
+        (true, size) => size,
+    }
 }
+
+/// Endings of files at about 1000 kbps, for a guess where neither size nor bit rate is known.
+const LOSSLESS: [&str; 4] = ["flac", "wav", "aiff", "aif"];
 
 /// What moving the downloads moves: **decided once, before anything moves**. The lists that
 /// read as the app's (`index-<account>.json`, a list of downloads; and beside each, the same
@@ -3366,6 +3375,47 @@ mod tests {
         assert!(downloads.has("whole"));
         assert_eq!(fs::read(downloads.path_of("whole").unwrap()).unwrap(), [7; 1000]);
         drop(downloads);
+        assert!(ctl.saver.flush());
+        ctl.release_test_window();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A song Aurral picked for a playlist of its own: no size is ever given, and the length is a
+    /// catalogue's, not the file's. Room is asked for by the length in time; whether it came whole
+    /// is said by the answer alone, and it is fetched once.
+    #[test]
+    fn a_song_of_a_flow_asks_for_room_and_is_whole_by_its_answer() {
+        let of = |duration: u32| Song { id: "flow-song:6f0d2f2e:81c0a9f8".into(), size: 0, duration, suffix: "flac".into(), ..Default::default() };
+        assert_eq!(expected_bytes(&of(200), 0), 25_000_000);
+        assert_eq!(expected_bytes(&Song { bit_rate: 900, ..of(200) }, 0), 22_500_000);
+        assert_eq!(expected_bytes(&Song { suffix: "mp3".into(), ..of(200) }, 0), 8_000_000);
+        assert_eq!(expected_bytes(&of(200), 192), 4_800_000);
+        assert_eq!(expected_bytes(&Song { size: 700, ..of(200) }, 0), 700, "a size that is known");
+
+        let event_loop = crate::controller::test_loop::take();
+        let dir = folder("flow");
+        let asked = Arc::new(AtomicU32::new(0));
+        let count = asked.clone();
+        let address = crate::subsonic::fake::server(move |target, _, stream| {
+            if !target.starts_with("/rest/stream") { return crate::subsonic::fake::ok(stream, ""); }
+            count.fetch_add(1, Ordering::Relaxed);
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/flac\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n");
+            let _ = stream.write_all(&[7; 1000][..if target.contains("cut") { 700 } else { 1000 }]);
+        });
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.set_test_client(Client::new(&address, "walker", "p"));
+        ctl.load_account();
+        // Ten minutes by the catalogue, and a thousand bytes: whole all the same.
+        for (song, whole) in [(of(600), true), (Song { id: "flow-song:6f0d2f2e:cut".into(), ..of(600) }, false)] {
+            asked.store(0, Ordering::Relaxed);
+            ctl.download_songs(vec![song.clone()]);
+            while !ctl.downloads.borrow().jobs.is_empty() {
+                event_loop.jobs.recv_timeout(std::time::Duration::from_secs(10)).unwrap()();
+            }
+            assert_eq!((ctl.downloads.borrow().has(&song.id), asked.load(Ordering::Relaxed)), (whole, 1), "{}", song.id);
+        }
+        ctl.download_songs(vec![of(600)]);
+        assert!(ctl.downloads.borrow().jobs.is_empty(), "it is there");
         assert!(ctl.saver.flush());
         ctl.release_test_window();
         let _ = fs::remove_dir_all(dir);

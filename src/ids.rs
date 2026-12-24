@@ -7,13 +7,21 @@
 
 pub use nexus_core::ids::{ok, one_of_each, plays_for, recording, release_group, same};
 
-/// Whether this entry of a playlist stands for a song that isn't in the library: Aurral keeps
-/// the entry, with no file (`size` 0) and an id of the playlist's own. It is shown, dimmed; it
-/// may be moved and taken out; it is never played, queued, downloaded, liked or added elsewhere
-/// (all of them would be answered 70 or 404).
+/// Whether this entry of a playlist stands for a song that isn't in the library (core's rule,
+/// `ids::absent`). It is shown, dimmed; it may be moved and taken out; it is never played,
+/// queued, downloaded, liked or added elsewhere (all of them would be answered 70 or 404).
 pub fn not_in_library(song: &crate::subsonic::Song) -> bool {
-    song.size == 0 && ["shared-song:", "flow-song:"].iter().any(|kind| song.id.starts_with(kind))
+    nexus_core::ids::absent(&song.id, song.size)
 }
+
+/// Whether the heart, the stars and "Add to playlist" are for this song (core's rule): not one
+/// that Aurral picked for a playlist of its own making, which plays, queues and downloads.
+pub fn may_like_or_add(song: &crate::subsonic::Song) -> bool {
+    nexus_core::ids::may_like_or_add(&song.id, song.size)
+}
+
+/// Said at a press for such a song that gets there all the same.
+pub const NOT_YOURS: &str = "Songs your music server picks by itself can't be liked or added to a playlist";
 
 /// `songs` without the entries that stand for no song of the library.
 pub fn in_library(mut songs: Vec<crate::subsonic::Song>) -> Vec<crate::subsonic::Song> {
@@ -53,9 +61,9 @@ mod tests {
     fn an_entry_with_no_file_is_no_song_of_the_library() {
         let entry = |id: &str, size: u64| crate::subsonic::Song { id: id.into(), size, ..Default::default() };
         assert!(not_in_library(&entry("shared-song:6f0d2f2e:81c0a9f8", 0)));
-        assert!(not_in_library(&entry("flow-song:6f0d2f2e:81c0a9f8", 0)));
-        // Matched since; a song whose size the server doesn't say; a row with no id.
-        for there in [entry("shared-song:6f0d2f2e:81c0a9f8", 5), entry("song:recording:0f3b1c2d", 0), entry("", 0)] {
+        // Matched since; a song Aurral picked for a playlist of its own; one whose size the
+        // server doesn't say; a row with no id.
+        for there in [entry("flow-song:6f0d2f2e:81c0a9f8", 0), entry("shared-song:6f0d2f2e:81c0a9f8", 5), entry("song:recording:0f3b1c2d", 0), entry("", 0)] {
             assert!(!not_in_library(&there), "{}", there.id);
         }
         let left = in_library(vec![entry("a", 1), entry("shared-song:p:1", 0), entry("b", 0)]);

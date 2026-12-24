@@ -333,23 +333,25 @@ impl Controller {
             self.entry("add-queue", "Add to queue", icons.get_list_end()),
             self.separator(),
         ];
-        let mut add = self.entry("add-to", "Add to playlist", icons.get_list_plus());
-        add.submenu = true;
-        entries.push(add);
-        entries.push(if self.is_starred(&song) {
-            self.entry("unstar", "Remove from Liked songs", icons.get_heart_fill())
-        } else {
-            self.entry("star", "Add to Liked songs", icons.get_heart())
-        });
-        let rating = self.rating_of(&song);
-        let label = match rating {
-            0 => "Rate".to_string(),
-            1 => "Rated 1 star".to_string(),
-            n => format!("Rated {n} stars"),
-        };
-        let mut rate = self.entry("rate", &label, icons.get_star());
-        rate.submenu = true;
-        entries.push(rate);
+        if crate::ids::may_like_or_add(&song) {
+            let mut add = self.entry("add-to", "Add to playlist", icons.get_list_plus());
+            add.submenu = true;
+            entries.push(add);
+            entries.push(if self.is_starred(&song) {
+                self.entry("unstar", "Remove from Liked songs", icons.get_heart_fill())
+            } else {
+                self.entry("star", "Add to Liked songs", icons.get_heart())
+            });
+            let rating = self.rating_of(&song);
+            let label = match rating {
+                0 => "Rate".to_string(),
+                1 => "Rated 1 star".to_string(),
+                n => format!("Rated {n} stars"),
+            };
+            let mut rate = self.entry("rate", &label, icons.get_star());
+            rate.submenu = true;
+            entries.push(rate);
+        }
         let downloading = self.downloads.borrow().to_come(&song.id);
         entries.push(if self.downloads.borrow().has(&song.id) {
             self.entry("remove-download", "Remove download", icons.get_circle_arrow_down())
@@ -399,15 +401,19 @@ impl Controller {
             self.entry("add-queue", "Add to queue", icons.get_list_end()),
             self.separator(),
         ];
-        let mut add = self.entry("add-to", "Add to playlist", icons.get_list_plus());
-        add.submenu = true;
-        entries.push(add);
-        // Adding skips the ones already liked; once they all are, the offer is to remove them.
-        entries.push(if songs.iter().all(|song| self.is_starred(song)) {
-            self.entry("unstar-all", "Remove from Liked songs", icons.get_heart_fill())
-        } else {
-            self.entry("star-all", "Add to Liked songs", icons.get_heart())
-        });
+        // Both pass over the songs they aren't for, and are offered while there is one they are for.
+        let mut may = songs.iter().filter(|song| crate::ids::may_like_or_add(song)).peekable();
+        if may.peek().is_some() {
+            let mut add = self.entry("add-to", "Add to playlist", icons.get_list_plus());
+            add.submenu = true;
+            entries.push(add);
+            // Adding skips the ones already liked; once they all are, the offer is to remove them.
+            entries.push(if may.all(|song| self.is_starred(song)) {
+                self.entry("unstar-all", "Remove from Liked songs", icons.get_heart_fill())
+            } else {
+                self.entry("star-all", "Add to Liked songs", icons.get_heart())
+            });
+        }
         // Offer whichever of these applies to at least one of the songs.
         let (saved, unsaved) = {
             let downloads = self.downloads.borrow();
@@ -1026,7 +1032,7 @@ impl Controller {
                 let like = id == "star-all";
                 // Only the songs this changes anything for, each once.
                 let chosen: Vec<Song> = songs.iter()
-                    .filter(|song| self.is_starred(song) != like && !crate::ids::not_in_library(song)).cloned().collect();
+                    .filter(|song| self.is_starred(song) != like && crate::ids::may_like_or_add(song)).cloned().collect();
                 let chosen = crate::ids::one_of_each(chosen, |song| &song.id);
                 let changed = chosen.len();
                 self.set_song_stars(chosen, like);
@@ -1430,6 +1436,11 @@ impl Controller {
     }
 
     pub fn prompt_new_playlist(self: &Rc<Self>, songs: Vec<Song>) {
+        let asked = !songs.is_empty();
+        let songs: Vec<Song> = songs.into_iter().filter(crate::ids::may_like_or_add).collect();
+        if asked && songs.is_empty() {
+            return self.toast(crate::ids::NOT_YOURS);
+        }
         *self.prompt.borrow_mut() = Some(PromptAction::CreatePlaylist(songs));
         self.open_prompt("Name your playlist", "", "Create playlist", Some(""), false);
     }
@@ -1614,6 +1625,10 @@ impl Controller {
         }
         if nexus_core::playlists::read_only(&playlist_id) {
             return self.toast(READ_ONLY);
+        }
+        let songs: Vec<Song> = songs.into_iter().filter(crate::ids::may_like_or_add).collect();
+        if songs.is_empty() {
+            return self.toast(crate::ids::NOT_YOURS);
         }
         let id = playlist_id.clone();
         // The add ends in words by the limit from this press, check and add together (C66).
@@ -1956,6 +1971,9 @@ impl Controller {
         if crate::ids::not_in_library(song) {
             return self.toast(crate::ids::NOT_IN_LIBRARY);
         }
+        if !crate::ids::may_like_or_add(song) {
+            return self.toast(crate::ids::NOT_YOURS);
+        }
         let starred = !self.is_starred(song);
         self.press_likes(std::slice::from_ref(song), starred);
         self.toast(self.like_words(if starred { "Added to Liked songs" } else { "Removed from Liked songs" }.to_string()));
@@ -2226,5 +2244,70 @@ mod recap_tests {
         ctl.turn.set(ctl.turn.get().wrapping_add(1));
         ctl.release_test_window();
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// A song Aurral picked for a playlist of its own plays, queues and downloads; liked or put in a
+/// playlist it would go into the library, past the Requests page: that is offered nowhere.
+#[cfg(test)]
+mod flow_tests {
+    use super::*;
+
+    #[test]
+    fn a_song_of_a_flow_is_offered_no_heart_and_no_playlist_but_plays() {
+        let _event_loop = crate::controller::test_loop::take();
+        let folder = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-flow")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&folder));
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let heard = asked.clone();
+        let address = crate::subsonic::fake::server(move |target, _, stream| {
+            heard.lock().unwrap().push(target.split('?').next().unwrap_or_default().to_string());
+            crate::subsonic::fake::ok(stream, "")
+        });
+        ctl.set_test_client(crate::subsonic::Client::new(&address, "walker", "made-up"));
+        let song = |id: &str, size: u64| Song { id: id.into(), title: "Low tide".into(), size, duration: 240, suffix: "flac".into(), ..Default::default() };
+        let (flow, own) = (song("flow-song:6f0d2f2e:81c0a9f8", 0), song("song:recording:low", 700));
+        let offered = || ctl.ui.global::<ui::Menu>().get_entries().iter().map(|entry| entry.id.to_string()).filter(|id| !id.is_empty()).collect::<Vec<_>>();
+        let barred = ["add-to", "star", "rate", "star-all"];
+        let said = || ctl.ui.global::<ui::Toast>().get_text().to_string();
+
+        ctl.open_song_menu(flow.clone(), 0., 0.);
+        let menu = offered();
+        assert!(["play-next", "add-queue", "download", "details"].iter().all(|id| menu.iter().any(|there| there == id)), "{menu:?}");
+        assert!(!menu.iter().any(|id| barred.contains(&id.as_str())), "{menu:?}");
+        ctl.open_song_menu(own.clone(), 0., 0.);
+        assert!(["add-to", "star", "rate"].iter().all(|id| offered().iter().any(|there| there == id)));
+        ctl.songs_menu(vec![flow.clone(), flow.clone()], None, 0., 0.);
+        assert!(!offered().iter().any(|id| barred.contains(&id.as_str())));
+
+        // Of several, only the others.
+        ctl.songs_menu(vec![flow.clone(), own.clone()], None, 0., 0.);
+        assert!(["add-to", "star-all"].iter().all(|id| offered().iter().any(|there| there == id)));
+        ctl.menu_activated("star-all");
+        assert!(ctl.is_starred(&own) && !ctl.is_starred(&flow));
+
+        // The heart of a row, of the bar and the small player, and of the taskbar: none; and a
+        // press that gets there all the same (a drag on a playlist, say) asks the server nothing.
+        assert!(ctl.track_row(&flow).no_heart && !ctl.track_row(&flow).unavailable && !ctl.track_row(&own).no_heart);
+        ctl.play_songs(vec![flow.clone()], 0, "", Asked::Song);
+        assert_eq!(ctl.playback.borrow().current().map(|song| song.id.clone()), Some(flow.id.clone()));
+        assert!(ctl.ui.global::<ui::Player>().get_track().no_heart);
+        ctl.sync_tray();
+        assert_eq!(ctl.tray_can_like(), Some(false));
+        for press in [
+            &|| ctl.toggle_current_star(),
+            &|| ctl.toggle_song_star(&flow),
+            &|| ctl.add_to_playlist("p".into(), vec![flow.clone()]),
+            &|| ctl.prompt_new_playlist(vec![flow.clone()]),
+        ] as [&dyn Fn(); 4] {
+            ctl.toast("");
+            press();
+            assert_eq!(said(), crate::ids::NOT_YOURS);
+        }
+        assert!(!ctl.is_starred(&flow) && !ctl.ui.global::<ui::Prompt>().get_open());
+        assert!(!asked.lock().unwrap().iter().any(|path| path.contains("laylist")), "{asked:?}");
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }
