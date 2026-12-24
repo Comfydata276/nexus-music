@@ -69,7 +69,7 @@ What's planned next is in the [roadmap](ROADMAP.md).
   sign-in the server refuses takes you back to the sign-in screen, and the queue is still
   there after signing in again.
 - A Now Playing screen with large artwork, the song's format and lyrics or what's next.
-- Internet radio stations set up in Navidrome (a station whose stream drops is rejoined), star ratings, and a sleep timer.
+- Star ratings, and a sleep timer.
 - Plays MP3, FLAC, AAC/M4A, ALAC, Ogg Vorbis, WAV and AIFF directly. Anything else (Opus,
   WMA, APE and so on) is converted to MP3 by Navidrome on the fly.
 - Create, rename, pin and delete playlists; add and remove songs, with a warning before
