@@ -56,7 +56,7 @@ class Files(unittest.TestCase):
         self.assertEqual(fresh.changed(before, after)[0], ["app_webview/ is new"])
 
     def test_androids_own_are_told_apart(self):
-        self.assertEqual([len(part) for part in self.after({"files/profileInstalled": (24, 9, HASH)})], [0, 1])
+        self.assertEqual([len(part) for part in self.after({"files/profileInstalled": (24, 9, HASH), "cache/oat_primary/x86_64/base.art": (9, 9, HASH)})], [0, 2])
 
     def test_the_verdict(self):
         with tempfile.TemporaryDirectory(prefix="made-up-fresh-") as folder:

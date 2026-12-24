@@ -165,7 +165,8 @@ emulator `nexus-emu-<slice>-phone`), `NEXUS_WALKS_DIR` (scratch and runs, defaul
   the sign-in, and none is asked for in Offline mode; F9 the car's number for a 0.9.x song plays
   nothing; F3 play, download, clear the cache, sign out, start again: 0.9.x's files as they were;
   F5 back to 0.9.x (`adb install -r -d`, test builds only): signed in, its songs, its queue, its
-  play sent; F6 updated with a search open and opened from the recent apps: none of it comes back;
+  play sent, and the album that waited comes down on the same Wi-Fi F4 had; F6 updated with a search
+  open and opened from the recent apps: none of it comes back;
   F10 0.9.x over 1.x refused (NOT RUN unless the 1.x build has the higher number); F11 uninstalled,
   no folder left. A crash of the app fails the row it happens in. About a quarter of an hour.
 

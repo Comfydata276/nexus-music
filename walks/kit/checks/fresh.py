@@ -22,7 +22,7 @@ from walk import Fail, NotRun, Record, until
 APP = "org.medianexus.music"
 DATA = f"/data/user/0/{APP}"
 JOB = 4201                                       # 0.9.x's and 1.x's download job (downloads/Keeper.kt)
-SONGS, WAITING = ("Glasswork", ["Glass Harbour", "Glass Lantern", "Glass Meadow"]), "Copper Rooms"
+SONGS, WAITING, WAITING_SONGS = ("Glasswork", ["Glass Harbour", "Glass Lantern", "Glass Meadow"]), "Copper Rooms", 5
 OLD_WORDS = "juniper sta"                        # typed in 0.9.x only
 SIGN_IN = "Sign in to Nexus Music"
 FRESH = "This version starts fresh."
@@ -32,6 +32,7 @@ YELLOW = (230, 200, 30)                          # that picture: none of library
 WEB = "203.0.113.9"                              # an address nobody has (RFC 5737), which the app takes for a public one
 # Written by Android's own profile library at an update, in both series: nobody's data.
 ANDROIDS = {"files/profileInstalled", "files/profileinstaller_profileWrittenFor_lastUpdateTime.dat"}
+ANDROIDS_FOLDER = "cache/oat_primary/"          # the picture of the app's started memory that Android's runtime keeps
 
 
 # ---- the app's folders --------------------------------------------------------------------
@@ -64,7 +65,7 @@ def changed(before, after):
         was, now = before.get(path), after.get(path)
         said = (f"{path} is gone" if now is None else f"{path} is new" if was is None else
                 f"{path} {'changed' if was[2] != now[2] else 'has another time'} ({was[0]} to {now[0]} bytes)")
-        (androids if path in ANDROIDS else mine).append(said)
+        (androids if path in ANDROIDS or path.startswith(ANDROIDS_FOLDER) else mine).append(said)
     return mine, androids
 
 
@@ -79,7 +80,7 @@ def compared(w, when):
                    + (f" (only cache files are gone: Android may clear those when short of room; free now: {room(w.phone)})" if cache else ""))
     files = sum(value != "folder" for value in w.old_files.values())
     return f"all {files} files of 0.9.x are as they were (size, time, hash)" + \
-        (f"; Android's profile library wrote {len(androids)} of its own" if androids else "")
+        (f"; Android itself wrote {len(androids)} of its own" if androids else "")
 
 
 def room(ph):
@@ -133,6 +134,10 @@ def notices(ph):
 
 def wifi(ph, on):
     ph.sh(f"svc wifi {'enable' if on else 'disable'}")
+    if on:
+        # (By name: Android goes back by itself to no network it once found without internet, as this one is.)
+        time.sleep(3)
+        ph.sh("cmd wifi connect-network AndroidWifi open")
     if not until(lambda: ("Wifi is connected" in ph.sh("cmd wifi status")) == on, 45, 2):
         raise NotRun(f"the phone's Wi-Fi did not go {'on' if on else 'off'}: " + ph.sh("cmd wifi status")[:120])
 
@@ -205,6 +210,7 @@ def gives_away(row, words=()):
 def fresh_checks(w):
     ph, run, old, wren = w.phone, w.run, w.old, PEOPLE["wren"]
     new_apk, old_apk = w.args.apk, w.args.old_apk
+    w.offline = False
 
     def before():
         ph.install(old_apk)
@@ -342,7 +348,13 @@ def fresh_checks(w):
                 raise Fail("1.x has no whole copy of its library 90 s after signing in")
             w.gates["signed-in"] = None
             w.fresh_part = part_of_library(ph)
+            # (Offline shows only what is on the phone: the album is downloaded first, with no cover to be had.)
+            ph.set_wifi_only(False)
+            ph.download_album(SONGS[0])
+            if not until(lambda: len(songs_in(ph, "files/v1")) >= len(SONGS[1]), 90, 3):
+                raise Fail(f"{SONGS[0]} did not download in 1.x within 90 s")
             ph.set_offline(True)
+            w.offline = True
             (controls / "redirect-getCoverArt").write_text(PICTURE)
             (controls / "refuse-getCoverArt").unlink()
             since = time.time()
@@ -351,6 +363,7 @@ def fresh_checks(w):
             if asked_outside(w, since):
                 raise Fail("in Offline mode a picture was asked for on the web")
             ph.set_offline(False)
+            w.offline = False
             ph.stop_app()
             ph.launch()
             ph.find("Home", 20)
@@ -367,6 +380,7 @@ def fresh_checks(w):
                 raise Fail(f"the picture was fetched ({len(rows)} requests) but is not on the album's page")
             # Again in Offline mode, its own copy of the picture gone.
             ph.set_offline(True)
+            w.offline = True
             ph.stop_app()
             ph.sh(f"rm -rf {DATA}/cache/v1/nexus-web-covers")
             ph.launch()
@@ -376,6 +390,7 @@ def fresh_checks(w):
             time.sleep(8)
             again = asked_outside(w, since)
             ph.set_offline(False)
+            w.offline = False
             if again:
                 raise Fail("in Offline mode the picture was asked for on the web again")
             headers = sorted({name for row in rows for name in row["headers"]})
@@ -384,6 +399,9 @@ def fresh_checks(w):
         finally:
             for control in ("refuse-getCoverArt", "redirect-getCoverArt"):
                 (controls / control).unlink(missing_ok=True)
+            if w.offline:                                     # (left on, it would spoil every row after this one)
+                ph.set_offline(False)
+                w.offline = False
 
     def car_number():
         if ph.sounding():
@@ -401,9 +419,10 @@ def fresh_checks(w):
         phone.play(*m1.PLAIN)
         ph.sh("input keyevent KEYCODE_MEDIA_PAUSE")
         ph.set_wifi_only(False)
-        ph.download_album(SONGS[0])
-        if not until(lambda: len(songs_in(ph, "files/v1")) >= len(SONGS[1]), 90, 3):
-            raise Fail(f"{SONGS[0]} did not download in 1.x within 90 s")
+        had = len(songs_in(ph, "files/v1"))
+        ph.download_album(WAITING)
+        if not until(lambda: len(songs_in(ph, "files/v1")) >= had + WAITING_SONGS, 90, 3):
+            raise Fail(f"{WAITING} did not download in 1.x within 90 s")
         clear_cache(ph)
         ph.sign_out()
         w.gates["signed-in"] = "signed out again by F3"
@@ -447,7 +466,18 @@ def fresh_checks(w):
         ph.set_offline(False)
         if not until(lambda: held_play(w), 90, 5):
             raise Fail("0.9.x is back and online, but its held play has not reached its server after 90 s")
-        return f"0.9.x is signed in, its queue is there ({title} first), its songs play in Offline mode, and its held play was sent"
+        # What F4 looked for in vain, seen here: on this Wi-Fi 0.9.x's waiting album does come down.
+        had = len(songs_in(ph, "files/accounts"))
+        try:
+            wifi(ph, True)
+            came = until(lambda: len(songs_in(ph, "files/accounts")) >= had + WAITING_SONGS, 90, 3)
+        finally:
+            ph.sh("svc wifi disable")
+        if not came:
+            raise Fail(f"0.9.x's waiting album did not come down on Wi-Fi within 90 s ({len(songs_in(ph, 'files/accounts')) - had} of its songs; "
+                       f"job: {job(ph)}); so F4 proves nothing either")
+        return (f"0.9.x is signed in, its queue is there ({title} first), its songs play in Offline mode, its held play was sent, "
+                f"and with Wi-Fi {WAITING} came down as it had been waiting to")
 
     def old_screens():
         ph.library_tab("Artists")
@@ -525,7 +555,7 @@ def fresh_checks(w):
         ("F9", "The car asks for a number from 0.9.x", ["over", "signed-in"], car_number),
         ("F3", "1.x used: 0.9.x's files stay as they were", ["over", "signed-in"], used),
         ("F5", "Going back to 0.9.x (test builds only)", ["over"], back),
-        ("F6", "Updated with a search open, opened from the recent apps", ["back"], old_screens),
+        ("F6", "Updated with a search open, opened from the recent apps", ["back", "used"], old_screens),
         ("F10", "0.9.x over 1.x is refused", ["over"], refused_back),
         ("F11", "1.x uninstalled: nothing left", ["over"], gone),
     ]
