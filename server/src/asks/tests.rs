@@ -56,6 +56,8 @@ struct World {
     fail_after: Option<(&'static str, usize)>,
     /// Ana's name and password are not taken while this is so.
     refuse_ana: bool,
+    /// The catalogue has all it says of albums and artists in its lists twice.
+    doubled: bool,
     /// Where 30 seconds of any song are.
     clip: Option<&'static str>,
     /// The kinds of file it takes.
@@ -122,6 +124,15 @@ impl World {
 }
 
 fn recorded() -> Value { serde_json::from_str(include_str!("../../tests/fixtures/aurral-3.5.2/catalogue.json")).unwrap() }
+
+/// These lists of the answer, with all that is in them once more after it.
+fn doubled(mut answer: Value, lists: &[&str]) -> Value {
+    for list in lists {
+        let all = answer[list].as_array_mut().unwrap();
+        all.extend_from_within(..);
+    }
+    answer
+}
 
 fn say(status: u16, body: Value) -> Response { (StatusCode::from_u16(status).unwrap(), body.to_string()).into_response() }
 
@@ -289,6 +300,7 @@ fn answer(world: &Mutex<World>, method: Method, uri: Uri, headers: HeaderMap, by
         ("GET", ["api", "search", "unified"]) => {
             assert_eq!(asked["limit"], "30");
             match recorded()["search"].get(asked["q"].to_lowercase()) {
+                Some(found) if world.doubled => say(200, doubled(found.clone(), &["albums", "artists"])),
                 Some(found) => say(200, found.clone()),
                 None => say(200, json!({"query": asked["q"], "status": "unavailable", "top": null, "artists": [], "albums": [], "tracks": [], "labels": []})),
             }
@@ -298,6 +310,7 @@ fn answer(world: &Mutex<World>, method: Method, uri: Uri, headers: HeaderMap, by
             recorded()[kind].get(*id).map_or_else(|| say(404, json!({"error": "Release not found"})), |page| say(200, page.clone()))
         }
         ("GET", ["api", "artists", id]) => say(200, match recorded()["artists"].get(*id) {
+            Some(page) if world.doubled => doubled(page.clone(), &["release-groups", "similar"]),
             Some(page) => page.clone(),
             None => json!({"id": id, "name": "Unknown Artist", "release-groups": [], "topTracks": []}),
         }),
@@ -1284,6 +1297,18 @@ fn a_person_has_room_for_500_and_what_is_finished_is_forgotten_after_30_days() {
     rig.bench.advance(1);
     rig.bench.runtime.block_on(rig.asks.look(true));
     assert_eq!((count(&rig, 1), count(&rig, 2)), (500, 0), "what is open is never forgotten");
+}
+
+/// Its catalogue can list an album or an artist twice, and nothing in it takes the second out. (That
+/// one would also be said not to be in the library: what the library says of an ID is read once.)
+#[test]
+fn what_the_catalogue_lists_twice_is_found_once() {
+    let rig = Rig::new("doubled");
+    let find = Call::Find { words: Words::new("Tin Almanac").unwrap(), kinds: Kinds::All };
+    let artist = Call::Artist { artist_id: Mbid::new(HOLLOW).unwrap() };
+    let once = [rig.call(1, find.clone()), rig.call(1, artist.clone())];
+    rig.world().doubled = true;
+    assert_eq!([rig.call(1, find), rig.call(1, artist)], once);
 }
 
 #[test]
