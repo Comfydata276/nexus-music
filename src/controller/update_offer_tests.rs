@@ -32,6 +32,38 @@ fn first_press(shown: &Shown, pressed: &Rc<Cell<u32>>) -> (u32, Option<(f32, f32
     (pressed.get() - before, at)
 }
 
+/// The keyboard begins in the address; Shift+Tab goes from there to the offer above it, and Return
+/// installs it (seen not to in a walk, 25 Dec 2026).
+#[test]
+fn shift_and_tab_go_back_from_the_address_to_the_update() {
+    use slint::platform::WindowEvent;
+    let _loop = crate::controller::test_loop::take();
+    for (width, height) in SIZES {
+        let shown = Shown::new("nexus-update-back", width, height);
+        let ctl = &shown.ctl;
+        let (app, page) = (ctl.ui.global::<ui::App>(), ctl.ui.global::<ui::Settings>());
+        let pressed = Rc::new(Cell::new(0));
+        let count = pressed.clone();
+        page.on_install_update(move || count.set(count.get() + 1));
+        app.set_signed_in(false);
+        page.set_can_self_update(true);
+        ctl.show_update_offer(release("1.0.1", true));
+        app.set_main_focus(app.get_main_focus() + 1);
+        shown.settle();
+        shown.key(Key::Tab);
+        shown.key(Key::Tab);
+        let window = ctl.ui.window();
+        assert_eq!(button_with_the_keyboard(window), None, "{width}: the address has it");
+        // (As Windows' keys arrive: Shift held, and Tab with it is Backtab.)
+        window.dispatch_event(WindowEvent::KeyPressed { text: Key::Shift.into() });
+        shown.key(Key::Backtab);
+        window.dispatch_event(WindowEvent::KeyReleased { text: Key::Shift.into() });
+        assert!(button_with_the_keyboard(window).is_some(), "{width}: the button has it");
+        shown.key(Key::Return);
+        assert_eq!(pressed.get(), 1, "{width}");
+    }
+}
+
 #[test]
 fn an_update_can_be_installed_without_being_signed_in() {
     let _loop = crate::controller::test_loop::take();
