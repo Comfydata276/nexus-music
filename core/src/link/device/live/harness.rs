@@ -2802,8 +2802,9 @@ fn a_hand_over_held_back_by_the_pace_is_counted_from_its_slot() {
     for _ in 0..5 {
         world.devs[0].device.note_ask_sent(clock, AskPace::Ordinary);
     }
-    let pressed = world.now;
+    // (A person's act comes a moment after what was before it: the time is read after it.)
     world.apply(Give(0, 1)).unwrap();
+    let pressed = world.now;
     let held: Vec<Nonce> = world.age.held.keys().copied().collect();
     let [press] = held[..] else { panic!("one press is held back: {held:?}") };
     assert!(!world.age.sent.contains_key(&press), "it has not left");
