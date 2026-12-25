@@ -10,6 +10,7 @@
 pub mod address;
 pub mod chosen;
 pub mod cover;
+pub mod crossfade;
 pub mod handover;
 pub mod holdings;
 pub mod ids;

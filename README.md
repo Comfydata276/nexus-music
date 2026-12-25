@@ -370,6 +370,7 @@ A rule that lives in `core/` is written once and gives every app the same answer
 | `core/src/text.rs`, `search.rs` | Comparing names, and how well what was typed matches one. |
 | `core/src/playlists.rs`, `own_lists.rs`, `likes.rs` | Changes to playlists and likes, described so they still mean the same if the server's copy has changed. |
 | `core/src/queue.rs`, `ways.rs`, `levelling.rs` | The queue when its list changes; every way into the player; evening out volume. |
+| `core/src/crossfade.rs` | Whether two songs blend, for how long, and how they are joined. For the phone; Windows has its own rule in `src/audio/engine.rs`. |
 | `core/src/origin.rs`, `redirect.rs` | Which addresses a signed request may go to. |
 | `core/src/update.rs` | Which release to offer, which file to install, and when to look again. |
 
