@@ -2125,8 +2125,13 @@ fn recap_upload_limits_hold_batches_whole_and_keep_legacy_open() {
     fixture.start();
     let (_, body) = recap_upload(&fixture, &who, &stamp, &[future_event(1, 200)]);
     assert_eq!(json::<String>(&body, "$.done.result.kind"), "data_full");
+    let (_, body) = recap_upload(&fixture, &who, &stamp, &[future_event(2, 200)]);
+    assert_eq!(json::<String>(&body, "$.done.result.kind"), "data_full");
     assert_eq!(count(&fixture, "listening_events"), 1);
     assert_eq!(count(&fixture, "listening_device_labels"), 0);
+    // The owner is told, once: to the apps it is an ordinary answer.
+    let log = fixture.stop();
+    assert_eq!(log.matches("The data has reached NEXUS_DATA_BUDGET").count(), 1, "{log}");
 }
 
 #[test]
