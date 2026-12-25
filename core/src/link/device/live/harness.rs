@@ -3481,6 +3481,34 @@ fn an_old_press_that_sounds_before_the_news_is_read_does_not_take_the_music_back
     }
 }
 
+/// O10's case (26 Dec): the player sounds in the very turn the press is carried out, so the
+/// first the PC tells of its start is the claim. While that waits for the line's 100 ms the PC
+/// still gives way. On a line that has been quiet it is written at once, before the news is
+/// read, and the PC takes the music: what is left of the fault. Never silence on both.
+#[test]
+fn an_old_press_that_sounds_at_once_gives_way_only_while_its_claim_waits() {
+    use Action::*;
+    for (name, then, host) in [
+        ("it waits", &[WriteWord(0), DeliverWord(0), Turn(0), HandOver(0), Rest][..], 1),
+        ("the writer comes between", &[WriteWord(0), DeliverWord(0), Turn(0), WriteReport(0), DeliverReport(0), HandOver(0), Rest][..], 1),
+        ("the writer has it", &[GrantReport(0), WriteWord(0), DeliverWord(0), Turn(0), WriteReport(0), DeliverReport(0), HandOver(0), Rest][..], 0),
+        ("written at once", &[WriteReport(0), WriteWord(0), DeliverWord(0), Turn(0), HandOver(0), Rest][..], 0),
+    ] {
+        let mut world = World::new(2);
+        for action in [Press(0), Rest, Pause(0), Rest, Advance(5_000), Rest, FPlay(1), Advance(1_000), Press(1), Sound(1), WriteReport(1), DeliverReport(1),
+            Advance(5_000), DeliverPeer(1, 0), Finish(0), Sound(0), HandOver(0)]
+        {
+            world.apply(action).unwrap();
+        }
+        assert!(world.devs[0].policy.sounding, "{name}: the first it tells of the start is the claim");
+        for action in then {
+            world.apply(*action).unwrap_or_else(|why| panic!("{name}: {why}"));
+        }
+        assert_eq!(world.kept.seat().map(|seat| seat.device), Some(world.devs[host].place.device), "{name}");
+        assert_eq!(world.who_sounds().0, [host == 0, host == 1], "{name}");
+    }
+}
+
 fn release_the_car(world: &mut World) {
     use Action::*;
     // Deliver the initial stall report before the five-second disconnect debounce.
