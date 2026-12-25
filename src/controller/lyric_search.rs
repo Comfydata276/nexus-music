@@ -175,6 +175,19 @@ impl Ticket {
 }
 
 impl Lookup {
+    /// This lookup for the copy of the library in use now. What the server answered stands, and
+    /// is resolved anew; with no answer yet, it is asked again. None if it isn't the copy that changed.
+    fn renewed(&mut self) -> Option<Self> {
+        let (words, who) = (self.ticket.words.clone(), self.ticket.who);
+        if !crate::nexus::lyrics_enabled() || !app_nexus_calls::active(who) { return None; }
+        let Some(had) = self.matches.take() else { return Self::start(&words, false) };
+        let (number, index) = crate::search::numbered()?;
+        if !eligible(&index, &words) { return None; }
+        let matches = Matches::resolve(&index.library, had.answer);
+        let ticket = Arc::new(Ticket { words, who, number, cancelled: Arc::new(AtomicBool::new(false)) });
+        Some(Self { ticket, matches: Some(matches), visible: self.visible })
+    }
+
     fn start(words: &str, continuing: bool) -> Option<Self> {
         if !crate::nexus::lyrics_enabled() { return None; }
         let who = app_nexus_calls::current().filter(|c| c.verified && !c.offline)?;
@@ -397,7 +410,13 @@ impl Controller {
             self.close_empty_preview();
         }
         if state.page.borrow().as_ref().is_some_and(|l| self.is_offline() || !l.ticket.current()) {
-            let Some(old) = state.page.take() else { return };
+            let Some(mut old) = state.page.take() else { return };
+            // Just a newer copy of the library: the same words, looked for in that one.
+            let renewed = if self.is_offline() { None } else { old.renewed() };
+            // (Answered, and waiting for the pointer to leave the list: it waits on.)
+            let waits = renewed.as_ref().filter(|l| l.matches.is_some() && !l.visible).map(|l| l.ticket.clone());
+            state.page.replace(renewed);
+            if let Some(ticket) = waits { return self.reveal_lyrics(&ticket); }
             if old.visible && old.ticket.words == *self.search_filter_query.borrow()
                 && self.current_route() == Some(Route::Search(old.ticket.words.clone())) {
                 // A shorter track list resets the keyboard and selection. Follow

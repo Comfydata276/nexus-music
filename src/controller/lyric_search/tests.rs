@@ -285,7 +285,9 @@ fn lyric_search_refresh_keeps_only_surviving_song_targets() {
             ctl.track_clicked(1, true, false);
             ctl.track_clicked(2, true, true);
             if removed_cursor { ctl.track_clicked(5, true, false); }
-            crate::search::set_current(Some(crate::search::Index::new(library())));
+            // (The songs found by their lyrics alone have left the library.)
+            let left = Library { songs: ["a", "b", "c", "d"].map(song).to_vec(), ..library() };
+            crate::search::set_current(Some(crate::search::Index::new(left)));
             ctl.discard_stale_lyrics();
             assert_eq!(ctl.tracks_model.row_count(), 4);
             assert_eq!(*ctl.selection.borrow(), [1, 2].into());
@@ -294,6 +296,69 @@ fn lyric_search_refresh_keeps_only_surviving_song_targets() {
             assert!(ctl.tracks_model.row_data(2).unwrap().selected);
             ctl.move_selection(1, false);
             assert_eq!(ctl.selection_cursor.get(), Some(if removed_cursor { 0 } else { 3 }));
+        }
+    });
+}
+
+/// Music comes in while the results are on screen: this PC's copy of the library is made again, and
+/// what was found by its lyrics stays where it is, with what the new copy has besides.
+#[test]
+fn lyric_search_a_newer_copy_of_the_library_keeps_the_matches_on_the_page() {
+    in_window(|ctl| {
+        let query = "blue lantern";
+        ctl.nav.borrow_mut().history.push(HistoryEntry { route: Route::Search(query.into()), scroll: 0.0 });
+        // (A star after a song found by its lyrics.)
+        let rows = || ctl.tracks_model.iter().map(|row| format!("{}{}", row.id, if row.lyric_match { "*" } else { "" })).collect::<Vec<_>>().join(" ");
+        let on_page = |matches: Option<Matches>, visible: bool| {
+            crate::search::set_current(Some(crate::search::Index::new(library())));
+            let mut page = lookup(query, crate::search::numbered().unwrap().0);
+            (page.matches, page.visible) = (matches, visible);
+            let ticket = page.ticket.clone();
+            ctl.lyric_search.page.replace(Some(page));
+            ctl.apply_page(PageData { songs: ["a", "b", "c", "d"].map(song).to_vec(), ..Default::default() }, 0.0);
+            ticket
+        };
+        let arrives = |new: &[&str]| {
+            let songs = library().songs.into_iter().chain(new.iter().map(|id| song(id))).collect();
+            crate::search::set_current(Some(crate::search::Index::new(Library { songs, ..library() })));
+            ctl.discard_stale_lyrics();
+        };
+        let old = on_page(Some(found()), true);
+        assert_eq!(rows(), "a b* c d e* f*");
+        arrives(&["g"]);
+        assert_eq!(rows(), "a b* c d e* f*");
+        // The best match is one that the older copies didn't have. (Two that only match by their lyrics are shown.)
+        arrives(&["g", "gone"]);
+        assert_eq!(rows(), "a b* c d gone* e*");
+        assert!(old.cancelled.load(Ordering::Acquire) && ctl.lyric_search.page.borrow().as_ref().unwrap().ticket.current());
+
+        // Answered, and not drawn yet: drawn all the same.
+        on_page(Some(found()), false);
+        assert_eq!(rows(), "a b c d");
+        arrives(&["g"]);
+        assert_eq!(rows(), "a b* c d e* f*");
+
+        // Not answered yet: asked again, and that answer is taken.
+        let old = on_page(None, false);
+        arrives(&["g"]);
+        let asked = ctl.lyric_search.page.borrow().as_ref().expect("asked again").ticket.clone();
+        assert!(!Arc::ptr_eq(&old, &asked) && asked.current());
+
+        // Offline, or with somebody else signed in, they go as they did.
+        for offline in [true, false] {
+            on_page(Some(found()), true);
+            let who = lookup("", 0).ticket.who;
+            if offline {
+                ctl.settings.borrow_mut().offline = true;
+            } else {
+                let other = Context { account: crate::app_nexus_calls::AccountId::new(8).unwrap(), ..who };
+                app_nexus_calls::TEST_LYRICS.set(Some((other, true)));
+            }
+            arrives(&["g"]);
+            assert!(ctl.lyric_search.page.borrow().is_none());
+            assert_eq!(rows(), "a b c d");
+            ctl.settings.borrow_mut().offline = false;
+            app_nexus_calls::TEST_LYRICS.set(Some((who, true)));
         }
     });
 }
