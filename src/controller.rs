@@ -731,6 +731,8 @@ pub struct Controller {
     /// the current one, and the timer and flag for keeping the library copy up to date.
     /// How the last import of playlists went, as a page to show, and the songs it couldn't find.
     import_report: RefCell<Option<PageData>>,
+    /// The import under way, if it still is, and the sign-in (`turn`) it is for.
+    importing: RefCell<(u64, std::sync::Weak<()>)>,
     import_missing: RefCell<Vec<asking::ImportMissing>>,
     /// The same songs with the playlist each belongs in: (album, the song for that playlist).
     /// The copy of the library and the artist whose page could not be brought up to it (C98).
@@ -936,6 +938,7 @@ impl Controller {
             gateway_check_after_ms: Cell::new(0),
             retry_timer: slint::Timer::default(),
             import_report: RefCell::new(None),
+            importing: Default::default(),
             import_missing: RefCell::default(),
             arrived_in_vain: Default::default(),
             asking: Default::default(),
@@ -2594,6 +2597,9 @@ impl Controller {
         if crate::search::current().is_none() {
             return self.toast("Still fetching your library. Try again in a moment.");
         }
+        if self.still_importing() {
+            return;
+        }
         #[cfg(windows)]
         if let Some(paths) = crate::picker::pick_exports(&self.ui) {
             if !paths.is_empty() {
@@ -2605,10 +2611,28 @@ impl Controller {
         self.prompt_import_path();
     }
 
+    /// One at a time: two would each find the playlists not there yet, and make them twice.
+    fn still_importing(&self) -> bool {
+        let still = {
+            let importing = self.importing.borrow();
+            importing.0 == self.turn.get() && importing.1.strong_count() > 0
+        };
+        if still {
+            self.toast("Your playlists are still being imported.");
+        }
+        still
+    }
+
     pub fn run_import(self: &Rc<Self>, paths: Vec<std::path::PathBuf>) {
         let (Some(client), Some(index)) = (self.client(), crate::search::current()) else { return };
+        if self.still_importing() {
+            return;
+        }
         self.toast("Importing your playlists…");
         let turn = self.turn.get();
+        // (Let go of when its report is there, or however else it ends.)
+        let under_way = std::sync::Arc::new(());
+        self.importing.replace((turn, std::sync::Arc::downgrade(&under_way)));
         let observed = crate::journal::ActionTime::now();
         self.api_pool.spawn(move || {
             let result = crate::import::run(&client, &index, &paths, observed.as_ref());
@@ -2625,6 +2649,7 @@ impl Controller {
                 }
             }
             post(move |ctl| {
+                drop(under_way);
                 if ctl.turn.get() == turn {
                     ctl.import_finished(result, saved);
                 }
@@ -2660,6 +2685,8 @@ impl Controller {
                 id: report.playlist.clone(),
                 title: report.name.clone(),
                 subtitle: match (report.found, report.existed) {
+                    _ if !report.failed.is_empty() && report.added == 0 => "Not brought over".into(),
+                    _ if !report.failed.is_empty() => format!("Only {} of {} added", report.added, count(report.found as u32, "song")),
                     (0, _) => format!("None of its {} found", count(report.total as u32, "song")),
                     (_, true) => format!("{} of {} found, {} added", report.found, report.total, report.added),
                     (_, false) => format!("{} of {} found", report.found, count(report.total as u32, "song")),
@@ -2687,6 +2714,7 @@ impl Controller {
             .collect());
         let page = PageData {
             title: "Imported from Spotify".into(),
+            notice: crate::import::not_brought(&reports),
             lead: vec![pages::ShelfData {
                 title: format!("{} of {} found in your library", found, count(total as u32, "song")),
                 route: String::new(),

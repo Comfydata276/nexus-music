@@ -4271,11 +4271,7 @@ fn c72_import_with_zero_added_sends_no_hint_while_added_sends_all() {
         name: "Unmatched".into(),
         playlist: String::new(),
         total: 3,
-        found: 0,
-        added: 0,
-        existed: false,
-        missing: Vec::new(),
-        dated: Vec::new(),
+        ..Default::default()
     };
     ctl.import_finished(Ok(vec![empty]), None);
     assert_eq!(ctl.link.playlist_outbox.borrow().next_ms(0), None, "zero-added import must queue no hint");
@@ -4286,13 +4282,90 @@ fn c72_import_with_zero_added_sends_no_hint_while_added_sends_all() {
         total: 2,
         found: 1,
         added: 1,
-        existed: false,
-        missing: Vec::new(),
-        dated: Vec::new(),
+        ..Default::default()
     };
     ctl.import_finished(Ok(vec![written]), None);
     let hint = ctl.link.playlist_outbox.borrow_mut().take(crate::nexus::link_now_ms() + 200, 1);
     assert_eq!(hint, Some(PlaylistHint::All), "import with added > 0 must queue All hint");
+}
+
+/// Nothing is said while a long import runs, so Import is pressed again: that begins no second one,
+/// which would make each playlist twice. When it is done, it may be pressed again.
+#[test]
+fn an_import_pressed_again_while_one_runs_begins_no_second_one() {
+    use crate::search::{Index, Library as Copy, set_current};
+    let events = crate::controller::test_loop::take();
+    let dir = std::env::temp_dir().join(crate::config::temp_for(Path::new("nexus-import-twice")));
+    let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("Winter.csv");
+    std::fs::write(&file, "Track Name,Artist Name(s)\nAlder,Pine\nNever here,Nobody\n").unwrap();
+    let alder = Song { id: "alder".into(), title: "Alder".into(), artist: "Pine".into(), ..Default::default() };
+    set_current(Some(Index::new(Copy { songs: vec![alder], ..Default::default() })));
+    let (let_go, held) = std::sync::mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    let (asked, made) = (Arc::new(Mutex::new(0)), Arc::new(Mutex::new(0)));
+    let (asks, makes) = (asked.clone(), made.clone());
+    let address = fake::server(move |target, _, stream| {
+        if target.starts_with("/rest/createPlaylist") {
+            *makes.lock().unwrap() += 1;
+            let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(20));
+            return fake::ok(stream, r#""playlist":{"id":"p","name":"Winter","songCount":1}"#);
+        }
+        if target.starts_with("/rest/getPlaylists") { *asks.lock().unwrap() += 1; }
+        fake::ok(stream, r#""playlists":{}"#);
+    });
+    ctl.set_test_client(Client::new(&address, "walker", "made-up"));
+    let said = || ctl.ui.global::<ui::Toast>().get_text().to_string();
+
+    ctl.run_import(vec![file.clone()]);
+    assert_eq!(said(), "Importing your playlists…");
+    let until = Instant::now() + Duration::from_secs(10);
+    while *made.lock().unwrap() == 0 {
+        assert!(Instant::now() < until, "the first import asked for nothing");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    ctl.start_import();
+    assert_eq!(said(), "Your playlists are still being imported.");
+    ctl.run_import(vec![file.clone()]);
+    assert_eq!(said(), "Your playlists are still being imported.");
+    let read = *asked.lock().unwrap();
+    let_go.send(()).unwrap();
+    let_go.send(()).unwrap();
+    events.rest(&ctl);
+    assert_eq!((read, *made.lock().unwrap()), (1, 1));
+    let report = ctl.import_report.borrow().clone().expect("its report");
+    assert_eq!((report.notice.as_str(), report.songs.len()), ("", 1));
+
+    ctl.run_import(vec![file]);
+    assert_eq!(said(), "Importing your playlists…");
+    let_go.send(()).unwrap();
+    events.rest(&ctl);
+    assert_eq!(*made.lock().unwrap(), 2);
+    set_current(None);
+    events.finish();
+    ctl.release_test_window();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The page of an import with a playlist that failed says which and why, whole; its card in short.
+#[test]
+fn the_report_of_an_import_names_the_playlist_that_failed_and_dates_the_others() {
+    use crate::import::ListReport;
+    let rig = Rig::new(&[], &["alder"]);
+    let ctl = &rig.ctl;
+    let list = |name: &str, id: &str, found: usize, added: usize, failed: &str| ListReport {
+        name: name.into(), playlist: id.into(), total: 4, found, added, failed: failed.into(),
+        dated: (0..added).map(|n| (format!("s{n}"), 1_700_000_000)).collect(), ..Default::default()
+    };
+    ctl.import_finished(Ok(vec![
+        list("First", "p", 4, 4, ""), list("Second", "", 3, 0, "The server didn't answer."), list("Third", "q", 4, 2, "The server didn't answer."),
+    ]), None);
+    let page = ctl.import_report.borrow().clone().unwrap();
+    assert_eq!(page.notice, "Not brought over: “Second”. The server didn't answer. Brought over only in part: “Third”. The server didn't answer.");
+    assert_eq!(page.lead[0].cards.iter().map(|card| card.subtitle.as_str()).collect::<Vec<_>>(),
+        ["4 of 4 songs found", "Not brought over", "Only 2 of 4 songs added"]);
+    assert_eq!(ctl.ui.global::<ui::View>().get_notice(), page.notice);
 }
 
 /// Core holds the music sign-in as refused (or no longer), as the sign-in's component says it.

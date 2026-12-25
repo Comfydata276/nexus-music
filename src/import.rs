@@ -5,11 +5,11 @@
 //! your data" archive Spotify sends on request. This reads those, finds each song in the
 //! library by title and artist, and says which ones it couldn't find.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use crate::search::{Index, fold, slips};
-use crate::subsonic::Song;
+use crate::subsonic::{ApiError, Song};
 
 pub use nexus_core::playlists::Wanted;
 
@@ -190,9 +190,10 @@ pub fn read(paths: &[PathBuf]) -> Vec<WantedList> {
 // ---- doing it ------------------------------------------------------------------------------------
 
 /// How one playlist fared.
+#[derive(Default)]
 pub struct ListReport {
     pub name: String,
-    /// The playlist it went into; empty if none of its songs were found.
+    /// The playlist it went into; empty if there is none.
     pub playlist: String,
     pub total: usize,
     pub found: usize,
@@ -204,11 +205,72 @@ pub struct ListReport {
     pub missing: Vec<Wanted>,
     /// The songs put in, with when each was added to the playlist on Spotify (0 if unknown).
     pub dated: Vec<(String, i64)>,
+    /// Why it wasn't brought over, or only `added` songs of it; empty if it was.
+    pub failed: String,
+}
+
+/// Songs looked for one by one, at most, because the server doesn't have them any more. (With
+/// more than that gone, this PC's copy of the library is of little use.)
+const MOST_GONE: usize = 50;
+
+/// Whether after this there is no use in trying the next playlist: the server isn't there, or
+/// takes nothing from this sign-in, as against refusing this one.
+fn ends_it(error: &ApiError) -> bool {
+    error.not_accepted() || !matches!(error, ApiError::Server { .. } | ApiError::SongGone)
+}
+
+/// A playlist being filled, and the songs that turned out to have left the library.
+struct Filling<'a> {
+    client: &'a crate::subsonic::Client,
+    name: &'a str,
+    /// Empty until it is made, with the first songs that are taken.
+    playlist: String,
+    put: Vec<String>,
+    gone: &'a mut HashSet<String>,
+}
+
+impl Filling<'_> {
+    /// Puts these in, in their order. The server refuses a call whole for one song it doesn't
+    /// have: then each half goes by itself, until that song is found and left out.
+    fn put(&mut self, songs: &[String]) -> Result<(), ApiError> {
+        let sent = if self.playlist.is_empty() {
+            crate::playlists::create(self.client, self.name, songs).map(|made| {
+                self.playlist = made.id;
+                songs.to_vec()
+            })
+        } else {
+            crate::playlists::add(self.client, &self.playlist, None, songs)
+        };
+        match sent {
+            Ok(put) => self.put.extend(put),
+            Err(ApiError::SongGone) if songs.len() == 1 && self.gone.len() < MOST_GONE => {
+                self.gone.insert(songs[0].clone());
+            }
+            Err(ApiError::SongGone) if songs.len() > 1 && self.gone.len() < MOST_GONE => {
+                let (first, rest) = songs.split_at(songs.len() / 2);
+                self.put(first)?;
+                self.put(rest)?;
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
+    fn put_all(&mut self, songs: &[String]) -> Result<(), ApiError> {
+        let mut rest = crate::playlists::not_in(&[], songs.iter().map(String::as_str).filter(|id| !self.gone.contains(*id)));
+        // One call's worth at a time, so that what was put in is known if a later one fails.
+        while let Some(step) = nexus_core::playlists::sending(&[], &rest).step(&[]).filter(|step| !step.add.is_empty()) {
+            self.put(&step.add)?;
+            rest.drain(..step.add.len());
+        }
+        Ok(())
+    }
 }
 
 /// Reads the exported playlists, finds their songs in the library and makes the playlists
 /// on the server. A playlist that already exists by that name gains the songs it's missing,
 /// so the same files can be brought in again once more music has been added to the library.
+/// One that fails says so in its report, and the others are brought over all the same.
 pub fn run(
     client: &crate::subsonic::Client, index: &Index, paths: &[PathBuf], observed: Option<&crate::journal::ActionTime>,
 ) -> Result<Vec<ListReport>, String> {
@@ -227,47 +289,37 @@ pub fn run(
         .map(|p| (name_of(&p.name), p.id))
         .collect();
     let mut reports = Vec::new();
+    let mut gone = HashSet::new();
+    // Why no more playlists are tried.
+    let mut ended: Option<String> = None;
     for list in lists {
-        let mut found: Vec<(String, i64)> = Vec::new();
-        let mut missing = Vec::new();
-        for wanted in &list.tracks {
-            match matcher.find(wanted) {
-                Some(song) => found.push((song.id.clone(), wanted.added)),
-                None => missing.push(wanted.clone()),
+        let found: Vec<Option<String>> = list.tracks.iter().map(|wanted| matcher.find(wanted).map(|song| song.id.clone())).collect();
+        let there = existing.get(&name_of(&list.name)).cloned();
+        let existed = there.is_some() && found.iter().any(Option::is_some);
+        let mut filling = Filling { client, name: &list.name, playlist: there.filter(|_| existed).unwrap_or_default(), put: Vec::new(), gone: &mut gone };
+        let mut failed = String::new();
+        if found.iter().any(Option::is_some) {
+            if let Some(why) = &ended {
+                failed.clone_from(why);
+            } else if let Err(error) = filling.put_all(&found.iter().flatten().cloned().collect::<Vec<_>>()) {
+                failed = error.to_string();
+                if ends_it(&error) { ended = Some(failed.clone()); }
             }
         }
-        let mut report = ListReport {
-            name: list.name.clone(),
-            playlist: String::new(),
-            total: list.tracks.len(),
-            found: found.len(),
-            added: 0,
-            existed: false,
-            missing,
-            dated: Vec::new(),
-        };
-        if !found.is_empty() {
-            match existing.get(&name_of(&list.name)) {
-                Some(id) => {
-                    let ids: Vec<String> = found.iter().map(|(id, _)| id.clone()).collect();
-                    let mut put = crate::playlists::add(client, id, None, &ids).map_err(|e| e.to_string())?;
-                    found.retain(|(song, _)| put.iter().position(|id| id == song).map(|at| put.remove(at)).is_some());
-                    report.playlist = id.clone();
-                    report.existed = true;
-                    report.added = found.len();
-                    report.dated = found;
+        let (playlist, put) = (filling.playlist, filling.put);
+        let mut fresh: HashSet<String> = put.into_iter().collect();
+        let mut report = ListReport { name: list.name.clone(), playlist, total: list.tracks.len(), existed, failed, ..Default::default() };
+        for (wanted, song) in list.tracks.iter().zip(found) {
+            match song.filter(|song| !gone.contains(song)) {
+                Some(song) => {
+                    report.found += 1;
+                    if fresh.remove(&song) { report.dated.push((song, wanted.added)); }
                 }
-                None => {
-                    let mut there = std::collections::HashSet::new();
-                    found.retain(|(song, _)| there.insert(song.clone()));
-                    let ids: Vec<String> = found.iter().map(|(id, _)| id.clone()).collect();
-                    report.playlist = crate::playlists::create(client, &list.name, &ids).map_err(|e| e.to_string())?.id;
-                    report.added = found.len();
-                    report.dated = found;
-                }
+                None => report.missing.push(wanted.clone()),
             }
         }
-        if let Some(observed) = observed.filter(|_| !report.playlist.is_empty()) {
+        report.added = report.dated.len();
+        if let Some(observed) = observed.filter(|_| !report.playlist.is_empty() && (!report.existed || report.added > 0 || report.failed.is_empty())) {
             if !report.existed {
                 observed.playlist(crate::journal::recap::PlaylistChange::Created, &report.playlist, Some(&report.name), None);
             }
@@ -277,6 +329,24 @@ pub fn run(
         reports.push(report);
     }
     Ok(reports)
+}
+
+/// What is said above the report of the playlists that weren't brought over, or not whole, and
+/// why; empty if they all were.
+pub fn not_brought(reports: &[ListReport]) -> String {
+    let mut said: Vec<(&str, &str, Vec<&str>)> = Vec::new();
+    for report in reports.iter().filter(|report| !report.failed.is_empty()) {
+        let how = if report.added > 0 { "Brought over only in part" } else { "Not brought over" };
+        match said.iter_mut().find(|(as_well, why, _)| *as_well == how && *why == report.failed) {
+            Some((.., names)) => names.push(report.name.as_str()),
+            None => said.push((how, report.failed.as_str(), vec![report.name.as_str()])),
+        }
+    }
+    said.iter().map(|(how, why, names)| {
+        let more = match names.len() { 0..=5 => String::new(), all => format!(" and {} more", all - 5) };
+        let names: Vec<String> = names.iter().take(5).map(|name| format!("“{name}”")).collect();
+        format!("{how}: {}{more}. {why}", names.join(", "))
+    }).collect::<Vec<_>>().join(" ")
 }
 
 /// The songs that couldn't be found, as text to keep: one per line, by playlist.
@@ -390,6 +460,8 @@ impl<'a> Matcher<'a> {
 mod tests {
     use super::*;
     use crate::search::Library;
+    use crate::subsonic::Client;
+    use std::sync::{Arc, Mutex};
 
     fn song(id: &str, title: &str, artist: &str, album: &str, seconds: u32) -> Song {
         Song { id: id.into(), title: title.into(), artist: artist.into(), album: album.into(), duration: seconds, ..Default::default() }
@@ -471,5 +543,131 @@ mod tests {
         assert_eq!(id(wanted("Sweet Chlid o' Mine", &["Guns N' Roses"], "", 0)), Some("7"));
         assert_eq!(id(wanted("Rockstar", &["Someone Else"], "", 0)), None);
         assert_eq!(id(wanted("A Song That Isn't Here", &["Nobody"], "", 0)), None);
+    }
+
+    /// A server without any playlist, or with those of `there` (each empty). It refuses a call
+    /// whole for one song it doesn't have ("x", "y"), anything to do with a playlist called
+    /// "Refused", and is away from the moment one called "Away" is asked for.
+    struct Aurral {
+        client: Client,
+        /// What it was sent: the playlist, by name, and the songs.
+        sent: Arc<Mutex<Vec<(String, String)>>>,
+        /// The playlists as they are.
+        lists: Arc<Mutex<Vec<(String, Vec<String>)>>>,
+    }
+
+    fn aurral(there: &[&str]) -> Aurral {
+        use crate::subsonic::fake;
+        use std::io::Write;
+        let sent: Arc<Mutex<Vec<(String, String)>>> = Default::default();
+        let lists = Arc::new(Mutex::new(there.iter().map(|name| (name.to_string(), Vec::new())).collect::<Vec<_>>()));
+        let (asked, held) = (sent.clone(), lists.clone());
+        let address = fake::server(move |target, _, stream| {
+            let (path, query) = target.split_once('?').unwrap_or((target, ""));
+            let all = |name: &str| query.split('&').filter_map(|pair| pair.split_once('=')).filter(|(key, _)| *key == name)
+                .map(|(_, value)| value.to_owned()).collect::<Vec<_>>();
+            let one = |name: &str| all(name).pop().unwrap_or_default();
+            let mut lists = held.lock().unwrap();
+            let entry = |(name, songs): &(String, Vec<String>)| format!(r#"{{"id":"{name}","name":"{name}","songCount":{},"entry":[{}]}}"#,
+                songs.len(), songs.iter().map(|id| format!(r#"{{"id":"{id}","title":"{id}"}}"#)).collect::<Vec<_>>().join(","));
+            let (name, songs) = match path {
+                "/rest/getPlaylists" => return fake::ok(stream, &format!(r#""playlists":{{"playlist":[{}]}}"#, lists.iter().map(entry).collect::<Vec<_>>().join(","))),
+                "/rest/getPlaylist" => {
+                    let list = lists.iter().find(|(name, _)| *name == one("id")).unwrap();
+                    return fake::ok(stream, &format!(r#""playlist":{}"#, entry(list)));
+                }
+                "/rest/createPlaylist" => (one("name"), all("songId")),
+                "/rest/updatePlaylist" => (one("playlistId"), all("songIdToAdd")),
+                _ => panic!("{path}"),
+            };
+            asked.lock().unwrap().push((name.clone(), songs.join(" ")));
+            if name == "Away" {
+                let _ = write!(stream, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                return;
+            }
+            if name == "Refused" { return fake::failed(stream, 50); }
+            if songs.iter().any(|id| id == "x" || id == "y") { return fake::failed(stream, 70); }
+            if !lists.iter().any(|(there, _)| *there == name) { lists.push((name.clone(), Vec::new())); }
+            let list = lists.iter_mut().find(|(there, _)| *there == name).unwrap();
+            for id in songs { if !list.1.contains(&id) { list.1.push(id); } }
+            fake::ok(stream, &format!(r#""playlist":{}"#, entry(list)));
+        });
+        Aurral { client: Client::new(&address, "someone", "secret"), sent, lists }
+    }
+
+    /// Brings these in, each a name and the songs in it. The library has the songs "a" to "h"
+    /// and, as far as this PC knows, "x" and "y"; it never had "q".
+    fn brought(server: &Aurral, lists: &[(&str, &str)]) -> Vec<ListReport> {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let folder = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new(&format!("nexus-import-{next}"))));
+        std::fs::create_dir_all(&folder).unwrap();
+        let files: Vec<PathBuf> = lists.iter().map(|(name, titles)| {
+            let file = folder.join(format!("{name}.csv"));
+            let rows: String = titles.split_whitespace().map(|title| format!("{},Pine,2023-12-20T10:15:30Z\n", if title == "q" { "q".into() } else { format!("Song {title}") })).collect();
+            std::fs::write(&file, format!("Track Name,Artist Name(s),Added At\n{rows}")).unwrap();
+            file
+        }).collect();
+        let songs = "abcdefghxy".chars().map(|id| song(&id.to_string(), &format!("Song {id}"), "Pine", "", 0)).collect();
+        let reports = run(&server.client, &Index::new(Library { songs, ..Default::default() }), &files, None).unwrap();
+        let _ = std::fs::remove_dir_all(&folder);
+        reports
+    }
+
+    fn put(report: &ListReport) -> String {
+        assert_eq!(report.added, report.dated.len());
+        assert!(report.dated.iter().all(|(_, at)| *at > 0));
+        assert_eq!(report.found + report.missing.len(), report.total);
+        report.dated.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>().join(" ")
+    }
+
+    fn missing(report: &ListReport) -> String {
+        report.missing.iter().map(|wanted| wanted.title.trim_start_matches("Song ")).collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn a_playlist_that_fails_is_named_and_the_others_are_brought_over() {
+        let server = aurral(&["Refused"]);
+        let reports = brought(&server, &[("First", "a b q"), ("Refused", "c d"), ("Third", "e e f")]);
+        assert_eq!(reports.iter().map(put).collect::<Vec<_>>(), ["a b", "", "e f"]);
+        assert_eq!(reports.iter().map(|report| report.playlist.as_str()).collect::<Vec<_>>(), ["First", "Refused", "Third"]);
+        assert_eq!((missing(&reports[0]).as_str(), reports[1].found, reports[2].found), ("q", 2, 3));
+        assert_eq!(not_brought(&reports), "Not brought over: “Refused”. This account isn't allowed to do that.");
+        assert_eq!(not_brought(&reports[..1]), "");
+    }
+
+    /// The server refuses a call whole for one song it doesn't have.
+    #[test]
+    fn a_song_that_has_left_the_library_is_listed_with_the_missing_and_the_rest_come_over_in_order() {
+        let server = aurral(&["There"]);
+        let reports = brought(&server, &[("New", "a x b c y d q"), ("There", "x e f"), ("Gone", "y x")]);
+        assert_eq!(reports.iter().map(put).collect::<Vec<_>>(), ["a b c d", "e f", ""]);
+        assert_eq!(reports.iter().map(missing).collect::<Vec<_>>(), ["x y q", "x", "y x"]);
+        assert_eq!(not_brought(&reports), "");
+        // None of its songs is there: no playlist is made for it.
+        assert_eq!(reports[2].playlist, "");
+        let lists = server.lists.lock().unwrap().iter().map(|(name, songs)| format!("{name}: {}", songs.join(" "))).collect::<Vec<_>>();
+        assert_eq!(lists, ["There: e f", "New: a b c d"]);
+        // What was found gone isn't sent again with the next playlist.
+        let sent = server.sent.lock().unwrap();
+        assert_eq!(sent.iter().filter(|(name, _)| name != "New").map(|(name, songs)| format!("{name}: {songs}")).collect::<Vec<_>>(), ["There: e f"]);
+    }
+
+    #[test]
+    fn with_the_server_away_the_playlists_after_it_are_not_tried_and_are_named() {
+        let server = aurral(&[]);
+        let reports = brought(&server, &[("First", "a"), ("Away", "b"), ("Later", "c"), ("Nothing", "q")]);
+        assert_eq!(reports.iter().map(put).collect::<Vec<_>>(), ["a", "", "", ""]);
+        assert_eq!(server.sent.lock().unwrap().iter().map(|(name, _)| name.clone()).collect::<Vec<_>>(), ["First", "Away"]);
+        assert_eq!(not_brought(&reports), "Not brought over: “Away”, “Later”. Your music server isn't answering (HTTP status 502).");
+    }
+
+    #[test]
+    fn many_that_fail_are_not_all_named_and_one_that_came_in_part_says_so() {
+        let failed = |name: &str, added: usize| ListReport { name: name.into(), added, failed: "No answer.".into(), ..Default::default() };
+        let mut reports: Vec<ListReport> = (1..=8).map(|n| failed(&n.to_string(), 0)).collect();
+        reports.push(failed("Winter", 3));
+        assert_eq!(not_brought(&reports),
+            "Not brought over: “1”, “2”, “3”, “4”, “5” and 3 more. No answer. Brought over only in part: “Winter”. No answer.");
     }
 }

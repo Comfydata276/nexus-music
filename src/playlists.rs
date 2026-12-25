@@ -55,7 +55,11 @@ pub fn add(client: &Client, id: &str, read: Option<Vec<String>>, songs: &[String
 pub fn create(client: &Client, name: &str, songs: &[String]) -> ApiResult<Playlist> {
     let mut sending = sending(&[], songs);
     let first = sending.step(&[]).unwrap_or_default().add;
-    let made = client.create_playlist(name, &first)?;
+    let made = client.create_playlist(name, &first).map_err(|refused| match refused {
+        // Of a playlist that isn't there yet, only a song can be "not found".
+        ApiError::Server { code: 70, .. } if !first.is_empty() => ApiError::SongGone,
+        refused => refused,
+    })?;
     if first.len() < not_in(&[], songs.iter().map(String::as_str)).len() {
         send(client, &made.id, listed(client, &made.id)?, sending)?;
     }
