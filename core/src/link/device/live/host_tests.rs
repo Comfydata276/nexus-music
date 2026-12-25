@@ -2513,6 +2513,36 @@ fn a_second_start_without_words_yet_says_nothing_once_the_offer_is_taken() {
     assert!(!after.iter().any(|effect| matches!(effect, LiveEffect::Say(_) | LiveEffect::PressNotice(_))), "{after:?}");
 }
 
+/// Another song tapped while the offer stands: the offer is of the song tapped last, at once,
+/// though the words are still the first's. A plain Play after it names no song and changes nothing.
+#[test]
+fn the_offer_plays_the_song_tapped_last() {
+    for (own, there) in [(phone(), pc()), (pc(), phone())] {
+        for then_play in [false, true] {
+            let (_, mut follower, _) = silent_host(&own, &there);
+            let tap = |follower: &mut Node, at: u64, songs: &[String], number: u8| follower.turn(at, |device, turn|
+                device.play(songs, 0, "Evening", nonce(number), turn)).unwrap();
+            let named = |follower: &Node, at: u64| {
+                let view = follower.device.host_view(at, &|_, _| true).unwrap();
+                assert!(!view.offer.is_empty(), "the offer stands");
+                view.offer_play.map(|play| play.songs)
+            };
+            let (first, last) = (vec!["lake".to_string(), "moor".into()], vec!["bay".to_string()]);
+            assert!(sends(&tap(&mut follower, NOW, &first, 204)).iter().any(|frame| frame.nonce == nonce(204)));
+            follower.turn(NOW + 5_000, |device, turn| device.poll(None, turn));
+            assert_eq!(named(&follower, NOW + 5_000), Some(first));
+            tap(&mut follower, NOW + 6_000, &last, 205);
+            assert_eq!(follower.device.host_trouble_press(), Some(nonce(204)));
+            assert_eq!(named(&follower, NOW + 6_000), Some(last.clone()), "at once");
+            if then_play {
+                follower.turn(NOW + 7_000, |device, turn| device.press(None, Press::Play(true), nonce(206), turn));
+            }
+            let taken = follower.turn(NOW + 8_000, |device, turn| device.host_take_offer(turn.now_ms)).expect("the offer stands");
+            assert_eq!(taken.play.map(|play| play.songs), Some(last), "then Play: {then_play}");
+        }
+    }
+}
+
 #[test]
 fn s37_review_not_host_does_not_claim_the_recipient_lost_the_seat() {
     let other = second_pc();
