@@ -1,18 +1,18 @@
 #!/bin/bash
 # Writes the lyric reader's file for the Nexus server. Run it by hand on the machine the server runs
-# on, as root (Unraid's own terminal is):
+# on, as root (Unraid's own terminal is), and type the answers one at a time:
 #
 #     bash reader-step.sh
 #
 # What it does, and all it does:
 #   1. It asks for Aurral's address as the Nexus server has it, the reader's user name and password in
-#      Aurral, and a folder. All of it is typed here. The password is not shown while you type it.
+#      Aurral, and a folder that is there already. All of it is typed here. The password is not shown while you type it.
 #   2. It writes one file, `nexus-lyrics-reader`, into that folder, which only the Nexus server (user
 #      65532) may read. Where there is one already, it asks before replacing it.
 # It asks nobody else, sends nothing, keeps no log, and never prints the password. It does not touch
 # Aurral, the Nexus server, its folders or its containers. The README says how to do the same by hand.
 
-set +xv                             # not even when somebody runs it with `bash -x`
+set +xva                            # not even when somebody runs it with `bash -x`
 unset -v address name password again folder answer file made history
 set -u
 export LC_ALL=C
@@ -27,7 +27,7 @@ stop() { printf '%s\nNothing was written.\n' "$1" >&2; exit 1; }
 
 made=
 trap 'stty echo 2>/dev/null; [ -z "$made" ] || rm -f -- "$made"' EXIT
-trap 'echo; exit 130' INT TERM HUP
+trap 'printf "\nStopped. Nothing was written.\n"; exit 130' INT TERM HUP
 
 echo "This writes the file with which the Nexus server reads lyrics and sound details from Aurral."
 echo "Use an Aurral user made for this alone, who is not an admin."
@@ -40,7 +40,7 @@ address=${address:-http://aurral:3001}
 
 read -r -p "The reader's user name in Aurral: " name || exit 1
 [[ $name =~ ^[A-Za-z0-9._+-]{1,64}$ ]] ||
-  stop "Aurral has no such user names: only letters, numbers, dots, underscores, plus signs and dashes."
+  stop "The Nexus server can only use a name of letters, numbers, dots, underscores, plus signs and dashes, 64 at most. Give the reader's user in Aurral such a name."
 
 IFS= read -r -s -p "The reader's password in Aurral (not shown): " password || exit 1; echo
 [ -n "$password" ] || stop "The password is empty."
@@ -50,10 +50,17 @@ IFS= read -r -s -p "The same password again: " again || exit 1; echo
 [ "$password" = "$again" ] || stop "The two are not the same."
 unset -v again
 
-echo "The folder for the file, outside the server's data and state folders."
-read -r -p "Its whole path, for example /mnt/cache/appdata/nexus/reader: " folder || exit 1
+echo "The folder for the file: one that is there already, outside the server's data and state folders."
+read -r -p "Its whole path, for example /mnt/cache/appdata/nexus: " folder || exit 1
 [[ $folder == /?* && $folder != *[[:cntrl:]]* ]] || stop "That is not a whole path: it starts with /."
 folder=${folder%/}
+[ -d "$folder" ] || stop "There is no folder $folder. Look at the path letter by letter, and that its disk or pool is there: Unraid's Main page shows their names. This makes no folder itself."
+case $(stat -f -c %T -- "$folder") in
+  tmpfs | ramfs | rootfs) stop "$folder is in this machine's memory, not on a disk: the file would be gone after a restart. Use a folder on a disk or pool." ;;
+esac
+if [ -e "$folder/nexus.db" ] || [ -e "$folder/kept" ]; then
+  stop "$folder is the server's data or state folder. Use the folder they are in, or another."
+fi
 file=$folder/nexus-lyrics-reader
 if [ -d "$file" ] && [ ! -L "$file" ]; then
   stop "$file is a folder. Docker makes one when the file is not there yet. Stop the Nexus server, remove that folder, and run this again."
@@ -62,7 +69,6 @@ if [ -e "$file" ] || [ -L "$file" ]; then
   read -r -p "$file is there already. Replace it? Type yes: " answer || exit 1
   [ "$answer" = yes ] || stop "It stays as it was."
 fi
-mkdir -p -- "$folder" || stop "The folder could not be made."
 
 # The two signs JSON has a meaning for. Only the shell itself handles the password: it is never in
 # the line of a program that others could see.
@@ -79,5 +85,5 @@ made=
 
 echo
 echo "Written: $file"
-echo "Now mount it in the Nexus container, read-only, at /run/secrets/nexus-lyrics-reader,"
-echo "or restart the container if it is mounted already. Then look at Aurral, Lyric search on the admin page."
+echo "Now give it to the Nexus container as /run/secrets/nexus-lyrics-reader, read only (the README has the steps),"
+echo "or restart the container if it has it already. Then look at Aurral, Lyric search on the admin page."
