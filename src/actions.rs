@@ -1348,13 +1348,11 @@ impl Controller {
         let quality = self.file_quality(song);
         line("Format", File { suffix: &song.suffix, kbps: song.bit_rate, quality: quality.as_ref() }.details());
         line("Size", if song.size > 0 { format!("{:.1} MB", song.size as f64 / (1024.0 * 1024.0)) } else { String::new() });
-        if let Some(tags) = &song.replay_gain {
-            let db = |gain: Option<f32>| gain.map(|gain| format!("{gain:+.1} dB"));
-            let parts: Vec<String> = [db(tags.track_gain).map(|g| format!("song {g}")), db(tags.album_gain).map(|g| format!("album {g}"))].into_iter().flatten().collect();
-            line("Levelling tags", parts.join(", "));
-        } else {
-            line("Levelling tags", "none".into());
-        }
+        // (Aurral sends an empty set for a song it has no figure for.)
+        let tags = song.replay_gain.clone().unwrap_or_default();
+        let db = |of: &str, gain: Option<f32>| gain.map(|gain| format!("{of} {gain:+.1} dB"));
+        let parts: Vec<String> = [db("song", tags.track_gain), db("album", tags.album_gain)].into_iter().flatten().collect();
+        line("Levelling tags", if parts.is_empty() { "none".into() } else { parts.join(", ") });
         line("Played", match song.play_count {
             0 => "never".into(),
             1 => format!("once, on {}", date(&song.played)),
@@ -1882,14 +1880,17 @@ impl Controller {
 
     fn start_radio(self: &Rc<Self>, seed: Song) {
         let choice = self.link_choice();
-        let id = seed.id.clone();
+        let asked = seed.clone();
         self.request(
-            move |client| client.similar_songs(&id, 60),
+            move |client| client.songs_like(&asked, 60),
             move |ctl, result| {
                 if !ctl.link_choice_done(choice) {
                     return;
                 }
-                ctl.play_radio_of(seed, result.unwrap_or_default());
+                match result {
+                    Ok(similar) => ctl.play_radio_of(seed, similar),
+                    Err(error) => ctl.toast(error.to_string()),
+                }
             },
         );
     }

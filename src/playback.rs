@@ -171,6 +171,8 @@ pub struct Playback {
     /// Songs whose original files the decoders rejected.
     needs_transcode: HashSet<String>,
     failures: u32,
+    /// Songs passed over in a row since one was last heard because the server no longer has them.
+    gone: usize,
     /// How many times in a row the current song's stream has been asked for again after the
     /// connection failed, and whether it's now waiting for the server to come back.
     reconnects: u32,
@@ -263,6 +265,7 @@ impl Playback {
             saved_at: 0.0,
             needs_transcode: HashSet::new(),
             failures: 0,
+            gone: 0,
             reconnects: 0,
             waiting_for_server: false,
             retry_after_silence: false,
@@ -821,7 +824,7 @@ impl Controller {
             }
             pb.carry_requests();
             pb.playing = true;
-            pb.failures = 0;
+            (pb.failures, pb.gone) = (0, 0);
             pb.autoplay_resume = false;
         }
         self.whole_queue();
@@ -850,7 +853,7 @@ impl Controller {
             let mut pb = self.playback.borrow_mut();
             pb.put_on_before(song);
             pb.playing = true;
-            pb.failures = 0;
+            (pb.failures, pb.gone) = (0, 0);
             pb.autoplay_resume = false;
             pb.left_in_place()
         };
@@ -1792,7 +1795,7 @@ impl Controller {
                 }
                 let advanced = {
                     let mut pb = self.playback.borrow_mut();
-                    pb.failures = 0;
+                    (pb.failures, pb.gone) = (0, 0);
                     pb.reconnects = 0;
                     if token != 0 && token == pb.next_token {
                         // The engine rolled into the next track by itself.
@@ -1979,7 +1982,7 @@ impl Controller {
                     if let Some(other) = other && pb.opened_a_download() {
                         pb.bad_downloads.insert(other.id);
                         drop(pb);
-                        return self.pass_over(&song.title, &message, shape);
+                        return self.pass_over(&song.title, &message, shape, false);
                     }
                     // So is a copy kept from an earlier play (once: if the song still won't
                     // play after that, the copy wasn't what was wrong).
@@ -1998,7 +2001,7 @@ impl Controller {
                     self.restart_current(position);
                     return;
                 }
-                self.pass_over(&title, &message, shape);
+                self.pass_over(&title, &message, shape, false);
             }
         }
     }
@@ -2027,6 +2030,7 @@ impl Controller {
     /// got to, a few times and a little further apart each time. If that doesn't bring it
     /// back and the server can't be reached, the song waits where it is and carries on when
     /// the server returns; if the server is there, the song is what's wrong and is passed over.
+    /// (A song the server says it no longer has isn't asked for again: only the server is.)
     fn reconnect(self: &Rc<Self>, token: u64, attempt: u32, song: &Song, message: String, shape: FaultShape) {
         const WAITS: [u64; 4] = [1, 2, 4, 8];
         let player = self.ui.global::<ui::Player>();
@@ -2040,7 +2044,7 @@ impl Controller {
         if attempt == 0 && self.renewed_since(self.playback.borrow().opened_with) {
             return self.retry_current(token);
         }
-        if let Some(&wait) = WAITS.get(attempt as usize) {
+        if shape != FaultShape::Unavailable && let Some(&wait) = WAITS.get(attempt as usize) {
             self.retry_timer.start(slint::TimerMode::SingleShot, Duration::from_secs(wait), move || {
                 with(|ctl| ctl.retry_current(token));
             });
@@ -2053,7 +2057,7 @@ impl Controller {
                     return;
                 }
                 match answer {
-                    Ok(_) | Err(ApiError::Server { .. }) => ctl.pass_over(&title, &message, shape),
+                    Ok(_) | Err(ApiError::Server { .. }) => ctl.pass_over(&title, &message, shape, shape == FaultShape::Unavailable),
                     Err(ApiError::Busy(seconds)) => ctl.wait_for_the_server(Duration::from_secs(seconds)),
                     Err(error) => {
                         diagnostics::music_connection_failed(&error);
@@ -2137,19 +2141,28 @@ impl Controller {
     }
 
     /// Gives up on the current song: says so, and moves to the next unless too many in a row
-    /// have failed or there is no next.
-    fn pass_over(self: &Rc<Self>, title: &str, message: &str, shape: FaultShape) {
+    /// have failed or there is no next. One that's `gone` (the server is there, and no longer has
+    /// it) says nothing of the next: of those, only once round the queue ends it, or so many
+    /// that it isn't the queue that is wrong (a server that has lost its music altogether).
+    fn pass_over(self: &Rc<Self>, title: &str, message: &str, shape: FaultShape, gone: bool) {
+        const GONE: usize = 100;
         journal::stop(Stopped::Error { fault: journal::Fault { place: journal::FaultPlace::Playback, shape } });
         let _way = self.way_in(Who::Nobody, What::Playing);
         self.ui.global::<ui::Player>().set_reconnecting(false);
-        let give_up = {
+        let (give_up, carry_on) = {
             let mut pb = self.playback.borrow_mut();
-            pb.failures += 1;
+            if gone { pb.gone += 1 } else { pb.failures += 1 }
             pb.reconnects = 0;
-            pb.failures >= 3 || pb.following().is_none()
+            let last = pb.following().is_none();
+            // (The last song: as at the end of any queue, more like it follows with Autoplay on.)
+            let carry_on = gone && last && pb.gone < GONE && self.settings.borrow().autoplay;
+            pb.autoplay_resume |= carry_on;
+            (last || pb.failures >= 3 || pb.gone >= pb.order.len().min(GONE), carry_on)
         };
         self.toast(format!("Couldn't play “{title}”. {message}"));
-        if give_up {
+        if carry_on {
+            self.load_autoplay();
+        } else if give_up {
             let mut pb = self.playback.borrow_mut();
             pb.link_sound.failed();
             pb.playing = false;
@@ -2320,12 +2333,13 @@ impl Controller {
         let asked_for = seed.id.clone();
         self.request(
             move |client| {
-                // Best match first: songs the server considers similar. If it has next to none:
+                // Best match first: songs the server considers similar, to the song or to its
+                // artist. If it has next to none:
                 // the same artist's, then the same genre's, then anything at all.
                 let fresh = |songs: Vec<Song>| -> Vec<Song> {
                     songs.into_iter().filter(|s| !known.contains(&*crate::ids::recording(&s.id))).collect()
                 };
-                let mut songs = fresh(client.similar_songs(&seed.id, 40).unwrap_or_default());
+                let mut songs = fresh(client.songs_like(&seed, 40).unwrap_or_default());
                 if songs.len() < 5 && !seed.artist.is_empty() {
                     songs.extend(fresh(client.top_songs(&seed.artist, 10).unwrap_or_default()));
                 }

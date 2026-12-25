@@ -100,7 +100,8 @@ pub enum Event {
     /// Everything queued in the engine has finished playing.
     Finished,
     /// `network` is whether fetching the track is what went wrong, as against playing it;
-    /// `silent`, whether that was its connection going silent (`Download::went_silent`).
+    /// `silent`, whether that was its connection going silent (`Download::went_silent`). With
+    /// `network`, the shape `Unavailable` says the server is there and no longer has the song.
     Failed { token: u64, message: String, unsupported: bool, network: bool, silent: bool, shape: FaultShape },
     /// The output device was (re)opened: how it's being driven, in words.
     Output { status: String, exclusive: bool, kind: SoundOutput },
@@ -1506,7 +1507,7 @@ fn open_deck(client: Client, request: TrackRequest, dir: &std::path::Path, inter
                 unsupported: false,
                 network: true,
                 silent: download.went_silent(),
-                shape: FaultShape::Connection,
+                shape: if download.gone() { FaultShape::Unavailable } else { FaultShape::Connection },
             })?;
             (Box::new(reader), Some(download))
         }

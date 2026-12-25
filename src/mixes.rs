@@ -91,7 +91,8 @@ impl Rules {
         let (_, played) = PLAYED[(self.played as usize).min(PLAYED.len() - 1)];
         let (_, added) = ADDED[(self.added as usize).min(ADDED.len() - 1)];
         let last = crate::added::parse_time(&song.played);
-        (genre.is_empty() || crate::search::fold(&song.genre).contains(&genre))
+        let fits = |name: &str| crate::search::fold(name).contains(&genre);
+        (genre.is_empty() || fits(&song.genre) || song.genres.iter().any(|tag| fits(&tag.name)))
             && song.user_rating >= self.rating
             && (!self.liked || crate::search::is_liked(song))
             && (self.from_year == 0 || song.year >= self.from_year)

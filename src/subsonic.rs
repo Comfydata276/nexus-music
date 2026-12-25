@@ -32,6 +32,8 @@ pub enum ApiError {
     Busy(u64),
     /// A song that was to go into a playlist is no longer in the library.
     SongGone,
+    /// The server is there and has no file for a song: it has gone, or gone under another ID.
+    NoFile,
     /// The server understood the request and refused it.
     Server { code: i64, message: String },
 }
@@ -69,6 +71,7 @@ impl fmt::Display for ApiError {
             ApiError::Network(m) => write!(f, "Can't reach the server. {m}"),
             ApiError::Lost => write!(f, "The server didn't answer."),
             ApiError::SongGone => write!(f, "One of the songs is no longer in your library."),
+            ApiError::NoFile => write!(f, "The server no longer has it."),
             ApiError::Busy(seconds) => write!(f, "Your music server has been asked for too much at once. Try again {}.", in_minutes(*seconds)),
             ApiError::Gateway(status) => write!(f, "Your music server isn't answering (HTTP status {status})."),
             ApiError::NotSubsonic(m) => {
@@ -1178,6 +1181,21 @@ impl Client {
             .song)
     }
 
+    /// Songs like `song`, each once: like the song itself, and where next to none are, like its
+    /// artist. (Aurral has nothing like a flow's own song, or one whose ID has passed on.)
+    pub fn songs_like(&self, song: &Song, count: u32) -> ApiResult<Vec<Song>> {
+        let mut songs = self.similar_songs(&song.id, count)?;
+        let artist = Some(&song.artist_id).filter(|id| !id.is_empty()).or(song.artists.first().map(|credit| &credit.id));
+        if songs.len() < 5 && let Some(artist) = artist.filter(|id| !id.is_empty()) {
+            match self.similar_songs(artist, count) {
+                Ok(more) => songs.extend(more),
+                Err(error) if songs.is_empty() => return Err(error),
+                Err(_) => {}
+            }
+        }
+        Ok(crate::ids::one_of_each(songs, |song| &song.id))
+    }
+
     /// Random songs, optionally from one genre.
     pub fn random_songs(&self, count: u32, genre: Option<&str>) -> ApiResult<Vec<Song>> {
         #[derive(Deserialize, Default)]
@@ -1421,7 +1439,7 @@ impl Client {
         }
         // A song whose file is gone, in Aurral's way (no Subsonic error, and not JSON).
         if status == 404 {
-            return Err(ApiError::Server { code: 70, message: "stream unavailable".into() });
+            return Err(ApiError::NoFile);
         }
         if !response.status().is_success() {
             return Err(ApiError::Network(format!("HTTP status {status}.")));

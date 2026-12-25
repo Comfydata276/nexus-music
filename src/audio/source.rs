@@ -22,7 +22,7 @@ use symphonia::core::io::MediaSource;
 
 use crate::asks::sound::SoundAt;
 use crate::songcache::Least;
-use crate::subsonic::Client;
+use crate::subsonic::{ApiError, Client};
 
 /// Reads further ahead of the download than this are served by a range request.
 const SIDE_THRESHOLD: u64 = 768 * 1024;
@@ -143,6 +143,8 @@ struct Shared {
     /// The try ended because its connection went silent: the no-bytes rule in `watch`, or the
     /// idle limit on the connection itself. Its retry is `after_silence` (PD1f).
     silent: AtomicBool,
+    /// The music server is there and no longer has the song.
+    gone: AtomicBool,
     /// This is a retry of a try of the same song that ended because its connection went
     /// silent. The server has by then been converting the song for `STALL_GIVE_UP` or more, so
     /// a conversion that still brings nothing at all is given `STALL_RESTART`, as files sent as
@@ -156,7 +158,10 @@ struct Shared {
 impl Shared {
     fn open(&self, range: Option<(u64, Option<u64>)>) -> Result<crate::asks::sound::Opened, String> {
         match &self.url {
-            Address::Music(url) => self.client.open_stream(url, range, IDLE).map_err(|e| e.to_string()),
+            Address::Music(url) => self.client.open_stream(url, range, IDLE).map_err(|e| {
+                self.gone.store(matches!(e, ApiError::NoFile), Ordering::Relaxed);
+                e.to_string()
+            }),
             Address::Sample(at) => at.open(range, IDLE),
         }
     }
@@ -245,6 +250,7 @@ impl Download {
             cancel: AtomicBool::new(false),
             trouble: AtomicBool::new(false),
             silent: AtomicBool::new(false),
+            gone: AtomicBool::new(false),
             after_silence,
             interrupt,
             seek_held: AtomicBool::new(false),
@@ -278,6 +284,11 @@ impl Download {
     /// Whether the try ended because its connection went silent (see `Shared::silent`).
     pub fn went_silent(&self) -> bool {
         self.shared.silent.load(Ordering::Relaxed)
+    }
+
+    /// Whether the server said it no longer has the song (see `Shared::gone`).
+    pub fn gone(&self) -> bool {
+        self.shared.gone.load(Ordering::Relaxed)
     }
 
     /// What went wrong fetching this track, in the words a person is told (P2): what a read
