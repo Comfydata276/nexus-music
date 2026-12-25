@@ -1306,11 +1306,12 @@ impl Controller {
 
     /// The rules of a mix changed (or it was made or deleted): keeps them, and has the mix
     /// and the row on Home that lists it made again.
-    fn rule_mixes_changed(self: &Rc<Self>, rule: u64) {
+    pub(crate) fn rule_mixes_changed(self: &Rc<Self>, rule: u64) {
         self.save_settings();
         crate::mixes::set_rules(self.settings.borrow().rule_mixes.clone());
         self.invalidate(&format!("mix:rule:{rule}"));
-        self.invalidate("home");
+        let rules = self.settings.borrow().rule_mixes.iter().find(|rules| rules.id == rule).cloned();
+        self.home_changed(|page| crate::pages::mix_changed(page, rule, rules.as_ref()));
         if self.current_route() == Some(Route::Mix(format!("rule:{rule}"))) {
             self.refresh();
         }

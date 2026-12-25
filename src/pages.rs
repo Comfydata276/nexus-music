@@ -649,6 +649,21 @@ pub(crate) fn opening_requests() -> PageData {
     PageData { title: "Requests".into(), request_page: true, local: true, action: "Find music".into(), empty: "Checking requests…".into(), ..Default::default() }
 }
 
+/// The mix made to `rules` as Home names it, or no longer names it (None: it was deleted). A new one
+/// joins the others when Home is read.
+pub(crate) fn mix_changed(home: &mut PageData, rule: u64, rules: Option<&crate::mixes::Rules>) {
+    let id = format!("rule:{rule}");
+    for shelf in &mut home.shelves {
+        shelf.cards.retain_mut(|card| {
+            if card.kind != Kind::Mix || card.id != id { return true; }
+            let Some(rules) = rules else { return false };
+            (card.title, card.subtitle) = (rules.name.clone(), rules.summary());
+            true
+        });
+    }
+    home.shelves.retain(|shelf| !shelf.cards.is_empty());
+}
+
 /// The page for one of the "Made for you" mixes.
 fn mix(id: &str) -> PageData {
     let made = crate::search::current().and_then(|index| crate::mixes::one(&index, id));

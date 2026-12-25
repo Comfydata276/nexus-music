@@ -3081,6 +3081,53 @@ fn home_stays_as_it_was_kept_when_requests_goes_off_and_no_server_answers() {
     stands(&rig, "at a start in Offline mode");
 }
 
+/// The rules of a mix changed with no server to read Home from: Home stays, with the mix under its
+/// new name, or without the one that was deleted; and it is read again when it is next opened.
+#[test]
+fn a_mix_changed_in_offline_mode_leaves_home_as_it_was_kept_but_for_that_mix() {
+    use crate::pages::{CardData, Kind, ShelfData};
+    const LISTS: &str = "/rest/getAlbumList2";
+    let rig = Rig::new(&[], &[]);
+    let ctl = &rig.ctl;
+    let mix = |id: &str, title: &str| CardData { kind: Kind::Mix, id: id.into(), title: title.into(), ..Default::default() };
+    let shelf = |name: &str, cards: Vec<CardData>| ShelfData { title: name.into(), cards, ..Default::default() };
+    let made = |cards| PageData { title: "Good evening".into(), shelves: vec![shelf("Made for you", cards), shelf("Recently played", vec![CardData { id: "a".into(), title: "Field".into(), ..Default::default() }])], ..Default::default() };
+    crate::controller::store_page(&ctl.pages_dir().unwrap().join(file_name("home")), &made(vec![mix("rule:7", "Evenings"), mix("rule:8", "Rain"), mix("on-repeat", "On repeat")]));
+    let shown = || {
+        rig.open(Route::Home);
+        rig.settle();
+        let view = ctl.ui.global::<ui::View>();
+        assert_eq!((ctl.current_route(), view.get_error().as_str(), view.get_loading()), (Some(Route::Home), "", false));
+        let page = ctl.page.borrow();
+        page.shelves.iter().map(|shelf| shelf.cards.iter().map(|card| card.title.clone()).collect::<Vec<_>>().join(", ")).collect::<Vec<_>>()
+    };
+    let rules = |id: u64, name: &str| crate::mixes::Rules { id, name: name.into(), size: 1, ..Default::default() };
+    ctl.settings.borrow_mut().rule_mixes = vec![rules(7, "Evenings"), rules(8, "Rain")];
+    ctl.set_offline_mode(true);
+    assert_eq!(shown(), ["Evenings, Rain, On repeat", "Field"]);
+
+    ctl.settings.borrow_mut().rule_mixes[0].name = "Late evenings".into();
+    ctl.rule_mixes_changed(7);
+    assert_eq!(shown(), ["Late evenings, Rain, On repeat", "Field"]);
+    ctl.settings.borrow_mut().rule_mixes.remove(1);
+    ctl.rule_mixes_changed(8);
+    assert_eq!(shown(), ["Late evenings, On repeat", "Field"]);
+    // On the disk too, for the next start.
+    ctl.cache.borrow_mut().clear();
+    assert_eq!(shown(), ["Late evenings, On repeat", "Field"]);
+
+    // With the server there it is read again at once, though it was drawn a moment ago.
+    ctl.client().unwrap().set_offline(false);
+    ctl.settings.borrow_mut().offline = false;
+    let asked = rig.asked(LISTS);
+    ctl.settings.borrow_mut().rule_mixes.clear();
+    ctl.rule_mixes_changed(7);
+    rig.open(Route::Home);
+    rig.until("Home read again", |_| rig.asked(LISTS) >= asked + 4);
+    rig.settle();
+    crate::mixes::set_rules(Vec::new());
+}
+
 /// An album that is half here plays from its open page, and a song before the one playing comes in:
 /// it joins the queue in its place, as when the page is read, and the mark stays on what plays.
 #[test]

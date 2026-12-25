@@ -3350,6 +3350,18 @@ impl Controller {
         }
     }
 
+    /// Something on Home changed here: `change` is made to what is kept of it, which is read again
+    /// when Home is next opened. Until that has come, it is what Home shows.
+    pub(crate) fn home_changed(&self, change: impl FnOnce(&mut PageData)) {
+        let key = Route::Home.cache_key();
+        let Some((_, mut page)) = self.cached_page(&key) else { return };
+        change(&mut page);
+        if let Some(dir) = self.pages_dir() {
+            store_page(&dir.join(file_name(&key)), &page);
+        }
+        self.remember(&key, Instant::now().checked_sub(FRESH_FOR).unwrap_or_else(Instant::now), page);
+    }
+
     // ---- the page cache ------------------------------------------------------------------------
 
     /// Folder for this server and account's cached pages.
