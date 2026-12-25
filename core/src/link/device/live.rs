@@ -465,7 +465,7 @@ struct Peer {
     // volume or position. Keep those projections until the next Full.
     confirming: Option<Against>,
     /// One-host mode: starts dropped unsent, to be resolved under their own press (4.6).
-    unresolved: Vec<(Nonce, Reply, Option<Adopt>)>,
+    unresolved: Vec<(Nonce, Reply, Option<Tapped>)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -547,7 +547,7 @@ struct Sent {
     /// Jump), which is resolved once with words and the offer when it does not get through
     /// (4.6), and what was tapped.
     starts: bool,
-    tapped: Option<Adopt>,
+    tapped: Option<Tapped>,
     /// The exact state quoted in the request.
     against: Option<Against>,
     /// The version the receiver carries this command out from, when it is not `against`: a PC
@@ -890,9 +890,26 @@ impl PressAction {
     }
 
     /// What was tapped, for the offer to play it here.
-    fn tapped(&self) -> Option<Adopt> {
-        match self {
-            Self::Command(Command::PlayThis(adopt), _) => Some(adopt.clone()),
+    fn tapped(&self) -> Option<Tapped> {
+        self.command().and_then(Tapped::of)
+    }
+}
+
+/// What the person tapped in a start aimed at the host, for the offer to play it here (4.6).
+/// A plain Play names nothing: its offer plays the song the screen shows.
+#[derive(Debug, Clone)]
+enum Tapped {
+    /// A song, album or list of the library.
+    List(Adopt),
+    /// A song of the host's queue: its place among those to come, and which it is.
+    Queued { at: u64, id: String },
+}
+
+impl Tapped {
+    fn of(command: &Command) -> Option<Self> {
+        match command {
+            Command::PlayThis(adopt) => Some(Self::List(adopt.clone())),
+            Command::Jump { at, id } => Some(Self::Queued { at: *at, id: id.clone() }),
             _ => None,
         }
     }
@@ -2545,7 +2562,7 @@ impl LiveDevice {
             return out;
         }
         if command == Command::Play && self.peer(target).is_none_or(|peer| peer.painted_chain(Some(song.shown), turn.now_ms).is_none())
-            && self.host_cannot_start(target, nonce, turn.now_ms)
+            && self.host_cannot_start(target, nonce, None, turn.now_ms)
         {
             self.refused_at_intake(target);
             self.press_outcomes.push(peer_press_refused(target, nonce, PressRefusalReason::RemoteStartUnavailable, true));
@@ -2583,20 +2600,22 @@ impl LiveDevice {
             return Vec::new();
         }
         let starting = matches!(press, Press::Play(true) | Press::Toggle | Press::Jump(_));
+        // The row tapped, also in a view too old to send it from.
+        let tapped = || view.and_then(|view| press.command(&view.player)).as_ref().and_then(Tapped::of);
         let Some(target) = target.filter(|peer| self.authorized(*peer, turn)) else {
             // One-host mode: a start with no host to send it to is resolved under its own press.
-            self.unsendable(nonce, Reply::NotDelivered, starting);
+            self.unsendable(nonce, Reply::NotDelivered, starting, tapped());
             self.refuse_missing_selection(view.map(|view| view.peer).or(target), nonce, true);
             return vec![LiveEffect::Say(words::NOT_HERE.into())];
         };
         if let Some(view) = view.filter(|view| view.peer != target) {
-            self.unsendable(nonce, Reply::Refused, starting);
+            self.unsendable(nonce, Reply::Refused, starting, tapped());
             self.record_press_refusal(Some(view.peer), nonce, PressRefusalReason::SelectionChanged, true);
             return vec![LiveEffect::Say(words::STEERING_VIEW_CHANGED.into())];
         }
         let after_press = (press.follows_playback() || matches!(press, Press::Jump(_)))
             && self.peer(target).and_then(Peer::press_predecessor).is_some();
-        if starting && !after_press && self.host_cannot_start(target, nonce, turn.now_ms) {
+        if starting && !after_press && self.host_cannot_start(target, nonce, tapped(), turn.now_ms) {
             // The host's trouble line already tells the person why this Play cannot be sent.
             self.press_outcomes.push(peer_press_refused(target, nonce, PressRefusalReason::RemoteStartUnavailable, true));
             return Vec::new();
@@ -2624,7 +2643,7 @@ impl LiveDevice {
         };
         let Some(command) = command else {
             // (A Play to a player already playing has nothing to resolve.)
-            self.unsendable(nonce, Reply::Refused, starting && !matches!(press, Press::Play(true)));
+            self.unsendable(nonce, Reply::Refused, starting && !matches!(press, Press::Play(true)), tapped());
             let reason = match view {
                 Some(view) if view.stale || matches!(press, Press::Toggle) => PressRefusalReason::OlderView,
                 Some(_) if matches!(press, Press::Jump(_) | Press::Remove(_) | Press::Move(..)) => PressRefusalReason::InvalidInput,
@@ -2717,7 +2736,7 @@ impl LiveDevice {
         let bounded = action.take_wait_until().is_some();
         if !self.authorized(target, turn) {
             self.refused_at_intake(target);
-            self.unsendable(nonce, Reply::NotDelivered, starting);
+            self.unsendable(nonce, Reply::NotDelivered, starting, action.tapped());
             self.record_press_refusal(Some(target), nonce, PressRefusalReason::SelectionChanged, true);
             // F16: a bounded take says why, about its host, and keeps the reason; a take's end (M7).
             match self.peer(target).map(|peer| peer.name.clone()).filter(|_| bounded) {
@@ -2773,7 +2792,7 @@ impl LiveDevice {
             let name = peer.name.clone();
             peer.end_run();
             peer.last_press = None;
-            self.unsendable(nonce, Reply::Refused, starting);
+            self.unsendable(nonce, Reply::Refused, starting, action.tapped());
             self.record_press_refusal(Some(target), nonce, PressRefusalReason::QueueFull, true);
             if bounded {
                 self.say_take_end(Some(nonce), None, full, target.device, &name, crate::link::notice::Reason::here("queue-full"), &mut out);
@@ -3301,7 +3320,7 @@ impl LiveDevice {
 
     fn ask_selection(&mut self, command: Command, purpose: Purpose, nonce: Nonce, turn: &LiveTurn<'_>) -> Vec<LiveEffect> {
         let Some(target) = self.selected_peer() else {
-            self.unsendable(nonce, Reply::NotDelivered, starts(&command));
+            self.unsendable(nonce, Reply::NotDelivered, starts(&command), Tapped::of(&command));
             self.refuse_missing_selection(None, nonce, true);
             return vec![LiveEffect::Say(words::NOT_HERE.into())];
         };
@@ -3448,10 +3467,7 @@ impl LiveDevice {
             _ => None,
         };
         let (starts, tapped) = match &ask {
-            LiveAsk::Do { command, .. } => (starts(command), match command {
-                Command::PlayThis(adopt) => Some(adopt.clone()),
-                _ => None,
-            }),
+            LiveAsk::Do { command, .. } => (starts(command), Tapped::of(command)),
             LiveAsk::Look(_) => (false, None),
         };
         let next = matches!(ask, LiveAsk::Do { command: Command::Next, .. });

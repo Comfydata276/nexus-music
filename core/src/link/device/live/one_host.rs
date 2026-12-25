@@ -67,7 +67,7 @@ pub(super) struct HostSide {
 pub const STOP_RETRY_MS: u64 = 1_000;
 
 /// The offer taken (4.6): the deliberate start made here, and what to play. None: this
-/// device's own player, as for a plain Play.
+/// device's own player, where nothing is known of the host's queue.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct OfferTaken {
     pub act: Act,
@@ -82,7 +82,7 @@ pub(super) struct PressNotice {
     notice: Notice,
     words: Option<String>,
     /// What was tapped, for the offer to play it here; none for a plain Play.
-    tapped: Option<Adopt>,
+    tapped: Option<Tapped>,
     /// When the words were first seen on a poll: they go fifteen seconds later.
     since_ms: Option<u64>,
 }
@@ -91,7 +91,8 @@ pub(super) struct PressNotice {
 /// ruling of 1 Dec, W20 walk 3).
 pub const TROUBLE_MS: u64 = 15_000;
 
-/// What the offer plays here: what was tapped, or (none) this device's own player.
+/// What the offer plays here, starting at `index`: what was tapped, or for a plain Play the song
+/// the screen shows, and what comes after it.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct OfferPlay {
     pub songs: Vec<String>,
@@ -148,8 +149,8 @@ pub struct HostView {
     /// The line under the controls for a press that did not get through, and its action.
     pub trouble: String,
     pub offer: String,
-    /// What taking the offer plays here: what was tapped; none for a plain Play (this
-    /// device's own player).
+    /// What taking the offer plays here ([`OfferPlay`]); none is this device's own player,
+    /// where nothing is known of the host's queue.
     pub offer_play: Option<OfferPlay>,
     /// The muted line in Settings, when the server does not judge.
     pub settings: String,
@@ -324,7 +325,7 @@ impl LiveDevice {
     }
 
     /// The person took the offer (4.6): a deliberate start here, the words go, and what to
-    /// play: what was tapped, or (None) this device's own player. None when no offer is shown.
+    /// play ([`OfferPlay`]). None when no offer is shown.
     pub fn host_take_offer(&mut self, now_ms: u64) -> Option<OfferTaken> {
         let side = self.host.as_ref()?;
         if !side.rule.as_ref().is_some_and(|rule| rule.offer()) {
@@ -337,11 +338,50 @@ impl LiveDevice {
             .and_then(|peer| peer.outgoing.as_ref()).filter(|sent| sent.starts).map(|sent| sent.id.nonce);
         self.press_outcomes.offer_taken = out.into_iter().chain([press]).collect();
         let shown = side.trouble.borrow().clone()?;
+        // (Before the start: this device is shown from then, and the host's queue let go.)
+        let play = self.offer_play(&shown);
         let act = self.activated(true, false, now_ms)?;
-        let play = shown.tapped.map(|adopt| OfferPlay {
-            songs: adopt.songs, index: adopt.index, queued: adopt.queued, position: adopt.position, context: adopt.context,
-        });
         Some(OfferTaken { act, play })
+    }
+
+    /// What the offer of `shown` plays here: a list of the library as it was tapped, else the
+    /// host's queue as it is on the screen.
+    fn offer_play(&self, shown: &PressNotice) -> Option<OfferPlay> {
+        let adopt = match &shown.tapped {
+            Some(Tapped::List(adopt)) => adopt.clone(),
+            Some(Tapped::Queued { at, id }) => self.kept_queue(shown.notice.host, Some((*at, id)))?,
+            None => self.kept_queue(shown.notice.host, None)?,
+        };
+        Some(OfferPlay { songs: adopt.songs, index: adopt.index, queued: adopt.queued, position: adopt.position, context: adopt.context })
+    }
+
+    /// `host`'s queue as last heard here, which is what the screen shows: from the song playing
+    /// there and the place last heard in it, or from the start of the song tapped (`from`: its
+    /// place among those to come, and its ID). It ends where a Full does: 200 songs to come, or
+    /// fewer. A song tapped that the kept queue no longer has is played alone, never another
+    /// one in its place. None: nothing was heard of the queue, or nothing is in it.
+    fn kept_queue(&self, host: DeviceId, from: Option<(u64, &String)>) -> Option<Adopt> {
+        let kept = self.selection.as_ref().filter(|selection| selection.device == host)
+            .and_then(|selection| selection.last_view.as_ref()).map(|view| &view.player.full);
+        let alone = |id: &String| Adopt::fitted(std::slice::from_ref(id), 0, 0, 0.0, "").map(|(adopt, _)| adopt);
+        let Some(kept) = kept else { return from.and_then(|(_, id)| alone(id)) };
+        let now = kept.now.as_slice();
+        let songs: Vec<_> = now.iter().chain(&kept.queue).collect();
+        let (start, position) = match from {
+            None if now.is_empty() => return None,
+            None => (0, kept.position),
+            Some((at, id)) => {
+                let shown = usize::try_from(at).ok().and_then(|at| at.checked_add(now.len()))
+                    .filter(|at| songs.get(*at).is_some_and(|song| song.id == *id));
+                match shown.or_else(|| songs.iter().position(|song| song.id == *id)) {
+                    Some(start) => (start, 0.0),
+                    None => return alone(id),
+                }
+            }
+        };
+        let queued = songs[start + 1..].iter().take_while(|song| song.queued).count();
+        let ids: Vec<String> = songs[start..].iter().map(|song| song.id.clone()).collect();
+        Adopt::fitted(&ids, 0, queued, position, &kept.context).map(|(adopt, _)| adopt)
     }
 
     /// The stopping rule, asked without acting (4.4): the activation the word has stopped.
@@ -693,7 +733,7 @@ impl LiveDevice {
     /// controls. `starts`: Play, or a tapped song or list. Steer mode: nothing.
     /// Only the person's newest press is resolved on screen; a resolution that is not a
     /// trouble removes the words only if they were this press's.
-    pub(super) fn resolved_press(&self, press: Nonce, host: DeviceId, reply: Reply, starts: bool, tapped: Option<Adopt>) {
+    pub(super) fn resolved_press(&self, press: Nonce, host: DeviceId, reply: Reply, starts: bool, tapped: Option<Tapped>) {
         let Some(side) = self.host.as_ref() else { return };
         // "Isn't answering" is said once for a press: at five seconds, or when the press's own
         // time limit ends, whichever comes first (C36). Its words then end after TROUBLE_MS.
@@ -719,7 +759,7 @@ impl LiveDevice {
         // host it has replaced and the offer would duplicate its music (LATER 7). Nothing is
         // said. A tapped song keeps its words and its offer (it is different music), and so
         // does a host holding paused music (the offer is the person's way to play).
-        let duplicate = tapped.is_none()
+        let duplicate = !matches!(tapped, Some(Tapped::List(_)))
             && side.rule.as_ref().is_some_and(|rule| rule.shown() == Shown::Here && rule.state().sounding);
         if starts && reply != Reply::Done && (duplicate || self.take_under_way()) {
             return;
@@ -750,7 +790,7 @@ impl LiveDevice {
 
     /// A start that could not even be queued for the host (no host reachable, a view of
     /// another device): resolved under its own press at once.
-    pub(super) fn unsendable(&self, press: Nonce, reply: Reply, starts: bool) {
+    pub(super) fn unsendable(&self, press: Nonce, reply: Reply, starts: bool, tapped: Option<Tapped>) {
         if !starts || !self.one_host_mode() {
             return;
         }
@@ -760,13 +800,13 @@ impl LiveDevice {
         }).or_else(|| self.selection.as_ref().map(|selection| selection.device));
         if let Some(host) = host {
             self.note_press(press, true);
-            self.resolved_press(press, host, reply, true, None);
+            self.resolved_press(press, host, reply, true, tapped);
         }
     }
 
     /// A paused host that says it cannot be started from elsewhere: the words and the offer at
     /// once, and nothing is sent (3.1).
-    pub(super) fn host_cannot_start(&self, target: LivePeer, press: Nonce, now_ms: u64) -> bool {
+    pub(super) fn host_cannot_start(&self, target: LivePeer, press: Nonce, tapped: Option<Tapped>, now_ms: u64) -> bool {
         let (Some(side), Some(rule)) = (self.host.as_ref(), self.host_rule()) else { return false };
         let Some(heard) = self.peer(target).and_then(|peer| peer.state.as_ref()).filter(|heard| heard.fresh(now_ms)) else { return false };
         let Some(notice) = rule.before_start(target.device, heard.state.can_start.unwrap_or(true), heard.state.playing) else { return false };
@@ -778,7 +818,7 @@ impl LiveDevice {
                 format!("{} can't be started from here. Open Nexus Music there and try again.", peer.name)
             }
         });
-        *side.trouble.borrow_mut() = Some(PressNotice { press, notice, words, tapped: None, since_ms: None });
+        *side.trouble.borrow_mut() = Some(PressNotice { press, notice, words, tapped, since_ms: None });
         true
     }
 
@@ -1076,9 +1116,7 @@ impl LiveDevice {
             Some(shown) => {
                 let name = name_of(shown.notice.host).unwrap_or_default();
                 let offer = if rule.offer() { words::play_on_this(self.here).to_string() } else { String::new() };
-                let play = shown.tapped.map(|adopt| OfferPlay {
-                    songs: adopt.songs, index: adopt.index, queued: adopt.queued, position: adopt.position, context: adopt.context,
-                });
+                let play = self.offer_play(&shown);
                 (shown.words.unwrap_or_else(|| words::trouble(shown.notice.trouble, &name)), offer, play)
             }
             None => (String::new(), String::new(), None),
