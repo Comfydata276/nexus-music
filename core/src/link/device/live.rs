@@ -27,6 +27,8 @@ use crate::{
 
 mod applied;
 use applied::AppliedVolume;
+mod end_look;
+use end_look::EndLooked;
 mod player_facts;
 mod window;
 pub use window::{ClockShown, KEPT_FULL_MS, KeptFull, WindowClock};
@@ -439,6 +441,8 @@ struct Peer {
     notice_look_owed: Option<u64>,
     /// A Full refresh for the selected peer after a command or one-host reselection.
     look_owed: Option<LookOwed>,
+    /// One-host mode: this round of the song has had its look past the end (`end_look.rs`).
+    end_looked: Option<EndLooked>,
     /// An absolute receipt acknowledged delivery without saying what level was applied.
     volume_read_at: Option<u64>,
     /// After an answered command: whether the steered device should end up playing (Play, or
@@ -3088,6 +3092,7 @@ impl LiveDevice {
                 if !steer {
                     return one_host_look_at(target, want, now_ms).into_iter()
                         .chain((want == Want::Full).then(|| target.trailing_volume_at()).flatten())
+                        .chain((Some(peer) == selected).then(|| target.end_look_at(now_ms)).flatten())
                         .min().map(|at| (peer, want, at.max(ask_at)));
                 }
                 let ordinary = steer_look_at(target, want, now_ms);
@@ -3347,6 +3352,8 @@ impl LiveDevice {
         });
         let attempts_volume_read = matches!(ask, LiveAsk::Look(Want::Full))
             && peer.trailing_volume_at().is_some_and(|due| due <= turn.now_ms);
+        let end_looked = (!steer && selected && matches!(ask, LiveAsk::Look(Want::Full)))
+            .then(|| peer.past_end(turn.now_ms)).flatten();
         let (slot, last) = if purpose.reads() {
             (&mut peer.look, &mut peer.last_read)
         } else {
@@ -3366,6 +3373,9 @@ impl LiveDevice {
         if let LiveAsk::Look(want) = ask {
             peer.last_look = Some((turn.now_ms, want));
             peer.discovery_prompted = false;
+            if end_looked.is_some() {
+                peer.end_looked = end_looked;
+            }
             if steer && want != Want::Queue {
                 peer.last_look_sent_ms = Some(turn.now_ms);
                 peer.notice_look_owed = None;
@@ -4370,6 +4380,7 @@ impl LiveDevice {
             if state.speaks == speaks {
                 peer.applied.saw_full(state.against);
             }
+            peer.end_heard(&full);
             peer.confirming = None;
             Some(RemoteView {
                 peer: id, against: state.against, can_set_volume: state.can_set_volume, stale: false,
@@ -5537,7 +5548,7 @@ impl Peer {
         Self {
             name: place.name.as_str().into(), device_name: place.name.as_str().into(), device: place.device, kind: place.kind, applied: AppliedVolume::default(), player_facts: PlayerFacts::default(), same_song_since: None, confirmed: None, run: None, last_press: None,
             incoming: AskWindow::default(), incoming_reads: AskWindow::default(), last_sent: 0,
-            last_read: 0, last_look: None, discovery_prompted: false, last_look_sent_ms: None, notice_look_owed: None, look_owed: None, volume_read_at: None, expect: None, outgoing: None, look: None, pressed: VecDeque::new(), changed_press: None, notice: None, state: None, confirming: None,
+            last_read: 0, last_look: None, discovery_prompted: false, last_look_sent_ms: None, notice_look_owed: None, look_owed: None, end_looked: None, volume_read_at: None, expect: None, outgoing: None, look: None, pressed: VecDeque::new(), changed_press: None, notice: None, state: None, confirming: None,
             display: None, full_wait: None, full_delays: VecDeque::new(), last_volume: None, unresolved: Vec::new(),
         }
     }

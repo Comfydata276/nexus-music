@@ -90,6 +90,12 @@ impl Peer {
         self.player_facts.sound.as_ref().filter(|fact| fact.at(version, now_ms))?.value
     }
 
+    /// The sound last heard of, and when.
+    pub(super) fn heard_sound(&self, version: Against, now_ms: u64) -> Option<(SoundSample, u64)> {
+        let fact = self.player_facts.sound.as_ref().filter(|fact| fact.at(version, now_ms))?;
+        fact.value.map(|sample| (sample, fact.heard_ms))
+    }
+
     pub(super) fn sent_player_facts(&mut self, player: Option<&PlayerApplied>, now_ms: u64) {
         let Some(player) = player else { return };
         if let Some(sound) = player.sound {
