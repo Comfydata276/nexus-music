@@ -4356,7 +4356,7 @@ fn the_report_of_an_import_names_the_playlist_that_failed_and_dates_the_others()
     let ctl = &rig.ctl;
     let list = |name: &str, id: &str, found: usize, added: usize, failed: &str| ListReport {
         name: name.into(), playlist: id.into(), total: 4, found, added, failed: failed.into(),
-        dated: (0..added).map(|n| (format!("s{n}"), 1_700_000_000)).collect(), ..Default::default()
+        dated: (0..added).map(|n| (format!("s{n}"), 1_700_000_000 + n as i64)).collect(), ..Default::default()
     };
     ctl.import_finished(Ok(vec![
         list("First", "p", 4, 4, ""), list("Second", "", 3, 0, "The server didn't answer."), list("Third", "q", 4, 2, "The server didn't answer."),
@@ -4364,8 +4364,18 @@ fn the_report_of_an_import_names_the_playlist_that_failed_and_dates_the_others()
     let page = ctl.import_report.borrow().clone().unwrap();
     assert_eq!(page.notice, "Not brought over: “Second”. The server didn't answer. Brought over only in part: “Third”. The server didn't answer.");
     assert_eq!(page.lead[0].cards.iter().map(|card| card.subtitle.as_str()).collect::<Vec<_>>(),
-        ["4 of 4 songs found", "Not brought over", "Only 2 of 4 songs added"]);
+        ["4 of 4 songs found", "Not brought over", "2 added, then it stopped"]);
     assert_eq!(ctl.ui.global::<ui::View>().get_notice(), page.notice);
+    // What came over has its date on Spotify, whole playlist or not.
+    let dates = |id: &str| ctl.added.borrow().dates(id, &["s0", "s1", "s2", "s3"].map(song));
+    assert_eq!(dates("p"), [0, 1, 2, 3].map(|n| 1_700_000_000 + n));
+    assert_eq!(dates("q")[..2], [1_700_000_000, 1_700_000_001]);
+
+    // A playlist that was there with three of its songs, and got one of the other two: only that one
+    // is this import's.
+    ctl.import_finished(Ok(vec![ListReport { existed: true, total: 5, ..list("Third", "q", 5, 1, "The server didn't answer.") }]), None);
+    let page = ctl.import_report.borrow().clone().unwrap();
+    assert_eq!(page.lead[0].cards[0].subtitle, "1 added, then it stopped");
 }
 
 /// Core holds the music sign-in as refused (or no longer), as the sign-in's component says it.
