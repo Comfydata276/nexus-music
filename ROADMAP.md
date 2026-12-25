@@ -19,8 +19,9 @@ and 25 December 2026; what has changed since is not tried again by itself.
       the search box. Also when the server or Aurral is away for a while, when an answer is lost,
       and when the app is ended right after a press. What arrives disturbs neither the song that
       plays nor a download that is running.
-- [ ] The rest of asking: taking a request back with Offline mode on, two people asking for the
-      same music, and an album that is only partly here.
+- [ ] The rest of asking: two people asking for the same music, an album that is only partly here,
+      and Offline mode, which takes the Requests page away, so that nothing can be asked for or
+      taken back until it is off.
 - [ ] Beside it: artists you might like, similar artists and an artist's popular songs and story,
       30 seconds of a song that isn't here, and deciding on a file that needs a check.
 - [x] The installer, and 0.x updating itself to 1.x: what 0.x has stays, 1.x says that it starts
@@ -102,11 +103,25 @@ and 25 December 2026; what has changed since is not tried again by itself.
       no lyric reader isn't asked, and nothing is said of it. For a downloaded song whose lyrics
       were never opened, in Offline mode the page says that none are kept on this PC and that the
       server can't be asked, and opened again once it is off it has them.
-- [ ] The rest of lyrics: all the songs that a line is in, a typing mistake in it, words that Aurral
-      has from the internet, searching for them in Offline mode or while music comes in, and the
-      lyrics page when the server goes and comes back.
-- [ ] More than one device: playing on another and steering it, "Continue here", and the choices
-      that follow an account.
+- [x] More of lyrics: all the songs that a line is in are found, also with one typing mistake in it,
+      by words that Aurral has from the internet, and while music comes in, when the open results
+      stay as they are. In Offline mode nothing is found that way and the server isn't asked. The
+      lyrics page says when it couldn't ask, and has the words by itself once the server is back.
+      (Not if the lyrics were all that failed and the music is paused: then the page has to be
+      opened again.)
+- [ ] The rest of lyrics: words that are slow to come, and in Offline mode a song that has none.
+- [x] What a song's file holds: "Song details" says the kind, kHz, kbps and, where it has them, the
+      bits of FLAC, MP3 and M4A, Apple Lossless too, some minutes after the server has read the
+      library. The line under the song that plays says what arrives: with a limit of 192 kbps an MP3
+      of 192, one of 160 for a song of a low sample rate, and the file as it is where it is within
+      the limit. A song downloaded at 192 says so in Offline mode. (Tried in the Windows app. The
+      phone app has it too, and there it is still to be tried.)
+- [ ] The rest of what a file holds: a song whose file is replaced by a better one.
+- [x] One song on repeat on the phone, followed on the PC: it is shown as playing in every round.
+      (After repeat was switched off, the PC showed the next song some 8 seconds late. The phone's
+      half of that is changed since, and still to be tried.)
+- [ ] The rest of more than one device: playing on another and steering it, "Continue here", and the
+      choices that follow an account.
 - [x] Jams: hosting one, and guests in their browser: they see each song's cover, also one that is
       only on the web, find songs and add them, and the host's PC plays them; a song already waiting
       is said to be, results that are too old are looked for again, music that only waits as a
@@ -131,7 +146,12 @@ and 25 December 2026; what has changed since is not tried again by itself.
       switched off, a full disk, its own damaged data put back from a night's copy, Aurral put back
       from an older copy (who can't play then is put right on the admin page), and that no name,
       email address or password is in its log.
-- [ ] All of it with a library of many thousands of songs.
+- [x] With a library of 10,000 made-up songs: typing in the search while the library is read again,
+      and turning the wheel on the page of an artist with over 100 songs on offer, both
+      quick. The server, tried by itself, reads such a library, its lyrics and what its files hold.
+- [ ] The rest of it with a library of many thousands of songs, among it: the first sign-in, pages
+      and covers, playing while the library is read again and the memory that takes, long playlists,
+      thousands of downloads, and starting with all of it in the queue.
 
 Open from 0.x:
 
