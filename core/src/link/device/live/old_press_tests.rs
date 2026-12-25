@@ -139,6 +139,19 @@ fn a_carried_start_that_has_claimed_is_stopped_only_by_a_word_that_saw_the_claim
     assert_eq!(turn(&mut host).map(|(stop, _)| stop.act), Some(act));
 }
 
+/// Paused before it sounded: it is not playing, so the news has nothing to stop.
+#[test]
+fn a_carried_start_paused_since_is_left_as_it_is() {
+    let mut host = paused_pc();
+    let act = carried(&mut host, &phone(), jump());
+    host.player.facts.playing = false;
+    host.device.host_paused();
+    let seen = host.seq;
+    host.word(elsewhere(&phone()), seen);
+    assert!(turn(&mut host).is_none());
+    assert_eq!(host.act(), Some(act));
+}
+
 /// A press on the device itself still argues its case: it sounds, and the judge decides.
 #[test]
 fn a_press_made_here_does_not_give_way() {

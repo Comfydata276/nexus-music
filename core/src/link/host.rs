@@ -12,6 +12,20 @@
 //! line, which decides the commands carried out and the stopping; and **shown**, what the
 //! device shows and where its presses go, which is the authority's host except nobody in the
 //! car and nobody with no word. No tap sets either.
+//!
+//! **A start carried out for another device** (L28; it changes what b5 and b9 come to). A
+//! device that slept reads what waited for it in the order it was sent: a press for the host,
+//! then the news that somebody else has had the music since. The press is carried out, for the
+//! newest word still names this device, and as the later start it would win at the judge and
+//! take the music back. So such a start gives way: from the word it was carried out under until
+//! its claim is handed to the line, the first word that names somebody else stops it, before it
+//! has claimed anything. Once the claim is out the ordinary rule holds, since the judge may
+//! have given this device the music by then, and a stop would leave both silent. A press made
+//! on this device argues its case as ever, and so does a move put here. The judge is unchanged.
+//!
+//! The price: when a press for the host and a start elsewhere come close together, the start
+//! elsewhere can win though the press was the later. What is left: a device that wakes, carries
+//! the press out and claims it before the other has sounded still takes the music, as b5 says.
 
 use std::collections::VecDeque;
 
@@ -283,6 +297,9 @@ struct Playing {
     holding: bool,
     /// Started to sound and not paused since (C26): a start under way counts as its own.
     under_way: bool,
+    /// Carried out for another device, not claimed or paused since: the number of the word it was
+    /// carried out under. A newer one that names somebody else stops it (L28).
+    gives_way_after: Option<u64>,
 }
 
 impl Playing {
@@ -506,6 +523,8 @@ impl Rule {
         // A naming lasts only while its line does (C62).
         if let Some(play) = self.play.as_mut() {
             play.naming_ended(now_ms);
+            // Words are told apart by number on one line only.
+            play.gives_way_after = None;
         }
         // A replacement that closed before the judge spoke cannot change the held view.
         if let Some(word) = old.newest {
@@ -529,7 +548,7 @@ impl Rule {
         }
         self.play = Some(Playing {
             act, started_ms, deliberate, pressed_here: true, named_since: None, had: false, gave: false,
-            sounding: false, holding: paused, under_way: !paused,
+            sounding: false, holding: paused, under_way: !paused, gives_way_after: None,
         });
         if paused || self.reported {
             self.owe();
@@ -543,6 +562,15 @@ impl Rule {
         self.activate(act, started_ms, deliberate, paused);
         if let Some(play) = self.play.as_mut() {
             play.pressed_here = false;
+        }
+    }
+
+    /// The start just carried out was another device's press for the host, not a move: until it
+    /// is claimed, it gives way to the first news that somebody else has the music (L28).
+    pub fn gives_way(&mut self) {
+        let under = self.newest().map(|word| word.n);
+        if let Some(play) = self.play.as_mut() {
+            play.gives_way_after = under;
         }
     }
 
@@ -575,6 +603,8 @@ impl Rule {
     pub fn paused(&mut self) {
         if let Some(play) = self.play.as_mut() {
             play.under_way = false;
+            // Paused, it takes the music from nobody: there is nothing to stop.
+            play.gives_way_after = None;
             if play.sounding || play.holding {
                 play.sounding = false;
                 play.holding = false;
@@ -712,6 +742,9 @@ impl Rule {
         let state = self.state();
         self.reported = state.act.is_some();
         self.claimed = state.claims();
+        if self.claimed && let Some(play) = self.play.as_mut() {
+            play.gives_way_after = None;
+        }
         Some(state)
     }
 
@@ -761,12 +794,19 @@ impl Rule {
     /// from the line client's record as it stands now. An unwritten claim defers a stop.
     /// When a word names a host, the deferral is bounded to limit overlap. Under Nobody,
     /// the recovered claim can wait for the write without silencing the only player.
+    ///
+    /// A start carried out for another device needs no claim to be stopped (L28). A host whose
+    /// line is down (`away`) does not stop it: that seat is open to whoever plays.
     pub fn due(&self, latest_claim: LatestClaim<'_>) -> Option<Stop> {
         let play = self.play?;
         let current = self.line.as_ref()?;
         let word = current.newest.as_ref()?;
         let stop = Stop { act: play.act, holding: play.holding && !play.sounding, lost: play.lost() };
-        if play.sounding && word.device.is_some_and(|host| Some(host) != self.me)
+        let elsewhere = word.device.is_some_and(|host| Some(host) != self.me);
+        if elsewhere && !word.away && play.gives_way_after.is_some_and(|under| word.n > under) {
+            return Some(stop);
+        }
+        if play.sounding && elsewhere
             && latest_claim(current.id, play.act, ClaimHold::GiveWay) == Some(0)
         {
             return Some(stop);

@@ -658,6 +658,11 @@ impl LiveDevice {
         {
             // Carried out for another device: if it loses, nobody here asked (C56).
             rule.activate_carried(act, admitted_ms, deliberate, paused);
+            // A press for the host may be an old one, read on waking (L28). A move is not: it
+            // is made while the word names the giver, whose words go on coming.
+            if !matches!(command, Command::Adopt(_) | Command::AdoptPaused(_)) {
+                rule.gives_way();
+            }
             // An `adopt` carried out is a move taken here: it must sound by its deadline.
             if matches!(command, Command::Adopt(_)) && let Some(side) = self.host.as_mut() {
                 // The sound is due 20 s after the loading began.

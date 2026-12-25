@@ -783,6 +783,23 @@ fn a_carried_start_that_loses_was_not_lost_here() {
     assert_eq!(rule.turn(&latest), Some(Stop { act: act(9), holding: false, lost: false }));
 }
 
+/// L28: a start carried out for another device gives way to a newer word only, and only on the
+/// line it was carried out on.
+#[test]
+fn a_carried_start_gives_way_to_a_newer_word_on_its_own_line() {
+    let mut rule = judged();
+    hear(&mut rule, line(1), word(2, Some((ME, 8)), 0), 0);
+    rule.activate_carried(act(9), 1_000, false, false);
+    rule.gives_way();
+    assert_eq!(rule.turn(&latest), None);
+    let mut other = rule.clone();
+    hear(&mut rule, line(1), word(3, Some((TABLET, 4)), 0), 1_100);
+    assert_eq!(rule.turn(&latest), Some(Stop { act: act(9), holding: false, lost: false }));
+    other.heard(Heard::Ready(line(2)), 1_050);
+    hear(&mut other, line(2), word(3, Some((TABLET, 4)), 0), 1_100);
+    assert_eq!(other.turn(&latest), None, "on another line it argues its case");
+}
+
 /// C62, x18's record (A3-c4-nohold): word n 86 names the phone, n 88 names this PC under its
 /// take (190 ms), n 90 names the phone again. The take had the music for 190 ms only: lost,
 /// and said.

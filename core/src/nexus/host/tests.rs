@@ -934,6 +934,8 @@ fn b4_an_activation_that_once_lost_takes_an_empty_seat() {
     rig.told('B', Some('A'), 0);
 }
 
+/// The judge's side only: a device that reads that C has the music before it has claimed its
+/// own late start now stops by itself, and reports none (L28, `link/host.rs`).
 #[test]
 fn b5_a_command_carried_out_late_takes_the_seat() {
     let mut rig = Rig::hosted("AC", 'A', s(10));
@@ -969,6 +971,7 @@ fn b8_a_take_across_a_restart_completes_when_it_sounds() {
     rig.exactly_one('A', 'B');
 }
 
+/// As b5: the judge's side only.
 #[test]
 fn b9_a_late_start_from_the_list_takes_the_seat() {
     let mut rig = Rig::hosted("BC", 'C', s(20));
