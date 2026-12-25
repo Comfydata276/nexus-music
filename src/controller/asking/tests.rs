@@ -970,6 +970,53 @@ fn what_could_not_be_looked_for_comes_by_itself() {
     events.finish();
 }
 
+/// LW4: while a search still looks beyond the library, a song it found gets another id. The answer
+/// is put under what the library had before: the search ends with the new id all the same, with
+/// what was found beyond the library under it, and that is what is kept.
+#[test]
+fn a_search_that_still_looks_beyond_the_library_ends_with_a_song_s_new_id() {
+    let events = test_loop::take();
+    let page = Page::new("nexus-asks-new-id");
+    let ctl = &page.ctl;
+    let (answer, wait) = std::sync::mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(wait);
+    let _scene = scene::server(move |call| match call {
+        Call::Find { .. } => {
+            let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(10));
+            Answer::Found { looked: true, songs: Vec::new(), albums: vec![scene::album(100, "Cartography of Rain")], artists: Vec::new() }
+        }
+        Call::Mine { .. } => Answer::Mine { rows: Vec::new(), more: false },
+        other => panic!("{other:?}"),
+    });
+    ctl.asking_changed();
+    page.leave();
+    ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:1", "fixture", "fixture"));
+    let run = |what: &str, until: &dyn Fn() -> bool| {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !until() {
+            events.jobs.recv_timeout(end.saturating_duration_since(Instant::now())).unwrap_or_else(|_| panic!("{what}"))();
+        }
+    };
+    let holds = |id: &str| {
+        let song = crate::subsonic::Song { id: id.into(), title: "Low tide".into(), artist: "Salt".into(), ..Default::default() };
+        crate::search::set_current(Some(crate::search::Index::new(crate::search::Library { songs: vec![song], ..Default::default() })));
+    };
+    let found = || ctl.page.borrow().songs.iter().map(|song| song.id.clone()).collect::<Vec<_>>();
+    let there = Route::Search("low tide".into());
+    holds("song:name:low-tide");
+    ctl.nav.borrow_mut().history[0].route = there.clone();
+    ctl.show(there.clone(), 0.0, false, None);
+    run("looking", &|| ctl.page.borrow().beyond.as_ref().is_some_and(|beyond| !beyond.done) && found() == ["song:name:low-tide"]);
+    holds("song:recording:low");
+    answer.send(()).unwrap();
+    run("its answer", &|| ctl.page.borrow().beyond.as_ref().is_some_and(|beyond| beyond.done));
+    run("the new id", &|| found() == ["song:recording:low"]);
+    assert_eq!(ctl.page.borrow().tail.iter().map(|shelf| shelf.cards.len()).collect::<Vec<_>>(), [1], "what isn't in the library stays under it");
+    assert!(ctl.cached_page(&there.cache_key()).is_some_and(|(_, kept)| kept.songs[0].id == "song:recording:low"), "and it is kept");
+    crate::search::set_current(None);
+    events.finish();
+}
+
 /// "Try again" begins from the beginning, an answer to a page that was left is nothing, and
 /// where the answer would be the same nobody looks again.
 #[test]

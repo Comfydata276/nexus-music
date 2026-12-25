@@ -970,3 +970,39 @@ fn a_song_that_is_gone_from_the_server_has_a_copy_that_lists_it_read_again() {
     assert_eq!(look(), (first + 2, FOUR.to_string()));
     rig.close(ctl);
 }
+
+/// LW4: a song found by a search has another id by the time it is pressed, and the library is read
+/// anew at once. The search that is open shows it under its new id by itself, so pressing it again
+/// plays it. It changes only once something on it has gone, and what is being typed stays.
+#[test]
+fn an_open_search_has_a_song_s_new_id_once_the_library_was_read() {
+    let rig = Rig::new("ids-search");
+    let other = song("song:1", 11);
+    rig.holds(&[song(UNTAGGED, 5), other.clone()]);
+    let ctl = rig.start();
+    let app = ctl.ui.global::<ui::App>();
+    let found = || ctl.page.borrow().songs.iter().map(|song| song.id.clone()).collect::<Vec<_>>();
+    let search = || Route::Search("low tide".into());
+    ctl.navigate(search());
+    rig.settle(&ctl);
+    assert_eq!(found(), [UNTAGGED, "song:1"]);
+    app.set_search_text("low tide and".into());
+    // It was pressed, and the server no longer has it.
+    rig.holds(&[song(PLAIN, 5), other.clone()]);
+    ctl.library_lost(UNTAGGED);
+    rig.settle(&ctl);
+    assert_eq!(found(), [PLAIN, "song:1"]);
+    assert_eq!(app.get_search_text().as_str(), "low tide and");
+    // One more comes that would be found too: what is on screen doesn't move for it.
+    rig.holds(&[song(PLAIN, 5), song("song:2", 12), other.clone()]);
+    rig.read_library(&ctl);
+    assert_eq!(found(), [PLAIN, "song:1"]);
+    // The id changes while another page is open: coming back to the search shows the new one.
+    ctl.navigate(Route::Settings);
+    rig.holds(&[song(FOUR, 5), other]);
+    rig.read_library(&ctl);
+    ctl.navigate(search());
+    rig.settle(&ctl);
+    assert_eq!(found(), [FOUR, "song:1"]);
+    rig.close(ctl);
+}
