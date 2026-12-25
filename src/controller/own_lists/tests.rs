@@ -3114,9 +3114,19 @@ fn a_mix_changed_in_offline_mode_leaves_home_as_it_was_kept_but_for_that_mix() {
     ctl.settings.borrow_mut().rule_mixes.remove(1);
     ctl.rule_mixes_changed(8);
     assert_eq!(shown(), ["Late evenings, On repeat", "Field"]);
+    // A new one is there at once, behind the others of the person's own.
+    ctl.settings.borrow_mut().rule_mixes.push(rules(9, "Mornings"));
+    ctl.rule_mixes_changed(9);
+    assert_eq!(shown(), ["Late evenings, Mornings, On repeat", "Field"]);
     // On the disk too, for the next start.
     ctl.cache.borrow_mut().clear();
-    assert_eq!(shown(), ["Late evenings, On repeat", "Field"]);
+    assert_eq!(shown(), ["Late evenings, Mornings, On repeat", "Field"]);
+    // The first mix there is, on a Home without that row.
+    let mut home = made(Vec::new());
+    home.shelves.remove(0);
+    crate::pages::mix_changed(&mut home, 9, Some(&rules(9, "Mornings")));
+    let titles = home.shelves.iter().map(|shelf| (shelf.title.as_str(), shelf.cards[0].title.as_str())).collect::<Vec<_>>();
+    assert_eq!(titles, [("Made for you", "Mornings"), ("Recently played", "Field")]);
 
     // With the server there it is read again at once, though it was drawn a moment ago.
     ctl.client().unwrap().set_offline(false);

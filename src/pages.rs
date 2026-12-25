@@ -649,19 +649,32 @@ pub(crate) fn opening_requests() -> PageData {
     PageData { title: "Requests".into(), request_page: true, local: true, action: "Find music".into(), empty: "Checking requests…".into(), ..Default::default() }
 }
 
+const MADE_FOR_YOU: &str = "Made for you";
+
 /// The mix made to `rules` as Home names it, or no longer names it (None: it was deleted). A new one
-/// joins the others when Home is read.
+/// goes where Home has it when it is read: behind the others of the person's own.
 pub(crate) fn mix_changed(home: &mut PageData, rule: u64, rules: Option<&crate::mixes::Rules>) {
     let id = format!("rule:{rule}");
+    let mut there = false;
     for shelf in &mut home.shelves {
         shelf.cards.retain_mut(|card| {
             if card.kind != Kind::Mix || card.id != id { return true; }
+            there = true;
             let Some(rules) = rules else { return false };
             (card.title, card.subtitle) = (rules.name.clone(), rules.summary());
             true
         });
     }
     home.shelves.retain(|shelf| !shelf.cards.is_empty());
+    let Some(rules) = rules.filter(|_| !there) else { return };
+    let card = CardData { kind: Kind::Mix, id, title: rules.name.clone(), subtitle: rules.summary(), ..Default::default() };
+    match home.shelves.iter_mut().find(|shelf| shelf.title == MADE_FOR_YOU) {
+        Some(shelf) => {
+            let at = shelf.cards.iter().rposition(|card| card.id.starts_with("rule:")).map_or(0, |at| at + 1);
+            shelf.cards.insert(at, card);
+        }
+        None => home.shelves.insert(0, ShelfData { title: MADE_FOR_YOU.into(), cards: vec![card], ..Default::default() }),
+    }
 }
 
 /// The page for one of the "Made for you" mixes.
@@ -794,7 +807,7 @@ fn home(client: &Client) -> ApiResult<PageData> {
             cover: mix.songs.iter().map(|song| song.cover_art.clone()).find(|cover| !cover.is_empty()).unwrap_or_default(),
         })
         .collect();
-    let made = (!mixes.is_empty()).then(|| ShelfData { title: "Made for you".into(), route: String::new(), wrap: false, cards: mixes });
+    let made = (!mixes.is_empty()).then(|| ShelfData { title: MADE_FOR_YOU.into(), route: String::new(), wrap: false, cards: mixes });
     let often = frequent.iter().map(CardData::album).collect();
     let frequent = &frequent[..frequent.len().min(12)];
     let shelves: Vec<ShelfData> = [
