@@ -2220,6 +2220,13 @@ impl World {
             if !self.sleeps(i) {
                 dev.device.deadline_kept(self.clock(i)).map_err(|fault| format!("core's next deadline on device {i}: {fault}"))?;
             }
+            // AGE: whatever is known of another device told its clock too, so that no press for
+            // it is refused for want of that.
+            if dev.device.session.iter().flat_map(|session| session.peers.values())
+                .any(|peer| (peer.state.is_some() || peer.display.is_some()) && peer.clock.is_none())
+            {
+                return Err(format!("AGE: device {i} heard a device and does not know its clock"));
+            }
             let Some(rule) = dev.device.host_rule() else { continue };
             let own = (dev.player.intends || dev.player.holding) && !dev.player.stopping
                 && rule.act().is_some() && rule.stopping().is_none();
