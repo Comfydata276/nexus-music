@@ -1,4 +1,5 @@
-//! A press is good for 12 seconds from when it was sent. One that has waited longer in the
+//! A press is good for as long as the device that sent it waits for its answer: 12 seconds,
+//! or 30 for a song of the library and for music handed over. One that has waited longer in the
 //! line of a device that was asleep is refused as it is read, and nothing starts by itself.
 //! The other half matters more: a press that arrives in time is never refused as late.
 //!
@@ -8,6 +9,8 @@ use super::*;
 
 /// How long a press is good for, from when it was sent.
 const GOOD_MS: u64 = 12_000;
+/// The same for a song of the library, and for music handed over.
+const LONG_MS: u64 = 30_000;
 /// What the two clocks show at the start: hours apart, and either may be ahead.
 const CLOCKS: [(u64, u64); 3] = [(90_000_000, 3_000_000), (3_000_000, 90_000_000), (NOW, NOW)];
 
@@ -64,6 +67,15 @@ impl Pair {
             device.ask(peer, LiveAsk::Look(Want::Full), nonce(number), turn)).expect("a look goes out");
         let reply = self.host.receive_at(&self.follower.own, look, self.host_from + answered).remove(0);
         self.follower.receive_at(&self.host.own, reply, self.from + heard);
+    }
+
+    /// The host looks at the follower at `at`, both ways at once.
+    fn look_back(&mut self, number: u8, at: u64) {
+        let peer = LivePeer { line: LINE, place: self.follower.own.place, device: self.follower.me() };
+        let look = self.host.turn(self.host_from + at, |device, turn|
+            device.ask(peer, LiveAsk::Look(Want::Full), nonce(number), turn)).expect("a look goes out");
+        let reply = self.follower.receive_at(&self.host.own, look, self.from + at).remove(0);
+        self.host.receive_at(&self.follower.own, reply, self.host_from + at);
     }
 
     /// The person's press at `at`, as it is sent.
@@ -143,20 +155,20 @@ fn no_kind_of_press_is_carried_out_after_its_time() {
         let sent = pair.press(press, 11, 1_000);
         pair.is_too_late(sent, 24_000);
     }
-    // A song of the library, which the phone itself waits 30 seconds for: 12 to arrive too.
+    // A song of the library, which the phone itself waits 30 seconds for.
     let mut pair = Pair::pc_and_phone(CLOCKS[0]);
     pair.look(10, 0, 0, 0);
     let sent = pair.tap(11, 1_000);
-    pair.is_too_late(sent, 24_000);
+    pair.is_too_late(sent, 42_000);
 }
 
 /// The edge, whatever the two clocks show. The look was answered at once, so nothing is
 /// allowed for its way.
 #[test]
-fn a_press_is_good_for_twelve_seconds_from_when_it_was_sent() {
+fn a_press_is_good_for_its_time_from_when_it_was_sent() {
     for clocks in CLOCKS {
-        for (age, good) in [(0, true), (100, true), (11_900, true), (GOOD_MS, true), (12_100, false), (60_000, false)] {
-            for library in [false, true] {
+        for (library, limit) in [(false, GOOD_MS), (true, LONG_MS)] {
+            for (age, good) in [(0, true), (100, true), (limit - 100, true), (limit, true), (limit + 100, false), (60_000, false)] {
                 let mut pair = Pair::pc_and_phone(clocks);
                 pair.look(10, 0, 0, 0);
                 let sent = if library { pair.tap(11, 1_000) } else { pair.press(Press::Jump(0), 11, 1_000) };
@@ -170,18 +182,92 @@ fn a_press_is_good_for_twelve_seconds_from_when_it_was_sent() {
     }
 }
 
-/// A refusal that reaches the person while they still wait says what happened, and it is true:
-/// a tapped song is waited for 30 seconds, so its refusal at 15 is read.
+/// The rule itself, for each kind of press: what its sender still waits for is not refused,
+/// and what its sender has given up on is not carried out. The sender's own limit is the one
+/// it hands its line with the press.
 #[test]
-fn a_late_song_is_said_to_have_taken_too_long() {
-    let mut pair = Pair::pc_and_phone(CLOCKS[0]);
-    pair.look(10, 0, 0, 0);
-    let sent = pair.tap(11, 1_000);
-    let refusal = pair.read(sent, 16_000).remove(0);
-    let told = pair.follower.receive_at(&pc(), refusal, pair.from + 16_100);
-    let words = words::outcome(Outcome::Refused(Why::Late), "Den");
-    assert_eq!(words, "That took too long to reach Den. Nothing was done.");
-    assert!(told.iter().any(|effect| matches!(effect, LiveEffect::Say(said) if *said == words)), "{told:?}");
+fn a_press_is_good_exactly_while_its_sender_waits() {
+    const KINDS: [(&str, u64); 7] = [("play", GOOD_MS), ("a song of the queue", GOOD_MS), ("next", GOOD_MS),
+        ("started from the list", GOOD_MS), ("a song of the library", LONG_MS),
+        ("handed over, playing", LONG_MS), ("handed over, paused", LONG_MS)];
+    for clocks in CLOCKS {
+        for (kind, limit) in KINDS {
+            for late in [false, true] {
+                let case = format!("{kind}, late {late}, clocks {clocks:?}");
+                let mut pair = Pair::pc_and_phone(clocks);
+                pair.look(10, 0, 0, 0);
+                pair.look_back(20, 0);
+                let hands_over = kind.starts_with("handed over");
+                let sent = match kind {
+                    "play" => pair.press(Press::Play(true), 11, 1_000),
+                    "a song of the queue" => pair.press(Press::Jump(0), 11, 1_000),
+                    "next" => pair.press(Press::Next, 11, 1_000),
+                    "a song of the library" => pair.tap(11, 1_000),
+                    "started from the list" => {
+                        // Nobody is the host now: each device is told so.
+                        pair.host.word_at(None, 1, false, pair.host_from + 500);
+                        pair.follower.word_at(None, 0, false, pair.from + 500);
+                        let peer = pair.peer();
+                        sent_command(pair.follower.turn(pair.from + 1_000, |device, turn| device.pick(peer, nonce(11), turn)))
+                    }
+                    _ => {
+                        if kind == "handed over, playing" {
+                            pair.host.player.sound();
+                        }
+                        let peer = LivePeer { line: LINE, place: pair.follower.own.place, device: pair.follower.me() };
+                        let given = pair.host.turn(pair.host_from + 1_000, |device, turn| device.give(peer, nonce(11), turn));
+                        sent_command(given.into_iter().collect())
+                    }
+                };
+                let from = if hands_over { pair.host_from } else { pair.from };
+                let LiveEffect::Send { until_ms, .. } = &sent else { unreachable!() };
+                assert_eq!(*until_ms, Some(from + 1_000 + limit), "{case}: how long its sender waits");
+                let at = 1_000 + limit + u64::from(late);
+                let read = if hands_over {
+                    pair.follower.receive_at(&pc(), sent, pair.from + at)
+                } else {
+                    pair.read(sent, at)
+                };
+                let taken_in = read.iter().any(|effect| matches!(effect, LiveEffect::Work { .. }));
+                let refused = late.then_some(LiveAnswer::Refused(Why::Late));
+                assert_eq!((answer(&read), taken_in), (refused, !late), "{case}: {read:?}");
+            }
+        }
+    }
+}
+
+/// A press is refused as late only once its sender has given it up. So that refusal says
+/// nothing of its own: the person was told at the sender's own limit, once. (Also where the
+/// sender slept, and reads the refusal before it has seen that its own limit is over.)
+#[test]
+fn a_late_refusal_says_nothing_more() {
+    for (library, limit) in [(false, GOOD_MS), (true, LONG_MS)] {
+        for gave_up_first in [true, false] {
+            let case = format!("library {library}, gave up first {gave_up_first}");
+            let mut pair = Pair::pc_and_phone(CLOCKS[0]);
+            pair.look(10, 0, 0, 0);
+            let sent = if library { pair.tap(11, 1_000) } else { pair.press(Press::Jump(0), 11, 1_000) };
+            let refusal = pair.read(sent, 1_000 + limit + 1).remove(0);
+            assert_eq!(answer(std::slice::from_ref(&refusal)), Some(LiveAnswer::Refused(Why::Late)), "{case}");
+            let mut told = Vec::new();
+            if gave_up_first {
+                told.extend(pair.follower.turn(pair.from + 1_000 + limit, |device, turn| device.poll(None, turn)));
+                assert_eq!(said(&told).len(), 1, "{case}: {told:?}");
+            }
+            told.extend(pair.follower.receive_at(&pc(), refusal, pair.from + 1_000 + limit + 100));
+            assert_eq!(said(&told).len(), 1, "{case}: {told:?}");
+            let late = words::outcome(Outcome::Refused(Why::Late), "Den");
+            assert!(!said(&told).contains(&late), "{case}: {told:?}");
+        }
+    }
+}
+
+fn said(effects: &[LiveEffect]) -> Vec<String> {
+    effects.iter().filter_map(|effect| match effect {
+        LiveEffect::Say(words) => Some(words.clone()),
+        LiveEffect::PressNotice(said) => Some(said.words.clone()),
+        _ => None,
+    }).collect()
 }
 
 /// An answer the PC wrote before it slept, read by the phone long after, says an old time.
@@ -247,17 +333,18 @@ fn a_press_on_a_state_forty_seconds_old_is_in_time() {
     }
 }
 
-/// The time to arrive is judged once, as the press is read. A list that arrived in time and
-/// takes 20 seconds to look up is carried out, also across two of the state's minutes.
+/// The time to arrive is judged once, as the press is read. A list that arrived in time, as
+/// its sender's 30 seconds end, and takes 29 to look up is carried out, also across two of the
+/// state's minutes.
 #[test]
 fn a_list_slow_to_look_up_is_not_late() {
     for host_from in [90_000_000, 90_000_000 + 59_000, 90_000_000 + 30_000] {
         let mut pair = Pair::pc_and_phone((host_from, 3_000_000));
         pair.look(10, 0, 20, 40);
         let sent = pair.tap(11, 40_000);
-        let read = pair.read(sent, 51_000);
+        let read = pair.read(sent, 70_000);
         assert_eq!(answer(&read), None);
-        let done = pair.carry_out(&read, 71_000);
+        let done = pair.carry_out(&read, 99_000);
         assert_eq!(answer(&done), Some(LiveAnswer::Done));
         assert!(pair.host.player.facts.playing);
     }
