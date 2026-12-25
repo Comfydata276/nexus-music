@@ -15,6 +15,9 @@ mod chain_start_tests;
 
 #[path = "left_music_tests.rs"]
 mod left_music_tests;
+
+#[path = "end_look_tests.rs"]
+mod end_look_tests;
 use crate::{
     link::{
         host::{Heard, Judging, Shown},
@@ -79,6 +82,9 @@ struct Player {
     quantize_volume: bool,
     applied_source: Option<SourceList>,
     applies: Vec<(Command, Who)>,
+    /// Said in place of the full state and the sound made up below.
+    full: Option<Full>,
+    sample: Option<SoundSample>,
 }
 
 impl Player {
@@ -100,6 +106,8 @@ impl Player {
             quantize_volume: false,
             applied_source: None,
             applies: Vec::new(),
+            full: None,
+            sample: None,
         }
     }
 
@@ -116,6 +124,9 @@ impl LivePlayer for Player {
         Brief { playing: self.facts.playing, title: self.title.into(), artist: "Pine Atlas".into() }
     }
     fn full(&self) -> Full {
+        if let Some(full) = &self.full {
+            return full.clone();
+        }
         if let Some(at) = self.transport_cursor {
             let ahead = &TRANSPORT_SONGS[at + 1..];
             return Full::fitted(0.0, Some(song(self.current_id)), ahead.iter().map(|id| song(id)), ahead.len(),
@@ -131,6 +142,9 @@ impl LivePlayer for Player {
     fn applied_muted(&self) -> Option<bool> { Some(false) }
     fn applied_song(&self) -> Option<String> { Some(self.current_id.into()) }
     fn applied_sound(&self) -> Option<SoundSample> {
+        if self.sample.is_some() {
+            return self.sample;
+        }
         let status = if self.facts.sounding_queue == Some(self.facts.queue_number) {
             SoundStatus::Playing
         } else if self.facts.playing {
