@@ -4909,7 +4909,7 @@ impl Controller {
 
     /// If the playlist on screen no longer has as many songs as the server says (they were
     /// added or removed on another device), fetches it again. One with songs that Aurral hasn't got
-    /// counts those too, so it is fetched at every look: nothing else says that one has arrived.
+    /// counts those too, so it is fetched at every look: nothing else says for sure that one has arrived.
     fn reload_changed_playlist(self: &Rc<Self>) {
         let Some(Route::Playlist(id)) = self.current_route() else { return };
         let stale = {

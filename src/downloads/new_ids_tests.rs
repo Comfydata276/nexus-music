@@ -717,3 +717,26 @@ fn a_song_taken_out_gets_the_id_that_a_download_gives_up() {
     assert_eq!(taken_out(&ctl), [out(NINE, &[UNTAGGED])]);
     rig.close(ctl);
 }
+
+/// The library has one file left of two that were alike: one downloaded, one taken out. The download
+/// gets its id. (Asked about both at once core gives it to neither, and the download would be fetched
+/// again.)
+#[test]
+fn a_song_taken_out_never_costs_a_download_its_new_id() {
+    const TWIN: &str = "song:name:low-tide-2";
+    let rig = Rig::new("out-twin");
+    rig.holds(&[song(UNTAGGED, 5), song(TWIN, 5)]);
+    rig.lists(LIST, &[song(UNTAGGED, 5), song(TWIN, 5)]);
+    let ctl = rig.start();
+    ctl.keep_downloaded(LIST, true);
+    rig.look(&ctl);
+    assert_eq!(here(&ctl), is(&[(UNTAGGED, 5), (TWIN, 5)]));
+    assert!(ctl.remove_downloads(&[UNTAGGED.into()]));
+    rig.holds(&[song(PLAIN, 5)]);
+    rig.lists(LIST, &[song(PLAIN, 5)]);
+    rig.look(&ctl);
+    rig.look(&ctl);
+    assert_eq!((here(&ctl), rig.streams().len()), (is(&[(PLAIN, 5)]), 2));
+    assert!(taken_out(&ctl).iter().all(|(id, also)| id != PLAIN && !also.iter().any(|id| id == PLAIN)));
+    rig.close(ctl);
+}

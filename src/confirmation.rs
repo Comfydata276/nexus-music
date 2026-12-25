@@ -221,12 +221,12 @@ mod guard_callers {
             // Of downloads.rs's three of each, one is a test (C87: not fetched at the next start).
             // (playback.rs's are tests: with no server, a song is dim once its download has gone, or that of
             // another album, unless it has a kept copy.)
-            (".remove_downloads(", &[("src/actions.rs", 1), ("src/downloads.rs", 3), ("src/downloads/new_ids_tests.rs", 10), ("src/playback.rs", 2)]),
+            (".remove_downloads(", &[("src/actions.rs", 1), ("src/downloads.rs", 3), ("src/downloads/new_ids_tests.rs", 11), ("src/playback.rs", 2)]),
             (".cancel_downloads(", &[("src/actions.rs", 1), ("src/downloads.rs", 3), ("src/downloads/new_ids_tests.rs", 1)]),
             // The part of a cancel that asks nobody: after a cancel, and where songs that have left a
             // downloaded flow are taken off this PC (`Controller::let_go`, the only removal of
             // downloads without a press); and where a download that is here gets the id of one
-            // still to come (`Controller::carry_out`).
+            // still to come (`Controller::carry_out`), or a song taken out does (`follow_taken_out`).
             (".stop_downloads(", &[("src/downloads.rs", 1), ("src/downloads/flows.rs", 1), ("src/downloads/new_ids.rs", 1), ("src/downloads/taken_out.rs", 1)]),
             // One download's file itself: `let_go`, and a test (two).
             ("downloads.remove(", &[("src/downloads.rs", 2), ("src/downloads/flows.rs", 1)]),
