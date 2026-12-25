@@ -42,6 +42,9 @@ pub(super) struct HostSide {
     /// The person's newest press of any kind: a press that does not start music has its words
     /// shown only if it is the newest and no start's words are showing.
     pub(super) newest_any: std::cell::Cell<Option<Nonce>>,
+    /// The newest start, and the words with a tapped song that stood as it was pressed: a plain
+    /// Play keeps that song in its own offer.
+    kept_tap: std::cell::RefCell<Option<(Nonce, PressNotice)>>,
     /// The names of devices last seen, for the words while a host is held or gone (Part 3).
     pub(super) names: BTreeMap<DeviceId, String>,
     /// A move taken here (a take, or an `adopt` carried out) that has not sounded yet, the
@@ -187,7 +190,7 @@ impl LiveDevice {
     pub fn one_host(here: Here, seed: u64) -> Self {
         let mut device = Self::new(here);
         device.mode = Mode::OneHost;
-        device.host = Some(HostSide { rule: Some(HostRule::unnamed()), seed, minted: 0, trouble: Default::default(), newest_press: Default::default(), newest_any: Default::default(), names: BTreeMap::new(), arriving: None, arriving_stop_sent: false, moving_to: Default::default(), stop_sent: Default::default(), stop_retry_at: Default::default(), line_status: None, left_take: None });
+        device.host = Some(HostSide { rule: Some(HostRule::unnamed()), seed, minted: 0, trouble: Default::default(), newest_press: Default::default(), newest_any: Default::default(), kept_tap: Default::default(), names: BTreeMap::new(), arriving: None, arriving_stop_sent: false, moving_to: Default::default(), stop_sent: Default::default(), stop_retry_at: Default::default(), line_status: None, left_take: None });
         device
     }
 
@@ -779,6 +782,7 @@ impl LiveDevice {
                     self.press_outcomes.tell_no_answer(press);
                 }
                 *side.trouble.borrow_mut() = Some(PressNotice { press, notice, words: None, tapped, since_ms: None });
+                self.offer_kept_tap(press);
             }
             None => {
                 let mut trouble = side.trouble.borrow_mut();
@@ -845,6 +849,8 @@ impl LiveDevice {
         if let Some(side) = self.host.as_ref() {
             side.newest_any.set(Some(press));
             if starts {
+                let standing = side.trouble.borrow().clone().filter(|shown| shown.tapped.is_some());
+                *side.kept_tap.borrow_mut() = standing.map(|shown| (press, shown));
                 side.newest_press.set(Some(press));
             }
         }
@@ -860,6 +866,23 @@ impl LiveDevice {
         {
             shown.tapped = tapped;
         }
+    }
+
+    /// The words are now `press`'s own. If it names no song (a plain Play), its offer keeps the
+    /// one tapped before it: the one offered as it was pressed, or a tap still waiting or out,
+    /// which has had no words. The person pressed Play because that song did not start.
+    fn offer_kept_tap(&self, press: Nonce) {
+        let Some(side) = self.host.as_ref() else { return };
+        let mut trouble = side.trouble.borrow_mut();
+        let Some(shown) = trouble.as_mut().filter(|shown| shown.press == press && shown.tapped.is_none()) else { return };
+        let host = shown.notice.host;
+        let kept = side.kept_tap.borrow().as_ref().filter(|(kept, before)| *kept == press && before.notice.host == host)
+            .and_then(|(_, before)| before.tapped.clone());
+        shown.tapped = kept.or_else(|| {
+            let peer = self.session.as_ref()?.peers.values().find(|peer| peer.device == host)?;
+            peer.pressed.iter().rev().find_map(|earlier| earlier.action.tapped())
+                .or_else(|| peer.outgoing.as_ref().and_then(|sent| sent.tapped.clone()))
+        });
     }
 
     /// Starts dropped unsent are resolved under their own press (review MUST 5).
