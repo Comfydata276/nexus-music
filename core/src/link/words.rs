@@ -5,7 +5,6 @@
 
 use super::message::{SPEAKS, Tell, Why};
 use super::moving::Gave;
-use super::secret::Stop;
 use super::steer::{Outcome, Wait};
 
 /// What kind of device is speaking: what it calls itself in a sentence.
@@ -58,17 +57,6 @@ pub const IN_A_JAM: &str = "Leave the jam before moving to another device";
 pub const NOT_HERE: &str = "Not here just now";
 pub const LOOKING_FOR_IT: &str = "Looking for it…";
 pub const WAITING_FOR_DEVICE: &str = "Waiting for the device…";
-
-/// Why a look came to nothing.
-pub fn stopped(stop: Stop, here: Here) -> String {
-    match stop {
-        Stop::NotStated => "This music server doesn't say whose a playlist is or whether it is private, so devices can't be linked through it.".to_string(),
-        Stop::Later => format!("Update Nexus Music on {} to link it with your other devices.", here.this_lower()),
-        Stop::Mismatch => "The music server's answer about your devices' link didn't add up. It will be asked again.".to_string(),
-        Stop::HasSongs => "You have a playlist named “Nexus Music link” with songs in it. Rename or delete it, and your devices can be linked.".to_string(),
-        Stop::Taken => "You have a playlist named “Nexus Music link”. Rename or delete it, and your devices can be linked.".to_string(),
-    }
-}
 
 pub fn no_random(here: Here) -> String {
     format!("{} couldn't make random numbers, so linking is off.", here.this())
@@ -363,7 +351,6 @@ mod tests {
     fn a_device_calls_itself_what_it_is() {
         assert_eq!(no_random(Here::Pc), "This PC couldn't make random numbers, so linking is off.");
         assert_eq!(gone("Study PC", Here::Phone), "Study PC can't be reached any more, so the player is back on this phone.");
-        assert_eq!(stopped(Stop::Later, Here::Pc), "Update Nexus Music on this PC to link it with your other devices.");
         assert_eq!(none_of_those_songs("Study PC", Here::Pc), "This PC's library has none of those songs. Study PC is still playing.");
         assert_eq!((added(1, "Den"), added(3, "Den")), ("Added to the queue on Den".to_string(), "Added 3 songs to the queue on Den".to_string()));
         assert_eq!(not_sent(Wait::Unanswered, "Den", Here::Pc), "Still waiting for Den to answer.");

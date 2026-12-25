@@ -28,33 +28,9 @@ pub struct Wanted {
     pub added: i64,
 }
 
-/// The playlist the secret is kept in. A name the app keeps for itself, where linking is on.
-pub const PLAYLIST_NAME: &str = "Nexus Music link";
-
-/// Whether a playlist of the person's own may have this name: not this one, **where
-/// linking is in use**. An app in which it is not has no business with the name.
-pub fn reserved(name: &str) -> bool {
-    name.trim() == PLAYLIST_NAME
-}
-
-/// What the app says when a playlist of the person's own is given the name.
-pub const RESERVED: &str = "Nexus Music keeps that name for itself, for linking your devices. Choose another.";
-pub(crate) const LINK_MARK: &str = "nexus_music_link";
-pub(crate) const LINK_LAYOUT: u64 = 1;
-
-/// Why a playlist of the person's own may not have this name, if it may not: linking keeps one
-/// to itself, where it is on (`linking`). With it off, nothing of it exists, and a playlist of
-/// its name is the person's own.
-pub fn kept_name(name: &str, linking: bool) -> Option<&'static str> {
-    (linking && reserved(name)).then_some(RESERVED)
-}
-
-/// Whether a playlist of this name is left out of every ordinary listing of playlists:
-/// where linking is on, the one that holds the secret. What is not listed is not opened, and a
-/// page that is not opened is not written to an app's cache of pages.
-pub fn unlisted(name: &str, linking: bool) -> bool {
-    linking && name == PLAYLIST_NAME
-}
+/// The mark of a linking record, and the layout of it that this version knows.
+const LINK_MARK: &str = "nexus_music_link";
+const LINK_LAYOUT: u64 = 1;
 
 /// Whether a playlist's page may be written to an app's cache of pages on disk: never one
 /// whose comment (`comment`) is a linking record, **whatever the playlist is called**, and
@@ -77,33 +53,13 @@ pub fn page_may_be_kept(comment: &str) -> bool {
 /// A description that only has the mark's name in it (with nothing behind it, with no
 /// secret, with a secret that is not one) is a description.
 pub fn is_record(comment: &str) -> bool {
-    matches!(link_comment(comment), LinkComment::Current(_) | LinkComment::Later(_))
-}
-
-/// Recognize the retired linking comment even if the playlist has been renamed.
-pub(crate) enum LinkComment {
-    Empty,
-    Broken,
-    Later(u64),
-    Current(zeroize::Zeroizing<[u8; 32]>),
-}
-
-pub(crate) fn link_comment(comment: &str) -> LinkComment {
-    if comment.is_empty() {
-        return LinkComment::Empty;
-    }
-    let Ok(serde_json::Value::Object(fields)) = serde_json::from_str(comment) else {
-        return LinkComment::Broken;
-    };
+    let Ok(serde_json::Value::Object(fields)) = serde_json::from_str(comment) else { return false };
     match fields.get(LINK_MARK).and_then(serde_json::Value::as_u64) {
-        None | Some(0) => LinkComment::Broken,
-        Some(layout) if layout > LINK_LAYOUT => LinkComment::Later(layout),
-        Some(_) => {
-            let bytes = fields.get("secret").and_then(serde_json::Value::as_str)
-                .and_then(crate::link::text::from_base64)
-                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok());
-            bytes.map_or(LinkComment::Broken, |bytes| LinkComment::Current(zeroize::Zeroizing::new(bytes)))
-        }
+        None | Some(0) => false,
+        Some(layout) if layout > LINK_LAYOUT => true,
+        Some(_) => fields.get("secret").and_then(serde_json::Value::as_str)
+            .and_then(crate::link::text::from_base64)
+            .is_some_and(|secret| secret.len() == 32),
     }
 }
 
@@ -331,23 +287,6 @@ mod tests {
     const COMMENT: &str = r#"{"nexus_music_link":1,"secret":"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8"}"#;
 
     #[test]
-    fn the_names_the_app_keeps_for_itself() {
-        // Not listed: linking's, where linking is on. With it off, a playlist of that name is
-        // the person's own and is listed like any other.
-        assert!(unlisted("Nexus Music link", true) && !unlisted("Nexus Music link", false));
-        assert!(!unlisted("Morning mix", true) && !unlisted("Nexus Music sync", true));
-        // Not to be given to a playlist of the person's own.
-        assert_eq!(kept_name("Nexus Music link", false), None);
-        assert_eq!(kept_name("Nexus Music link", true), Some(RESERVED));
-        assert_eq!((kept_name("Morning mix", true), kept_name("Nexus Music sync", true)), (None, None));
-        // Never on disk, by what it holds, whether linking is on here or not.
-        assert!(page_may_be_kept("For the walk to work"));
-        for comment in [COMMENT, r#"{"nexus_music_link":2,"key":"…"}"#] {
-            assert!(!page_may_be_kept(comment), "{comment}");
-        }
-    }
-
-    #[test]
     fn a_comment_is_a_record_only_if_it_reads_as_one() {
         // The mark and a well-formed secret; or a later layout, whose secret this version
         // cannot know the form of and so will not put on a disk.
@@ -371,6 +310,7 @@ mod tests {
             r#"{"nexus_music_link":1}"#,
             r#"{"nexus_music_link":1,"secret":"x"}"#,
             r#"{"nexus_music_link":1,"secret":"ICEiIyQl"}"#,
+            r#"{"nexus_music_link":1,"secret":"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8="}"#,
             r#"{"nexus_music_link":1,"secret":7}"#,
         ];
         for other in others {

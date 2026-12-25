@@ -23,7 +23,6 @@ pub mod moving;
 pub mod news;
 pub mod notice;
 pub mod rule;
-pub mod secret;
 pub mod sound;
 pub mod steer;
 pub mod text;
