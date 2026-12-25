@@ -4140,6 +4140,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Tagged after it was downloaded or queued, a song is levelled by what the library says now;
+    /// what it was saved with stands where it has figures of its own.
+    #[test]
+    fn a_song_saved_before_it_had_loudness_figures_is_levelled_by_the_librarys() {
+        let _event_loop = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-later-tags")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:9", "walker", "made-up"));
+        ctl.settings.borrow_mut().normalize = true;
+        let as_saved = |tags: Option<ReplayGain>| Song { id: "song:recording:low".into(), title: "Low tide".into(), suffix: "flac".into(), size: 5, duration: 200, replay_gain: tags, ..Default::default() };
+        let now = as_saved(song(-9.0, 0.5).replay_gain);
+        let level = |song: &Song| level_gain(&ctl.settings.borrow(), song, false);
+        let played = |song: &Song| ctl.request_for(&mut ctl.playback.borrow_mut(), song, 7, 0.0).gain;
+        let (untagged, empty) = (as_saved(None), as_saved(Some(ReplayGain::default())));
+        crate::search::set_current(None);
+        assert_eq!(played(&untagged), level(&untagged));
+        let library = crate::search::Library { songs: vec![now.clone()], ..Default::default() };
+        crate::search::set_current(Some(crate::search::Index::new(library)));
+        assert_ne!(level(&now), level(&untagged));
+        for downloaded in [false, true] {
+            if downloaded {
+                ctl.downloads.borrow_mut().add(crate::downloads::Entry { song: untagged.clone(), file: "low.flac".into(), bytes: 5, at: 1 });
+            }
+            assert_eq!((played(&untagged), played(&empty)), (level(&now), level(&now)), "downloaded: {downloaded}");
+        }
+        let own = as_saved(song(-2.0, 0.5).replay_gain);
+        assert_eq!(played(&own), level(&own));
+        crate::search::set_current(None);
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The contract, 1.2.2: with no server a song with nothing of its own on this PC plays from
     /// the download of the same recording on another album, by that file's own length and
     /// levelling; its own kept copy goes first; and it is not a downloaded song for that.
