@@ -18,6 +18,9 @@ mod left_music_tests;
 
 #[path = "end_look_tests.rs"]
 mod end_look_tests;
+
+#[path = "old_press_tests.rs"]
+mod old_press_tests;
 use crate::{
     link::{
         host::{Heard, Judging, Shown},

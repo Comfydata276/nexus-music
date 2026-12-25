@@ -3064,6 +3064,32 @@ fn a_start_made_while_the_line_is_away_is_claimed_on_the_next_line() {
     }
 }
 
+/// L28, with the judge: the phone's Play waits at the paused PC, which sleeps. The phone then
+/// starts the music itself and is the host. The PC wakes, carries the Play out, and reads the
+/// news right behind it: it stops before it has sounded, and the phone plays on.
+#[test]
+fn an_old_press_read_before_the_news_does_not_take_the_music_back() {
+    use Action::*;
+    let mut world = World::new(2);
+    for action in [Press(0), Rest, Pause(0), Rest, FPlay(1), Advance(1_000), Press(1), Sound(1), WriteReport(1), DeliverReport(1),
+        Advance(5_000)]
+    {
+        world.apply(action).unwrap();
+    }
+    assert_eq!(world.kept.seat().map(|seat| seat.device), Some(world.devs[1].place.device), "the phone is the host");
+    assert!(!world.devs[0].player.intends, "the PC sleeps");
+    for action in [DeliverPeer(0, 1), Finish(0)] {
+        world.apply(action).unwrap();
+    }
+    assert!(world.devs[0].player.intends, "the old Play is carried out");
+    for action in [WriteWord(0), DeliverWord(0), Turn(0), Rest] {
+        world.apply(action).unwrap();
+    }
+    assert_eq!(player_of(&world, 1), (true, true, false), "the phone plays on");
+    assert!(!world.devs[0].player.intends && !world.devs[0].player.sounding);
+    assert_eq!(world.kept.seat().map(|seat| seat.device), Some(world.devs[1].place.device));
+}
+
 fn release_the_car(world: &mut World) {
     use Action::*;
     // Deliver the initial stall report before the five-second disconnect debounce.
