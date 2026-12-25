@@ -2492,7 +2492,9 @@ impl Controller {
         app.set_requests(connection.is_some() || kept);
         self.ui.global::<ui::Settings>().set_requests_account_note(crate::requests::account_status().into());
         if changed {
-            for key in ["home", "artist:", "search:", "outside-", "requests"] {
+            // (Not Home: nothing of Requests is kept with it. "Artists you might like" is put on it
+            // as it is drawn. And its kept copy is what a start without the server has to show.)
+            for key in ["artist:", "search:", "outside-", "requests"] {
                 self.invalidate(key);
             }
         }
@@ -3631,6 +3633,9 @@ impl Controller {
                 false
             }
         };
+        // Home stands there while it is read again: if that comes to nothing, it goes on standing.
+        let stands = force && route == Route::Home && *self.asking.drawn.borrow() == Some(Route::Home)
+            && !view.get_loading() && view.get_error().is_empty();
         view.set_error("".into());
         let (Some(client), Some(dir)) = (self.client(), self.pages_dir()) else {
             crate::journal::search_results(search_ticket, 0, None);
@@ -3673,7 +3678,7 @@ impl Controller {
                             ctl.set_unreachable(true);
                         }
                         // A failed background check leaves the stored copy on screen.
-                        if ctl.nav.borrow().generation == generation && !shown {
+                        if ctl.nav.borrow().generation == generation && !shown && !stands {
                             let view = ctl.ui.global::<ui::View>();
                             view.set_loading(false);
                             ctl.page_failed(&e);

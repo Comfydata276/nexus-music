@@ -3021,6 +3021,59 @@ fn on_bar(ctl: &Rc<Controller>, id: &str) {
     player.set_track(ctl.track_row(&song));
 }
 
+/// BW7: with the music server away, and in Offline mode, Home is what was kept of it: on screen
+/// while Requests goes off and it is read again in vain, when it is opened, and at the next start.
+#[test]
+fn home_stays_as_it_was_kept_when_requests_goes_off_and_no_server_answers() {
+    use crate::pages::{CardData, ShelfData};
+    const LISTS: &str = "/rest/getAlbumList2";
+    let mut rig = Rig::new(&[], &[]);
+    rig.lib().hold.insert(LISTS.into(), usize::MAX);
+    // Kept an hour ago.
+    let card = |id: &str| CardData { id: id.into(), title: title(id), ..Default::default() };
+    let shelf = |name: &str, id: &str| ShelfData { title: name.into(), cards: vec![card(id)], ..Default::default() };
+    let kept = PageData { title: "Good evening".into(), shelves: vec![shelf("Made for you", "on-repeat"), shelf("Recently played", "field")], ..Default::default() };
+    let file = rig.ctl.pages_dir().unwrap().join(file_name("home"));
+    crate::controller::store_page(&file, &kept);
+    let hour = std::time::SystemTime::now() - Duration::from_secs(3600);
+    std::fs::File::options().write(true).open(&file).unwrap().set_modified(hour).unwrap();
+    // Every question for Home's lists that is out, or comes in the next moments, gets no answer.
+    let none_answers = |rig: &Rig| for _ in 0..4 {
+        rig.release_all(LISTS, Release::Close);
+        rig.settle();
+    };
+    let stands = |rig: &Rig, when: &str| {
+        let titles = rig.ctl.page.borrow().shelves.iter().map(|shelf| shelf.title.clone()).collect::<Vec<_>>();
+        let view = rig.ctl.ui.global::<ui::View>();
+        assert_eq!((rig.ctl.current_route(), view.get_error().as_str(), view.get_loading()), (Some(Route::Home), "", false), "{when}");
+        assert_eq!(titles, ["Made for you", "Recently played"], "{when}");
+    };
+    rig.open(Route::Home);
+    stands(&rig, "opened");
+    none_answers(&rig);
+    assert!(rig.ctl.is_offline());
+    stands(&rig, "read in vain");
+    // Requests has no server either: Home is drawn anew.
+    let asked = rig.asked(LISTS);
+    rig.ctl.requests_source_changed(true);
+    rig.until("Home read again", |_| rig.asked(LISTS) > asked);
+    none_answers(&rig);
+    stands(&rig, "Requests went off");
+
+    // Offline mode, which takes Requests off too; Home is pressed, and the app started again.
+    rig.ctl.set_offline_mode(true);
+    rig.ctl.requests_source_changed(true);
+    rig.open(Route::Home);
+    rig.settle();
+    stands(&rig, "in Offline mode");
+    rig.restart();
+    assert!(rig.ctl.settings.borrow().offline);
+    rig.ctl.client().unwrap().set_offline(true);
+    rig.open(Route::Home);
+    rig.settle();
+    stands(&rig, "at a start in Offline mode");
+}
+
 /// An album that is half here plays from its open page, and a song before the one playing comes in:
 /// it joins the queue in its place, as when the page is read, and the mark stays on what plays.
 #[test]
