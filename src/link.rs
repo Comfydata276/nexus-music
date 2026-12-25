@@ -6834,8 +6834,12 @@ impl Controller {
                     ctl.link_offer_ends(words::outcome(Outcome::Refused(Why::Cannot), "This computer"));
                     return ctl.link_host_step();
                 };
+                // The songs queued by hand are counted in the list as it was sent: one that wasn't
+                // found must not hand its mark to the song after it.
+                let queued = play.songs.iter().skip(play.index + 1).take(play.queued)
+                    .filter(|id| found.contains_key(*id)).count();
                 ctl.link.host.here_once.set(true);
-                ctl.link_adopt(songs, begin, play.queued, play.position, &play.context, true, None);
+                ctl.link_adopt(songs, begin, queued, play.position, &play.context, true, None);
                 ctl.link.host.here_once.set(false);
                 ctl.link_host_step();
             });
