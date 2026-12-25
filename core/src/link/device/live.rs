@@ -1150,6 +1150,10 @@ struct PressOutcomes {
     /// the press's own end is then already announced. A late answer still replaces the words.
     /// The last few; nonces are never reused.
     no_answer_told: std::cell::RefCell<VecDeque<Nonce>>,
+    /// One-host mode: the starts given up as the person took the offer (4.6): the one its words
+    /// were about, and the one still out. They have had their notice, and nobody waits for that
+    /// host now: how they end is not said.
+    offer_taken: Vec<Nonce>,
 }
 
 /// How many presses told "isn't answering" are remembered (C36): far more than can be out.
@@ -3758,6 +3762,9 @@ impl LiveDevice {
             out.extend(sent.press_ids().map(LiveEffect::Unknown));
             Outcome::Unknown
         };
+        if self.press_outcomes.offer_taken.contains(&sent.id.nonce) {
+            return;
+        }
         let with_followers = |mut message: String| {
             if followers > 0 {
                 message.push(' ');

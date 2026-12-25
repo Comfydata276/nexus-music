@@ -330,6 +330,12 @@ impl LiveDevice {
         if !side.rule.as_ref().is_some_and(|rule| rule.offer()) {
             return None;
         }
+        // The start still out is not always the one the words are about: that may wait behind
+        // it, and then goes unsent as this device starts.
+        let (host, press) = side.trouble.borrow().as_ref().map(|shown| (shown.notice.host, shown.press))?;
+        let out = self.session.as_ref().and_then(|session| session.peers.values().find(|peer| peer.device == host))
+            .and_then(|peer| peer.outgoing.as_ref()).filter(|sent| sent.starts).map(|sent| sent.id.nonce);
+        self.press_outcomes.offer_taken = out.into_iter().chain([press]).collect();
         let shown = side.trouble.borrow().clone()?;
         let act = self.activated(true, false, now_ms)?;
         let play = shown.tapped.map(|adopt| OfferPlay {
@@ -691,6 +697,10 @@ impl LiveDevice {
         }
         if reply != Reply::Done && side.moving_to.get().is_some_and(|(_, moving, _)| moving == press) {
             side.moving_to.set(None);
+        }
+        // Its offer was taken: neither the words nor the offer come back.
+        if reply != Reply::Done && self.press_outcomes.offer_taken.contains(&press) {
+            return;
         }
         // Any later press of the person's that succeeds clears older words (W20 walk 3).
         if reply == Reply::Done && side.newest_any.get() == Some(press) {
