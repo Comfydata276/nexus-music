@@ -8,22 +8,42 @@ is in the [README](README.md).
 
 These are written. A ticked one has been tried in the whole app, on a test machine that runs
 Windows apps under Wine, against a real Aurral with made-up music. The others are still to be
-tried so before 1.0: until one is ticked, don't count on it.
+tried so before 1.0: until one is ticked, don't count on it. The ticks are from the builds of 24
+and 25 December 2026; what has changed since is not tried again by itself.
 
 - [x] Signing in, the library and its covers, playing a song as it is and converted, search with a
-      typing mistake, likes, making a playlist and adding to it, the queue. What 0.x keeps on the
-      PC stays as it was.
+      typing mistake, likes, making a playlist, adding to it and taking out of it, the queue. What
+      0.x keeps on the PC stays as it was.
 - [x] Asking for music that isn't in the library: finding it, asking for a song, an album or all
       of an artist's, the Requests page, taking a request back or trying again, and links pasted
-      into the search box.
+      into the search box. Also when the server or Aurral is away for a while, when an answer is
+      lost, and when the app is ended right after a press.
 - [ ] The rest of asking: taking a request back with Offline mode on, two people asking for the
       same music, and an album that is only partly here.
 - [ ] Beside it: artists you might like, similar artists and an artist's popular songs and story,
       30 seconds of a song that isn't here, and deciding on a file that needs a check.
+- [x] The installer, and 0.x updating itself to 1.x: what 0.x has stays, 1.x says that it starts
+      fresh, going back to 0.x and to 1.x again works, and uninstalling leaves the songs, settings
+      and sign-ins. Installing by hand while the app plays; an installer stopped half-way, a folder
+      it may not write to, a full disk; a download that is cut off, damaged or stalls. An update
+      offered and installed on the sign-in screen, and looked for again by itself.
+- [ ] The rest of updates: a download that is no program though its checksum is right, that no
+      update is looked for in ten minutes of failed sign-ins, the sign-in screen's Update button
+      from the keyboard (Shift+Tab and Enter did not press it in the one try), and choosing
+      between Stable and Beta.
+- [x] A newer build of 1.x over one that has been used: pins, theme, sorting, the queue and its
+      place, Recently played, a download and settings are as they were.
 - [ ] Playlists: moving a song, renaming, deleting, pinning, a picture made from the songs'
       covers, and bringing playlists over from Spotify.
-- [ ] Without the server: downloads and their quality, a folder of your own, Offline mode, songs
-      kept as they play and fetched ahead.
+- [x] A playlist that Aurral makes itself: playing it and Next, playing on from the PC when Aurral
+      has filled it anew, and Play after the app was closed meanwhile. The menu of its songs offers
+      neither liking them nor adding them to a playlist.
+- [ ] Keeping such a playlist downloaded. In the one try the right songs were there in the end, but
+      three of the last filling were asked for again.
+- [x] Of downloads: a song of a low sample rate at a chosen quality, playing one with no server, and
+      a downloads folder of your own, in which your own files stay as they are.
+- [ ] The rest without the server: downloads and their quality, Offline mode, songs kept as they
+      play and fetched ahead.
 - [ ] Sound: gapless, crossfade, evening out volume, the equaliser, mono, exclusive mode and the
       choice of output device.
 - [ ] What plays next: autoplay, "Start radio from this song", mixes and their rules, ratings.
@@ -31,8 +51,10 @@ tried so before 1.0: until one is ticked, don't count on it.
 - [ ] More than one device: playing on another and steering it, "Continue here", and the choices
       that follow an account.
 - [ ] Jams: hosting one, joining as a guest, and their history.
-- [ ] Your stats, the December recap, and the notice of what is recorded.
-- [ ] Updates and their channels, the installer, media keys, the mini player and diagnostics.
+- [x] The notices of what is recorded: before OK nothing is, before the recap's own notice is
+      answered its details aren't, and that notice comes again at the next start.
+- [ ] Your stats, the December recap, and "Delete history".
+- [ ] Media keys, the mini player and diagnostics.
 - [ ] All of it with a library of many thousands of songs.
 
 Open from 0.x:
