@@ -1,8 +1,8 @@
 //! Saved queue integration. Presses and playback keep their existing entry
 //! points. Saving and resolving another device's queue happen on workers.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError, atomic::{AtomicBool, AtomicU64, Ordering}};
 
 use nexus_core::{
     nexus::{account::DeviceId, queue::{self, AfterSave, Ownership, Queue, QueueClaim, SharingHere, SharingLook}, line::{Nonce, PlaceId}},
@@ -59,10 +59,72 @@ impl Sought {
         &self, revision: u64, ids: &[String], known: &HashMap<String, Song>, copy: Option<(u64, Arc<Index>)>,
         ask: impl Fn(&str) -> ApiResult<Song>,
     ) -> Option<Vec<Option<Song>>> {
-        let _ = (revision, copy, &self.answers);
-        let mut known: HashMap<String, Option<Song>> = known.iter().map(|(id, song)| (id.clone(), Some(song.clone()))).collect();
-        Some(ids.iter().map(|id| known.entry(id.clone()).or_insert_with(|| ask(id).ok()).clone()).collect())
+        let answers = || self.answers.lock().unwrap_or_else(PoisonError::into_inner);
+        let number = copy.as_ref().map_or(0, |(number, _)| *number);
+        let listed: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let mut missing: HashSet<&str> = listed.iter().copied().filter(|id| !known.contains_key(*id)).collect();
+        let mut found = {
+            let mut answers = answers();
+            // (Another copy: the server may have by now what it hadn't.)
+            let same = std::mem::replace(&mut answers.0, number) == number;
+            answers.1.retain(|id, song| listed.contains(id.as_str()) && (same || song.is_some()));
+            missing.retain(|id| !answers.1.contains_key(*id));
+            answers.1.iter().filter_map(|(id, song)| Some((id.clone(), song.clone()?))).collect::<HashMap<_, _>>()
+        };
+        if let Some((_, index)) = copy.filter(|_| !missing.is_empty()) {
+            let here = in_the_copy(&index, &missing);
+            missing.retain(|id| !here.contains_key(*id));
+            found.extend(here);
+        }
+        let mut failed = 0;
+        for id in ids.iter().map(String::as_str) {
+            if !missing.remove(id) {
+                continue;
+            }
+            if self.newest.load(Ordering::Acquire) != revision {
+                return None;
+            }
+            let song = match ask(id) {
+                Ok(song) if crate::ids::same(&song.id, id) => Some(Song { id: id.to_owned(), ..song }),
+                Ok(_) => None,
+                Err(error) if matches!(error, ApiError::Server { .. }) && !error.not_accepted() => None,
+                // No answer: asked for at the next save. The rest too, if it isn't this song's doing.
+                Err(error) => {
+                    failed += 1;
+                    if failed == 3 || matches!(error, ApiError::Busy(_)) || error.not_accepted() {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            answers().1.insert(id.to_owned(), song.clone());
+            found.extend(song.map(|song| (id.to_owned(), song)));
+        }
+        Some(ids.iter().map(|id| known.get(id).or_else(|| found.get(id)).cloned()).collect())
     }
+}
+
+/// Those of `ids` the library has, each under the ID it was asked for by: exactly that song, or
+/// the same recording under another ID (as `Library::song` finds one, for many at once).
+fn in_the_copy(index: &Index, ids: &HashSet<&str>) -> HashMap<String, Song> {
+    let songs = &index.library.songs;
+    let mut found: HashMap<String, Song> = songs.iter().filter(|song| ids.contains(song.id.as_str()))
+        .map(|song| (song.id.clone(), song.clone())).collect();
+    let others: Vec<_> = ids.iter().filter(|id| !found.contains_key(**id) && crate::ids::ok(id))
+        .map(|id| (*id, crate::ids::recording(id))).collect();
+    let wanted: HashSet<&str> = others.iter().map(|(_, recording)| &**recording).collect();
+    if wanted.is_empty() {
+        return found;
+    }
+    let same = songs.iter().filter(|song| wanted.contains(&*crate::ids::recording(&song.id))).collect();
+    let same = crate::ids::one_of_each(same, |song| &song.id);
+    let same: HashMap<_, _> = same.into_iter().map(|song| (crate::ids::recording(&song.id), song)).collect();
+    for (id, recording) in &others {
+        if let Some(song) = same.get(recording) {
+            found.insert((*id).to_owned(), Song { id: (*id).to_owned(), ..(*song).clone() });
+        }
+    }
+    found
 }
 
 impl PlayerSharing {
