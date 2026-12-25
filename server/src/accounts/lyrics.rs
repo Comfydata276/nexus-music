@@ -62,8 +62,13 @@ pub(super) async fn authorize(accounts: &Accounts, head: &RequestHead, hash: &Fi
     }).await?
 }
 
+/// The apps wait [`lyrics::WITHIN_MS`] in all and ask once: this leaves 200 ms of it for the way there
+/// and back. What it waits for is the thread that writes, which saves before it answers: on a slow or
+/// busy disk that alone can take some hundred milliseconds.
+const WITHIN: Duration = Duration::from_millis(lyrics::WITHIN_MS - 200);
+
 async fn search(State(calls): State<Calls>, headers: HeaderMap, body: Bytes) -> Response<Body> {
-    let result = tokio::time::timeout(Duration::from_millis(250), async {
+    let result = tokio::time::timeout(WITHIN, async {
         if crate::admin::is_browser(&headers) { return Err(Refusal::Malformed); }
         let session = bearer(&headers).ok_or(Refusal::NotSignedIn(NotSignedIn::SessionEnded))?;
         let hash = Fingerprint::of(session.expose_bytes());
