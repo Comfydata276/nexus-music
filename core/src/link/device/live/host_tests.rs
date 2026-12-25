@@ -2543,6 +2543,33 @@ fn the_offer_plays_the_song_tapped_last() {
     }
 }
 
+/// Tapped, nothing happened, Play pressed: the person still wants that song. The offer keeps it,
+/// also once Play is five seconds old and the words are its own, and also where Play was pressed
+/// before there were any words, or just before the first ones went.
+#[test]
+fn a_plain_play_keeps_the_song_tapped_before_it() {
+    for (own, there) in [(phone(), pc()), (pc(), phone())] {
+        for pressed in [3_000, 7_000, 19_500] {
+            let (_, mut follower, _) = silent_host(&own, &there);
+            let song = vec!["lake".to_string()];
+            let tapped = follower.turn(NOW, |device, turn| device.play(&song, 0, "Evening", nonce(204), turn)).unwrap();
+            assert!(sends(&tapped).iter().any(|frame| frame.nonce == nonce(204)));
+            for at in (0..=pressed + 5_000).step_by(500) {
+                if at == pressed {
+                    follower.turn(NOW + at, |device, turn| device.press(None, Press::Play(true), nonce(205), turn));
+                }
+                follower.turn(NOW + at, |device, turn| device.poll(None, turn));
+            }
+            let at = NOW + pressed + 5_000;
+            assert_eq!(follower.device.host_trouble_press(), Some(nonce(205)), "Play's own words, pressed at {pressed}");
+            let view = follower.device.host_view(at, &|_, _| true).unwrap();
+            assert_eq!(view.offer_play.map(|play| play.songs), Some(song.clone()), "pressed at {pressed}");
+            let taken = follower.turn(at, |device, turn| device.host_take_offer(turn.now_ms)).expect("the offer stands");
+            assert_eq!(taken.play.map(|play| play.songs), Some(song), "pressed at {pressed}");
+        }
+    }
+}
+
 #[test]
 fn s37_review_not_host_does_not_claim_the_recipient_lost_the_seat() {
     let other = second_pc();
