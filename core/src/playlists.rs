@@ -50,16 +50,16 @@ pub fn kept_name(name: &str, linking: bool) -> Option<&'static str> {
 }
 
 /// Whether a playlist of this name is left out of every ordinary listing of playlists:
-/// where linking is on, the one that holds the secret. What is not listed is not opened, and a page that is not opened
-/// is not written to an app's cache of pages.
+/// where linking is on, the one that holds the secret. What is not listed is not opened, and a
+/// page that is not opened is not written to an app's cache of pages.
 pub fn unlisted(name: &str, linking: bool) -> bool {
     linking && name == PLAYLIST_NAME
 }
 
 /// Whether a playlist's page may be written to an app's cache of pages on disk: never one
-/// whose comment (`comment`) is a linking record, **whatever the playlist is called**, and whether or
-/// not linking is on in this copy (it may be on in another, and what that one keeps there
-/// is a secret). A playlist renamed somewhere else (on the music server's own page, in
+/// whose comment (`comment`) is a linking record, **whatever the playlist is called**, and
+/// whether or not linking is on in this copy (it may be on in another, and what that one keeps
+/// there is a secret). A playlist renamed somewhere else (on the music server's own page, in
 /// another app) is an ordinary playlist to every listing, and its comment is still the
 /// record: a page that holds one is not written, and one found on disk is thrown away
 /// unread.
@@ -376,8 +376,8 @@ mod tests {
         for other in others {
             assert!(!is_record(other), "{other}");
         }
-        // And a page is kept or not by that alone, for every playlist: an ordinary playlist that has the name, and one whose
-        // description looks like a record and is not, are the person's own, cached as any.
+        // And a page is kept or not by that alone, for every playlist: one whose description
+        // looks like a record and is not is the person's own, cached as any.
         assert!(!page_may_be_kept(COMMENT) && page_may_be_kept(""));
         assert!(page_may_be_kept("Songs for linking arms to") && page_may_be_kept(r#"{"nexus_music_link":null}"#));
     }

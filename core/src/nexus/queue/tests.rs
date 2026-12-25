@@ -200,6 +200,20 @@ fn three_devices_with_the_same_start_choose_by_queue_and_claim() {
     let already = SharingHere { dismissed_through: offer.revision, ..here };
     assert_eq!(sharing_look(&view, &already, clock(0, 0, 0), START + 3), SharingLook::Nothing);
 
+    // A queue handed to another device, or taken up from one and left alone, is not the
+    // person's own: a newer one takes its place, and the one it already has does not.
+    for (ownership, taken_up) in [
+        (Ownership::HandedOn { claimed_at: START }, true),
+        (Ownership::HandedOn { claimed_at: START + 2 }, false),
+        (Ownership::Following { revision: offer.revision - 1, claimed_at: START }, true),
+        (Ownership::Following { revision: offer.revision, claimed_at: START }, false),
+    ] {
+        let left_alone = SharingHere { ownership, ..here };
+        let look = sharing_look(&view, &left_alone, clock(0, 0, 0), START + 3);
+        assert_eq!(matches!(look, SharingLook::TakeUp(_)), taken_up, "{ownership:?}: {look:?}");
+        assert_eq!(look == SharingLook::Nothing, !taken_up, "{ownership:?}: {look:?}");
+    }
+
     world.submit(&save_for(B, 2, 1, 3, 5, true), 5, clock(0, 0, 0));
     assert_eq!(world.owner, Some(scope(B).device));
     assert_eq!(world.saves[&scope(A).device].sound(Some(place(A)), START + 5), Sound::Now);
@@ -410,6 +424,12 @@ fn saved_window_preserves_repeated_start_queued_boundary_and_context() {
     assert_eq!(window.ids().first().unwrap(), "t50");
     assert_eq!(window.ids().last().unwrap(), "t549");
     assert_eq!(window.ids()[37], "dawn");
+    // Near the start there are fewer than fifty before it, and as many from it as ever: 453
+    // places here, less the two that are no songs.
+    let early = saved_window(&refs, 3, 0.0, 0, "").unwrap().unwrap();
+    assert_eq!((early.ids().len(), early.index(), early.current()), (451, 3, "t3"));
+    assert_eq!(early.ids().first().unwrap(), "t0");
+    assert_eq!(early.ids().last().unwrap(), "t452");
     assert_eq!(saved_window(&refs, 101, 0.0, 0, ""), Ok(None));
     assert_eq!(saved_window(&refs, refs.len(), 0.0, 0, ""), Ok(None));
     let immediate: Vec<_> = refs.iter().map(|s| s.id.clone()).collect();

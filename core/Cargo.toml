@@ -12,8 +12,8 @@ serde = { version = "1", features = ["derive"] }
 # (`raw_value`: a part of an answer kept as the text it was written as, read on its own later
 # or checked byte for byte.)
 serde_json = { version = "1", features = ["raw_value"] }
-# Reading the two kinds of time a server sends (src/time.rs). The app carries chrono already; none of its clock is used here, so
-# the library still has no clock of its own.
+# Reading the two kinds of time a server sends (src/time.rs). The app carries chrono already;
+# none of its clock is used here, so the library still has no clock of its own.
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 # The seal on the music passwords the server keeps (src/nexus/music/seal.rs); `hkdf` for the
 # HMAC its records are checked with; and wiping keys. No source of randomness comes with any
