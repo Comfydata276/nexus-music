@@ -4,6 +4,9 @@ use super::message::{SoundSample, SoundStatus};
 
 const BUFFERING_MS: u64 = 250;
 const STALLED_MS: u64 = 1_500;
+/// A place at least this far before the parked one, in seconds, is another time round. Anything
+/// nearer may be the output's own unsteady reading, and is soon past the parked place if it isn't.
+const ROUND_BACK: f64 = 1.0;
 
 /// The outer output option is absent when the sample could not be read. A readable
 /// observation without a position says there is no output from an entry.
@@ -28,7 +31,14 @@ enum PositionFence {
 impl PositionFence {
     fn allows(&mut self, position: f64) -> bool {
         match self {
-            Self::Resume(Some(parked)) => position > *parked,
+            Self::Resume(Some(parked)) => {
+                if position <= *parked - ROUND_BACK {
+                    // The same entry has begun again (repeat one): from here on it has to move.
+                    *parked = position;
+                    return false;
+                }
+                position > *parked
+            }
             Self::Seek(Some(before)) => position != *before,
             Self::Resume(parked) => {
                 // The first readable sample could still be the exact parked position.
