@@ -1349,7 +1349,7 @@ impl Controller {
         line("Format", File { suffix: &song.suffix, kbps: song.bit_rate, quality: quality.as_ref() }.details());
         line("Size", if song.size > 0 { format!("{:.1} MB", song.size as f64 / (1024.0 * 1024.0)) } else { String::new() });
         // (Aurral sends an empty set for a song it has no figure for.)
-        let tags = song.replay_gain.clone().unwrap_or_default();
+        let tags = self.tagged_since(song).as_ref().unwrap_or(song).replay_gain.clone().unwrap_or_default();
         let db = |of: &str, gain: Option<f32>| gain.map(|gain| format!("{of} {gain:+.1} dB"));
         let parts: Vec<String> = [db("song", tags.track_gain), db("album", tags.album_gain)].into_iter().flatten().collect();
         line("Levelling tags", if parts.is_empty() { "none".into() } else { parts.join(", ") });

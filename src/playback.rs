@@ -932,6 +932,15 @@ impl Controller {
         pb.scrobbled = scrobbled;
     }
 
+    /// A song downloaded or queued before it had loudness figures, as the library has it now.
+    pub(crate) fn tagged_since(&self, song: &Song) -> Option<Song> {
+        let has = |song: &Song| song.replay_gain.as_ref().is_some_and(|tags| tags.track_gain.is_some() || tags.album_gain.is_some());
+        if has(song) {
+            return None;
+        }
+        crate::search::current()?.song(&song.id).filter(|now| now.id == song.id && has(now)).cloned()
+    }
+
     fn request_for(&self, pb: &mut Playback, song: &Song, token: u64, at: f64) -> TrackRequest {
         let form = self.form(pb, song);
         pb.opening(token, form);
@@ -947,7 +956,7 @@ impl Controller {
         let saved = self.saved_copy(pb, song);
         // Another album's file has a length and levelling of its own.
         let sounds = saved.as_ref().and_then(|saved| saved.stands_in.as_deref()).unwrap_or(song);
-        let gain = level_gain(&settings, sounds, album_run);
+        let gain = level_gain(&settings, self.tagged_since(sounds).as_ref().unwrap_or(sounds), album_run);
         let duration_secs = sounds.duration as f64;
         if let Some(SavedCopy { path, suffix, .. }) = saved {
             journal::source(token, Sound::Download, token == pb.current_token);
