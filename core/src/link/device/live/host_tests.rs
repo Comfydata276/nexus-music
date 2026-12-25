@@ -4254,3 +4254,110 @@ fn markl_liked_and_artist_songs_go_between_devices() {
         assert_eq!(mark2_taken_list(Some(list.clone())), Some(list), "{key}: a take carries it");
     }
 }
+
+/// A phone that follows a PC playing "hill", with "bay" (queued by hand), "delta", "cedar" and
+/// "river" to come and more beyond what a Full carries, 42 s in; the view it has painted.
+fn followed_queue() -> (Node, Node, RemoteView) {
+    let mut there = Node::new(&pc(), vec![phone()], Mode::OneHost);
+    let mut own = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let act = there.host_here();
+    there.player.full = Some(Full {
+        position: 42.0, now: Some(song("hill")),
+        queue: vec![Entry { queued: true, ..song("bay") }, song("delta"), song("cedar"), song("river")],
+        more: 300, context: "Evening".into(), volume: 0.75, ..Full::default()
+    });
+    own.word(Some((there.me(), act)), 0);
+    look(&mut own, &mut there, 200);
+    let shown = own.device.view(NOW, &|_, _| true).unwrap();
+    (there, own, shown)
+}
+
+/// What the offer standing at `at` plays here: the view names it, and taking it gives the same.
+fn offered(own: &mut Node, at: u64, words: &str) -> Option<(Vec<String>, usize, usize, f64, String)> {
+    let view = own.device.host_view(at, &|_, _| true).unwrap();
+    assert_eq!((view.trouble.as_str(), view.offer.as_str()), (words, "Play on this phone"));
+    let plays = |play: super::one_host::OfferPlay| (play.songs, play.index, play.queued, play.position, play.context);
+    let named = view.offer_play.map(plays);
+    let taken = own.turn(at, |device, turn| device.host_take_offer(turn.now_ms)).expect("the offer stands").play.map(plays);
+    assert_eq!(taken, named, "the view names what is played");
+    taken
+}
+
+fn ids(songs: &[&str]) -> Vec<String> {
+    songs.iter().map(|id| (*id).to_string()).collect()
+}
+
+/// L28b: a song of the host's QUEUE tapped here, and the host doesn't answer: "Play on this
+/// phone" plays that song and those after it, from the queue on the screen, not this
+/// device's own last queue.
+#[test]
+fn the_offer_after_a_song_of_the_hosts_queue_plays_it_and_those_after_it() {
+    let (_, mut own, shown) = followed_queue();
+    let mut sent = own.turn(NOW, |device, turn| device.press_on_player(Some(&shown), Press::Jump(1), nonce(201), turn));
+    let LiveEffect::Send { peer: jump, .. } = take_send(&mut sent) else { unreachable!() };
+    assert!(matches!(LiveAsk::read(&jump.payload), Some((LiveAsk::Do { command: Command::Jump { at: 1, ref id }, .. }, _)) if id == "delta"));
+    own.turn(NOW + 5_000, |device, turn| device.poll(None, turn));
+    assert_eq!(offered(&mut own, NOW + 5_001, "Den isn't answering."),
+        Some((ids(&["delta", "cedar", "river"]), 0, 0, 0.0, "Evening".into())));
+}
+
+/// After a plain Play the offer plays what the screen shows: the host's song, from the place
+/// last heard, and the queue after it, with those queued by hand still so.
+#[test]
+fn the_offer_after_a_plain_play_plays_the_song_shown_and_the_queue_after_it() {
+    let (_, mut own, _) = followed_queue();
+    let mut sent = own.turn(NOW, |device, turn| device.press(None, Press::Play(true), nonce(201), turn));
+    take_send(&mut sent);
+    own.turn(NOW + 5_000, |device, turn| device.poll(None, turn));
+    assert_eq!(offered(&mut own, NOW + 5_001, "Den isn't answering."),
+        Some((ids(&["hill", "bay", "delta", "cedar", "river"]), 0, 1, 42.0, "Evening".into())));
+}
+
+/// The host silent so long that its queue is only shown as old: a song tapped there can't be
+/// sent, and the offer is still of that song.
+#[test]
+fn a_song_tapped_in_an_old_view_of_the_queue_is_what_the_offer_plays() {
+    let (_, mut own, _) = followed_queue();
+    let at = NOW + FRESH_MS + 1;
+    let old = own.device.view(at, &|_, _| true).unwrap();
+    assert!(old.stale);
+    let pressed = own.turn(at, |device, turn| device.press_on_player(Some(&old), Press::Jump(2), nonce(201), turn));
+    assert!(sends(&pressed).is_empty(), "{pressed:?}");
+    assert_eq!(offered(&mut own, at, "Den couldn't do that."), Some((ids(&["cedar", "river"]), 0, 0, 0.0, "Evening".into())));
+}
+
+/// The queue kept here no longer has the song that was tapped: that song alone, never another.
+/// Nothing was ever heard of the host's queue: a plain Play's offer is this device's own player.
+#[test]
+fn the_offer_when_the_kept_queue_does_not_help() {
+    let (mut there, mut own, shown) = followed_queue();
+    there.player.facts.queue_number += 1;
+    there.player.full = Some(Full { now: Some(song("lake")), queue: vec![song("moor")], volume: 0.75, ..Full::default() });
+    look(&mut own, &mut there, 202);
+    let pressed = own.turn(NOW, |device, turn| device.press_on_player(Some(&shown), Press::Jump(1), nonce(201), turn));
+    assert!(sends(&pressed).is_empty(), "a row of a queue that has gone: {pressed:?}");
+    assert_eq!(offered(&mut own, NOW, "Den couldn't do that."), Some((ids(&["delta"]), 0, 0, 0.0, String::new())));
+
+    let mut own = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    own.word(Some((pc().device, Act::new(7).unwrap())), 0);
+    own.turn(NOW, |device, turn| device.press(None, Press::Play(true), nonce(203), turn));
+    own.turn(NOW + 5_000, |device, turn| device.poll(None, turn));
+    assert_eq!(offered(&mut own, NOW + 5_001, "Den isn't answering."), None);
+}
+
+/// A paused host that can't be started from elsewhere, and a song of its queue tapped: the
+/// words come at once, and the offer is of that song.
+#[test]
+fn the_offer_of_a_host_that_cannot_be_started_plays_the_song_tapped() {
+    let (mut there, mut own, _) = followed_queue();
+    there.player.can_start = false;
+    there.player.facts.playing = false;
+    there.player.facts.sounding_queue = None;
+    there.device.rule.moved();
+    look(&mut own, &mut there, 202);
+    let shown = own.device.view(NOW, &|_, _| true).unwrap();
+    let pressed = own.turn(NOW, |device, turn| device.press_on_player(Some(&shown), Press::Jump(3), nonce(201), turn));
+    assert!(sends(&pressed).is_empty(), "{pressed:?}");
+    let taken = own.turn(NOW, |device, turn| device.host_take_offer(turn.now_ms)).expect("the offer").play.expect("the song tapped");
+    assert_eq!((taken.songs, taken.index), (ids(&["river"]), 0));
+}
