@@ -2177,8 +2177,10 @@ impl Controller {
             if gone { pb.gone += 1 } else { pb.failures += 1 }
             pb.reconnects = 0;
             let last = pb.following().is_none();
-            // (The last song: as at the end of any queue, more like it follows with Autoplay on.)
-            let carry_on = gone && last && pb.gone < GONE && self.settings.borrow().autoplay;
+            // (The last song: as at the end of any queue, more like it follows with Autoplay on. And
+            // whatever that says, a song whose radio was asked for waits for it if it's on its way.)
+            let radio = pb.autoplay_loading && pb.current().is_some_and(|song| song.id == pb.autoplay_seed);
+            let carry_on = gone && last && pb.gone < GONE && (radio || self.settings.borrow().autoplay);
             pb.autoplay_resume |= carry_on;
             (last || pb.failures >= 3 || pb.gone >= pb.order.len().min(GONE), carry_on, pb.gone)
         };
