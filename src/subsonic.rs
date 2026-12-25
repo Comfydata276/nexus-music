@@ -1182,20 +1182,29 @@ impl Client {
             .song)
     }
 
-    /// Songs like `song`, each once: like the song itself, and where next to none are, like its
-    /// artist. (Aurral has nothing like a flow's own song, or one whose ID has passed on.)
+    /// Songs like `song`, each once and none whose recording is `queued`: like the song itself,
+    /// and where next to none are, like its artist. (Aurral has nothing like a flow's own song,
+    /// or one whose ID has passed on.) An error if there are none for want of an answer.
     pub fn songs_like(&self, song: &Song, count: u32, queued: &HashSet<String>) -> ApiResult<Vec<Song>> {
-        let _ = queued;
-        let mut songs = self.similar_songs(&song.id, count)?;
-        let artist = Some(&song.artist_id).filter(|id| !id.is_empty()).or(song.artists.first().map(|credit| &credit.id));
-        if songs.len() < 5 && let Some(artist) = artist.filter(|id| !id.is_empty()) {
-            match self.similar_songs(artist, count) {
+        let ask = |id: &str| -> ApiResult<Vec<Song>> {
+            let songs = self.similar_songs(id, count)?;
+            Ok(songs.into_iter().filter(|song| !queued.contains(&*crate::ids::recording(&song.id))).collect())
+        };
+        let (mut songs, mut unanswered) = match ask(&song.id) {
+            Ok(songs) => (songs, None),
+            Err(error) => (Vec::new(), Some(error)),
+        };
+        let artist = std::iter::once(&song.artist_id).chain(song.artists.iter().map(|credit| &credit.id)).find(|id| !id.is_empty());
+        if songs.len() < 5 && let Some(artist) = artist {
+            match ask(artist) {
                 Ok(more) => songs.extend(more),
-                Err(error) if songs.is_empty() => return Err(error),
-                Err(_) => {}
+                Err(error) => unanswered = Some(error),
             }
         }
-        Ok(crate::ids::one_of_each(songs, |song| &song.id))
+        match unanswered {
+            Some(error) if songs.is_empty() => Err(error),
+            _ => Ok(crate::ids::one_of_each(songs, |song| &song.id)),
+        }
     }
 
     /// Random songs, optionally from one genre.

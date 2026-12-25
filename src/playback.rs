@@ -932,13 +932,15 @@ impl Controller {
         pb.scrobbled = scrobbled;
     }
 
-    /// A song downloaded or queued before it had loudness figures, as the library has it now.
+    /// A song downloaded or queued before it had the loudness figures the library has of it now:
+    /// as the library has it. The set with more figures is used, whole (the contract, 2.4).
     pub(crate) fn tagged_since(&self, song: &Song) -> Option<Song> {
-        let has = |song: &Song| song.replay_gain.as_ref().is_some_and(|tags| tags.track_gain.is_some() || tags.album_gain.is_some());
-        if has(song) {
+        let figures = |song: &Song| song.replay_gain.as_ref().map_or(0, |tags| [tags.track_gain, tags.album_gain].iter().flatten().count());
+        let own = figures(song);
+        if own == 2 {
             return None;
         }
-        crate::search::current()?.song(&song.id).filter(|now| now.id == song.id && has(now)).cloned()
+        crate::search::current()?.song(&song.id).filter(|now| now.id == song.id && figures(now) > own).cloned()
     }
 
     fn request_for(&self, pb: &mut Playback, song: &Song, token: u64, at: f64) -> TrackRequest {
@@ -2349,7 +2351,7 @@ impl Controller {
                 let fresh = |songs: Vec<Song>| -> Vec<Song> {
                     songs.into_iter().filter(|s| !known.contains(&*crate::ids::recording(&s.id))).collect()
                 };
-                let mut songs = fresh(client.songs_like(&seed, 40, &known).unwrap_or_default());
+                let mut songs = client.songs_like(&seed, 40, &known).unwrap_or_default();
                 if songs.len() < 5 && !seed.genre.is_empty() {
                     songs.extend(fresh(client.random_songs(30, Some(&seed.genre)).unwrap_or_default()));
                 }
@@ -2420,6 +2422,7 @@ impl Controller {
                 pb.current_token = 0;
                 pb.position = 0.0;
                 pb.resume_at = 0.0;
+                pb.gone = 0;
             }
             self.engine.set_playing(false);
             self.engine.stop();
