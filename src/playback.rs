@@ -694,10 +694,15 @@ pub struct PlayFrom {
     pub list: Vec<String>,
 }
 
-/// Why there are no lyrics when the server wasn't asked: the phone's words, and those for a
-/// server that gave no answer while the app counts as online.
-const LYRICS_OFFLINE: &str = "None are kept on this PC, and your server can't be asked while you're offline.";
-const LYRICS_UNASKED: &str = "None are kept on this PC, and your server couldn't be asked just now.";
+/// What the lyrics page says in large letters when the server has none for the song, and what when
+/// all that is known is that none are kept here: nobody could ask it.
+const NO_LYRICS: &str = "No lyrics for this song";
+const NO_LYRICS_HERE: &str = "No lyrics kept on this PC";
+
+/// Below `NO_LYRICS_HERE`, why the server wasn't asked: offline, or it gave no answer while the app
+/// counts as online.
+const LYRICS_OFFLINE: &str = "Your server can't be asked about this song while you're offline.";
+const LYRICS_UNASKED: &str = "Your server couldn't be asked about this song just now.";
 
 #[derive(Default)]
 pub struct LyricsState {
@@ -3323,7 +3328,7 @@ impl Controller {
                     Err(_) => {
                         ctl.lyrics.borrow_mut().unasked = !matches!(had, Some(Some(_)));
                         if had.is_none() {
-                            ctl.no_lyrics(if ctl.is_offline() { LYRICS_OFFLINE } else { LYRICS_UNASKED });
+                            ctl.no_lyrics(NO_LYRICS_HERE, if ctl.is_offline() { LYRICS_OFFLINE } else { LYRICS_UNASKED });
                         }
                     }
                 }
@@ -3373,7 +3378,7 @@ impl Controller {
     fn show_lyrics(self: &Rc<Self>, found: Option<Lyrics>) {
         let lyrics = self.ui.global::<ui::Lyrics>();
         let Some(found) = found else {
-            return self.no_lyrics("Your music server doesn't have any for it.");
+            return self.no_lyrics(NO_LYRICS, "Your music server doesn't have any for it.");
         };
         let timed = found.synced && found.line.iter().all(|l| l.start.is_some());
         let rows: Vec<ui::LyricLine> = found
@@ -3399,8 +3404,8 @@ impl Controller {
         lyrics.set_status("".into());
     }
 
-    /// `note`: why there are none.
-    fn no_lyrics(&self, note: &str) {
+    /// `heading`: what is known (`NO_LYRICS`, `NO_LYRICS_HERE`). `note`: why there are none.
+    fn no_lyrics(&self, heading: &str, note: &str) {
         // Whatever was on screen belonged to another song: take it away.
         {
             let mut state = self.lyrics.borrow_mut();
@@ -3411,7 +3416,7 @@ impl Controller {
         lyrics.set_lines(ModelRc::default());
         lyrics.set_timed(false);
         lyrics.set_active(-1);
-        lyrics.set_status("No lyrics for this song".into());
+        lyrics.set_status(heading.into());
         lyrics.set_note(note.into());
     }
 
