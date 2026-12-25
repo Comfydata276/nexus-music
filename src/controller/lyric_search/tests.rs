@@ -604,6 +604,90 @@ fn lyrics_nobody_could_ask_for_are_not_said_to_be_missing_and_are_asked_for_agai
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A1's W2b: the lyrics were the only thing the server gave no answer about, with the music paused,
+/// so nothing said that it can be asked again. The open page asks by itself: less and less often, a
+/// few times and no more, and never offline, while the server refuses calls, or with another page open.
+#[test]
+fn an_open_lyrics_page_asks_again_by_itself_a_few_times() {
+    use crate::subsonic::fake;
+    use std::sync::atomic::AtomicUsize;
+    let events = test_loop::take();
+    let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-lyrics-again")));
+    let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+    let (down, asked) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicUsize::new(0)));
+    let (is_down, counted) = (down.clone(), asked.clone());
+    let address = fake::server(move |path, _, stream| {
+        if !path.contains("getLyricsBySongId") { return fake::ok(stream, ""); }
+        counted.fetch_add(1, Ordering::SeqCst);
+        if is_down.load(Ordering::SeqCst) { return fake::gone(stream); }
+        fake::ok(stream, r#""lyricsList":{"structuredLyrics":[{"synced":false,"line":[{"value":"a made-up marmalade lighthouse"}]}]}"#);
+    });
+    let client = crate::subsonic::Client::new(&address, "walker", "made-up");
+    ctl.set_test_client(client.clone());
+    let opens = |route: Route| {
+        ctl.nav.borrow_mut().history = vec![HistoryEntry { route, scroll: 0.0 }];
+        ctl.nav.borrow_mut().index = 0;
+    };
+    opens(Route::Lyrics);
+    let plays = |id: &str| {
+        let mut pb = ctl.playback.borrow_mut();
+        (pb.queue, pb.order, pb.cursor) = (vec![song(id)], vec![0], 0);
+    };
+    let page = ctl.ui.global::<ui::Lyrics>();
+    let heading = || page.get_status().to_string();
+    // So many seconds later: what the page says at once, and how often the server has been asked
+    // once its answer is in.
+    let after = |seconds: u64| {
+        let clock = &ctl.own_lists.shift_ms;
+        clock.set(clock.get() + seconds * 1000);
+        ctl.tick();
+        let at_once = heading();
+        events.rest(&ctl);
+        (at_once, asked.load(Ordering::SeqCst))
+    };
+    let away = |times: usize| ("No lyrics kept on this PC".to_string(), times);
+    plays("one");
+    ctl.load_lyrics();
+    events.rest(&ctl);
+    assert_eq!((heading(), asked.load(Ordering::SeqCst)), away(1));
+    assert_eq!(after(5), away(1), "not at once");
+    assert_eq!(after(11), away(2), "asked again, and what it says stays till the answer");
+    assert_eq!(after(20), away(2), "the next one waits longer");
+    down.store(false, Ordering::SeqCst);
+    assert_eq!(after(11), away(3));
+    assert_eq!(page.get_lines().row_data(0).map(|line| line.text.to_string()).as_deref(), Some("a made-up marmalade lighthouse"));
+    assert_eq!(after(3600).1, 3, "there now: nothing more is asked");
+    // It never answers: five more times, and that is all.
+    down.store(true, Ordering::SeqCst);
+    asked.store(0, Ordering::SeqCst);
+    plays("two");
+    ctl.load_lyrics();
+    events.rest(&ctl);
+    for _ in 0..12 { after(600); }
+    assert_eq!((heading(), asked.load(Ordering::SeqCst)), away(6));
+    // Opened anew it is asked, as ever, and those go again.
+    ctl.load_lyrics();
+    events.rest(&ctl);
+    assert_eq!(after(16).1, 8);
+    // In Offline mode, while the server refuses calls and with another page open: nothing.
+    ctl.settings.borrow_mut().offline = true;
+    assert_eq!(after(600).1, 8, "Offline mode");
+    ctl.settings.borrow_mut().offline = false;
+    ctl.unreachable.set(true);
+    assert_eq!(after(600).1, 8, "out of reach: its return is looked for elsewhere");
+    ctl.unreachable.set(false);
+    client.as_if_refused(Duration::from_secs(3600));
+    assert_eq!(after(600).1, 8, "too many calls");
+    client.as_if_refused(Duration::ZERO);
+    opens(Route::Home);
+    assert_eq!(after(600).1, 8, "another page");
+    opens(Route::NowPlaying);
+    assert_eq!(after(600).1, 9);
+    events.finish();
+    ctl.release_test_window();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The server may look elsewhere for a song that has no lyrics, for seconds. However many queues
 /// are begun meanwhile, a page is asked for at once; and the newest queue's lyrics come next.
 #[test]
