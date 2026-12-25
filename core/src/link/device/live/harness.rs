@@ -3431,6 +3431,33 @@ fn an_old_press_read_before_the_news_does_not_take_the_music_back() {
     assert_eq!(world.kept.seat().map(|seat| seat.device), Some(world.devs[1].place.device));
 }
 
+/// The same as A1 walked it (26 Dec): the PC's player sounds before the PC has read the news
+/// that waited. While its claim is not written the phone plays on, also where the line's writer
+/// comes between the stop and the PC's next report. Once it is written, the judge has the last
+/// word, and the later start wins, as ever.
+#[test]
+fn an_old_press_that_sounds_before_the_news_is_read_does_not_take_the_music_back() {
+    use Action::*;
+    for (name, then, host) in [
+        ("not written", &[WriteWord(0), DeliverWord(0), Turn(0), HandOver(0), Rest][..], 1),
+        ("the writer comes between", &[WriteWord(0), DeliverWord(0), Turn(0), WriteReport(0), DeliverReport(0), HandOver(0), Rest][..], 1),
+        ("written", &[WriteReport(0), WriteWord(0), DeliverWord(0), Turn(0), HandOver(0), Rest][..], 0),
+    ] {
+        let mut world = World::new(2);
+        for action in [Press(0), Rest, Pause(0), Rest, Advance(5_000), Rest, FPlay(1), Advance(1_000), Press(1), Sound(1), WriteReport(1), DeliverReport(1),
+            Advance(5_000), DeliverPeer(1, 0), Finish(0), HandOver(0), WriteReport(0), Sound(0), HandOver(0)]
+        {
+            world.apply(action).unwrap();
+        }
+        assert!(world.devs[0].player.intends && world.devs[0].player.sounding, "{name}: the old Play sounds");
+        for action in then {
+            world.apply(*action).unwrap_or_else(|why| panic!("{name}: {why}"));
+        }
+        assert_eq!(world.kept.seat().map(|seat| seat.device), Some(world.devs[host].place.device), "{name}");
+        assert_eq!(world.who_sounds().0, [host == 0, host == 1], "{name}");
+    }
+}
+
 fn release_the_car(world: &mut World) {
     use Action::*;
     // Deliver the initial stall report before the five-second disconnect debounce.

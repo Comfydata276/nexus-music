@@ -139,6 +139,78 @@ fn a_carried_start_that_has_claimed_is_stopped_only_by_a_word_that_saw_the_claim
     assert_eq!(turn(&mut host).map(|(stop, _)| stop.act), Some(act));
 }
 
+/// A start carried out at `host`, sounding already, and its claim handed to the line, which has
+/// not written it: it writes a report every 100 ms at most, and the start itself was one.
+fn carried_and_sounding(host: &mut Node, from: &line::Place, command: Command) -> (Act, u64) {
+    let act = carried(host, from, command);
+    host.report().expect("the start is told, not sounding yet");
+    host.player.sound();
+    host.device.host_sounding(true);
+    let claim = host.report().expect("claimed once it sounds");
+    host.claims.retain(|(_, seq)| *seq != claim);
+    (act, claim)
+}
+
+/// The player's turn while the line holds the claim of `act` unwritten, as it answers for it.
+fn turn_unwritten(host: &mut Node, act: Act, claim: u64) -> Option<(crate::link::host::Stop, Vec<LiveEffect>)> {
+    use crate::link::host::ClaimHold;
+    let claims = host.claims.clone();
+    let latest = move |_: LineId, a: Act, hold| {
+        if a != act {
+            return claims.iter().find(|(known, _)| *known == a).map(|(_, seq)| *seq);
+        }
+        match hold {
+            ClaimHold::Bounded | ClaimHold::UntilWritten => Some(claim),
+            ClaimHold::GiveWay => None,
+            // Asked to take it back, the line does: it has not written it.
+            #[allow(unreachable_patterns)]
+            _ => Some(0),
+        }
+    };
+    host.turn(NOW, |device, turn| device.host_turn(turn, &latest))
+}
+
+/// A1's walk on train 10 (26 Dec, 08:00:46, 08:03:11, 08:04:49 and 08:05:50). The word naming
+/// the phone had waited in the PC's line since long before the PC woke. But the player sounded
+/// before the PC had read as far as that word, and the claim was handed to the line. It was
+/// written only some 60 ms after the word had been read: nobody had been told of it, and the
+/// PC took the music back all the same.
+#[test]
+fn a_carried_start_that_sounds_before_the_news_is_read_still_gives_way() {
+    for (own, from) in [(pc(), phone()), (phone(), pc())] {
+        for (name, command) in [("a song from the queue", jump()), ("Play", Command::Play), ("a song", a_song())] {
+            let mut host = paused(&own, vec![from.clone(), tablet()]);
+            let seen = host.seq;
+            let (act, claim) = carried_and_sounding(&mut host, &from, command);
+            host.word(elsewhere(&from), seen);
+            let (stop, said) = turn_unwritten(&mut host, act, claim).unwrap_or_else(|| panic!("{name}: it plays on"));
+            assert_eq!((stop.act, stop.lost), (act, false), "{name}");
+            assert!(said.is_empty(), "{name}: {said:?}");
+            assert!(!host.player.facts.playing, "{name}");
+            let told = host.device.host_report(NOW).expect("the claim is taken back");
+            assert!(!told.claims() && told.act.is_none(), "{name}: {told:?}");
+        }
+    }
+}
+
+/// The same over a press on the PC itself, whose own claim is out: that one may win, so the
+/// word must have seen it, though the start's claim is not written.
+#[test]
+fn a_carried_start_that_sounds_still_waits_for_the_answer_to_the_claim_before_it() {
+    let mut host = host_node();
+    host.host_here();
+    let before = host.seq;
+    host.device.activated(false, false, NOW).unwrap();
+    host.device.host_sounding(true);
+    let first = host.report().expect("the press here is claimed");
+    let (act, claim) = carried_and_sounding(&mut host, &tablet(), a_song());
+    host.word(elsewhere(&phone()), before);
+    assert!(turn_unwritten(&mut host, act, claim).is_none(), "the claim on its way may win");
+    assert!(host.player.facts.playing);
+    host.word(elsewhere(&phone()), first);
+    assert_eq!(turn_unwritten(&mut host, act, claim).map(|(stop, _)| stop.act), Some(act), "it lost");
+}
+
 /// Two starts here in a moment: a press on the PC itself, which has claimed, and another
 /// device's press carried out over it. The first claim is still on its way, and may win: the
 /// word that had not seen it stops nothing. The one that had does.
