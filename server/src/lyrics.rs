@@ -68,7 +68,8 @@ impl Lyrics {
         if !self.shared.can_search() || lyrics::query_words(&words).is_none() {
             return Answer::default();
         }
-        let Ok(slot) = self.readers.clone().try_acquire_owned() else { return Answer::default(); };
+        // For a place it waits, within its caller's time: "nothing found" would not be true.
+        let Ok(slot) = self.readers.clone().acquire_owned().await else { return Answer::default(); };
         let deadline = Instant::now() + Duration::from_millis(100);
         let result = tokio::task::spawn_blocking(move || {
             let _slot = slot;
