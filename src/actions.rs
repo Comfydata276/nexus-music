@@ -1882,7 +1882,7 @@ impl Controller {
         let choice = self.link_choice();
         let asked = seed.clone();
         self.request(
-            move |client| client.songs_like(&asked, 60),
+            move |client| client.songs_like(&asked, 60, &Default::default()),
             move |ctl, result| {
                 if !ctl.link_choice_done(choice) {
                     return;

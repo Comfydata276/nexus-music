@@ -2,6 +2,7 @@
 //!
 //! Every call is blocking; callers run them on the worker pool, never on the UI thread.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::io::Read;
 use std::sync::Arc;
@@ -1183,7 +1184,8 @@ impl Client {
 
     /// Songs like `song`, each once: like the song itself, and where next to none are, like its
     /// artist. (Aurral has nothing like a flow's own song, or one whose ID has passed on.)
-    pub fn songs_like(&self, song: &Song, count: u32) -> ApiResult<Vec<Song>> {
+    pub fn songs_like(&self, song: &Song, count: u32, queued: &HashSet<String>) -> ApiResult<Vec<Song>> {
+        let _ = queued;
         let mut songs = self.similar_songs(&song.id, count)?;
         let artist = Some(&song.artist_id).filter(|id| !id.is_empty()).or(song.artists.first().map(|credit| &credit.id));
         if songs.len() < 5 && let Some(artist) = artist.filter(|id| !id.is_empty()) {
@@ -1600,6 +1602,30 @@ mod tests {
         let mut got = Vec::new();
         assert!(fetched.read_to_end(&mut got).is_err(), "the fetch with an idle limit waited out the pause");
         assert!(got.len() < body.len());
+    }
+
+    /// The contract, 2.1.1: the artist is asked about when fewer than five songs that aren't
+    /// queued came of the song itself, or no answer; and the artist is the first that has an ID.
+    #[test]
+    fn songs_like_one_are_counted_without_what_is_queued() {
+        let answers = |ids: &str| ids.split(' ').map(|id| format!(r#"{{"id":"song:recording:{id}"}}"#)).collect::<Vec<_>>().join(",");
+        let address = fake::server(move |target, _, stream| match target {
+            _ if target.contains("away") => fake::gone(stream),
+            _ if target.contains("artist") => fake::ok(stream, &format!(r#""similarSongs":{{"song":[{}]}}"#, answers("f g"))),
+            _ => fake::ok(stream, &format!(r#""similarSongs":{{"song":[{}]}}"#, answers("a b c d e"))),
+        });
+        let client = Client::new(&address, "walker", "made-up");
+        let artist = |id: &str| Credit { id: id.into(), ..Default::default() };
+        let like = |id: &str, artists: Vec<Credit>, queued: &[&str]| {
+            let queued = queued.iter().map(|id| format!("song:recording:{id}")).map(|id| crate::ids::recording(&id).into_owned()).collect();
+            let song = Song { id: id.into(), artists, ..Default::default() };
+            client.songs_like(&song, 40, &queued).ok().map(|songs| songs.iter().map(|song| song.id.replace("song:recording:", "")).collect::<Vec<_>>().join(" "))
+        };
+        let known = || vec![artist(""), artist("artist:name:artist:tallow")];
+        assert_eq!(like("x", known(), &[]).as_deref(), Some("a b c d e"));
+        assert_eq!(like("x", known(), &["a", "b"]).as_deref(), Some("c d e f g"));
+        assert_eq!(like("away", known(), &[]).as_deref(), Some("f g"));
+        assert_eq!(like("away", vec![], &[]), None, "no answer isn't nothing found");
     }
 
     #[test]

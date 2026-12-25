@@ -2349,7 +2349,7 @@ impl Controller {
                 let fresh = |songs: Vec<Song>| -> Vec<Song> {
                     songs.into_iter().filter(|s| !known.contains(&*crate::ids::recording(&s.id))).collect()
                 };
-                let mut songs = fresh(client.songs_like(&seed, 40).unwrap_or_default());
+                let mut songs = fresh(client.songs_like(&seed, 40, &known).unwrap_or_default());
                 if songs.len() < 5 && !seed.genre.is_empty() {
                     songs.extend(fresh(client.random_songs(30, Some(&seed.genre)).unwrap_or_default()));
                 }
@@ -4121,6 +4121,11 @@ mod tests {
             assert_ne!(ctl.playback.borrow().current_token, 0, "stopped");
             events.jobs.recv_timeout(Duration::from_secs(10)).expect("more asked for")();
         }
+        // Nothing found to follow: it stops at the first song, and Play goes round once more.
+        ctl.play_songs(["A", "B", "C"].map(named).to_vec(), 0, "", Asked::Song);
+        assert_eq!([fail(true), fail(true), fail(true)], [("B".to_string(), true), ("C".to_string(), true), ("A".to_string(), false)]);
+        ctl.toggle_play();
+        assert_eq!(fail(true), ("B".to_string(), true));
         ctl.release_test_window();
         drop(ctl);
         let _ = std::fs::remove_dir_all(&dir);
@@ -4188,6 +4193,13 @@ mod tests {
         }
         let own = as_saved(song(-2.0, 0.5).replay_gain);
         assert_eq!(played(&own), level(&own));
+        // A song measured by itself first, with its album since: the library's set has more
+        // figures (the contract, 2.4). One with as many keeps its own.
+        let alone = as_saved(Some(ReplayGain { track_gain: Some(-3.0), ..Default::default() }));
+        assert_ne!(level(&alone), level(&now));
+        assert_eq!(played(&alone), level(&now));
+        crate::search::set_current(Some(crate::search::Index::new(crate::search::Library { songs: vec![alone.clone()], ..Default::default() })));
+        assert_eq!([played(&own), played(&untagged)], [level(&own), level(&alone)]);
         crate::search::set_current(None);
         ctl.release_test_window();
         drop(ctl);
