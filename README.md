@@ -103,7 +103,9 @@ Other people's playlists aren't shown either: Aurral gives each person only thei
 
 **Without the server**
 
-- Download songs, albums and playlists, at a quality and in a folder you choose.
+- Download songs, albums and playlists, at a quality and in a folder you choose. With thousands of
+  songs to come, downloads rest now and then so that playing has room on your music server. The
+  app says so, and they go on by themselves.
 - Songs are kept as they play and the next few are fetched ahead, in as much space as you allow
   (2 GB unless changed), so a short break in the connection isn't heard.
 - Offline mode, and the same by itself when the server can't be reached. Likes, ratings and
