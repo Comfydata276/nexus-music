@@ -263,6 +263,15 @@ fn a_matched_song_is_not_fetched_again() {
     rig.close(ctl);
 }
 
+/// Both rounds of a test, each in a thread of its own: a thread takes the window's loop once
+/// (`test_loop::take`). The second runs whatever became of the first; then what failed is passed on.
+fn in_two_rounds(round: fn(bool)) {
+    let rounds = [true, false].map(|which| std::thread::spawn(move || round(which)).join());
+    for ended in rounds {
+        if let Err(why) = ended { std::panic::resume_unwind(why); }
+    }
+}
+
 /// `songs` are the queue, played from the playlist; the first is the one playing.
 fn queue(ctl: &Controller, songs: &[Song]) {
     let mut pb = ctl.playback.borrow_mut();
@@ -280,7 +289,7 @@ fn queue(ctl: &Controller, songs: &[Song]) {
 #[test]
 fn a_matched_song_is_not_fetched_ahead_of_its_turn() {
     const NEXT: &str = "song:name:isobar";
-    for kept in [true, false] {
+    in_two_rounds(|kept| {
         let rig = Rig::new("ids-ahead");
         let now = song(NINE, 9);
         rig.holds(&[now.clone(), song(UNTAGGED, 5)]);
@@ -328,14 +337,14 @@ fn a_matched_song_is_not_fetched_ahead_of_its_turn() {
         rig.settle(&ctl);
         assert_eq!(rig.server.lock().unwrap().reads, reads + 1, "the library was read once, kept: {kept}");
         rig.close(ctl);
-    }
+    });
 }
 
 /// One that only looks like a download is fetched ahead once the library was looked at, whether it
 /// has the song or not; and it isn't looked at again and again for it.
 #[test]
 fn a_song_that_only_looks_like_a_download_is_fetched_ahead_once_that_is_known() {
-    for listed in [true, false] {
+    in_two_rounds(|listed| {
         let rig = Rig::new("ids-ahead-alike");
         let both = [song(NINE, 9), song(UNTAGGED, 5)];
         rig.holds(&both);
@@ -353,7 +362,7 @@ fn a_song_that_only_looks_like_a_download_is_fetched_ahead_once_that_is_known() 
         assert_eq!(rig.server.lock().unwrap().reads, reads + usize::from(listed), "listed: {listed}");
         assert_eq!(here(&ctl), is(&[(UNTAGGED, 5)]), "it is no download");
         rig.close(ctl);
-    }
+    });
 }
 
 /// This PC's copy of the library has the new id, but was read while songs came in: the downloads
