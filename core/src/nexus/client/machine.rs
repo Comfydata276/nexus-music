@@ -74,6 +74,9 @@ pub(super) fn request_id(given: &Given) -> Option<account::RequestId> {
     account::RequestId::new(u64::from_le_bytes(bytes) & ((1 << 53) - 1))
 }
 
+/// 25 December 2026, UTC, when this was written: a clock before it is wrong.
+const WRITTEN_MS: u64 = 1_798_156_800_000;
+
 /// Forgets notes too old to matter (the session they would end is gone by itself, 8.7),
 /// and retires their tellings.
 fn prune_expired(live: &mut Live, now_ms: u64, out: &mut Vec<Do>) {
@@ -2036,7 +2039,7 @@ impl Client {
         let form = if blocked {
             SignInState::NeedsPermission
         } else if failure.how == How::Secure {
-            SignInState::NotSecure
+            if given.now_ms < WRITTEN_MS { SignInState::WrongClock } else { SignInState::NotSecure }
         } else {
             SignInState::CantReach
         };

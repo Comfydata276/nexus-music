@@ -107,6 +107,13 @@ pub fn artist_is_only_a_name(artist: &str) -> bool {
     artist.starts_with("artist:name:")
 }
 
+/// The name of the album a song is on, for counting: none for the words Aurral gives, without an
+/// album's id, where a song of a flow or a playlist has no album it knows. (The library's own album
+/// of that title has an id.)
+pub fn album_name<'a>(name: &'a str, id: Option<&str>) -> &'a str {
+    if id.is_none() && name == "Unknown Album" { "" } else { name }
+}
+
 /// The id an artist has in a library that knows their MusicBrainz id: the other way round.
 pub fn of_artist(artist: &Mbid) -> String {
     format!("artist:mbid:{}", artist.as_str())

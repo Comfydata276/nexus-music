@@ -1059,6 +1059,9 @@ pub enum SignInState {
     NoNexusServer,
     CantReach,
     NotSecure,
+    /// The same, with this device's clock before this copy of the app was written: a certificate
+    /// that is right looks not yet valid.
+    WrongClock,
     NeedsPermission,
     AccountOff,
     Busy,

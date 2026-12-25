@@ -327,7 +327,8 @@ impl Tally {
         self.starts += 1;
         self.heard_ms += u64::from(heard_ms.unwrap_or_default().min(PLAY_MAX_MS));
         let artist = clean_display_text(artist);
-        let album = clean_display_text(album);
+        // (A start has no album's id here.)
+        let album = clean_display_text(crate::ids::album_name(album, None));
         self.songs.entry(crate::ids::recording(song_id).into_owned()).or_insert_with(|| Rank {
             key: song_id.clone(), name: clean_display_text(title), detail: artist.clone(), album: album.clone(), starts: 0,
         }).starts += 1;

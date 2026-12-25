@@ -685,6 +685,7 @@ pub fn tally(
     let mut by_weekday_heard_ms = [0u64; 7];
 
     for (play, moment, local_date, estimated) in counted_plays {
+        let album = crate::ids::album_name(&play.album, play.album_id.as_deref());
         counted += 1;
         let play_heard = u64::from(play.heard_ms.unwrap_or(0));
         heard_ms = heard_ms.saturating_add(play_heard);
@@ -697,7 +698,7 @@ pub fn tally(
                 song_id: play.song_id.clone(),
                 title: play.title.clone(),
                 artist: play.artist.clone(),
-                album: play.album.clone(),
+                album: album.to_owned(),
                 started_at_ms: play.started_at_ms,
                 local_date,
                 local_hour: moment.hour,
@@ -724,7 +725,7 @@ pub fn tally(
             key: play.song_id.clone(),
             name: play.title.clone(),
             detail: play.artist.clone(),
-            album: play.album.clone(),
+            album: album.to_owned(),
             plays: 0,
             heard_ms: 0,
         });
@@ -732,7 +733,7 @@ pub fn tally(
         song.key.clone_from(&play.song_id);
         song.name.clone_from(&play.title);
         song.detail.clone_from(&play.artist);
-        song.album.clone_from(&play.album);
+        album.clone_into(&mut song.album);
         song.plays += 1;
         song.heard_ms = song.heard_ms.saturating_add(play_heard);
 
@@ -808,8 +809,8 @@ pub fn tally(
             }
             entry.plays += 1;
             entry.heard_ms = entry.heard_ms.saturating_add(play_heard);
-        } else if !play.album.is_empty() {
-            let lookup = (norm_name(&play.album), norm_name(&play.artist));
+        } else if !album.is_empty() {
+            let lookup = (norm_name(album), norm_name(&play.artist));
             if let Some(Some((unique_id, canonical_name, canonical_detail))) = album_key_to_id.get(&lookup) {
                 let entry = albums
                     .entry(AlbumBucketKey::Id(*unique_id))
@@ -825,13 +826,10 @@ pub fn tally(
                 entry.heard_ms = entry.heard_ms.saturating_add(play_heard);
             } else {
                 let entry = albums
-                    .entry(AlbumBucketKey::NameAndArtist(
-                        play.album.as_str(),
-                        play.artist.as_str(),
-                    ))
+                    .entry(AlbumBucketKey::NameAndArtist(album, play.artist.as_str()))
                     .or_insert_with(|| Rank {
                         key: String::new(),
-                        name: play.album.clone(),
+                        name: album.to_owned(),
                         detail: play.artist.clone(),
                         album: String::new(),
                         plays: 0,
