@@ -21,6 +21,9 @@ mod end_look_tests;
 
 #[path = "old_press_tests.rs"]
 mod old_press_tests;
+
+#[path = "press_age_tests.rs"]
+mod press_age_tests;
 use crate::{
     link::{
         host::{Heard, Judging, Shown},
