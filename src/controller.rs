@@ -2934,6 +2934,8 @@ impl Controller {
                     ctl.arrived_in_vain.replace(Some(seen));
                 }
                 ctl.remember(&key, Instant::now(), page.clone());
+                // (The queue first, as at any reading: the row that plays is marked by its place there.)
+                ctl.source_list_now(&key, &page.songs);
                 ctl.apply_if_changed(page);
             },
         );

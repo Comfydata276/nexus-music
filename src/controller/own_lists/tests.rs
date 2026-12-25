@@ -3021,6 +3021,33 @@ fn on_bar(ctl: &Rc<Controller>, id: &str) {
     player.set_track(ctl.track_row(&song));
 }
 
+/// An album that is half here plays from its open page, and a song before the one playing comes in:
+/// it joins the queue in its place, as when the page is read, and the mark stays on what plays.
+#[test]
+fn a_song_that_joins_the_open_album_joins_the_queue_and_leaves_the_mark_where_it_is() {
+    let rig = Rig::new(&[], &[]);
+    let ctl = &rig.ctl;
+    rig.hold("/rest/stream", usize::MAX);
+    rig.lib().album = ids(&["alder", "cedar"]);
+    rig.open_read(Route::Album("a".into()), &["alder", "cedar"]);
+    ctl.play_page_track(rig.row_of("cedar"));
+    let stands = || {
+        let marked = ctl.tracks_model.iter().filter(|track| track.playing).map(|track| track.id.to_string()).collect::<Vec<_>>();
+        let pb = ctl.playback.borrow();
+        (marked, pb.current().map(|song| song.id.clone()), pb.order.iter().map(|&at| pb.queue[at].id.clone()).collect::<Vec<_>>())
+    };
+    assert_eq!(stands(), (ids(&["cedar"]), Some("cedar".into()), ids(&["alder", "cedar"])));
+    let whole = ids(&["alder", "birch", "cedar"]);
+    rig.lib().album.clone_from(&whole);
+    let songs = whole.iter().map(|id| Song { album_id: "a".into(), size: 1, ..song(id) }).collect();
+    crate::search::set_current(Some(crate::search::Index::new(crate::search::Library { songs, ..Default::default() })));
+    ctl.look_for_arrived_songs();
+    rig.until("the new song on the page", |_| rig.shown() == whole);
+    rig.settle();
+    crate::search::set_current(None);
+    assert_eq!(stands(), (ids(&["cedar"]), Some("cedar".into()), whole));
+}
+
 /// B6: this PC steers a phone that plays a flow. A song names its picture by its own id there,
 /// and the music server has none under a flow song's: the bar gets the one named by the reading
 /// already made for the heart, with no reading more. A reading that fails, or names no picture,
