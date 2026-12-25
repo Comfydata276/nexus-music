@@ -51,6 +51,9 @@ struct Library {
     /// Another account's ("other") liked songs.
     other_liked: Vec<String>,
     playlist: Vec<String>,
+    /// Songs of it that aren't in the library (yet): the list of playlists counts them, the
+    /// playlist itself leaves them out.
+    missing: usize,
     /// Optional second playlist ("q") for multi-playlist hint tests (C72 F4).
     second_playlist: Option<(String, Vec<String>)>,
     /// The songs of the album "a".
@@ -116,7 +119,7 @@ impl Library {
             )),
             "/rest/getPlaylists" if self.deleted => Reply::Ok(r#""playlists":{"playlist":[]}"#.into()),
             "/rest/getPlaylists" => {
-                let mut rows = vec![format!(r#"{{"id":"p","name":"{}","songCount":{}}}"#, self.name, self.playlist.len())];
+                let mut rows = vec![format!(r#"{{"id":"p","name":"{}","songCount":{}}}"#, self.name, self.playlist.len() + self.missing)];
                 if let Some((name, songs)) = &self.second_playlist {
                     rows.push(format!(r#"{{"id":"q","name":"{name}","songCount":{}}}"#, songs.len()));
                 }
@@ -4693,4 +4696,44 @@ fn c102_repeat_one_keeps_where_the_playing_song_stood_through_its_restart() {
     rig.until("shown again", |_| rig.shown() == ids(&ALL));
     rig.settle();
     assert_eq!(queue(), before, "put back after the restart: birch once");
+}
+
+/// Aurral counts a playlist's songs that never came in its list of playlists, and leaves them out of
+/// the playlist itself. Once it was read, the side bar goes on saying what the playlist has. It is
+/// still read again while it is open: one that arrives changes nothing in the list of playlists.
+#[test]
+fn a_playlist_with_songs_that_never_came_keeps_its_count_in_the_side_bar() {
+    let rig = Rig::new(&[], &["alder", "birch"]);
+    let ctl = &rig.ctl;
+    let row = || ctl.ui.global::<ui::App>().get_playlists().iter().find(|row| row.id == "p").map(|row| row.subtitle.to_string());
+    rig.lib().missing = 2;
+    ctl.reload_playlists();
+    rig.until("the side bar read", |_| row().as_deref() == Some("4 songs"));
+    rig.open_read(Route::Playlist("p".into()), &["alder", "birch"]);
+    rig.until("the side bar follows", |_| row().as_deref() == Some("2 songs"));
+
+    {
+        let mut library = rig.lib();
+        (library.playlist, library.missing) = (ids(&["alder", "birch", "cedar"]), 1);
+    }
+    rig.hold("/rest/getPlaylist", 1);
+    rig.later(31_000);
+    ctl.reload_playlists();
+    let read = rig.held("/rest/getPlaylist");
+    assert_eq!(row().as_deref(), Some("2 songs"), "the same playlist as was read");
+    rig.release(read, Release::Answer);
+    rig.until("the one that arrived", |_| rig.shown() == ids(&["alder", "birch", "cedar"]));
+    rig.until("the side bar follows", |_| row().as_deref() == Some("3 songs"));
+
+    // Two more were put in elsewhere, while the playlist is neither open nor playing.
+    rig.open(Route::Settings);
+    rig.settle();
+    rig.later(31_000);
+    ctl.reload_playlists();
+    rig.settle();
+    assert_eq!(row().as_deref(), Some("3 songs"));
+    rig.lib().missing = 3;
+    rig.later(31_000);
+    ctl.reload_playlists();
+    rig.until("another playlist than was read", |_| row().as_deref() == Some("6 songs"));
 }
