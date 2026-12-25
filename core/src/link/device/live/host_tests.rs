@@ -2580,6 +2580,53 @@ fn a_plain_play_keeps_the_song_tapped_before_it() {
     }
 }
 
+/// The same where the host answers, but can't be started from here: a paused phone in the
+/// background refuses the song. The refusal says nothing of the host's state, so it is looked
+/// at anew. A Play pressed after that look is not sent at all; one pressed before it waits for
+/// the look, goes, and is refused too. Either way Play's words are its own, and the offer still
+/// plays the song.
+#[test]
+fn a_play_the_host_cannot_start_keeps_the_song_tapped_before_it() {
+    for (own, there, looked) in [(pc(), phone(), true), (phone(), pc(), true), (pc(), phone(), false), (phone(), pc(), false)] {
+        let case = format!("on {:?}, looked {looked}", own.kind);
+        let mut host = Node::new(&there, vec![own.clone()], Mode::OneHost);
+        let mut follower = Node::new(&own, vec![there.clone()], Mode::OneHost);
+        let act = host.host_here();
+        host.device.host_paused();
+        host.player.facts.playing = false;
+        host.player.facts.sounding_queue = None;
+        host.player.can_start = false;
+        follower.word(Some((host.me(), act)), 0);
+        look(&mut follower, &mut host, 200);
+        let song = vec!["lake".to_string()];
+        let mut tapped = follower.turn(NOW, |device, turn| device.play(&song, 0, "Evening", nonce(204), turn)).unwrap();
+        let (id, _) = work(&host.receive(&own, take_send(&mut tapped)));
+        let mut refused = host.finish(id);
+        assert_eq!(answer(&refused), Some(LiveAnswer::Refused(Why::Cannot)));
+        follower.receive(&there, take_send(&mut refused));
+        let named = |follower: &Node| follower.device.host_view(NOW, &|_, _| true).unwrap().offer_play.map(|play| play.songs);
+        assert_eq!((follower.device.host_trouble_press(), named(&follower)), (Some(nonce(204)), Some(song.clone())), "{case}");
+        assert!(!follower.device.looks_due(NOW).is_empty(), "{case}: the app looks at once");
+
+        if looked {
+            look(&mut follower, &mut host, 206);
+        }
+        let play = follower.turn(NOW, |device, turn| device.press(None, Press::Play(true), nonce(205), turn));
+        assert!(sends(&play).is_empty(), "{case}: {play:?}");
+        if !looked {
+            let mut waited = look(&mut follower, &mut host, 206);
+            let (id, _) = work(&host.receive(&own, take_send(&mut waited)));
+            let mut refused = host.finish(id);
+            assert_eq!(answer(&refused), Some(LiveAnswer::Refused(Why::Cannot)), "{case}");
+            follower.receive(&there, take_send(&mut refused));
+        }
+        assert_eq!(follower.device.host_trouble_press(), Some(nonce(205)), "{case}: Play's own words");
+        assert_eq!(named(&follower), Some(song.clone()), "{case}");
+        let taken = follower.turn(NOW, |device, turn| device.host_take_offer(turn.now_ms)).expect("the offer stands");
+        assert_eq!(taken.play.map(|play| play.songs), Some(song), "{case}");
+    }
+}
+
 #[test]
 fn s37_review_not_host_does_not_claim_the_recipient_lost_the_seat() {
     let other = second_pc();
