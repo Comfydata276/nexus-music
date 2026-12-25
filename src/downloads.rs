@@ -989,15 +989,16 @@ fn went_silent(error: &std::io::Error) -> bool {
 }
 
 /// `fetch`, waiting whenever the server says it does no more for this person for now: nothing
-/// has failed, and it goes on by itself. `told` runs as a wait begins and ends.
+/// has failed, and it goes on by itself. It rests before that is so, too (`downloads_wait`). `told`
+/// runs as a wait begins and ends.
 fn fetch_in_turn(
     client: &Client, folder: &Folder, song: &Song, quality: u32, progress: &AtomicU32, cancel: &AtomicBool, told: &dyn Fn(),
 ) -> Result<Fetched, FetchFailure> {
     loop {
-        if client.busy_for().is_some() {
+        if client.downloads_wait().is_some() {
             told();
             // (A login let go of waits for nothing: `fetch` says what becomes of it.)
-            while client.busy_for().is_some() && !client.retired() && !client.refused() && !cancel.load(Ordering::Relaxed) {
+            while client.downloads_wait().is_some() && !client.retired() && !client.refused() && !cancel.load(Ordering::Relaxed) {
                 std::thread::sleep(std::time::Duration::from_millis(200));
             }
             told();
@@ -2333,7 +2334,7 @@ impl Controller {
             String::new()
         } else {
             let at = (downloads.batch_done + downloads.batch_failed + 1).min(downloads.batch_total);
-            match self.client().and_then(|client| client.busy_for()) {
+            match self.client().and_then(|client| client.downloads_wait()) {
                 Some(_) => format!("Downloads paused: {at} of {}", downloads.batch_total),
                 None => format!("Downloading {at} of {}", downloads.batch_total),
             }

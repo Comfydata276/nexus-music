@@ -143,6 +143,32 @@ struct Gate {
     key: [u8; 32],
     /// Until when the server said it does no more for this person (429).
     busy: std::sync::Mutex<Option<std::time::Instant>>,
+    /// What this login sent lately.
+    sent: std::sync::Mutex<Sent>,
+}
+
+/// Aurral does 5,000 calls for a person in 15 minutes, pictures and songs among them, and then
+/// refuses everything until those are over: what plays too, on all their devices.
+const COUNTED: Duration = Duration::from_secs(15 * 60);
+/// At this many of its own the app's downloads rest: the others are for what plays, the pages and
+/// the person's other devices.
+const DOWNLOADS_REST: usize = 4_000;
+
+/// When each request of the last 15 minutes was sent, oldest first.
+#[derive(Default)]
+struct Sent(std::collections::VecDeque<std::time::Instant>);
+
+impl Sent {
+    fn one(&mut self, now: std::time::Instant) {
+        while self.0.front().is_some_and(|at| now.duration_since(*at) >= COUNTED) { self.0.pop_front(); }
+        self.0.push_back(now);
+    }
+
+    /// How long until fewer than [`DOWNLOADS_REST`] are of the last 15 minutes, if they aren't now.
+    fn rest(&self, now: std::time::Instant) -> Option<Duration> {
+        let at = self.0.get(self.0.len().checked_sub(DOWNLOADS_REST)?)?;
+        COUNTED.checked_sub(now.duration_since(*at)).filter(|left| !left.is_zero())
+    }
 }
 
 /// Until a login has been accepted once this run, **exactly one request is in flight with
@@ -259,7 +285,11 @@ mod gated {
 fn gated_agent(gate: &Arc<Gate>) -> ureq::Agent {
     use ureq::unversioned::transport::{Connector, DefaultConnector};
     let held = gate.clone();
-    let allow: gated::Allow = Arc::new(move || held.open());
+    let allow: gated::Allow = Arc::new(move || {
+        let open = held.open();
+        if open { held.sent.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).one(std::time::Instant::now()); }
+        open
+    });
     ureq::Agent::with_parts(config_following(10, Duration::from_secs(300)), DefaultConnector::new().chain(gated::GateConnector(allow)), dns::CachingResolver::default())
 }
 
@@ -557,6 +587,7 @@ impl Client {
             proof,
             key,
             busy: Default::default(),
+            sent: Default::default(),
         });
         Client { inner: Arc::new(Inner { base, username: username.to_string(), salt: salt.to_string(), token: token.to_string(), agent: gated_agent(&gate), gate }) }
     }
@@ -932,6 +963,13 @@ impl Client {
     pub fn busy_for(&self) -> Option<Duration> {
         let until = (*self.inner.gate.busy.lock().unwrap_or_else(|held| held.into_inner()))?;
         until.checked_duration_since(std::time::Instant::now()).filter(|left| !left.is_zero())
+    }
+
+    /// How long downloads are to wait: as long as the server does nothing, or until there is room
+    /// again for them beside what plays ([`DOWNLOADS_REST`]).
+    pub fn downloads_wait(&self) -> Option<Duration> {
+        let rest = self.inner.gate.sent.lock().unwrap_or_else(|held| held.into_inner()).rest(std::time::Instant::now());
+        self.busy_for().max(rest)
     }
 
     /// The error a JSON body holds where sound or a picture was asked for.
@@ -1586,6 +1624,25 @@ pub(crate) mod fake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Of the calls of any 15 minutes, 4,000 are the most that downloads add to; they go on one by one
+    /// as the oldest are over.
+    #[test]
+    fn downloads_wait_until_the_calls_of_the_last_quarter_of_an_hour_leave_room() {
+        let start = std::time::Instant::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        let mut sent = Sent::default();
+        for call in 0..DOWNLOADS_REST as u64 - 1 { sent.one(at(call / 10)); }
+        assert_eq!(sent.rest(at(400)), None);
+        sent.one(at(400));
+        assert_eq!(sent.rest(at(400)), Some(Duration::from_secs(500)), "until the first is 15 minutes old");
+        assert_eq!((sent.rest(at(899)), sent.rest(at(900))), (Some(Duration::from_secs(1)), None));
+        // What plays goes on meanwhile, and counts.
+        for _ in 0..10 { sent.one(at(500)); }
+        assert_eq!((sent.rest(at(900)), sent.rest(at(901))), (Some(Duration::from_secs(1)), None));
+        sent.one(at(2_000));
+        assert_eq!((sent.0.len(), sent.rest(at(2_000))), (1, None));
+    }
 
     /// PD1b: a pause in the middle of a song ends the fetch only if it is longer than the idle
     /// limit; after a shorter one the whole song comes.
