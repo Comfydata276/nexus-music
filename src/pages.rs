@@ -966,7 +966,11 @@ fn playlist(client: &Client, id: &str) -> ApiResult<PageData> {
         show_album: true,
         show_cover: true,
         show_number: true,
-        empty: "This playlist is empty. Right-click any song and choose Add to playlist.".into(),
+        // (Nothing can be added to one that Aurral makes itself.)
+        empty: match nexus_core::playlists::read_only(&playlist.id) {
+            true => "This playlist is empty.".into(),
+            false => "This playlist is empty. Right-click any song and choose Add to playlist.".into(),
+        },
         context: playlist.name.clone(),
         songs,
         playlist: Some(playlist),
@@ -1658,6 +1662,18 @@ mod tests {
         };
         let json = serde_json::to_string(&page).unwrap();
         assert_eq!(serde_json::from_str::<PageData>(&json).unwrap(), page);
+    }
+
+    /// Nothing can be added to a playlist that Aurral makes itself, so nobody is told to.
+    #[test]
+    fn an_empty_playlist_says_how_to_add_to_it_only_where_that_can_be_done() {
+        let server = crate::subsonic::fake::server(|path, _, stream| {
+            let id = if path.contains("flow") { "flow:1" } else { "p1" };
+            crate::subsonic::fake::ok(stream, &format!(r#""playlist":{{"id":"{id}","name":"Low tide"}}"#));
+        });
+        let client = Client::new(&server, "walker", "made-up");
+        assert_eq!(playlist(&client, "flow:1").unwrap().empty, "This playlist is empty.");
+        assert_eq!(playlist(&client, "p1").unwrap().empty, "This playlist is empty. Right-click any song and choose Add to playlist.");
     }
 
     #[test]
