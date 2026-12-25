@@ -1054,6 +1054,24 @@ mod tests {
         assert!(!progress_saves(true, true, true, false));
     }
 
+    /// CH1's older gap: the app was closed with its queue handed on, and is started again. A
+    /// press here makes the queue this PC's own, and from then it is saved each minute too, not
+    /// only at that press, at a song change and at closing.
+    #[test]
+    fn a_press_after_a_restart_with_the_queue_handed_on_brings_the_minutes_save_back() {
+        crate::controller::jam_guest::tests::with_window(|ctl| {
+            ctl.test_shares_queue();
+            ctl.queue_owner.restored(Some(nexus_core::handover::HANDED.into()));
+            // The session begins, as after a start of the app. Marked, nothing is saved.
+            ctl.resume_shared_queue();
+            assert!(ctl.link_handed_queue() && ctl.test_queue_save(chrono::Utc::now().timestamp()).is_none());
+            assert!(!ctl.test_queue_settling());
+            ctl.seek_here(12.0);
+            assert!(!ctl.link_handed_queue() && ctl.test_queue_settling(), "the press's own save");
+            assert!(ctl.sharing.player.sounding.running(), "the minute's save was never begun");
+        });
+    }
+
     /// LEFT-PLACE B, the reader's fix: the mark that this PC's last save has gone out (which
     /// holds back every later save) goes when the shared queue ends (signed out, sharing
     /// switched off), so a queue shared again afterwards is saved as usual.
