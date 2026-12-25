@@ -2270,6 +2270,61 @@ mod tests {
         assert_eq!(artists_of(&starts_by(&[(own, 45_000), (guest, 45_000)]), CountRule::AllStarts).len(), 2);
     }
 
+    // Aurral writes the words where a song of a flow or a playlist has no album it knows, and gives
+    // no album id with them.
+    #[test]
+    fn the_words_unknown_album_without_an_album_id_are_no_album() {
+        const NONE: &str = "Unknown Album";
+        let t0 = 1_796_868_000_000;
+        let start = |n: u8, artist: &str, album: &str, album_id: Option<&str>| {
+            let mut facts = StartFacts::default();
+            facts.local = LocalTime { offset_min: Some(600), zone: Some("Australia/Brisbane".into()) };
+            facts.album_id = album_id.map(Into::into);
+            let song = song_start(&format!("s-{n}"), "Dusk", artist, album, PlayedFrom::Queue);
+            recap_start(n, t0 + u64::from(n) * 60_000, u64::from(n), song, facts)
+        };
+        let albums = |plays: &[Play]| {
+            let counted = tally(plays, query_all(CountRule::AllStarts, 600), None, 0, None);
+            assert_eq!(counted.unique_albums, counted.albums.len() as u64);
+            let rows = counted.albums.iter().map(|row| (row.key.clone(), row.name.clone(), row.detail.clone(), row.plays)).collect::<Vec<_>>();
+            (rows, counted)
+        };
+        let of = |key: &str, name: &str, artist: &str, plays| (key.to_owned(), name.to_owned(), artist.to_owned(), plays);
+
+        // Three such plays, one of them written in the older form, and one of an album.
+        let (one, two) = (start(1, "Kestrel Trio", NONE, None), start(2, "The Salt Road", NONE, None));
+        let older = compact_line(3, t0 + 180_000, 3, song_start("s-3", "Dusk", "Kestrel Trio", NONE, PlayedFrom::Queue));
+        let known = start(4, "The Salt Road", "Lanterns", Some("al-lanterns"));
+        let (rows, counted) = albums(&read_plays([
+            StoredRow::recap(dev(1), &one, None),
+            StoredRow::recap(dev(1), &two, None),
+            StoredRow::compact(dev(1), &older),
+            StoredRow::recap(dev(1), &known, None),
+        ]));
+        assert_eq!(rows, [of("al-lanterns", "Lanterns", "The Salt Road", 1)]);
+        assert_eq!((counted.plays, counted.unique_songs, counted.unique_artists), (4, 4, 2), "the plays count as any other");
+        assert_eq!(counted.first_play.unwrap().album, "");
+        for song in &counted.songs {
+            assert_eq!(song.album, if song.key == "s-4" { "Lanterns" } else { "" }, "{}", song.key);
+        }
+
+        // An album the library itself has under those words has an id: it is one, and a play
+        // without the id is not taken for it.
+        let titled = start(1, "Kestrel Trio", NONE, Some("al-untitled"));
+        let (rows, counted) = albums(&read_plays([
+            StoredRow::recap(dev(1), &titled, None),
+            StoredRow::compact(dev(1), &older),
+        ]));
+        assert_eq!(rows, [of("al-untitled", NONE, "Kestrel Trio", 1)]);
+        assert_eq!(counted.first_play.unwrap().album, NONE);
+
+        // Any other words are an album's name.
+        for name in ["unknown album", "Unknown Album (Live)", "Unknown"] {
+            let (rows, _) = albums(&read_plays([StoredRow::recap(dev(1), &start(1, "Kestrel Trio", name, None), None)]));
+            assert_eq!(rows, [of("", name, "Kestrel Trio", 1)]);
+        }
+    }
+
     #[test]
     fn local_date_filter_handles_midnight_and_dst_fall_back_hour() {
         let eve_ms = 1_775_307_300_000;

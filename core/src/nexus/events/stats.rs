@@ -440,6 +440,21 @@ mod tests {
     }
 
     #[test]
+    fn the_words_unknown_album_are_no_album_here_either() {
+        let mut tally = Tally::default();
+        for (id, artist, album) in [(1, "Kestrel Trio", "Unknown Album"), (2, "The Salt Road", "Unknown Album"), (3, "The Salt Road", "Lanterns")] {
+            tally.observe(&Record::new(EventId::from_bytes([id; 16]), u64::from(id), Kind::Start {
+                genres: Vec::new(), song_id: format!("s-{id}"), title: "Dusk".into(), artist: artist.into(), album: album.into(),
+                from: PlayedFrom::Queue, began: Began::PressedHere, sound: Sound::Streamed, position_ms: 0,
+            }).unwrap(), None);
+        }
+        let stats = tally.finish(None);
+        assert_eq!(stats.albums.iter().map(|album| (album.name.as_str(), album.starts)).collect::<Vec<_>>(), [("Lanterns", 1)]);
+        assert_eq!((stats.starts, stats.unique_songs, stats.unique_artists), (3, 3, 2));
+        assert!(stats.songs.iter().all(|song| song.album == if song.key == "s-3" { "Lanterns" } else { "" }));
+    }
+
+    #[test]
     fn bad_spans_and_oversized_ranks_are_refused() {
         assert!(wire::read_value::<Span>(br#"{"from_ms":9,"before_ms":9}"#, 64).is_err());
         let over = Overview { starts: START_LIMIT + 1, ..Overview::default() };

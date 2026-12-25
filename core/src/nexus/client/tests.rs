@@ -854,6 +854,52 @@ fn the_local_network_permission_is_asked_for_only_when_no_connection_was_opened(
     assert!(!rig.shown().sign_in.ask_permission);
 }
 
+/// The sentence under the sign-in form after a try whose secure connection was refused, with this
+/// device's clock at `now_ms`.
+fn refused_securely(kind: DeviceKind, now_ms: u64) -> String {
+    let mut rig = Rig::new(kind);
+    rig.wall_skew = now_ms.wrapping_sub(START_MS) as i64;
+    rig.start(Kept::default());
+    let hello_ask = only_ask(&rig.sign_in_press()).id;
+    rig.fail(hello_ask, How::Secure);
+    rig.shown().sign_in.words.clone()
+}
+
+// O9: with the phone's clock years back every certificate looks not yet valid, and the person was
+// sent to check an address that was right.
+#[test]
+fn a_wrong_clock_is_not_called_a_fault_of_the_address() {
+    // Before this copy of the app was written: the clock, for certain.
+    for now_ms in [0, 1_577_836_800_000, 1_798_156_799_999] {
+        assert_eq!(
+            refused_securely(DeviceKind::Phone, now_ms),
+            "This phone's clock looks wrong, so a secure connection couldn't be made. Set the date and time, then try again."
+        );
+        assert_eq!(
+            refused_securely(DeviceKind::Pc, now_ms),
+            "This PC's clock looks wrong, so a secure connection couldn't be made. Set the date and time, then try again."
+        );
+    }
+    // From then on nobody can tell a clock that is ahead from a certificate that has run out.
+    for now_ms in [1_798_156_800_000, START_MS, 4_102_444_800_000] {
+        assert_eq!(
+            refused_securely(DeviceKind::Phone, now_ms),
+            "A secure connection to this server couldn't be made. Check this phone's date and time. If they're right, check the address with whoever runs your server."
+        );
+        assert_eq!(
+            refused_securely(DeviceKind::Pc, now_ms),
+            "A secure connection to this server couldn't be made. Check this PC's date and time. If they're right, check the address with whoever runs your server."
+        );
+    }
+    // Any other failure says nothing of the clock.
+    let mut rig = Rig::new(DeviceKind::Phone);
+    rig.wall_skew = -(START_MS as i64);
+    rig.start(Kept::default());
+    let hello_ask = only_ask(&rig.sign_in_press()).id;
+    rig.fail(hello_ask, How::Connect);
+    assert_eq!(rig.shown().sign_in.state, SignInState::CantReach);
+}
+
 #[test]
 fn a_saved_session_on_the_home_network_without_the_permission_asks_for_it() {
     // The phone's walk: signed in, the backend's name now leads inside, the permission is
