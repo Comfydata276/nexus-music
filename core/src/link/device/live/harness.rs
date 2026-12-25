@@ -455,6 +455,9 @@ pub(super) struct World {
 #[derive(Debug, Default)]
 struct AgeModel {
     sent: BTreeMap<Nonce, SentPress>,
+    /// Presses held back by the pace of asking, and when each took its slot: their time, and
+    /// their sender's wait, run from then and not from when they leave.
+    held: BTreeMap<Nonce, u64>,
     /// The press a device is reading now.
     reading: Option<Nonce>,
     /// Presses refused as late, and presses carried out after `LONG_WAY_MS` or more.
@@ -464,10 +467,11 @@ struct AgeModel {
 
 #[derive(Debug, Clone, Copy)]
 struct SentPress {
+    /// When it took its slot, which is when it was sent unless the pace of asking held it.
     at: u64,
     /// Until when it says it is good, on the clock of the device it is for.
     until: u64,
-    /// How long that was, as it was sent.
+    /// How long that was, counted from `at`.
     good_for: u64,
 }
 
@@ -623,6 +627,7 @@ impl World {
         let dev = &mut self.devs[i];
         let mut result = f(&mut dev.device, &mut LiveTurn { now_ms: now, authorized: &authorized, player: &mut dev.player });
         let mut effects = result.take();
+        self.age_held(i);
         // A dependent press can now end before it ever gets a request number.
         // Read the same terminal drain as the player adapters on each turn.
         effects.extend(dev.device.take_press_outcomes());
@@ -724,9 +729,28 @@ impl World {
         }
     }
 
-    /// AGE, on every frame a device sends. A press is given twelve seconds from when it is
-    /// sent, whatever the two clocks show and however old what was heard before it is; and at
-    /// most what a look may take to be answered besides. A press refused as late was late.
+    /// AGE: a press that has its slot and waits for the pace of asking is counted from now.
+    fn age_held(&mut self, i: usize) {
+        let now = self.now;
+        let held: Vec<Nonce> = self.devs[i].device.session.iter().flat_map(|session| session.peers.values())
+            .filter_map(|peer| peer.outgoing.as_ref()).filter(|sent| sent.deferred_ask.is_some())
+            .map(|sent| sent.id.nonce).collect();
+        for press in held {
+            self.age.held.entry(press).or_insert(now);
+        }
+    }
+
+    /// How long a device waits for the answer to a press, by the design and not by core.
+    fn patience(command: &Command) -> u64 {
+        match command {
+            Command::PlayThis(_) | Command::Adopt(_) | Command::AdoptPaused(_) => 30_000,
+            _ => 12_000,
+        }
+    }
+
+    /// AGE, on every frame a device sends. A press is given as long as its sender waits,
+    /// whatever the two clocks show and however old what was heard before it is; and at most
+    /// what a look may take to be answered besides. A press refused as late was late.
     fn age_sent(&mut self, frame: &ToPeer) {
         let fault = match frame.kind {
             PeerKind::Ask => {
@@ -740,9 +764,11 @@ impl World {
                 if self.age.sent.get(&frame.nonce).is_some_and(|sent| sent.until == until) {
                     return;
                 }
-                let good_for = until.saturating_sub(self.clock(to));
-                self.age.sent.insert(frame.nonce, SentPress { at: self.now, until, good_for });
-                (!(WAIT_MS..=2 * WAIT_MS).contains(&good_for)).then(|| format!("AGE: {command:?} to device {to} was given {good_for} ms to arrive"))
+                let at = self.age.held.get(&frame.nonce).copied().unwrap_or(self.now);
+                let good_for = (until + (self.now - at)).saturating_sub(self.clock(to));
+                self.age.sent.insert(frame.nonce, SentPress { at, until, good_for });
+                let waits = Self::patience(&command);
+                (!(waits..=waits + WAIT_MS).contains(&good_for)).then(|| format!("AGE: {command:?} to device {to} was given {good_for} ms to arrive"))
             }
             PeerKind::Answer if self.age.reading == Some(frame.nonce)
                 && LiveAnswer::read(&frame.payload) == Some(LiveAnswer::Refused(Why::Late)) =>
@@ -2738,6 +2764,33 @@ fn devices_that_sleep_at_random() {
     }
     eprintln!("AGE: {late} presses refused as late, {long_way} carried out after {LONG_WAY_MS} ms or more");
     assert!(late > 0 && long_way > 0, "{late} refused, {long_way} slow and in time");
+}
+
+/// AGE: a hand-over held back by the pace of asking has its thirty seconds from when it took
+/// its slot. Leaving five seconds later is no fault, and it is still in time as it is read.
+#[test]
+fn a_hand_over_held_back_by_the_pace_is_counted_from_its_slot() {
+    use Action::*;
+    let mut world = World::new(2);
+    for action in [TryStart(0), Rest, Advance(5_000), Rest] {
+        world.apply(action).unwrap();
+    }
+    let clock = world.clock(0);
+    for _ in 0..5 {
+        world.devs[0].device.note_ask_sent(clock, AskPace::Ordinary);
+    }
+    let pressed = world.now;
+    world.apply(Give(0, 1)).unwrap();
+    let held: Vec<Nonce> = world.age.held.keys().copied().collect();
+    let [press] = held[..] else { panic!("one press is held back: {held:?}") };
+    assert!(!world.age.sent.contains_key(&press), "it has not left");
+    world.apply(Advance(5_000)).unwrap();
+    world.apply(Housekeep(0)).unwrap();
+    let sent = world.age.sent.get(&press).copied().expect("it left");
+    assert_eq!(sent.at, pressed);
+    assert!((30_000..=42_000).contains(&sent.good_for), "{sent:?}");
+    world.apply(Rest).unwrap();
+    assert_eq!(world.age.late, 0);
 }
 
 /// The walk's trace of 26 December (L28f), with the judge. The PC is paused and sleeps, a song
