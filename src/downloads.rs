@@ -2418,8 +2418,10 @@ impl Controller {
     }
 
     /// Called when a page has loaded: if it's a playlist that's kept downloaded, fetch any of
-    /// its songs that aren't saved yet.
+    /// its songs that aren't saved yet. (Of one drawn from its kept copy once the server has
+    /// answered: `Controller::take_reading`.)
     pub fn top_up_page(self: &Rc<Self>) {
+        if self.older_copy_shown() { return; }
         let Some(id) = self.page_collection() else { return };
         if self.is_offline() || !self.downloads.borrow().collections.contains(&id) {
             return;

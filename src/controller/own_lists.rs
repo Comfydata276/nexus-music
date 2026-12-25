@@ -61,6 +61,9 @@ pub struct OwnLists {
     /// The own list on screen, and whether it is drawn from a kept copy or a taken answer
     /// (not a hint or a blank panel): an answer is then taken in without a jump.
     shown: RefCell<Option<Shown>>,
+    /// What is on screen is a kept copy, and the server hasn't said yet that it is so: a list kept
+    /// downloaded isn't fetched by it (a flow's older songs are not to come again).
+    older_copy: std::cell::Cell<bool>,
     timer: slint::Timer,
     epoch: Instant,
     /// The copies waiting to be written, by account and list: each the newest handed over,
@@ -196,6 +199,7 @@ impl Default for OwnLists {
             counted: RefCell::default(),
             copies: Copies::default(),
             shown: RefCell::default(),
+            older_copy: std::cell::Cell::new(false),
             timer: slint::Timer::default(),
             epoch: Instant::now(),
             writes: RefCell::default(),
@@ -946,6 +950,7 @@ impl Controller {
         if key == LIKED {
             self.put_likes_over(&mut data);
         }
+        self.own_lists.older_copy.set(true);
         self.apply_page(data, scroll);
         let view = self.ui.global::<ui::View>();
         view.set_loading(false);
@@ -962,6 +967,7 @@ impl Controller {
         let view = self.ui.global::<ui::View>();
         let was = self.own_lists.shown.borrow().clone().filter(|shown| shown.key == key);
         let mut drawn = force && was.as_ref().is_some_and(|shown| shown.drawn);
+        if !drawn { self.own_lists.older_copy.set(false); }
         if !force {
             match self.kept_list(&key) {
                 Some(kept) => {
@@ -1204,6 +1210,12 @@ impl Controller {
             }
             _ => {}
         }
+        if self.own_lists.older_copy.replace(false) { self.top_up_page(); }
+    }
+
+    /// Whether the list on screen is an older copy, which the server hasn't confirmed yet.
+    pub(crate) fn older_copy_shown(&self) -> bool {
+        self.own_lists.older_copy.get()
     }
 
     /// The playlist `key` is not on the server (deleted elsewhere, or no longer shared): its
