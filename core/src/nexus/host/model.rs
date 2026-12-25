@@ -1062,11 +1062,14 @@ impl World {
         //    seconds later than it was (b2: "the window is as wide as the delay").
         // Or the expected press was a command that gave way to the word naming the winner (L28):
         // the word cannot say that the winner has been paused since, so nobody plays until Play
-        // is pressed again. Accepted with the cure, whenever the winner ended.
+        // is pressed again. Accepted with the cure, whenever the winner ended. But not when what
+        // won in the end is an earlier start of the very device that gave way: that is the fault
+        // the rule's `last_claimed` is there to prevent (both silent), and nothing excuses it.
         // No verdict can see an ending that has not arrived. Finding 1 (a short delay, the host
         // already quiet at the server when the claim was judged) is not this family, and is caught.
         let winner_ended = self.lost_to.is_some_and(|(w, act)| {
-            self.devices[w].ended.iter().any(|(ended, at)| {
+            let gave_way_to_itself = self.gave_way && self.expected.is_some_and(|(d, _)| d == w);
+            !gave_way_to_itself && self.devices[w].ended.iter().any(|(ended, at)| {
                 *ended == act && (*at >= self.expected_at || self.lost_to_sounding || self.lost_to_late || self.gave_way)
             })
         });
@@ -1179,8 +1182,7 @@ fn a_command_carried_out_just_before_the_news_gives_way() {
 /// O10's case (L28): B, the host, is told that A has the music while a press on B itself has
 /// claimed and that claim is on its way; C's Play, sent before, is carried out at B over it.
 /// If B gave way to that word, the judge would then give it the music for the claim and stop
-/// A, and nobody would play. (Counted directly: the searches' own check takes the claim that
-/// won as ended here, when C's Play replaced it, and so lets a silence like this one pass.)
+/// A, and nobody would play.
 #[test]
 fn a_command_gives_way_only_to_a_word_that_saw_the_claim_before_it() {
     use Action::*;

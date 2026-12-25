@@ -21,9 +21,12 @@
 //! its claim is handed to the line, the first word that names somebody else stops it, before it
 //! has claimed anything. Once the claim is out the ordinary rule holds, since the judge may
 //! have given this device the music by then, and a stop would leave both silent. For the same
-//! reason the word must have seen the last claim this device made, for whatever start: one
-//! still on its way may yet win. A press made on this device argues its case as ever, and so
-//! does a move put here. The judge is unchanged.
+//! reason the word must have seen the last claim this device handed to its line, though it was
+//! for the start before: one still on its way may yet win. Only that last one is remembered.
+//! With three starts here within about a fifth of a second, where the second's claim is
+//! replaced before it is written, the first's is forgotten, and both can still fall silent. A
+//! press made on this device argues its case as ever, and so does a move put here. The judge is
+//! unchanged.
 //!
 //! The price: when a press for the host and a start elsewhere come close together, the start
 //! elsewhere can win though the press was the later. So can older music that comes back into
@@ -428,8 +431,8 @@ pub struct Rule {
     stopping: std::cell::Cell<Option<Stop>>,
     /// The last state handed to the line claimed its activation.
     claimed: bool,
-    /// The activation this device claimed last, on any line: the line's record says under
-    /// which number, if it was on the line that is open.
+    /// The activation of the last claim handed to a line, written or not: the line's record says
+    /// under which number, if it was written on the line that is open. Earlier ones are not kept.
     last_claimed: Option<Act>,
     renew_at: Option<u64>,
     /// The latest time this rule was told (a word, a tick, a report, the car): what the owed
