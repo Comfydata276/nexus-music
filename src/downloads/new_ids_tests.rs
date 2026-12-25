@@ -767,3 +767,50 @@ fn the_kept_lyrics_of_a_download_go_along() {
     assert_eq!([kept(UNTAGGED), kept(name), kept(matched)], [words("a tin lantern"), words("a paper kite"), words("the server's own")]);
     rig.close(ctl);
 }
+
+/// An album, or a list that was asked for, comes in a song at a time. One read of the whole library is
+/// some thirty calls: at once at the first, then every five minutes, and once after the last.
+#[test]
+fn while_music_arrives_the_library_is_read_at_once_and_then_every_five_minutes() {
+    let rig = Rig::new("reads-spaced");
+    let mut songs = vec![song("song:0", 10)];
+    rig.holds(&songs);
+    let ctl = rig.start();
+    let before = rig.server.lock().unwrap().reads;
+    let mut seen = Vec::new();
+    // The look of each minute, with a song more at each of the first eight.
+    for minute in 0..13 {
+        if minute < 8 {
+            songs.push(song(&format!("song:{}", minute + 1), 11 + minute));
+            rig.holds(&songs);
+        }
+        ctl.load_library_at(3_600_000 + minute * 60_000);
+        rig.settle(&ctl);
+        seen.push((rig.server.lock().unwrap().reads - before, crate::search::current().unwrap().library.songs.len()));
+    }
+    let expected: Vec<_> = (0..13).map(|minute| match minute { 0..=4 => (1, 2), 5..=9 => (2, 7), _ => (3, 9) }).collect();
+    assert_eq!(seen, expected, "(reads, songs known) after each minute");
+    rig.close(ctl);
+}
+
+/// A download that is pressed, and may be here under another id, waits for no five minutes.
+#[test]
+fn a_pressed_download_has_the_library_read_at_once_while_music_arrives() {
+    let rig = Rig::new("reads-pressed");
+    rig.holds(&[song(UNTAGGED, 5)]);
+    let ctl = rig.start();
+    rig.download(&ctl, &[song(UNTAGGED, 5)]);
+    let reads = || rig.server.lock().unwrap().reads;
+    let before = reads();
+    rig.holds(&[song(UNTAGGED, 5), song("song:1", 11)]);
+    ctl.load_library();
+    rig.settle(&ctl);
+    rig.holds(&[song(UNTAGGED, 5), song("song:1", 11), song("song:2", 12)]);
+    ctl.load_library();
+    rig.settle(&ctl);
+    assert_eq!(reads(), before + 1, "the second change waits");
+    rig.holds(&[song(PLAIN, 5), song("song:1", 11), song("song:2", 12)]);
+    rig.download(&ctl, &[song(PLAIN, 5)]);
+    assert_eq!((reads(), here(&ctl), rig.streams().len()), (before + 2, is(&[(PLAIN, 5)]), 1));
+    rig.close(ctl);
+}

@@ -1533,3 +1533,90 @@ fn playlists_have_a_picture_of_their_first_covers() {
     run("nothing is left to draw", &|| shown("shared:winter").is_none());
     events.finish();
 }
+
+/// All albums, scrolled through from the first to the last while the pictures are slow to come: only
+/// what is on screen at the end is fetched, and one that was scrolled past when it is seen again.
+#[test]
+fn pictures_scrolled_past_are_not_fetched() {
+    use std::cell::RefCell;
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex};
+    use crate::subsonic::fake;
+    let events = test_loop::take();
+    let page = Page::new("nexus-pictures-past");
+    let ctl = &page.ctl;
+    page.leave();
+    // What was asked for, and how many answers may be given yet.
+    let state = Arc::new(Mutex::new((Vec::<String>::new(), 0_usize)));
+    let served = state.clone();
+    let music = fake::server(move |target, _, stream| {
+        if !target.starts_with("/rest/getCoverArt") { return fake::ok(stream, ""); }
+        let id = target.split(['?', '&']).find_map(|part| part.strip_prefix("id=")).unwrap_or_default().to_string();
+        served.lock().unwrap().0.push(id);
+        let end = Instant::now() + Duration::from_secs(60);
+        loop {
+            let mut state = served.lock().unwrap();
+            if state.1 > 0 { state.1 -= 1; break; }
+            drop(state);
+            if Instant::now() > end { return; }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        fake::picture(stream, [90, 120, 60]);
+    });
+    ctl.set_test_client(crate::subsonic::Client::new(&music, "fixture", "fixture"));
+    let drawn = Rc::new(RefCell::new(HashSet::<String>::new()));
+    let drawing = drawn.clone();
+    let covers = ctl.ui.global::<ui::Covers>();
+    covers.on_get(move |id, edge, old, _| {
+        if id.starts_with("al-") { drawing.borrow_mut().insert(id.to_string()); }
+        crate::controller::with(|ctl| ctl.covers.get(ctl, &id, edge, old)).unwrap_or_default()
+    });
+    let on_screen = || {
+        drawn.borrow_mut().clear();
+        covers.set_rev(covers.get_rev().wrapping_add(1));
+        page.settle();
+        drawn.borrow().clone()
+    };
+    let asked = || state.lock().unwrap().0.iter().cloned().collect::<HashSet<_>>();
+
+    let rows: Vec<_> = (0..120).map(|row| ui::CardRow {
+        cards: slint::ModelRc::new(slint::VecModel::from((0..3).map(|n| ui::Card { cover: format!("al-{}", row * 3 + n).into(), title: "Album".into(), ..Default::default() }).collect::<Vec<_>>())),
+    }).collect();
+    let view = ctl.ui.global::<ui::View>();
+    view.set_empty("".into());
+    view.set_grid(slint::ModelRc::new(slint::VecModel::from(rows)));
+    ctl.ui.global::<ui::App>().set_page(ui::Page::Grid);
+    page.settle();
+    drawn.borrow_mut().clear();
+    for step in 0..40 {
+        view.set_scroll_y(-300.0 * step as f32);
+        page.settle();
+    }
+    let passed = drawn.borrow().clone();
+    let last = on_screen();
+    assert!(!last.is_empty() && passed.len() > last.len() + 60, "{} were on screen, {} still are", passed.len(), last.len());
+
+    // They come one by one, and the window is drawn between them.
+    let end = Instant::now() + Duration::from_secs(20);
+    while !last.is_subset(&asked()) {
+        assert!(Instant::now() < end, "what is on screen didn't come");
+        state.lock().unwrap().1 += 1;
+        if let Ok(job) = events.jobs.recv_timeout(Duration::from_secs(1)) { job(); }
+        std::thread::sleep(Duration::from_millis(45));
+        page.settle();
+    }
+    state.lock().unwrap().1 = usize::MAX / 2;
+    events.rest(ctl);
+    // (The first six were under way before anything was scrolled past.)
+    let now = asked();
+    assert!(now.len() <= last.len() + 12, "{} were fetched for {} on screen", now.len(), last.len());
+
+    // Seen again: fetched then.
+    view.set_scroll_y(-3_000.0);
+    let again = on_screen();
+    assert!(again.iter().any(|id| !now.contains(id)));
+    events.rest(ctl);
+    page.settle();
+    assert!(again.is_subset(&asked()), "seen again, and not fetched");
+    events.finish();
+}

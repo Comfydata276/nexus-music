@@ -2747,6 +2747,10 @@ impl Controller {
     /// Readies the app's own copy of the library, which search runs on: from disk at first,
     /// then from the server whenever that says the library has changed.
     pub(crate) fn load_library(self: &Rc<Self>) {
+        self.load_library_at(asking::clock());
+    }
+
+    pub(crate) fn load_library_at(self: &Rc<Self>, _now: u64) {
         let (Some(client), Some(dir)) = (self.client(), self.pages_dir()) else { return };
         if self.library_busy.replace(true) {
             return;
