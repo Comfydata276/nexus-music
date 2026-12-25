@@ -40,6 +40,8 @@ struct Server {
     sends: HashMap<&'static str, (&'static str, usize)>,
     /// No song is sent while this holds.
     hold: bool,
+    /// Nor is the library.
+    hold_library: bool,
     streams: Vec<String>,
     /// How often the whole library was read.
     reads: usize,
@@ -82,6 +84,11 @@ impl Rig {
                 "/rest/search3" => {
                     let first = of("songOffset") == "0";
                     if first { server.reads += 1; }
+                    while server.hold_library {
+                        drop(server);
+                        std::thread::sleep(Duration::from_millis(5));
+                        server = served.lock().unwrap();
+                    }
                     server.muted = server.mute;
                     ok(stream, &format!(r#""searchResult3":{{"song":{}}}"#, rows(if first { &server.library[..] } else { &[] })));
                 }
@@ -254,6 +261,99 @@ fn a_matched_song_is_not_fetched_again() {
     rig.look(&ctl);
     assert_eq!((here(&ctl), rig.streams().len()), (is(&[]), 1));
     rig.close(ctl);
+}
+
+/// `songs` are the queue, played from the playlist; the first is the one playing.
+fn queue(ctl: &Controller, songs: &[Song]) {
+    let mut pb = ctl.playback.borrow_mut();
+    pb.queue = songs.to_vec();
+    pb.origins = (0..songs.len()).map(Some).collect();
+    pb.order = (0..songs.len()).collect();
+    pb.cursor = 0;
+    pb.source = format!("playlist:{LIST}");
+    pb.source_list = songs.iter().map(|song| song.id.clone()).collect();
+}
+
+/// The queue follows its playlist, and so has the new id before the downloads do, which wait for the
+/// library: what is fetched ahead of its turn leaves the song alone until then. Also with the song
+/// downloaded by itself, where nothing else has the library read.
+#[test]
+fn a_matched_song_is_not_fetched_ahead_of_its_turn() {
+    const NEXT: &str = "song:name:isobar";
+    for kept in [true, false] {
+        let rig = Rig::new("ids-ahead");
+        let now = song(NINE, 9);
+        rig.holds(&[now.clone(), song(UNTAGGED, 5)]);
+        rig.lists(LIST, &[now.clone(), song(UNTAGGED, 5)]);
+        let ctl = rig.start();
+        if kept {
+            ctl.keep_downloaded(LIST, true);
+            rig.look(&ctl);
+        } else {
+            rig.download(&ctl, &[now.clone(), song(UNTAGGED, 5)]);
+        }
+        assert_eq!(here(&ctl), is(&[(NINE, 9), (UNTAGGED, 5)]));
+        queue(&ctl, &[now.clone(), song(UNTAGGED, 5)]);
+        let (fetched, reads) = (rig.streams().len(), rig.server.lock().unwrap().reads);
+
+        rig.server.lock().unwrap().hold_library = true;
+        rig.holds(&[now.clone(), song(PLAIN, 5)]);
+        rig.lists(LIST, &[now.clone(), song(PLAIN, 5)]);
+        // (In its own order: the newest would come before the song that plays.)
+        let prefs = nexus_core::sync::ListPrefs { sort: 0, sort_chosen: true, ..ctl.list_prefs(&format!("playlist:{LIST}")) };
+        ctl.settings.borrow_mut().lists.insert(format!("playlist:{LIST}"), prefs);
+        ctl.source_list_now(&format!("playlist:{LIST}"), &[now.clone(), song(PLAIN, 5)]);
+        if kept {
+            ctl.sync_collections();
+            rig.until("the download waits for the library", || ctl.downloads.borrow().to_come(PLAIN));
+        }
+        {
+            // One after it that nothing speaks against: they are fetched one by one, in their order.
+            let mut pb = ctl.playback.borrow_mut();
+            let coming: Vec<String> = pb.order.iter().map(|&at| pb.queue[at].id.clone()).collect();
+            assert_eq!((coming, pb.cursor), (vec![NINE.to_string(), PLAIN.to_string()], 0));
+            let at = pb.queue.len();
+            pb.queue.push(song(NEXT, 7));
+            pb.origins.push(None);
+            pb.order.push(at);
+        }
+        ctl.keep_ahead();
+        rig.until("the one after it was fetched ahead", || rig.streams().iter().any(|id| id == NEXT));
+        assert_eq!(rig.streams()[fetched..], [NEXT], "kept: {kept}");
+
+        rig.server.lock().unwrap().hold_library = false;
+        rig.settle(&ctl);
+        assert_eq!(here(&ctl), is(&[(NINE, 9), (PLAIN, 5)]), "kept: {kept}");
+        ctl.keep_ahead();
+        rig.settle(&ctl);
+        assert_eq!(rig.server.lock().unwrap().reads, reads + 1, "the library was read once, kept: {kept}");
+        rig.close(ctl);
+    }
+}
+
+/// One that only looks like a download is fetched ahead once the library was looked at, whether it
+/// has the song or not; and it isn't looked at again and again for it.
+#[test]
+fn a_song_that_only_looks_like_a_download_is_fetched_ahead_once_that_is_known() {
+    for listed in [true, false] {
+        let rig = Rig::new("ids-ahead-alike");
+        let both = [song(NINE, 9), song(UNTAGGED, 5)];
+        rig.holds(&both);
+        let ctl = rig.start();
+        rig.download(&ctl, &both[1..]);
+        let reads = rig.server.lock().unwrap().reads;
+        if listed { rig.holds(&[song(NINE, 9), song(UNTAGGED, 5), song(PLAIN, 5)]); }
+        queue(&ctl, &[song(NINE, 9), song(PLAIN, 5)]);
+        ctl.keep_ahead();
+        rig.settle(&ctl);
+        ctl.keep_ahead();
+        rig.until("it was fetched ahead", || rig.streams().iter().any(|id| id == PLAIN));
+        ctl.keep_ahead();
+        rig.settle(&ctl);
+        assert_eq!(rig.server.lock().unwrap().reads, reads + usize::from(listed), "listed: {listed}");
+        assert_eq!(here(&ctl), is(&[(UNTAGGED, 5)]), "it is no download");
+        rig.close(ctl);
+    }
 }
 
 /// This PC's copy of the library has the new id, but was read while songs came in: the downloads
