@@ -2296,29 +2296,120 @@ fn s37_review_applied_next_with_lost_answer_is_unknown() {
     assert_eq!(host.player.applies.len(), 1);
 }
 
-#[test]
-fn s37_review_queued_pc_play_has_one_terminal_notice() {
-    let mut host = Node::new(&phone(), vec![pc()], Mode::OneHost);
-    let mut follower = Node::new(&pc(), vec![phone()], Mode::OneHost);
-    let act = host.host_here();
-    follower.word(Some((host.me(), act)), 0);
-    look(&mut follower, &mut host, 200);
+/// Two devices with `host` the host, silent from now on. The Full `follower` has painted.
+fn silent_host(own: &line::Place, host: &line::Place) -> (Node, Node, RemoteView) {
+    let mut there = Node::new(host, vec![own.clone()], Mode::OneHost);
+    let mut follower = Node::new(own, vec![host.clone()], Mode::OneHost);
+    let act = there.host_here();
+    follower.word(Some((there.me(), act)), 0);
+    look(&mut follower, &mut there, 200);
     let shown = follower.device.view(NOW, &|_, _| true).unwrap();
-    follower.turn(NOW + 1, |device, turn| {
-        device.press_on_host_player(Some(&shown), None, Press::Play(true), nonce(201), turn);
-        let target = device.selected_peer().unwrap();
-        device.ask(target, LiveAsk::Look(Want::Full), nonce(202), turn).unwrap()
-    });
-    let at = NOW + crate::link::host::NO_ANSWER_MS + 1;
-    follower.turn(at, |device, turn| device.poll(None, turn));
-    assert!(follower.device.host_view(at, &|_, _| true).unwrap().trouble.is_empty());
-    let expired = follower.turn(NOW + MOVE_MS + 1, |device, turn| device.poll(None, turn));
-    assert!(!expired.iter().any(|effect| matches!(effect, LiveEffect::Say(_) | LiveEffect::PressNotice(_))), "{expired:?}");
-    let outcomes = follower.device.take_press_outcomes();
-    assert_eq!(outcomes.iter().filter(|effect| matches!(effect,
-        LiveEffect::PressRefused { nonce: press, reason: PressRefusalReason::Expired, announced: false, .. }
-        if *press == nonce(201))).count(), 1);
-    assert!(follower.device.host_view(NOW + MOVE_MS + 1, &|_, _| true).unwrap().trouble.is_empty());
+    (there, follower, shown)
+}
+
+/// The question that goes to `host` on its own time or for a press.
+fn ask_full(follower: &mut Node, host: &Node, number: u8, at: u64) -> LiveEffect {
+    let peer = LivePeer { line: LINE, place: host.own.place, device: host.own.device };
+    follower.turn(at, |device, turn| device.ask(peer, LiveAsk::Look(Want::Full), nonce(number), turn)).unwrap()
+}
+
+/// 4.6 and 4.8 (L28h): Play on the painted player waits for the host's Full before it is sent.
+/// A host that does not answer gets the same words and the same offer as for a tapped song:
+/// five seconds after the press, or as soon as a question already out before it runs out. It
+/// is the press's ONE notice: its end is already told, so the app adds no "wasn't sent" (S37's
+/// one terminal notice, `1adaaa8d`, which had lost the offer).
+#[test]
+fn s37_review_queued_play_to_a_silent_host_has_one_notice_with_the_offer() {
+    for (own, there, isnt, offer) in [
+        (phone(), pc(), "Den isn't answering.", "Play on this phone"),
+        (pc(), phone(), "Pocket isn't answering.", "Play on this computer"),
+    ] {
+        for asked_before in [0, 9_000] {
+            let (host, mut follower, shown) = silent_host(&own, &there);
+            let asked = NOW + 1;
+            ask_full(&mut follower, &host, 201, asked);
+            let pressed = asked + asked_before;
+            let press = nonce(202);
+            let waits = follower.turn(pressed, |device, turn|
+                device.press_on_host_player(Some(&shown), None, Press::Play(true), press, turn));
+            assert!(sends(&waits).is_empty(), "waits for the Full: {waits:?}");
+            follower.device.take_press_outcomes();
+
+            let due = (pressed + crate::link::host::NO_ANSWER_MS).min(asked + WAIT_MS);
+            let (mut shown_from, mut gone, mut others, mut ends) = (None, false, Vec::new(), Vec::new());
+            for at in (pressed..=pressed + 30_000).step_by(100) {
+                let effects = follower.turn(at, |device, turn| device.poll(None, turn));
+                others.extend(effects.into_iter().filter(|effect| matches!(effect, LiveEffect::Say(_) | LiveEffect::PressNotice(_))));
+                ends.extend(follower.device.take_press_outcomes());
+                let view = follower.device.host_view(at, &|_, _| true).unwrap();
+                match (view.trouble.is_empty(), shown_from) {
+                    (false, None) => {
+                        assert!(at >= due && at < due + 100, "said at {at}, due at {due}");
+                        shown_from = Some(at);
+                    }
+                    (true, Some(_)) => gone = true,
+                    _ => {}
+                }
+                if !view.trouble.is_empty() {
+                    assert!(!gone, "said again at {at}");
+                    assert_eq!((view.trouble.as_str(), view.offer.as_str()), (isnt, offer));
+                }
+            }
+            assert!(shown_from.is_some(), "said, with the offer");
+            assert!(gone, "the words end");
+            assert!(others.is_empty(), "one notice: {others:?}");
+            assert!(matches!(&ends[..], [LiveEffect::PressRefused { nonce, reason: PressRefusalReason::Expired, announced: true, .. }]
+                if *nonce == press), "ended once, already told: {ends:?}");
+        }
+    }
+}
+
+/// The offer taken while that Play still waits: it is never sent, and the app has nothing to
+/// add about it. (So a host that wakes has no old Play to obey, as L28's had.)
+#[test]
+fn a_waiting_play_is_dropped_without_words_when_its_offer_is_taken() {
+    let (mut host, mut follower, shown) = silent_host(&phone(), &pc());
+    let asked = ask_full(&mut follower, &host, 201, NOW + 1);
+    let press = nonce(202);
+    follower.turn(NOW + 1, |device, turn| device.press_on_host_player(Some(&shown), None, Press::Play(true), press, turn));
+    follower.turn(NOW + 5_001, |device, turn| device.poll(None, turn));
+    let taken = follower.turn(NOW + 6_000, |device, turn| device.host_take_offer(turn.now_ms));
+    assert!(taken.is_some(), "the offer stands");
+    let ends = follower.device.take_press_outcomes();
+    assert!(matches!(&ends[..], [LiveEffect::PressRefused { nonce, announced: true, .. }] if *nonce == press), "{ends:?}");
+    let mut late = host.receive_at(&phone(), asked, NOW + 7_000);
+    let after = follower.receive_at(&pc(), take_send(&mut late), NOW + 7_001);
+    assert!(sends(&after).is_empty(), "no old Play: {after:?}");
+    assert!(!after.iter().any(|effect| matches!(effect, LiveEffect::Say(_) | LiveEffect::PressNotice(_))), "{after:?}");
+    assert!(host.player.applies.is_empty());
+}
+
+/// A late answer replaces the words: the Play goes and is done, or the host has another song
+/// now and the press is refused with that reason. Neither leaves "isn't answering" standing.
+#[test]
+fn a_late_full_after_isn_t_answering_ends_the_words() {
+    for same_song in [true, false] {
+        let (mut host, mut follower, shown) = silent_host(&phone(), &pc());
+        let asked = ask_full(&mut follower, &host, 201, NOW + 1);
+        follower.turn(NOW + 1, |device, turn| device.press_on_host_player(Some(&shown), None, Press::Play(true), nonce(202), turn));
+        follower.turn(NOW + 5_001, |device, turn| device.poll(None, turn));
+        assert_eq!(follower.device.host_view(NOW + 5_001, &|_, _| true).unwrap().trouble, "Den isn't answering.");
+        if !same_song {
+            host.player.current_id = "replacement";
+            host.device.rule.moved();
+        }
+        let mut late = host.receive_at(&phone(), asked, NOW + 8_000);
+        let mut after = follower.receive_at(&pc(), take_send(&mut late), NOW + 8_001);
+        if same_song {
+            let (id, _) = work(&host.receive_at(&phone(), take_send(&mut after), NOW + 8_002));
+            let mut done = host.turn(NOW + 8_003, |device, turn| device.finish(id, &LibraryHere, &[], turn));
+            follower.receive_at(&pc(), take_send(&mut done), NOW + 8_004);
+        } else {
+            assert!(sends(&after).is_empty(), "{after:?}");
+            assert!(after.iter().any(|effect| matches!(effect, LiveEffect::Say(said) if said == &words::press_song_changed("Den"))), "{after:?}");
+        }
+        assert_eq!(follower.device.host_view(NOW + 8_005, &|_, _| true).unwrap().trouble, "", "same song: {same_song}");
+    }
 }
 
 #[test]
