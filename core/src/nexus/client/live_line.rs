@@ -7,8 +7,8 @@ use crate::link::message::{LikeHint, LiveState, PlaylistHint};
 use crate::nexus::jam::{HAS_JAMS, JAM_HEADER, JAM_VALUE, app::ToHost};
 use crate::nexus::line::{self, ClientFrame, FromPeer, Kind, Nonce, PeerKind, PlaceId, PlaceList, Ready, ServerFrame, ToPeer};
 use serde::Deserialize;
-use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const JUDGE_WITHIN_MS: u64 = 5_000;
 const REPORT_PERMIT_MS: u64 = 1_000;
@@ -413,7 +413,22 @@ struct HostSocket {
     hold_from: Option<u64>,
     /// The claim taken back before its report was granted ([`ClaimHold::TakeBack`]): not said
     /// until the player's next report, which is on its way (L28).
-    taken_back: Cell<Option<line::Act>>,
+    taken_back: TakenBack,
+}
+
+/// An activation, or none (0, which no activation is), that a look at the client can note. The
+/// account's lock puts the looks in order; this only lets the client be shared between threads.
+#[derive(Default)]
+struct TakenBack(AtomicU64);
+
+impl TakenBack {
+    fn get(&self) -> Option<line::Act> {
+        line::Act::new(self.0.load(Ordering::Relaxed))
+    }
+
+    fn set(&self, act: Option<line::Act>) {
+        self.0.store(act.map_or(0, line::Act::get), Ordering::Relaxed);
+    }
 }
 
 impl HostSocket {
@@ -429,7 +444,7 @@ impl HostSocket {
             seen_claims: HashMap::new(),
             closing: None,
             hold_from: None,
-            taken_back: Cell::new(None),
+            taken_back: TakenBack::default(),
         }
     }
 
