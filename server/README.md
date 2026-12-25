@@ -510,9 +510,15 @@ three dots of Aurral's host, **Edit**.
 
 1. On **Details**, note **Forward Hostname / IP** and **Forward Port**. Change nothing there.
 2. On **Custom Locations** there must be no `/rest/` and no `/api/image-proxy/`. Delete them if there are.
-3. On **Advanced**, leave what is in the box as it is, a sign-in's lines too. Paste these below it. In both
-   parts, put what **Forward Hostname / IP** says in place of `aurral` in the line that starts with `set`,
-   and the **Forward Port** in place of `3001`:
+   A line with only `/` is often there, because Authentik's guide makes one. Leave it. Then take the
+   hostname and the port for step 3 from that line, not from **Details**. **As long as that line has a
+   container's name in it, the danger above is there for Aurral itself:** while Aurral is stopped, don't
+   restart the proxy or the whole machine.
+3. On **Advanced**, first copy what is in the box into a text file, to have a way back. If it already has a
+   part that begins with `location` and `/rest/` or `/api/image-proxy/`, stop and ask. Leave everything in
+   the box as it is, a sign-in's lines too, and paste these below it. In both parts, put the hostname from
+   step 1 or 2 in place of `aurral` in the line that starts with `set`, and the port in place of `3001`. If
+   that hostname is Authentik's, use the name of Aurral's own container and `3001`:
 
        location ^~ /rest/ {
            resolver 127.0.0.11 valid=10s;
@@ -539,7 +545,8 @@ three dots of Aurral's host, **Edit**.
            proxy_pass http://$aurral_up:3001;
        }
 
-4. **Save.** Then open `https://music.example.org/rest/ping` in a private window, with your own address for
+4. **Save.** In the list, Aurral's host must say **Online**. If it says **Offline**, put the old text back
+   and save again: until then nobody reaches Aurral by that name. Then open `https://music.example.org/rest/ping` in a private window, with your own address for
    Aurral in place of `music.example.org`. A short text with `subsonic-response` and an error in it is right.
    A sign-in page is not. Open the address itself too: your sign-in must still stand in front of it.
 
@@ -547,7 +554,8 @@ The two parts are open even where the host has an **Access List** or a sign-in: 
 the sign-in out of them, and `^~` keeps **Cache Assets** from taking the pictures. The first writes no log,
 because each address there has a music login in it. Tried on 2.17.1, with a sign-in inside and outside a
 `location /`, with an Access List, and with Aurral stopped while the proxy was started again: every other
-host answered, and these two paths gave a 502 until Aurral was back.
+host answered, and these two paths gave a 502 until Aurral was back. With a Custom Location `/` they are open
+too, but there no host answered in that last case.
 
 ## What reaches it, and what it answers
 

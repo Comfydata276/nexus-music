@@ -13,7 +13,7 @@
 # Aurral, the Nexus server, its folders or its containers. The README says how to do the same by hand.
 
 set +xva                            # not even when somebody runs it with `bash -x`
-unset -v address name password again folder answer file made history
+unset -v address name password again folder answer file made other history
 set -u
 export LC_ALL=C
 umask 077                           # closed to everybody else before anything is written
@@ -25,6 +25,7 @@ stop() { printf '%s\nNothing was written.\n' "$1" >&2; exit 1; }
 [ -t 0 ] || stop "It takes its answers from the keyboard only."
 [ "$(id -u)" = 0 ] || stop "It must run as root, to give the file to the server's user."
 
+other="Use a folder on a disk or pool of this machine, not on the flash drive or a network share."
 made=
 trap 'stty echo 2>/dev/null; [ -z "$made" ] || rm -f -- "$made"' EXIT
 trap 'printf "\nStopped. Nothing was written.\n"; exit 130' INT TERM HUP
@@ -74,13 +75,13 @@ fi
 # the line of a program that others could see.
 password=${password//\\/\\\\}
 password=${password//\"/\\\"}
-made=$(mktemp "$folder/.nexus-lyrics-reader.XXXXXX") || stop "The file could not be written."
+made=$(mktemp "$folder/.nexus-lyrics-reader.XXXXXX") || stop "The file could not be written in $folder. $other"
 printf '{"internal":"%s","name":"%s","password":"%s"}\n' "$address" "$name" "$password" > "$made" ||
-  stop "The file could not be written. Is the disk full?"
+  stop "The file could not be written in $folder. Is the disk full? $other"
 unset -v password
 chown 65532:65532 -- "$made" && chmod 0400 -- "$made" ||
-  stop "The file could not be given to the server's user."
-mv -fT -- "$made" "$file" || stop "The file could not be put in its place."
+  stop "The file could not be given to the server's user in $folder. $other"
+mv -fT -- "$made" "$file" || stop "The file could not be put in its place in $folder. $other"
 made=
 
 echo
