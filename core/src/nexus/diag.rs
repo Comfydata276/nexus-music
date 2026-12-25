@@ -318,6 +318,9 @@ source_files! {
     Sampling => "src/controller/sampling.rs", "sampling.rs";
     DiagnosticsPlace => "src/diagnostics/place.rs", "place.rs";
     DiagnosticsSending => "src/diagnostics/sending.rs", "sending.rs";
+    DownloadsFlows => "src/downloads/flows.rs", "flows.rs";
+    DownloadsNewIds => "src/downloads/new_ids.rs", "new_ids.rs";
+    DownloadsTakenOut => "src/downloads/taken_out.rs", "taken_out.rs";
     Ids => "src/ids.rs", "ids.rs";
     JamGuest => "src/jam_guest.rs", "jam_guest.rs";
     RecapLane => "src/journal/writer/recap_lane.rs", "recap_lane.rs";
@@ -345,6 +348,7 @@ source_files! {
     PagesDecember => "src/pages/december.rs", "pages_december.rs";
     OutsideSearch => "src/pages/outside_search.rs", "outside_search.rs";
     PagesStats => "src/pages/stats.rs", "stats.rs";
+    PlaylistArt => "src/playlist_art.rs", "playlist_art.rs";
     Requests => "src/requests.rs", "requests.rs";
     Session => "src/session.rs", "session.rs";
     SyncNetwork => "src/sync/network.rs", "network.rs";
