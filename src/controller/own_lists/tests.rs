@@ -3081,6 +3081,25 @@ fn home_stays_as_it_was_kept_when_requests_goes_off_and_no_server_answers() {
     stands(&rig, "at a start in Offline mode");
 }
 
+/// Signed out, nothing of that person's Home is left on the page: the next one's may take a while.
+#[test]
+fn nothing_of_home_is_left_for_the_next_person_after_a_sign_out() {
+    use crate::pages::{CardData, ShelfData};
+    let rig = Rig::new(&[], &[]);
+    let ctl = &rig.ctl;
+    let card = || vec![CardData { id: "a".into(), title: "Field".into(), ..Default::default() }];
+    let kept = PageData { title: "Good evening".into(), tiles: card(), shelves: vec![ShelfData { title: "Recently played".into(), cards: card(), ..Default::default() }], ..Default::default() };
+    crate::controller::store_page(&ctl.pages_dir().unwrap().join(file_name("home")), &kept);
+    rig.open(Route::Home);
+    rig.settle();
+    let view = ctl.ui.global::<ui::View>();
+    let left = || (view.get_tiles().row_count(), view.get_shelves().row_count(), ctl.page.borrow().shelves.len());
+    assert_eq!(left(), (1, 1, 1));
+    ctl.leave("");
+    assert_eq!(left(), (0, 0, 0));
+    assert_eq!(*ctl.asking.drawn.borrow(), None, "news of Requests would draw it again");
+}
+
 /// The rules of a mix changed with no server to read Home from: Home stays, with the mix under its
 /// new name, or without the one that was deleted; and it is read again when it is next opened.
 #[test]

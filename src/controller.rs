@@ -3093,6 +3093,12 @@ impl Controller {
         view.set_stats_habits_note(Default::default());
         self.page.borrow_mut().stats_habits.clear();
         self.page.borrow_mut().stats_habits_note.clear();
+        // Nor this person's Home, which the next one's could show until theirs has come.
+        view.set_tiles(Default::default());
+        view.set_shelves(Default::default());
+        self.page.borrow_mut().tiles.clear();
+        self.page.borrow_mut().shelves.clear();
+        self.asking.page_drawn(None);
         self.clear_lyrics();
         self.dismiss_prompt();
         crate::listening::dismiss(&self.ui);

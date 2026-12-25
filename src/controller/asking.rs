@@ -60,7 +60,7 @@ pub(super) struct Asking {
     /// It was scrolled to: after that the place is the person's.
     shown: Cell<bool>,
     /// The page that is drawn: until the one just opened has come, another's.
-    drawn: RefCell<Option<Route>>,
+    pub(super) drawn: RefCell<Option<Route>>,
     /// An album's page is being read again, as more of it is here.
     reading: Cell<bool>,
     /// The album it was last read again for, under which connection, and what was here then.
