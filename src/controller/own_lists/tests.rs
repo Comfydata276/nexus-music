@@ -4815,11 +4815,12 @@ fn a_playlist_with_songs_that_never_came_keeps_its_count_in_the_side_bar() {
 /// The songs of the server's answer are, also where that says the same as the copy.
 #[test]
 fn a_kept_playlist_fetches_what_the_server_says_it_has_not_its_older_copy() {
-    let rig = Rig::new(&[], &["alder", "birch"]);
+    let rig = Rig::new(&["dogwood"], &["alder", "birch"]);
     let ctl = &rig.ctl;
     let to_come = || ["alder", "birch", "cedar"].map(|id| ctl.downloads.borrow().to_come(id));
     rig.open_read(Route::Playlist("p".into()), &["alder", "birch"]);
-    rig.open(Route::Settings);
+    // (Another list between: a page with the same songs as the one before isn't drawn anew.)
+    rig.open_read(Route::Liked, &["dogwood"]);
     rig.later(6_000);
     ctl.keep_downloaded("p", true);
     rig.hold("/rest/stream", usize::MAX);
