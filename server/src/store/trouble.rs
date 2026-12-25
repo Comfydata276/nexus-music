@@ -29,6 +29,9 @@ impl Trouble {
         true
     }
 
+    /// The backend stops, and says itself what fails from now on.
+    pub(crate) fn leave(&mut self, now: Instant) { self.said = Some(now); }
+
     /// It worked at `now`: whether to say that it works again.
     pub(crate) fn worked(&mut self, now: Instant) -> bool {
         if !self.open || self.failed.is_some_and(|failed| now.saturating_duration_since(failed) < SETTLED) { return false; }
@@ -60,5 +63,7 @@ mod tests {
         assert!(!trouble.failed(at(970)));
         assert!(trouble.failed(at(1801)));
         assert!(trouble.worked(at(1861)));
+        trouble.leave(at(5000));
+        assert!(!trouble.failed(at(5001)), "said by the backend's own last words");
     }
 }

@@ -1255,6 +1255,7 @@ impl Keeper {
     pub fn close(mut self) {
         if !self.broken && self.changes > self.store.mark {
             let at = self.store.mark_at.max(self.store.high_water);
+            self.store_trouble.leave(Instant::now());
             if let Err(failed) = self.write_mark(at) {
                 eprintln!("As the backend stopped, {}", failed.0);
             }
