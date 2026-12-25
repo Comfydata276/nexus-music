@@ -331,12 +331,13 @@ impl LiveDevice {
         if !side.rule.as_ref().is_some_and(|rule| rule.offer()) {
             return None;
         }
-        // The start still out is not always the one the words are about: that may wait behind
-        // it, and then goes unsent as this device starts.
+        // Besides the start the words are about, the one still out, and those waiting behind it,
+        // which go unsent as this device starts.
         let (host, press) = side.trouble.borrow().as_ref().map(|shown| (shown.notice.host, shown.press))?;
-        let out = self.session.as_ref().and_then(|session| session.peers.values().find(|peer| peer.device == host))
-            .and_then(|peer| peer.outgoing.as_ref()).filter(|sent| sent.starts).map(|sent| sent.id.nonce);
-        self.press_outcomes.offer_taken = out.into_iter().chain([press]).collect();
+        let peer = self.session.as_ref().and_then(|session| session.peers.values().find(|peer| peer.device == host));
+        let out = peer.and_then(|peer| peer.outgoing.as_ref()).filter(|sent| sent.starts).map(|sent| sent.id.nonce);
+        let waiting = peer.into_iter().flat_map(|peer| &peer.pressed).filter(|press| press.action.starts()).map(|press| press.nonce);
+        self.press_outcomes.offer_taken = out.into_iter().chain(waiting).chain([press]).collect();
         let shown = side.trouble.borrow().clone()?;
         // (Before the start: this device is shown from then, and the host's queue let go.)
         let play = self.offer_play(&shown);

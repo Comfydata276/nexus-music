@@ -1168,8 +1168,8 @@ struct PressOutcomes {
     /// The last few; nonces are never reused.
     no_answer_told: std::cell::RefCell<VecDeque<Nonce>>,
     /// One-host mode: the starts given up as the person took the offer (4.6): the one its words
-    /// were about, and the one still out. They have had their notice, and nobody waits for that
-    /// host now: how they end is not said.
+    /// were about, the one still out, and those waiting. Nobody waits for that host now: how
+    /// they end is not said.
     offer_taken: Vec<Nonce>,
 }
 
@@ -1220,10 +1220,11 @@ impl PressOutcomes {
             kept.push(LiveEffect::PressOutcomesLost);
         }
         // One notice a press: one that was told its host isn't answering has had it, however
-        // it ends after that. (Marked here, as it may be told in the turn that ends it.)
+        // it ends after that. (Marked here, as it may be told in the turn that ends it.) One
+        // given up for the offer needs none.
         for outcome in &mut kept {
             if let LiveEffect::PressRefused { nonce, announced, .. } = outcome {
-                *announced |= self.told_no_answer(*nonce);
+                *announced |= self.told_no_answer(*nonce) || self.offer_taken.contains(nonce);
             }
         }
         kept
