@@ -519,8 +519,9 @@ fn lyric_search_backspacing_to_one_word_keeps_an_ordinary_target_without_a_looku
     });
 }
 
-/// O13's S2: nobody asked the server offline, so nothing is said of what it has; and once it
-/// can be asked again it is, with the page open or opened anew.
+/// O13's S2: nobody asked the server offline, so nothing is said of what it has, in the heading
+/// (O10's later, seen in OF6's picture) or below it; and once it can be asked again it is, with
+/// the page open or opened anew.
 #[test]
 fn lyrics_nobody_could_ask_for_are_not_said_to_be_missing_and_are_asked_for_again() {
     use crate::subsonic::fake;
@@ -529,6 +530,7 @@ fn lyrics_nobody_could_ask_for_are_not_said_to_be_missing_and_are_asked_for_agai
     let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
     let address = fake::server(|path, _, stream| {
         let has = r#""lyricsList":{"structuredLyrics":[{"synced":false,"line":[{"value":"a made-up marmalade lighthouse"}]}]}"#;
+        if path.contains("id=silent") { return fake::gone(stream); }
         // (Any other call: nothing of it.)
         fake::ok(stream, if !path.contains("getLyricsBySongId") { "" } else if path.contains("id=none") { r#""lyricsList":{}"# } else { has });
     });
@@ -553,10 +555,12 @@ fn lyrics_nobody_could_ask_for_are_not_said_to_be_missing_and_are_asked_for_agai
         let line = page.get_lines().row_data(0).map(|line| line.text.to_string());
         line.unwrap_or_else(|| page.get_note().into())
     };
+    let heading = || page.get_status().to_string();
     offline(true);
     plays("one");
     ctl.load_lyrics();
-    assert_eq!(says("offline"), "None are kept on this PC, and your server can't be asked while you're offline.");
+    let below = says("offline");
+    assert_eq!((heading().as_str(), below.as_str()), ("No lyrics kept on this PC", "Your server can't be asked about this song while you're offline."));
     // Back online with the page open.
     offline(false);
     ctl.came_online();
@@ -579,6 +583,22 @@ fn lyrics_nobody_could_ask_for_are_not_said_to_be_missing_and_are_asked_for_agai
     plays("none");
     ctl.load_lyrics();
     assert_eq!(says("none"), "Your music server doesn't have any for it.");
+    assert_eq!(heading(), "No lyrics for this song");
+    // That it has none is remembered, and still said when it can't be asked.
+    plays("one");
+    ctl.load_lyrics();
+    assert_eq!(says("another between"), "a made-up marmalade lighthouse");
+    offline(true);
+    plays("none");
+    ctl.load_lyrics();
+    events.rest(&ctl);
+    assert_eq!((heading().as_str(), says("none, remembered").as_str()), ("No lyrics for this song", "Your music server doesn't have any for it."));
+    // Online, and it gave no answer about this one: no more is known of it than offline.
+    offline(false);
+    plays("silent");
+    ctl.load_lyrics();
+    let below = says("no answer");
+    assert_eq!((heading().as_str(), below.as_str()), ("No lyrics kept on this PC", "Your server couldn't be asked about this song just now."));
     events.finish();
     ctl.release_test_window();
     let _ = std::fs::remove_dir_all(&dir);
