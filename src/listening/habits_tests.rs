@@ -336,12 +336,20 @@ fn a_song_heard_that_isnt_in_the_library_says_so() {
         ctl.play_page_track(1);
         toast.get_text().to_string()
     };
+    // The copy was read for a change just now: the next change waits.
+    let mut reads = crate::search::Reads::default();
+    reads.looked(0, true);
+    reads.looked(1_000, true);
+    ctl.library_reads.set(reads);
+    let waits = || ctl.library_reads.get().wait(2_000).is_some();
     ctl.apply_page(page(false), 0.);
     assert_eq!((rows(), said()), (vec![("Pine".to_string(), false), ("Pine".to_string(), false)], String::new()));
+    assert!(waits(), "nothing was pressed that a new copy could have");
     // The copy of the library is there now, and changes nothing but that.
     ctl.apply_page(page(true), 0.);
     let dimmed = vec![("Pine".to_string(), false), ("Not in your library · Pine".to_string(), true)];
     assert_eq!((rows(), said()), (dimmed.clone(), "Not in your library".to_string()));
+    assert!(!waits(), "the press has the library looked at now, as a press on Requests does");
     ctl.redraw_unavailable();
     assert_eq!(rows(), dimmed, "a look at what plays offline lit it");
     ctl.release_test_window();

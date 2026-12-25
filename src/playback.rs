@@ -3596,7 +3596,11 @@ impl Controller {
         let songs = self.visible_songs();
         // A row that only names a song (one an import couldn't find) has nothing to play.
         if songs.get(index).is_some_and(|song| song.id.is_empty()) {
-            if self.page.borrow().looked_up { self.toast(crate::ids::NOT_IN_LIBRARY); }
+            if self.page.borrow().looked_up {
+                self.toast(crate::ids::NOT_IN_LIBRARY);
+                // It may have come in since this PC's copy of the library was read.
+                self.library_wanted();
+            }
             return;
         }
         // From a search, what's wanted is that song and then more like it, not whatever else
