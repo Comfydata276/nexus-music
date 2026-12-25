@@ -3944,6 +3944,55 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    /// Aurral does 5,000 calls for a person in 15 minutes, all their devices together. Downloads
+    /// rest before that, at 4,000 of this PC's own, so that what plays is never refused for them.
+    #[test]
+    fn downloads_rest_before_the_server_would_refuse_what_plays() {
+        let dir = folder("rest");
+        let streams = Arc::new(AtomicU32::new(0));
+        let seen = streams.clone();
+        let address = crate::subsonic::fake::server(move |target, _, stream| {
+            if target.contains("getCoverArt") {
+                let _ = write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                return;
+            }
+            seen.fetch_add(1, Ordering::SeqCst);
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/flac\r\nContent-Length: 5\r\nConnection: close\r\n\r\n12345");
+        });
+        let client = Client::new(&address, "walker", "p");
+        let song = |id: &str| Song { size: 5, ..entry(id, "", 5).song };
+        std::thread::scope(|threads| {
+            for _ in 0..4 {
+                threads.spawn(|| for _ in 0..999 { let _ = client.cover("al-1", 200); });
+            }
+        });
+        let none = || {};
+        fetch_in_turn(&client, &into(&dir), &song("one"), 0, &AtomicU32::default(), &AtomicBool::default(), &none).expect("there is room yet");
+        for _ in 0..3 { let _ = client.cover("al-1", 200); }
+
+        let (told, cancel) = (AtomicU32::new(0), AtomicBool::default());
+        // (Nothing is asserted before the wait is ended: it would hold this thread for its 15 minutes.)
+        let (so_far, busy, played, ended) = std::thread::scope(|threads| {
+            let waits = threads.spawn(|| {
+                let count = || { told.fetch_add(1, Ordering::SeqCst); };
+                fetch_in_turn(&client, &into(&dir), &song("two"), 0, &AtomicU32::default(), &cancel, &count)
+            });
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let so_far = (told.load(Ordering::SeqCst), streams.load(Ordering::SeqCst));
+            let busy = client.busy_for();
+            let mut played = Vec::new();
+            if let Ok((mut sound, _)) = client.open_stream(&client.stream_url("pressed", 0, 0), None, std::time::Duration::from_secs(10)) {
+                let _ = sound.read_to_end(&mut played);
+            }
+            cancel.store(true, Ordering::Relaxed);
+            (so_far, busy, played, waits.join().unwrap())
+        });
+        assert_eq!(so_far, (1, 1), "the next one rests, and says so");
+        assert_eq!((busy, played.as_slice()), (None, &b"12345"[..]), "a song pressed meanwhile plays");
+        assert!(matches!(ended, Err(FetchFailure::Cancelled)));
+        let _ = fs::remove_dir_all(dir);
+    }
+
     /// PD1c: a slow download still bringing bytes is never cut, however long the whole song
     /// takes: here about twice IDLE, a little at a time, and it is kept whole.
     #[test]
