@@ -102,11 +102,42 @@ impl Downloads {
         (now, some)
     }
 
-    /// The library has been read again since these were asked for.
-    fn library_read_for(&mut self, waited: &[String]) {
-        for id in waited {
-            if let Some(read) = self.awaited.get_mut(id) { *read = true; }
+    /// Whether the queue's `song` looks like the file of a download that is about to get its id: the
+    /// queue follows its list, and can have the id before this PC's copy of the library does. Then it
+    /// isn't fetched ahead of its turn, until the library was looked at. (A song that was taken out
+    /// isn't here to play from: it is fetched as any other.)
+    pub(crate) fn may_be_one(&self, song: &Song) -> bool {
+        let alike: Vec<&Song> = self.entries.iter().map(|entry| &entry.song).filter(|had| had.size == song.size).collect();
+        if alike.is_empty() {
+            return false;
         }
+        let index = crate::search::numbered().filter(|(number, _)| *number == self.followed).map(|(_, index)| index);
+        let known = |id: &str| index.as_ref()?.library.songs.iter().find(|song| song.id == id);
+        renamed::may_be_here(song, alike, known, self.left.get(&song.id) == Some(&true))
+    }
+
+    /// These were not fetched ahead (`may_be_one`). Says whether any is new here: then the library is
+    /// to be looked at.
+    pub(crate) fn leave_for_library(&mut self, ids: Vec<String>) -> bool {
+        let before = self.left.len();
+        for id in ids { self.left.entry(id).or_insert(false); }
+        self.left.len() > before
+    }
+
+    /// Those that wait for that look, and aren't here by now.
+    pub(crate) fn left_for_library(&self) -> Vec<String> {
+        self.left.iter().filter(|(id, looked)| !**looked && !self.has(id)).map(|(id, _)| id.clone()).collect()
+    }
+
+    /// The library has been looked at since these were asked for, or left. Says whether any was
+    /// asked for.
+    fn library_read_for(&mut self, waited: &[String]) -> bool {
+        let mut asked = false;
+        for id in waited {
+            if let Some(read) = self.awaited.get_mut(id) { (*read, asked) = (true, true); }
+            if let Some(looked) = self.left.get_mut(id) { *looked = true; }
+        }
+        asked
     }
 
     /// The songs that wait for the library to be read again.
@@ -117,15 +148,17 @@ impl Downloads {
 
 impl Controller {
     /// The library was looked at. `current`: this PC's copy is whole, and as the server has it.
-    /// `waited`: the songs it was read anew for (`Downloads::wait_for_library`), if it was.
+    /// `waited`: the songs it was read anew for (`Downloads::wait_for_library`), if it was, and those
+    /// it was looked at for (`Downloads::left_for_library`).
     pub(crate) fn downloads_after_library(self: &Rc<Self>, current: bool, waited: &[String]) {
         // (If they couldn't be given their ids, what waits may still be one of them.)
-        if current && self.follow_new_ids() && !waited.is_empty() {
-            self.downloads.borrow_mut().library_read_for(waited);
-            self.ask_waiting();
+        if current && self.follow_new_ids() {
+            let asked = self.downloads.borrow_mut().library_read_for(waited);
+            if asked { self.ask_waiting(); }
         }
         // (Asked for while that look was under way. Else it is tried again as time goes by.)
-        let more = self.downloads.borrow().wait_for_library().iter().any(|id| !waited.contains(id));
+        let waiting = { let downloads = self.downloads.borrow(); [downloads.wait_for_library(), downloads.left_for_library()].concat() };
+        let more = waiting.iter().any(|id| !waited.contains(id));
         if more { self.load_library(); }
     }
 

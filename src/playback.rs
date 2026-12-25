@@ -1098,6 +1098,8 @@ impl Controller {
         };
         let mut wanted = Vec::new();
         let mut in_use = HashSet::new();
+        // What may be a download that is about to get this id is not fetched for that.
+        let mut left = Vec::new();
         {
             let pb = self.playback.borrow();
             let downloads = self.downloads.borrow();
@@ -1110,12 +1112,18 @@ impl Controller {
                 in_use.insert(path.clone());
                 // The one playing is already streaming, and is kept when it has all arrived.
                 if place > 0 && !crate::songcache::ready(&path) {
+                    if downloads.may_be_one(song) {
+                        left.push(song.id.clone());
+                        continue;
+                    }
                     let least = if bitrate == 0 { Least::default() } else { least(song, bitrate) };
                     wanted.push(crate::songcache::Wanted { client: client.clone(), url: client.stream_url(&song.id, bitrate, 0), path, least });
                 }
             }
         }
         self.fetch_ahead.want(wanted);
+        let look = self.downloads.borrow_mut().leave_for_library(left);
+        if look { self.load_library(); }
         // Now and then, make room. Off the main thread: it reads the whole folder.
         let rounds = self.keep_rounds.get() + 1;
         self.keep_rounds.set(rounds);

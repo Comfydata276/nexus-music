@@ -2801,8 +2801,14 @@ impl Controller {
         let online = !self.is_offline();
         // Songs that may be downloads under a new id: only a copy read from now on can tell.
         let waited = self.downloads.borrow().wait_for_library();
+        let anew = !waited.is_empty();
+        // (For those that only weren't fetched ahead, it is read if the server has changed at all, and
+        // not sooner than after any change.)
+        let left = self.downloads.borrow().left_for_library();
         let reads = self.library_reads.get();
+        let wrong = reads.wrong || !left.is_empty();
         let later = reads.wait(now).is_some();
+        let waited = [waited, left].concat();
         self.api_pool.spawn(move || {
             let _ = std::fs::create_dir_all(&dir);
             let file = config::library_file(&dir);
@@ -2819,7 +2825,7 @@ impl Controller {
                     });
                 }
             }
-            let renew = || crate::search::renew(&client, crate::search::current().as_ref().map(|index| &index.library), !waited.is_empty(), later, reads.wrong);
+            let renew = || crate::search::renew(&client, crate::search::current().as_ref().map(|index| &index.library), anew, later, wrong);
             let looked = if online { renew() } else { crate::search::Looked::Unsure };
             let put_off = matches!(looked, crate::search::Looked::Later);
             // What was found out of it, if anything: whether it was read.

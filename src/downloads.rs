@@ -73,6 +73,9 @@ pub struct Downloads {
     /// Songs in `held` that may be here already, under the id they had: whether the library has
     /// been read again since they were asked for (`Downloads::set_apart`).
     awaited: HashMap<String, bool>,
+    /// Songs that were not fetched ahead of their turn for the same reason: whether the library was
+    /// looked at since (`Downloads::may_be_one`).
+    left: HashMap<String, bool>,
     /// Playlists downloaded as a whole (their ids, or "liked" for Liked songs), so songs
     /// added to them later are downloaded too.
     collections: Vec<String>,
@@ -239,6 +242,7 @@ impl Downloads {
             former: HashMap::new(),
             followed: 0,
             awaited: HashMap::new(),
+            left: HashMap::new(),
             collections,
             cancelled: Default::default(),
             checked: HashMap::new(),
