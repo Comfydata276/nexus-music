@@ -195,6 +195,37 @@ mod tests {
         }
     }
 
+    /// One song on repeat, paused in its last seconds and played on: the phone then hears nothing of the
+    /// old round any more, and the new one begins far before the place it was paused at, under the same token.
+    #[test]
+    fn a_play_at_the_end_of_a_round_is_playing_soon_after_the_next_begins() {
+        let mut tracker = SoundTracker::default();
+        assert_eq!(tick(&mut tracker, 0, true, 1, Some((1, 170.5))), SoundStatus::Playing);
+        tracker.play_press(false, None);
+        assert_eq!(tick(&mut tracker, 200, false, 1, Some((1, 170.7))), SoundStatus::Paused);
+        tracker.play_press(true, Some(170.7));
+        assert_eq!(tick(&mut tracker, 1_000, true, 1, None), SoundStatus::Starting);
+        assert_eq!(tick(&mut tracker, 2_000, true, 1, None), SoundStatus::Starting);
+        // The new round. One reading of it isn't sound yet, nor is the same place read again.
+        assert_eq!(tick(&mut tracker, 2_250, true, 1, Some((1, 0.1))), SoundStatus::Starting);
+        assert_eq!(tick(&mut tracker, 2_500, true, 1, Some((1, 0.1))), SoundStatus::Starting);
+        assert_eq!(tick(&mut tracker, 2_750, true, 1, Some((1, 0.35))), SoundStatus::Playing);
+        assert_eq!(tracker.sample(1).unwrap().position_ms, Some(350));
+    }
+
+    #[test]
+    fn an_output_that_reads_a_little_before_the_parked_place_is_no_new_sound() {
+        let mut tracker = SoundTracker::default();
+        tick(&mut tracker, 0, true, 1, Some((1, 12.0)));
+        tracker.play_press(false, None);
+        tick(&mut tracker, 200, false, 1, Some((1, 13.0)));
+        tracker.play_press(true, Some(13.0));
+        for (now_ms, at) in [(500, 12.1), (750, 12.6), (1_000, 13.0)] {
+            assert_eq!(tick(&mut tracker, now_ms, true, 1, Some((1, at))), SoundStatus::Starting, "{at} s");
+        }
+        assert_eq!(tick(&mut tracker, 1_250, true, 1, Some((1, 13.2))), SoundStatus::Playing);
+    }
+
     #[test]
     fn a_seek_does_not_turn_the_old_position_into_new_sound() {
         let mut tracker = SoundTracker::default();
