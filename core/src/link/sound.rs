@@ -256,6 +256,28 @@ mod tests {
         assert_eq!(tracker.sample(1).unwrap().status, SoundStatus::Stalled);
     }
 
+    /// One song on repeat. The phone keeps the entry's token and its place goes back to the start;
+    /// the PC loads the song again under another token. Both are Playing in every round, at the
+    /// round's own place, as long as the adapter says which entry sounds.
+    #[test]
+    fn a_song_on_repeat_is_playing_in_every_round() {
+        const LENGTH_MS: u64 = 6_000;
+        for anew in [false, true] {
+            let mut tracker = SoundTracker::default();
+            for round in 0..4u64 {
+                let (current, next) = if anew { (round + 1, round + 2) } else { (1, 0) };
+                for ms in (250..LENGTH_MS).step_by(250) {
+                    tracker.observe(SoundTick {
+                        now_ms: round * LENGTH_MS + ms, has_entry: true, playing: true, current, next,
+                        decoder_finished: ms > LENGTH_MS - 1_000, output: Some(Some((current, ms as f64 / 1_000.0))), server_wait: false,
+                    });
+                    assert_eq!(tracker.sample(current), Some(SoundSample { status: SoundStatus::Playing, position_ms: Some(ms as u32) }),
+                        "another token each time: {anew}, round {round}, {ms} ms");
+                }
+            }
+        }
+    }
+
     #[test]
     fn unreadable_output_stalls_after_the_same_deadline_as_an_unchanged_sample() {
         let mut tracker = SoundTracker::default();
