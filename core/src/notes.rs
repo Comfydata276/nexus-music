@@ -1,4 +1,5 @@
-//! When songs were added to playlists, as devices tell each other (see `sync`).
+//! When songs were added to playlists, as devices tell each other
+//! (see [`crate::nexus::record`]).
 //!
 //! The server doesn't record this, so each device keeps notes and shares the dated ones.
 //! This is the shape of a note and the rule for combining two devices' notes; keeping them
@@ -27,29 +28,9 @@ pub type Notes = HashMap<String, HashMap<String, Note>>;
 /// A removed song's note is kept this long, so other devices hear that it went.
 pub const KEEP_REMOVED: i64 = 90 * 24 * 3600;
 
-/// Combines two sets of shared notes: for each song, the newer one.
-pub fn merge_notes(a: &Notes, b: &Notes, now: i64) -> Notes {
-    let mut out = a.clone();
-    for (playlist, notes) in b {
-        let mine = out.entry(playlist.clone()).or_default();
-        for (id, note) in notes {
-            if mine.get(id).is_none_or(|have| note.at > have.at) {
-                mine.insert(id.clone(), note.clone());
-            }
-        }
-    }
-    // Word that a song was removed has had long enough to get round.
-    for notes in out.values_mut() {
-        notes.retain(|_, note| !note.times.is_empty() || now.saturating_sub(note.at) < KEEP_REMOVED);
-    }
-    out.retain(|_, notes| !notes.is_empty());
-    out
-}
-
 /// Takes in notes from other devices: for each song, the newer note wins. Returns whether
-/// anything changed. (The same rule as [`merge_notes`], applied to what a device keeps; a
-/// note the device only made for its own display, with no time on it, gives way to any
-/// dated one.)
+/// anything changed. (A note the device only made for its own display, with no time on it,
+/// gives way to any dated one.)
 pub fn take(mine: &mut Notes, theirs: &Notes) -> bool {
     let mut changed = false;
     for (playlist, notes) in theirs {
@@ -91,10 +72,9 @@ pub struct Kept {
 
 /// Word that the person took a song out of a playlist altogether, on a device that had no
 /// date for it. The record may have one all the same (another device added the song, and
-/// this one has not exchanged since): then this, the newer, takes it back everywhere.
+/// this one has not read it since): then this, the newer, takes it back everywhere.
 /// Whether the record has one is not this device's to know when the song is removed, so the
-/// word is kept for every such removal; [`crate::step::settle`] passes it on only where
-/// the record has a note of the song, and it is let go like any other word of a removal.
+/// word is kept for every such removal, and let go like any other word of a removal.
 fn went(now: i64) -> Note {
     Note { times: Vec::new(), at: now }
 }
@@ -418,7 +398,7 @@ mod tests {
         assert!(!kept.changed("p", &ids(&["a", "x", "b"]), &ids(&["b", "a", "x"]), 250));
         // Taking x out again says so, as of then. Taking out one that never had a date here
         // is word kept too: the record may have a date for it that this device has not
-        // heard of, and the exchange passes the word on only if it has (`step::settle`).
+        // heard of.
         assert!(kept.changed("p", &ids(&["b", "a", "x"]), &ids(&["b", "a"]), 300));
         assert_eq!(kept.shared(None)["p"]["x"], Note { times: vec![], at: 300 });
         assert!(kept.changed("p", &ids(&["b", "a"]), &ids(&["b"]), 350));
@@ -454,8 +434,7 @@ mod tests {
         let mut kept = two();
         assert!(kept.edited("p", &list, &Edit::Remove(vec![spot(&list, 2).unwrap()]), 300));
         assert_eq!(kept.shared(None)["p"]["x"], Note { times: vec![100], at: 300 });
-        // Both, and one that was only ever noticed: each is word that it went (for the one
-        // with no date here, passed on only if the record has a date for it).
+        // Both, and one that was only ever noticed: each is word that it went.
         let mut kept = two();
         assert!(kept.edited("p", &list, &Edit::Remove(vec![spot(&list, 0).unwrap(), spot(&list, 1).unwrap(), spot(&list, 2).unwrap()]), 300));
         assert_eq!(kept.shared(None)["p"], HashMap::from([("x".to_string(), Note { times: vec![], at: 300 }), ("a".to_string(), Note { times: vec![], at: 300 })]));
@@ -493,9 +472,5 @@ mod tests {
         // Notes for playlists that no longer exist aren't passed on.
         let known: std::collections::HashSet<&str> = ["other"].into();
         assert!(a.shared(Some(&known)).is_empty());
-        // Combining is the same whichever way round, and old removals drop out in time.
-        let (notes_a, notes_b) = (a.shared(None), b.shared(None));
-        assert_eq!(merge_notes(&notes_a, &notes_b, 600), merge_notes(&notes_b, &notes_a, 600));
-        assert!(merge_notes(&b.shared(None), &Notes::new(), 400 + KEEP_REMOVED + 1).is_empty());
     }
 }

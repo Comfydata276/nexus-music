@@ -8,7 +8,7 @@ use crate::{
     },
     notes::{Kept, Note},
     playlists::{Edit as PlaylistEdit, spot},
-    sync::{ListPrefs, Shared},
+    sync::ListPrefs,
 };
 use std::collections::{BTreeMap, VecDeque};
 
@@ -964,6 +964,17 @@ fn upgrade_offline_unpin_stays_gone_and_waiting_pin_beats_an_older_tombstone() {
         assert_eq!(winners[&Key::Pin("fern".into())].edit.changed_at(), 10);
         versions.reverse();
     }
+}
+
+/// What a device had before its first sharing.
+#[derive(Clone, Default)]
+struct Shared {
+    pins: Vec<String>,
+    pins_at: i64,
+    theme: String,
+    theme_at: i64,
+    lists: std::collections::HashMap<String, ListPrefs>,
+    added: crate::notes::Notes,
 }
 
 trait SeedShared {

@@ -4,8 +4,7 @@ use super::*;
 use crate::{
     nexus::write::{IssueError, Stream},
     notes::Notes,
-    step::{Change as LegacyChange, Choices, onto},
-    sync::Shared,
+    step::{Agreed, Change as LegacyChange, Choices, onto},
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -167,17 +166,9 @@ impl Outbox {
             return Ok(None);
         }
         let base = if local.agreed_owner == Some(owner) {
-            let a = &local.choices.agreed;
-            Shared {
-                pins: a.pins.clone(),
-                pins_at: a.pins_at,
-                theme: a.theme.clone(),
-                theme_at: a.theme_at,
-                lists: a.lists.clone(),
-                ..Shared::default()
-            }
+            local.choices.agreed.clone()
         } else {
-            Shared::default()
+            Agreed::default()
         };
         let choices = onto(&base, &waiting, local.now);
 
