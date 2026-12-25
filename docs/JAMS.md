@@ -729,7 +729,7 @@ that a history is kept, that whoever runs the server can read it and that Settin
 or that none is; what is in one stands beside the setting. Guests are not asked: the page says in one line that a history is kept,
 before they join, and that line is there only if one is.
 
-**What is kept**, in the server's data file (form 10, `server/src/store/data.rs`), and nowhere else:
+**What is kept**, in the server's data file (form 100, `server/src/store/data.rs`), and nowhere else:
 
 | Table | A row is | It has |
 |---|---|---|

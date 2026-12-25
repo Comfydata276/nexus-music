@@ -224,7 +224,7 @@ impl Controller {
     fn jam_look(&self) {
         let blocked = self.jam_blocked();
         let jam = self.ui.global::<ui::Jam>();
-        jam.set_blocked(blocked.map_or("", blocked_words).into());
+        jam.set_blocked(blocked.map_or("", |why| blocked_words(why, crate::search::current().is_some())).into());
         jam.set_elsewhere(blocked == Some(Blocked::OtherDevice));
     }
 
@@ -602,13 +602,15 @@ fn code(link: &str) -> Option<Image> {
     Some(Image::from_rgb8(picture))
 }
 
-fn blocked_words(why: Blocked) -> &'static str {
+/// `read`: there is a copy of the library here, whatever is in it.
+fn blocked_words(why: Blocked, read: bool) -> &'static str {
     match why {
         Blocked::NotOffered => "Your server doesn't offer Jams.",
         Blocked::SignedOut => "Sign in to start a Jam.",
         Blocked::Offline => "Offline mode is on. A Jam needs your server.",
         Blocked::Car => "Music is playing in the car.",
         Blocked::NoLine => "Waiting for the connection to your server.",
+        Blocked::NoLibrary if read => "Your library is empty, so there's nothing to search. Add music first, then start a Jam.",
         Blocked::NoLibrary => "Your library isn't ready to search yet. Give it a moment.",
         Blocked::OtherDevice => "The music is on another device. Bring it to this computer first, then start the Jam.",
     }
@@ -675,6 +677,13 @@ mod tests {
             assert!((0..7).all(|at| dark(x + at, y) && dark(x, y + at) && dark(x + 6, y + at) && dark(x + at, y + 6)), "a corner");
             assert!(!dark(x + 1, y + 1) && dark(x + 3, y + 3));
         }
+    }
+
+    /// An account begins with an empty library: that is no wait.
+    #[test]
+    fn an_empty_library_is_not_one_that_isnt_ready() {
+        assert!(blocked_words(Blocked::NoLibrary, true).starts_with("Your library is empty"));
+        assert!(blocked_words(Blocked::NoLibrary, false).ends_with("Give it a moment."));
     }
 
     #[test]
