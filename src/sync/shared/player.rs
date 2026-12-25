@@ -810,6 +810,45 @@ fn queue_idle(serial: u64, permit: Arc<AtomicBool>) {
     });
 }
 
+/// For the tests of what a press or a move here does to the saved queue.
+#[cfg(test)]
+impl Controller {
+    /// This PC shares its queue with the account's other devices, with no session to send by.
+    pub(crate) fn test_shares_queue(&self) {
+        use nexus_core::nexus::{account::AccountId, proto::BackendId};
+        let scope = Scope {
+            backend: BackendId::from_bytes([8; 16]), account: AccountId::new(1).unwrap(), device: DeviceId::new(1).unwrap(), restore: 0,
+        };
+        let path = self.paths.settings.with_file_name("sharing-fixture.json");
+        *self.sharing.entry.borrow_mut() = Some(Entry { scope, life: 0, path, kept: false });
+        self.sharing.enabled.set(true);
+    }
+
+    /// What a save made `at` says while this PC sounds; none where it saves nothing.
+    pub(crate) fn test_queue_save(&self, at: i64) -> Option<queue::Capture> {
+        let player = &self.sharing.player;
+        if self.link_handed_queue() || player.generation.get().is_none() {
+            return None;
+        }
+        player.claim.get().capture(self.shared_queue_window()?, at, true, None).ok()?
+    }
+
+    /// A save is set going, and goes out as things have settled.
+    pub(crate) fn test_queue_settling(&self) -> bool {
+        self.sharing.player.settle.running()
+    }
+
+    /// The save has gone out, and the server has it.
+    pub(crate) fn test_queue_stored(&self, capture: &queue::Capture) -> bool {
+        let player = &self.sharing.player;
+        player.settle.stop();
+        let mut claim = player.claim.get();
+        let stored = claim.stored(capture);
+        player.claim.set(claim);
+        stored
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

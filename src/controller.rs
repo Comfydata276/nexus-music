@@ -1073,6 +1073,12 @@ impl Controller {
         self.client.replace(Some(client));
     }
 
+    /// Somebody's window: the queue and its place are kept, in files of their own.
+    #[cfg(test)]
+    pub(crate) fn set_test_folder(&self, folder: &str) {
+        self.folder.replace(folder.into());
+    }
+
     #[cfg(test)]
     pub(crate) fn test_window(paths: Paths) -> Rc<Self> {
         let ui = ui::MainWindow::new().unwrap();

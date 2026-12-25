@@ -5024,13 +5024,21 @@ mod tests {
     /// A song tapped on the phone with this PC the host (`play_this`), or the phone's queue
     /// handed over to it (`adopt`, the phone the host). What the phone is answered.
     fn sent_from_the_phone(ctl: &Rc<Controller>, what: &str, songs: &[&str], index: usize, settled: &dyn Fn()) -> serde_json::Value {
+        let with = serde_json::json!({"songs": songs, "index": index, "queued": 0, "position": 0, "context": "Evening"});
+        done_from_the_phone(ctl, what, Some(with), settled)
+    }
+
+    /// Anything the phone can ask of this PC: `adopt` with the phone the host, `start` with
+    /// nobody the host, the rest with this PC the host. What the phone is answered.
+    fn done_from_the_phone(ctl: &Rc<Controller>, what: &str, with: Option<serde_json::Value>, settled: &dyn Fn()) -> serde_json::Value {
         use nexus_core::nexus::line;
         let rig = C50Window::named(ctl, true, "Pocket");
         TEST_LINE_PEER.set(Some(rig.peer));
         let now = crate::nexus::link_now_ms();
-        if what == "play_this" {
+        if what != "adopt" {
+            let host = (what != "start").then_some(rig.own.device);
             rig.device.borrow_mut().host_heard(Heard::Word { line: rig.peer.line, word: line::Word {
-                n: 2, device: Some(rig.own.device), act: Act::new(2), away: false, car: false, seen: 0,
+                n: 2, device: host, act: host.and_then(|_| Act::new(2)), away: false, car: false, seen: 0,
             } }, now);
         }
         let speaks = rig.device.borrow().speaks_now();
@@ -5038,10 +5046,12 @@ mod tests {
             LiveEffect::Send { peer, .. } => serde_json::from_slice::<serde_json::Value>(peer.payload.bytes()).ok(),
             _ => None,
         }).expect("this PC's state");
-        let ask = serde_json::json!({
+        let mut ask = serde_json::json!({
             "t": "do", "do": what, "speaks": speaks, "at": state["at"], "queue_number": state["queue_number"],
-            "with": {"songs": songs, "index": index, "queued": 0, "position": 0, "context": "Evening"},
         });
+        if let Some(with) = with {
+            ask["with"] = with;
+        }
         let effects = phone_asks(&rig, 2, ask.clone());
         assert!(effects.iter().any(|effect| matches!(effect, LiveEffect::Work { .. })), "{what} was not taken: {effects:?}");
         ctl.link_effects(effects);
@@ -5302,6 +5312,127 @@ mod tests {
     fn offer_does_not_wait_for_a_server_that_says_nothing() { a_server_that_says_nothing_is_not_waited_for(&crate::controller::test_loop::take(), OFFER); }
     #[test]
     fn offer_does_not_wait_for_an_unproven_sign_in() { an_unproven_sign_in_is_not_waited_for(&crate::controller::test_loop::take(), OFFER); }
+
+    /// CH1: this PC shares its queue, and the phone took the music from it: the queue it holds
+    /// is marked as handed on, in memory and on the disk. It is at 41 s of the first of two songs.
+    fn handed_to_the_phone(ctl: &Rc<Controller>) {
+        ctl.set_test_folder("handed-fixture");
+        ctl.test_shares_queue();
+        let held = ["before", "after"].map(|id| Song { id: id.into(), ..Default::default() });
+        ctl.replace_queue_at(held.to_vec(), 0, 41.0, 0, "");
+        ctl.queue_owner.taken_up(nexus_core::handover::HANDED.into());
+        ctl.save_queue();
+        assert_eq!(kept_place(ctl).taken.as_deref(), Some(nexus_core::handover::HANDED));
+        assert!(ctl.link_handed_queue() && ctl.test_queue_save(chrono::Utc::now().timestamp()).is_none());
+    }
+
+    fn kept_place(ctl: &Rc<Controller>) -> QueuePlace {
+        assert!(ctl.saver.flush());
+        let (_, place, _) = ctl.queue_files().unwrap();
+        QueuePlace::load(&place).expect("the place on the disk")
+    }
+
+    /// CH1: with nothing pressed here, the queue is this PC's own since `chosen`: no mark, and a
+    /// save set going that says `song` at `seconds`. It goes on being saved an hour later, as
+    /// the next song comes on by itself, and as the app is closed.
+    fn is_its_own_and_saved(ctl: &Rc<Controller>, how: &str, chosen: i64, song: &str, seconds: f64) {
+        assert!(!ctl.link_handed_queue(), "{how}: still marked as handed to another device");
+        let now = chrono::Utc::now().timestamp();
+        let first = ctl.test_queue_save(now).unwrap_or_else(|| panic!("{how}: nothing to save"));
+        assert!(ctl.test_queue_settling(), "{how}: no save set going");
+        let ms = (seconds * 1000.0) as u64;
+        assert_eq!((first.queue().current(), first.queue().position_ms()), (song, ms), "{how}");
+        assert!((chosen..=now).contains(&first.claimed_at()), "{how}: claimed at {}", first.claimed_at());
+        ctl.save_queue();
+        let kept = kept_place(ctl);
+        assert_eq!((kept.taken.as_deref(), kept.position, kept.sharing_generation.is_some()), (None, seconds, true), "{how}");
+
+        // Stored, and it plays on for an hour. (The words name this PC by now: it follows nobody.)
+        assert!(ctl.test_queue_stored(&first), "{how}");
+        ctl.set_link_steering(false);
+        {
+            let mut pb = ctl.playback.borrow_mut();
+            pb.position = seconds + 60.0;
+            pb.playing = true;
+        }
+        let later = ctl.test_queue_save(now + 3600).unwrap_or_else(|| panic!("{how}: nothing to save an hour later"));
+        assert_eq!((later.claimed_at(), later.queue().position_ms()), (first.claimed_at(), ms + 60_000), "{how}");
+        assert!(!ctl.test_queue_settling(), "{how}");
+        {
+            let mut pb = ctl.playback.borrow_mut();
+            pb.cursor = (pb.cursor + 1) % pb.order.len();
+        }
+        ctl.save_queue();
+        assert!(ctl.test_queue_settling(), "{how}: the next song's place was not saved");
+        // The last save takes the place of the one settling. (No session here: nothing goes out.)
+        ctl.save_shared_queue_at_leaving();
+        assert!(!ctl.test_queue_settling(), "{how}: closing asked for no last save");
+    }
+
+    /// CH1: a queue put in from the phone, playing or held paused, is this PC's own. Before, it
+    /// stayed "handed to another device" until something was pressed here, and nothing of it was
+    /// saved: closed, this PC left the phone nothing to go on from.
+    #[test]
+    fn ch1_a_queue_put_in_from_the_phone_is_this_pcs_own_and_is_saved() {
+        let events = crate::controller::test_loop::take();
+        let missing = Missing::new(&["one", "two"], &["one", "two"]);
+        for (what, paused) in [("adopt", false), ("adopt", true), ("play_this", false)] {
+            with_lookup_window(&events, &missing, |ctl, settled| {
+                handed_to_the_phone(ctl);
+                let how = format!("{what}, paused {paused}");
+                let mut with = serde_json::json!({"songs": ["one", "two"], "index": 1, "queued": 0, "position": 30, "context": "Evening"});
+                if paused {
+                    with["paused"] = true.into();
+                }
+                let chosen = chrono::Utc::now().timestamp();
+                let answer = done_from_the_phone(ctl, what, Some(with), settled);
+                assert_eq!(answer["done"], true, "{how}: {answer}");
+                assert_eq!(queue_ids(ctl), (vec!["one".into(), "two".into()], 1), "{how}");
+                is_its_own_and_saved(ctl, &how, chosen, "two", 30.0);
+            });
+        }
+    }
+
+    /// CH1, its neighbour: with nobody playing, this PC tapped in the phone's list starts the
+    /// queue it holds, and that is its own from then: one handed on before, and one put back at
+    /// a start of the app, which nobody has claimed in this run.
+    #[test]
+    fn ch1_the_held_queue_started_from_the_phone_is_this_pcs_own_and_is_saved() {
+        let events = crate::controller::test_loop::take();
+        let missing = Missing::new(&["before", "after"], &["before", "after"]);
+        for marked in [true, false] {
+            with_lookup_window(&events, &missing, |ctl, settled| {
+                handed_to_the_phone(ctl);
+                if !marked {
+                    ctl.queue_owner.restored(None);
+                }
+                let how = format!("start, marked {marked}");
+                let chosen = chrono::Utc::now().timestamp();
+                let answer = done_from_the_phone(ctl, "start", None, settled);
+                assert_eq!(answer["done"], true, "{how}: {answer}");
+                is_its_own_and_saved(ctl, &how, chosen, "before", 41.0);
+            });
+        }
+    }
+
+    /// CH1's bound (592b0116): what the phone presses on the queue that is in here claims nothing.
+    #[test]
+    fn ch1_a_press_from_the_phone_that_puts_no_queue_in_claims_nothing() {
+        let events = crate::controller::test_loop::take();
+        let missing = Missing::new(&["before", "after"], &["before", "after"]);
+        for (what, with) in [
+            ("play", None), ("next", None), ("seek", Some(serde_json::json!({"to": 12}))), ("volume", Some(serde_json::json!({"to": 0.25}))),
+        ] {
+            with_lookup_window(&events, &missing, |ctl, settled| {
+                handed_to_the_phone(ctl);
+                let answer = done_from_the_phone(ctl, what, with, settled);
+                assert_eq!(answer["done"], true, "{what}: {answer}");
+                assert!(ctl.link_handed_queue(), "{what}: the mark went");
+                assert!(!ctl.test_queue_settling(), "{what}: a save was set going");
+                assert_eq!(kept_place(ctl).taken.as_deref(), Some(nexus_core::handover::HANDED), "{what}");
+            });
+        }
+    }
 
     /// C58c: a seek standing on the bar's clock, as the slider leaves one: asked for 177 s,
     /// drawn at 12 s.
