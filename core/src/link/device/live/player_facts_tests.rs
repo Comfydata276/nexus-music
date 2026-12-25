@@ -364,6 +364,11 @@ fn c48_a_negotiated_start_drops_the_list_before_dropping_songs() {
                 pc.device.ready(pc.line, ready(&pc.own, vec![phone.own.clone()]), NOW);
             }
             let target = peer(pc.line, &phone.own);
+            if mode {
+                // As anything heard from the phone tells, and no press is made before that. Its
+                // clock shows a large number too, so that the press's time takes all its room.
+                pc.device.peer_mut(target).unwrap().clock = Some(press_age::ClockAhead::heard(None, u64::MAX - 1_000_000, NOW, NOW));
+            }
             if negotiated {
                 let offer = AskId { peer: target, nonce: nonce(61), number: request(1) };
                 let applied = &mut pc.device.peer_mut(target).unwrap().applied;
@@ -392,6 +397,7 @@ fn c48_a_negotiated_start_drops_the_list_before_dropping_songs() {
         exact.list = None;
         assert!(matches!(LiveAsk::read(&plain), Some((LiveAsk::Do { command: Command::Adopt(adopt) | Command::PlayThis(adopt), .. }, _))
             if adopt == exact && adopt.songs[adopt.index] == songs[tapped]));
+        assert_eq!(LiveAsk::read_all(&plain).unwrap().until.is_some(), mode);
         assert!(negotiated.bytes() == plain.bytes(), "mode={mode}, whole={whole}, negotiated length={}, original length={}", negotiated.bytes().len(), plain.bytes().len());
         assert_eq!(negotiated_words, plain_words);
         if whole {
