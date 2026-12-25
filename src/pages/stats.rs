@@ -170,6 +170,7 @@ pub(in crate::pages) fn project(
         lead,
         songs,
         song_notes,
+        looked_up: library.is_some(),
         tracks_title: if tracks_title.is_empty() { stats::TOP_SONGS_TITLE.into() } else { tracks_title },
         show_album: true,
         show_cover: true,

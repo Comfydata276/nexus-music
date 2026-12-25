@@ -524,6 +524,14 @@ pub(crate) fn let_go(page: PageData) {
     }
 }
 
+/// The line under the title of a song that isn't in the library.
+fn not_in_library_by(song: &Song) -> SharedString {
+    match song.artist_label() {
+        "" => crate::ids::NOT_IN_LIBRARY.into(),
+        artist => slint::format!("{} · {artist}", crate::ids::NOT_IN_LIBRARY),
+    }
+}
+
 /// Whether two songs draw the same song row: all of them that `Controller::track_row` and
 /// `track_row_at` show (the rest of a song is not drawn in its row).
 fn same_row(a: &Song, b: &Song) -> bool {
@@ -3965,6 +3973,7 @@ impl Controller {
                 same_view
                     && old.songs == data.songs
                     && old.song_notes == data.song_notes
+                    && old.looked_up == data.looked_up
                     && old.album_numbers == data.album_numbers
                     && old.disc_sections == data.disc_sections
                     && old.asked == data.asked
@@ -4122,7 +4131,7 @@ impl Controller {
         const MOST_ROWS: usize = 32;
         let page = self.page.borrow();
         let old_flags = match before {
-            Before::Page(old) => (old.disc_sections, old.album_numbers),
+            Before::Page(old) => (old.disc_sections || old.looked_up != page.looked_up, old.album_numbers),
             Before::Moved(..) => (page.disc_sections, page.album_numbers),
         };
         // (A request's row has more to it than the song it is drawn from.)
@@ -4776,6 +4785,9 @@ impl Controller {
         ROWS_MADE.with(|made| made.set(made.get() + 1));
         let song = &data.songs[i];
         let mut row = self.track_row(song);
+        if data.looked_up && song.id.is_empty() {
+            (row.artist, row.unavailable) = (not_in_library_by(song), true);
+        }
         if let Some(line) = data.lyric_matches.get(&song.id) {
             row.lyric_match = true;
             row.lyric_line = line.as_str().into();
@@ -4802,11 +4814,7 @@ impl Controller {
     pub fn track_row(&self, song: &Song) -> ui::Track {
         // Said before the artist, so that no width cuts it off.
         let missing = crate::ids::not_in_library(song);
-        let artist = match (missing, song.artist_label()) {
-            (false, artist) => artist.into(),
-            (true, "") => crate::ids::NOT_IN_LIBRARY.into(),
-            (true, artist) => slint::format!("{} · {artist}", crate::ids::NOT_IN_LIBRARY),
-        };
+        let artist = if missing { not_in_library_by(song) } else { song.artist_label().into() };
         ui::Track {
             lyric_match: false,
             lyric_line: SharedString::default(),
