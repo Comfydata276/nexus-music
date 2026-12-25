@@ -24,6 +24,7 @@ pub struct Went {
     pub taken: u32,
     pub total: u32,
     /// What stopped it. None and fewer taken than wanted: the most that may be open are open.
+    /// (So they are at `TooManyOpen`, where an earlier call took the last places.)
     pub trouble: Option<Trouble>,
 }
 

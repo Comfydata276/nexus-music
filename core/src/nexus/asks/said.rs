@@ -1,6 +1,6 @@
 //! What is said after a press, and asked before one: the same in both apps.
 
-use super::{Fill, Row, RowId, State, Trouble, Went, What};
+use super::{Fill, Refusal, Row, RowId, State, Trouble, Went, What};
 use serde::{Deserialize, Serialize};
 
 /// How long a note with a button stands.
@@ -177,8 +177,11 @@ impl Went {
             (0, Some(Trouble::Stopped)) => return Note::stopped(offline),
             (0, Some(Trouble::Refused { reason })) => Note::plain(reason.sentence()),
             (0, _) => Note::plain(format!("Couldn't ask for {}. Try again.", what(self.total))),
+            // The call before this one filled what one person may have open: no use trying again.
+            (taken, None | Some(Trouble::Refused { reason: Refusal::TooManyOpen })) if taken < self.total => {
+                Note::with(format!("{} asked for. Ask for the rest when some have arrived.", were(taken)), Button::Requests)
+            }
             (taken, Some(_)) => Note::with(format!("{} asked for. Couldn't ask for the rest. Try again.", were(taken)), Button::Requests),
-            (taken, None) if taken < self.total => Note::with(format!("{} asked for. Ask for the rest when some have arrived.", were(taken)), Button::Requests),
             (taken, None) => Note::with(format!("Asked for {}.", what(taken)), Button::Requests),
         })
     }
