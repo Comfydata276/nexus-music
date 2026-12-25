@@ -33,7 +33,8 @@ fn first_press(shown: &Shown, pressed: &Rc<Cell<u32>>) -> (u32, Option<(f32, f32
 }
 
 /// The keyboard begins in the address; Shift+Tab goes from there to the offer above it, and Return
-/// installs it (seen not to in a walk, 25 Dec 2026).
+/// installs it. (In the walks of 25 Dec 2026 two such presses of twelve did nothing: both in the
+/// window the installer had just opened again, where under Wine no key arrives.)
 #[test]
 fn shift_and_tab_go_back_from_the_address_to_the_update() {
     use slint::platform::WindowEvent;
@@ -54,9 +55,9 @@ fn shift_and_tab_go_back_from_the_address_to_the_update() {
         shown.key(Key::Tab);
         let window = ctl.ui.window();
         assert_eq!(button_with_the_keyboard(window), None, "{width}: the address has it");
-        // (As Windows' keys arrive: Shift held, and Tab with it is Backtab.)
+        // (As Windows' keys arrive: Tab, with Shift held.)
         window.dispatch_event(WindowEvent::KeyPressed { text: Key::Shift.into() });
-        shown.key(Key::Backtab);
+        shown.key(Key::Tab);
         window.dispatch_event(WindowEvent::KeyReleased { text: Key::Shift.into() });
         assert!(button_with_the_keyboard(window).is_some(), "{width}: the button has it");
         shown.key(Key::Return);
