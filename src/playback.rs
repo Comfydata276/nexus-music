@@ -3673,6 +3673,12 @@ impl Controller {
     /// started from and it has changed (songs added, removed or moved, here or on another
     /// device), the queue follows: see `follow_list`.
     pub fn source_list_now(self: &Rc<Self>, key: &str, songs: &[Song]) {
+        // Aurral empties a flow before it fills it again: read just then, it says nothing, as for its
+        // downloads (`Flows`). The queue follows once there are songs in it. One that stays empty
+        // leaves the queue to play out, as a playlist that was deleted does.
+        if songs.is_empty() && key.strip_prefix("playlist:").is_some_and(nexus_core::playlists::read_only) {
+            return;
+        }
         {
             let pb = self.playback.borrow();
             // (A queue from before lists were kept has nothing to compare with.)
