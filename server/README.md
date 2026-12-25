@@ -21,28 +21,22 @@ Nexus container:
   (`NEXUS_STATE`). The data folder holds the database and its copies. The state folder
   holds the server's identity and keys and stays separate when you restore the database.
 
-**Before the first start, give both folders to user 65532**, which the server runs as. Docker and
-Unraid make folders for another user, and the server then stops and says so. Keep them on one disk or
+**Before the first start, make both folders and give them to user 65532**, which the server runs as.
+Docker and Unraid make folders for another user, and the server then stops and says so. Keep them on one disk or
 pool (`/mnt/cache/…` or `/mnt/disk1/…`), not under `/mnt/user/…`. In Unraid's terminal, with your own
 folders' names:
 
+    mkdir -p /mnt/cache/appdata/nexus/data /mnt/cache/appdata/nexus/state
     chown -R 65532:65532 /mnt/cache/appdata/nexus/data /mnt/cache/appdata/nexus/state
 
 **Open the admin page at exactly the address in `NEXUS_PUBLIC_ORIGIN`.** Opened under any other name,
 it can't set the server up or sign anybody in, and says so.
 
-**Aurral needs its own HTTPS name too, and two of its paths open to everybody**: `/rest/` and
-`/api/image-proxy/`. The apps play music and show pictures through these two, with each person's own
-Aurral sign-in. If a sign-in page such as Authentik stands in front of Aurral, everything else can stay
-behind it. In Nginx Proxy Manager: **Hosts, Proxy Hosts**, the three dots of Aurral's host, **Edit**,
-then **Custom Locations**, **Add location**. Make one for `/rest/` and one for `/api/image-proxy/`,
-each with the same **Scheme**, **Forward Hostname / IP** and **Forward Port** as on **Details**. Leave
-the sign-in's own lines out of both. If the sign-in's lines on the **Advanced** tab stand outside a
-`location / { … }`, they cover the new locations as well: then each of the two needs `auth_request off;`
-behind its gear button. An Access List on that host covers every path: there must be none. To check, open
-`https://music.example.org/rest/ping`, with your Aurral name, in a private window: an error with
-`subsonic-response` in it is right, a sign-in page is not. Aurral must also allow signing in with a
-password: this server signs in to it that way.
+**Aurral needs its own HTTPS name too, and two of its paths open to everybody**: `/rest/`, where the
+apps play music with each person's own Aurral sign-in, and `/api/image-proxy/`, the pictures, which
+Aurral gives to anybody. If a sign-in page such as Authentik stands in front of Aurral, everything else
+stays behind it. The steps are under [Aurral's host in the proxy](#aurrals-host-in-the-proxy). Aurral
+must also allow signing in with a password: this server signs in to it that way.
 
 On the first start, find the one-time setup code in the Nexus server's container log. Open
 `https://nexus.example.org/nexus/admin/` using your own HTTPS name and use the code under
@@ -97,10 +91,35 @@ reads its own user record, scan status, song lists, lyrics and the headers of M4
 make personal changes in Aurral, so keep the credential private. The separate Aurral
 admin sign-in on the page has no part in indexing.
 
-**[reader-step.sh](reader-step.sh) writes the file for you.** Copy it to the server, run
-`bash reader-step.sh` in Unraid's terminal and answer its questions. It takes the user name and the
-password from the keyboard only, doesn't show the password, and writes the one file. Then mount that file
-as below. By hand it is this:
+The server gets that account's name and password from one file. **[reader-step.sh](reader-step.sh)
+writes it from what you type.**
+
+1. In Aurral, make a user for this alone, who is not an admin.
+2. Copy `reader-step.sh` from this folder into a share you can open from your computer, for example into
+   `appdata/nexus`. In Unraid, open the terminal (the `>_` at the top right) and type:
+
+       bash /mnt/user/appdata/nexus/reader-step.sh
+
+3. Type its answers one at a time: Aurral's address as it is in `NEXUS_MUSIC_SERVER`; the user name; the
+   password, twice, which isn't shown as you type; and the folder for the file. Take the folder that your
+   data and state folders are in, for example `/mnt/cache/appdata/nexus`. It ends with **Written:** and
+   the file's path.
+4. In Unraid, under **Docker**, click the Nexus container and choose **Edit**. At the bottom, **Add another
+   Path, Port, Variable, Label or Device**. **Config Type** is **Path**, **Container Path** is
+   `/run/secrets/nexus-lyrics-reader`, **Host Path** is the file's path from step 3, and **Access Mode** is
+   **Read Only**. Then **Add** and **Apply**, which starts the server again.
+5. On the admin page, look at **Aurral**, **Lyric search**. **Reading lyrics…** is right, and later **Up to
+   date.** Anything else says there what to look at.
+
+Nothing private is in `reader-step.sh` itself: keep it or delete it. For a new password, do step 3 again and
+restart the container.
+
+**By hand** it is this file, with your own values, and then its owner and mode:
+
+    {"internal":"http://aurral:3001","name":"lyric-reader","password":"the password"}
+
+    chown 65532:65532 /mnt/cache/appdata/nexus/nexus-lyrics-reader
+    chmod 0400 /mnt/cache/appdata/nexus/nexus-lyrics-reader
 
 Mount one private JSON file read-only at `/run/secrets/nexus-lyrics-reader`. Give only the
 container user (65532) read access, mode 0400. Use three string fields, `internal` matching
@@ -482,6 +501,53 @@ the backend's health check and its own log say whether it is up.
 
 One thing the rule cannot stop: a request the proxy refuses itself before it chooses a
 location (a header too large for it, say) is written to the host's own log.
+
+### Aurral's host in the proxy
+
+The same rule holds: **not as Custom Locations**, which can take every host off the air while Aurral is
+stopped. These lines go in the **Advanced** box instead. In Nginx Proxy Manager: **Hosts, Proxy Hosts**, the
+three dots of Aurral's host, **Edit**.
+
+1. On **Details**, note **Forward Hostname / IP** and **Forward Port**. Change nothing there.
+2. On **Custom Locations** there must be no `/rest/` and no `/api/image-proxy/`. Delete them if there are.
+3. On **Advanced**, leave what is in the box as it is, a sign-in's lines too. Paste these below it. In both
+   parts, put what **Forward Hostname / IP** says in place of `aurral` in the line that starts with `set`,
+   and the **Forward Port** in place of `3001`:
+
+       location ^~ /rest/ {
+           resolver 127.0.0.11 valid=10s;
+           set $aurral_up aurral;
+           auth_request off;
+           access_log off;
+           error_log /dev/null crit;
+           proxy_set_header Host $host;
+           proxy_set_header X-Real-IP $remote_addr;
+           proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+           proxy_set_header X-Forwarded-Proto $scheme;
+           proxy_http_version 1.1;
+           proxy_pass http://$aurral_up:3001;
+       }
+       location ^~ /api/image-proxy/ {
+           resolver 127.0.0.11 valid=10s;
+           set $aurral_up aurral;
+           auth_request off;
+           proxy_set_header Host $host;
+           proxy_set_header X-Real-IP $remote_addr;
+           proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+           proxy_set_header X-Forwarded-Proto $scheme;
+           proxy_http_version 1.1;
+           proxy_pass http://$aurral_up:3001;
+       }
+
+4. **Save.** Then open `https://music.example.org/rest/ping` in a private window, with your own address for
+   Aurral in place of `music.example.org`. A short text with `subsonic-response` and an error in it is right.
+   A sign-in page is not. Open the address itself too: your sign-in must still stand in front of it.
+
+The two parts are open even where the host has an **Access List** or a sign-in: `auth_request off;` keeps
+the sign-in out of them, and `^~` keeps **Cache Assets** from taking the pictures. The first writes no log,
+because each address there has a music login in it. Tried on 2.17.1, with a sign-in inside and outside a
+`location /`, with an Access List, and with Aurral stopped while the proxy was started again: every other
+host answered, and these two paths gave a 502 until Aurral was back.
 
 ## What reaches it, and what it answers
 
