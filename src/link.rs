@@ -3403,6 +3403,8 @@ mod tests {
                 "speaks": self.device.borrow().speaks_now(), "at":[generation, 0], "queue_number":1,
                 "can_set_volume":true, "busy":false, "playing":playing, "title":"North Arcade",
                 "artist":"Pine Atlas", "steering":"", "can_start":true, "intends":playing,
+                // One-host mode: a press for the phone says until when it is good, by this.
+                "clock":100,
             })
         }
 
@@ -5062,6 +5064,8 @@ mod tests {
         }).expect("this PC's state");
         let mut ask = serde_json::json!({
             "t": "do", "do": what, "speaks": speaks, "at": state["at"], "queue_number": state["queue_number"],
+            // Good for twelve seconds, by this PC's own clock.
+            "until": state["clock"].as_u64().expect("this PC's clock") + 12_000,
         });
         if let Some(with) = with {
             ask["with"] = with;
