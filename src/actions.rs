@@ -2337,4 +2337,47 @@ mod flow_tests {
         drop(ctl);
         let _ = std::fs::remove_dir_all(&folder);
     }
+
+    /// "Start radio from this song" of a flow's song, which Aurral has nothing like: its artist's.
+    /// Told apart: nothing like it, and a server that can't be asked.
+    #[test]
+    fn a_radio_of_a_flows_song_is_its_artists_and_no_answer_is_not_nothing_found() {
+        let events = crate::controller::test_loop::take();
+        let folder = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-flow-radio")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&folder));
+        let address = crate::subsonic::fake::server(|target, _, stream| {
+            let like = target.contains("getSimilarSongs") && target.contains("artist") && !target.contains("nobody");
+            crate::subsonic::fake::ok(stream, if like { r#""similarSongs":{"song":[{"id":"song:recording:one"},{"id":"song:recording:two"}]}"# } else { "" });
+        });
+        ctl.set_test_client(crate::subsonic::Client::new(&address, "walker", "made-up"));
+        let song = |artist: &str| Song { id: "flow-song:6f0d2f2e:81c0a9f8".into(), title: "Low tide".into(), artist_id: format!("artist:name:artist:{artist}"), ..Default::default() };
+        let said = || ctl.ui.global::<ui::Toast>().get_text().to_string();
+        let press = |artist: &str, done: &dyn Fn() -> bool| {
+            ctl.toast("");
+            ctl.open_song_menu(song(artist), 0., 0.);
+            ctl.menu_activated("radio");
+            while !done() {
+                events.jobs.recv_timeout(std::time::Duration::from_secs(20)).expect("an answer")();
+            }
+        };
+        press("the lanterns", &|| ctl.playback.borrow().queue.len() == 3 || !said().is_empty());
+        let queue = || ctl.playback.borrow().queue.iter().map(|song| song.id.clone()).collect::<Vec<_>>();
+        assert_eq!(queue(), ["flow-song:6f0d2f2e:81c0a9f8", "song:recording:one", "song:recording:two"]);
+        press("nobody", &|| said().starts_with("No similar"));
+        ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:9", "walker", "made-up"));
+        press("the lanterns", &|| said().starts_with("Can't reach the server."));
+
+        // Song details: a song Aurral has no figure for says so.
+        for (tags, line) in [(Some(crate::subsonic::ReplayGain::default()), "Levelling tags: none"), (None, "Levelling tags: none"),
+            (Some(crate::subsonic::ReplayGain { track_gain: Some(-6.5), ..Default::default() }), "Levelling tags: song -6.5 dB")] {
+            ctl.open_song_menu(Song { replay_gain: tags, ..song("the lanterns") }, 0., 0.);
+            ctl.menu_activated("details");
+            let message = ctl.ui.global::<ui::Prompt>().get_message().to_string();
+            assert!(message.lines().any(|said| said == line), "{message}");
+            ctl.dismiss_prompt();
+        }
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 }

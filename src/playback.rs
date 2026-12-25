@@ -4015,6 +4015,117 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The server answers, and no longer has the song: the next one plays as soon as the server
+    /// is seen to be there, with none of the waits a lost connection has. With no server to be
+    /// seen it waits, as ever: whoever answered wasn't the music server.
+    #[test]
+    fn a_song_the_server_no_longer_has_is_passed_over_at_once() {
+        let events = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-gone-song")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        let here = crate::subsonic::fake::server(|_, _, stream| crate::subsonic::fake::ok(stream, ""));
+        for (address, there) in [(here.as_str(), true), ("http://127.0.0.1:9", false)] {
+            ctl.unreachable.set(false);
+            ctl.set_test_client(crate::subsonic::Client::new(address, "walker", "made-up"));
+            ctl.play_songs(vec![named("A"), named("B")], 0, "", Asked::Song);
+            let token = ctl.playback.borrow().current_token;
+            let message = "The server no longer has it.".to_string();
+            ctl.on_engine_event(Event::Failed { token, message, unsupported: false, network: true, silent: false, shape: FaultShape::Unavailable });
+            assert!(!ctl.retry_timer.running(), "not asked for again");
+            while ctl.playback.borrow().current_token == token && !ctl.waits_for_server() {
+                events.jobs.recv_timeout(Duration::from_secs(10)).expect("the server is asked whether it is there")();
+            }
+            let now = ctl.playback.borrow().current().map(|song| song.id.clone());
+            assert_eq!((now.as_deref(), ctl.waits_for_server()), if there { (Some("B"), false) } else { (Some("A"), true) });
+            if there {
+                assert_eq!(ctl.ui.global::<ui::Toast>().get_text(), "Couldn't play “”. The server no longer has it.");
+            }
+        }
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A flow that has filled itself again leaves a queue of songs that are gone: they don't stop
+    /// the music, however many come in a row. Songs that won't play do, at the third, as ever;
+    /// and nothing goes round and round a list with nothing left in it.
+    #[test]
+    fn songs_that_are_gone_dont_stop_the_music() {
+        let events = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-gone-songs")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        let address = crate::subsonic::fake::server(|_, _, stream| crate::subsonic::fake::ok(stream, ""));
+        ctl.set_test_client(crate::subsonic::Client::new(&address, "walker", "made-up"));
+        ctl.settings.borrow_mut().autoplay = false;
+        let fail = |gone: bool| {
+            let token = ctl.playback.borrow().current_token;
+            let shape = if gone { FaultShape::Unavailable } else { FaultShape::Decode };
+            ctl.on_engine_event(Event::Failed { token, message: "It's gone.".into(), unsupported: false, network: gone, silent: false, shape });
+            while ctl.playback.borrow().current_token == token {
+                events.jobs.recv_timeout(Duration::from_secs(10)).expect("passed over")();
+            }
+            let pb = ctl.playback.borrow();
+            (pb.current().map(|song| song.id.clone()).unwrap_or_default(), pb.current_token != 0)
+        };
+        let play = || ctl.play_songs(["A", "B", "C", "D", "E"].map(named).to_vec(), 0, "", Asked::Song);
+        play();
+        for next in ["B", "C", "D", "E"] {
+            assert_eq!(fail(true), (next.to_string(), true));
+        }
+        assert_eq!(fail(true), ("E".to_string(), false), "the last one: there is no next");
+        play();
+        ctl.set_repeat(1);
+        for next in ["B", "C", "D", "E"] {
+            assert_eq!(fail(true), (next.to_string(), true));
+        }
+        assert_eq!(fail(true), ("E".to_string(), false), "once round, all of it gone");
+        play();
+        assert_eq!([fail(false), fail(false), fail(false)].map(|(_, on)| on), [true, true, false], "three that won't play");
+        // The last song gone, with Autoplay on: like the end of any queue, more is asked for.
+        ctl.set_repeat(0);
+        ctl.settings.borrow_mut().autoplay = true;
+        ctl.play_songs(vec![named("A")], 0, "", Asked::Song);
+        let token = ctl.playback.borrow().current_token;
+        ctl.on_engine_event(Event::Failed { token, message: "It's gone.".into(), unsupported: false, network: true, silent: false, shape: FaultShape::Unavailable });
+        while !ctl.playback.borrow().autoplay_resume {
+            assert_ne!(ctl.playback.borrow().current_token, 0, "stopped");
+            events.jobs.recv_timeout(Duration::from_secs(10)).expect("more asked for")();
+        }
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Aurral has nothing like a flow's own song: what follows it is like its artist, not
+    /// anything at all.
+    #[test]
+    fn what_follows_a_flows_song_is_like_its_artist() {
+        let events = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-autoplay-flow")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        let address = crate::subsonic::fake::server(|target, _, stream| {
+            let many = |name: &str| (0..6).map(|n| format!(r#"{{"id":"song:recording:{name}{n}"}}"#)).collect::<Vec<_>>().join(",");
+            crate::subsonic::fake::ok(stream, &if target.contains("getSimilarSongs") && target.contains("artist") {
+                format!(r#""similarSongs":{{"song":[{}]}}"#, many("like"))
+            } else if target.contains("getRandomSongs") {
+                format!(r#""randomSongs":{{"song":[{}]}}"#, many("any"))
+            } else {
+                String::new()
+            });
+        });
+        ctl.set_test_client(crate::subsonic::Client::new(&address, "walker", "made-up"));
+        let flow = Song { id: "flow-song:6f0d2f2e:81c0a9f8".into(), title: "Low tide".into(), artist: "The Lanterns".into(), artist_id: "artist:name:artist:the lanterns".into(), ..Default::default() };
+        ctl.play_radio(flow, "");
+        while ctl.playback.borrow().queue.len() == 1 {
+            events.jobs.recv_timeout(Duration::from_secs(10)).expect("songs to follow")();
+        }
+        let queue = ctl.playback.borrow().queue.iter().skip(1).map(|song| song.id.clone()).collect::<Vec<_>>();
+        assert_eq!(queue, (0..6).map(|n| format!("song:recording:like{n}")).collect::<Vec<_>>());
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The contract, 1.2.2: with no server a song with nothing of its own on this PC plays from
     /// the download of the same recording on another album, by that file's own length and
     /// levelling; its own kept copy goes first; and it is not a downloaded song for that.

@@ -2282,6 +2282,21 @@ mod tests {
         assert!(error.network && !error.silent && !error.unsupported);
     }
 
+    /// A song the server answers for and hasn't got (a flow's after its refill, one under an ID
+    /// that has passed on) is told from a connection that failed, which is worth asking again.
+    #[test]
+    fn a_song_the_server_no_longer_has_is_told_from_a_failed_connection() {
+        let answers = |name, head: &'static str| open_failure(name, true, move |stream| {
+            use std::io::Write;
+            let _ = stream.write_all(head.as_bytes());
+        });
+        let gone = answers("gone", "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot found");
+        assert_eq!((gone.message.as_str(), gone.shape), ("The server no longer has it.", FaultShape::Unavailable));
+        assert!(gone.network && !gone.unsupported && !gone.silent, "nothing to convert, and no damaged file");
+        let down = answers("down", "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        assert_eq!(down.shape, FaultShape::Connection);
+    }
+
     /// P2: a file that came whole and is no kind of audio is still said to be a file that
     /// couldn't be read, and is one the server may be asked to convert.
     #[test]

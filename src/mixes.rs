@@ -284,6 +284,25 @@ mod tests {
         assert_eq!(on_repeat(&index, &plays, now).len(), 5);
     }
 
+    /// Aurral gives a song several genres and names the first of them as its one: a mix by any
+    /// of them has the song, as the genre's own page does.
+    #[test]
+    fn a_mix_by_a_songs_second_genre_has_it() {
+        let now = chrono::Utc::now().timestamp();
+        let named = |name: &str| nexus_core::model::SongGenre { name: name.into() };
+        let songs = vec![
+            Song { genres: vec![named("Shoegaze"), named("Indie Rock")], ..song(0, "Shoegaze", 0, 0, now) },
+            song(1, "Rock", 0, 0, now),
+            Song { genres: vec![named("Folk")], ..song(2, "Folk", 0, 0, now) },
+        ];
+        let index = Index::new(Library { songs, ..Default::default() });
+        for (genre, there) in [("rock", vec!["0", "1"]), ("shoegaze", vec!["0"]), ("folk", vec!["2"]), ("jazz", vec![])] {
+            let mut picked: Vec<_> = Rules { genre: genre.into(), ..Default::default() }.songs(&index, now).into_iter().map(|song| song.id).collect();
+            picked.sort();
+            assert_eq!(picked, there, "{genre}");
+        }
+    }
+
     #[test]
     fn builds_mixes_from_listening() {
         // (Recently played is one for the whole app, and a window's test may set it.)
