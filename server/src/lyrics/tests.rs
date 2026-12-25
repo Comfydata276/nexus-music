@@ -127,6 +127,20 @@ pub(crate) fn prepared() -> (super::Lyrics, impl Drop) {
     (service, rig)
 }
 
+/// Two of somebody's older letters may still be searched for when the newest comes.
+#[test]
+fn a_third_search_waits_for_a_place_and_is_not_told_that_nothing_was_found() {
+    let (service, _rig) = prepared();
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        let places = service.readers.clone().acquire_many_owned(2).await.unwrap();
+        let (found, ()) = tokio::join!(service.search("copper kites".into()), async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            drop(places);
+        });
+        assert_eq!(found.hits.len(), 1);
+    });
+}
+
 #[test]
 fn an_unreadable_song_keeps_good_text_and_does_not_block_the_next_one() {
     let rig = Rig::new();

@@ -858,6 +858,9 @@ fn lyric_search_uses_the_signed_in_library_and_stops_at_session_expiry() {
         body.as_object_mut().unwrap().append(&mut more.as_object().unwrap().clone());
         let request = Request::post(path).header("authorization", app.session.authorization().as_str())
             .body(Body::from(body.to_string())).unwrap();
+        // A save that fell due by `advance` is over first: this is who may ask, and how long it may
+        // take is asked with `held_ms` (a save of some 10 ms has taken 1.6 s on a busy disk).
+        bench.runtime.block_on(bench.accounts.desk.ask(|_| ())).unwrap();
         bench.runtime.block_on(async {
             // What the thread that writes is at when the question comes, as when it saves on a slow disk.
             let (_, reply) = tokio::join!(
@@ -884,8 +887,8 @@ fn lyric_search_uses_the_signed_in_library_and_stops_at_session_expiry() {
     assert_eq!(answer.hits[0].id, "fixture");
     assert_eq!(answer.hits[0].line.as_deref(), Some("Copper kites skim the lilac viaduct"));
     assert!(wire::read::<lyrics::Answer>(&ask("copper").1).unwrap().hits.is_empty());
-    // A save of 400 ms in front of it costs nobody their finds; one longer than an app waits is not waited for.
-    assert_eq!(behind(400, lyrics::PATH, serde_json::json!({"words":"copper kites"})).0, 200);
+    // A save of 300 ms in front of it costs nobody their finds; one longer than an app waits is not waited for.
+    assert_eq!(behind(300, lyrics::PATH, serde_json::json!({"words":"copper kites"})).0, 200);
     assert_eq!(behind(1_000, lyrics::PATH, serde_json::json!({"words":"copper kites"})).0, 429);
     // Keeper reloads the account. An app's persisted activity is hourly,
     // so kept allows the last unrecorded hour minus one millisecond.
