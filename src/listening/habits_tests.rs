@@ -255,6 +255,68 @@ fn slint_receives_chart_words_links_and_heights_and_clears_them() {
     let _ = std::fs::remove_dir_all(folder);
 }
 
+/// The number of a song in the list turns into a play button under the pointer: not where the row
+/// only names a song, as there the button would do nothing.
+#[test]
+fn a_song_with_nothing_to_play_offers_no_play_button() {
+    use crate::config::{Paths, temp_for};
+    use slint::{LogicalPosition, platform::{PointerEventButton, WindowEvent}};
+    use slint::private_unstable_api::re_exports::{AccessibleStringProperty, ItemRc, WindowInner};
+
+    /// Where the rows of that song begin, and the middle of each.
+    fn rows_of(item: &ItemRc, label: &str, out: &mut Vec<(f32, f32)>) {
+        if item.is_accessible() && item.accessible_string_property(AccessibleStringProperty::Label).is_some_and(|spoken| spoken == label) {
+            let own = item.geometry();
+            let at = item.map_to_window(own.origin);
+            out.push((at.x, at.y + own.size.height / 2.));
+        }
+        let mut child = item.first_child();
+        while let Some(at) = child {
+            rows_of(&at, label, out);
+            child = at.next_sibling();
+        }
+    }
+
+    let _event_loop = crate::controller::test_loop::take();
+    let folder = std::env::temp_dir().join(temp_for(std::path::Path::new("dead-row")));
+    let ctl = Controller::test_window(Paths::in_dir(&folder));
+    let window = ctl.ui.window();
+    // (Tall enough for all three rows, below the figures.)
+    window.set_size(slint::LogicalSize::new(1143., 1600.));
+    ctl.ui.show().unwrap();
+    ctl.open_stats_fixture(0);
+    let song = |id: &str| crate::subsonic::Song { id: id.into(), title: "Low tide".into(), artist: "Pine".into(), ..Default::default() };
+    ctl.apply_page(PageData { songs: vec![song("a"), song(""), song("b")], local: true, show_number: true, show_cover: true, ..Default::default() }, 0.);
+    let view = ctl.ui.global::<ui::View>();
+    let pressed = Rc::new(RefCell::new(Vec::new()));
+    let rows = pressed.clone();
+    view.on_track_activated(move |row| rows.borrow_mut().push(row));
+    let settle = || for _ in 0..3 {
+        slint::platform::update_timers_and_animations();
+        window.take_snapshot().unwrap();
+    };
+    settle();
+    let press = |x: f32, y: f32| {
+        let (position, button) = (LogicalPosition::new(x, y), PointerEventButton::Left);
+        window.dispatch_event(WindowEvent::PointerMoved { position });
+        settle();
+        window.dispatch_event(WindowEvent::PointerPressed { position, button });
+        window.dispatch_event(WindowEvent::PointerReleased { position, button });
+        // (Away, so that two presses are never one double click.)
+        window.dispatch_event(WindowEvent::PointerMoved { position: LogicalPosition::new(1., 1.) });
+        settle();
+        std::mem::take(&mut *pressed.borrow_mut())
+    };
+    let mut rows = Vec::new();
+    rows_of(&WindowInner::from_pub(window).window_item_rc().unwrap(), "Low tide, Pine", &mut rows);
+    assert!(rows.len() == 3 && rows.iter().all(|&(_, y)| (0. ..1500.).contains(&y)), "{rows:?}");
+    // (The number is the first thing in a row: 24 px wide, 12 px in.)
+    let after = rows.iter().map(|&(x, y)| press(x + 28., y)).collect::<Vec<_>>();
+    assert_eq!(after, [vec![0], vec![], vec![2]]);
+    ctl.release_test_window();
+    let _ = std::fs::remove_dir_all(folder);
+}
+
 #[test]
 fn midnight_retires_only_the_read_that_crossed_the_boundary() {
     use chrono::{FixedOffset, TimeZone};

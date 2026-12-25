@@ -729,12 +729,15 @@ impl Controller {
             None => (String::new(), vec![None; songs.len()], Vec::new()),
         };
         // What stands for a song that isn't in the library is passed over; chosen itself, it says so.
-        let (songs, origins, start) = if songs.iter().any(crate::ids::not_in_library) {
-            if asked == Asked::Song && songs.get(start).is_some_and(crate::ids::not_in_library) {
+        // So is a row that only names a song: on "Your stats", one that was heard and isn't in this
+        // PC's copy of the library (a flow's own song never is).
+        let nothing = |song: &Song| song.id.is_empty() || crate::ids::not_in_library(song);
+        let (songs, origins, start) = if songs.iter().any(nothing) {
+            if asked == Asked::Song && songs.get(start).is_some_and(nothing) {
                 return self.toast(crate::ids::NOT_IN_LIBRARY);
             }
-            let before = songs.iter().take(start).filter(|song| !crate::ids::not_in_library(song)).count();
-            let (kept, kept_origins): (Vec<_>, Vec<_>) = songs.into_iter().zip(origins).filter(|(song, _)| !crate::ids::not_in_library(song)).unzip();
+            let before = songs.iter().take(start).filter(|song| !nothing(song)).count();
+            let (kept, kept_origins): (Vec<_>, Vec<_>) = songs.into_iter().zip(origins).filter(|(song, _)| !nothing(song)).unzip();
             if kept.is_empty() {
                 return self.toast(crate::ids::NOT_IN_LIBRARY);
             }
@@ -3854,6 +3857,46 @@ mod tests {
 
     fn named(id: &str) -> Song {
         Song { id: id.to_string(), ..Default::default() }
+    }
+
+    /// "Your stats" names every song that was heard, also those this PC's copy of the library
+    /// doesn't have (a flow's own songs never are): those are rows with no id. Playing from the
+    /// list leaves them out, whichever song it begins with.
+    #[test]
+    fn rows_that_only_name_a_song_never_get_into_the_queue() {
+        let _event_loop = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-named-only")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:9", "walker", "made-up"));
+        ctl.open_stats_fixture(0);
+        let heard = |songs: &[&str]| {
+            let songs = songs.iter().map(|id| Song { title: format!("Low tide {id}"), ..named(id) }).collect();
+            ctl.apply_page(crate::pages::PageData { songs, local: true, ..Default::default() }, 0.0);
+        };
+        let queue = || {
+            let pb = ctl.playback.borrow();
+            let songs: Vec<_> = pb.queue.iter().map(|song| song.id.clone()).collect();
+            (songs, pb.origins.clone(), pb.current().map(|song| song.id.clone()).unwrap_or_default())
+        };
+        let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        heard(&["", "A", "", "", "B", ""]);
+        // One of them pressed: nothing, as before.
+        ctl.play_page_track(2);
+        assert!(queue().0.is_empty());
+        ctl.play_page_track(4);
+        assert_eq!(queue(), (ids(&["A", "B"]), vec![Some(1), Some(4)], "B".to_string()));
+        ctl.play_page_track(1);
+        assert_eq!(queue(), (ids(&["A", "B"]), vec![Some(1), Some(4)], "A".to_string()));
+        // The list itself, from its top.
+        ctl.play_songs(ctl.visible_songs(), 0, "", Asked::List);
+        assert_eq!((queue().0, queue().2), (ids(&["A", "B"]), "A".to_string()));
+        // Nothing but such rows: what is in the queue stays.
+        heard(&["", ""]);
+        ctl.play_songs(ctl.visible_songs(), 0, "", Asked::List);
+        assert_eq!(queue().0, ids(&["A", "B"]));
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// One rule for playing and downloading (the contract, 2.3): the file itself whenever its bit

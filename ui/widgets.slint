@@ -1571,6 +1571,8 @@ export component TrackRow inherits Rectangle {
 
     // This very row is what's playing (not merely the same song somewhere else).
     property <bool> current: self.track.playing;
+    // A row that only names a song has nothing to play.
+    property <bool> offers-play: touch.has-hover && self.track.id != "";
     height: 56px;
     border-radius: 6px;
     background: self.track.selected ? Theme.press : touch.has-hover || reorder.dragging ? Theme.hover : transparent;
@@ -1631,7 +1633,7 @@ export component TrackRow inherits Rectangle {
             if root.show-number: Rectangle {
                 width: 24px;
 
-                if !touch.has-hover && !root.current: Text {
+                if !root.offers-play && !root.current: Text {
                     width: parent.width;
                     // The song's number on its album, else its place in the list.
                     text: root.track.number != "" ? root.track.number : "\{root.index + 1}";
@@ -1640,7 +1642,7 @@ export component TrackRow inherits Rectangle {
                     horizontal-alignment: right;
                 }
 
-                if !touch.has-hover && root.current: Icon {
+                if !root.offers-play && root.current: Icon {
                     x: parent.width - self.width;
                     source: Icons.bars;
                     size: 14px;
@@ -1648,7 +1650,7 @@ export component TrackRow inherits Rectangle {
                     opacity: Player.playing ? 1 : 0.55;
                 }
 
-                if touch.has-hover: IconButton {
+                if root.offers-play: IconButton {
                     x: parent.width - self.width + 6px;
                     width: 28px;
                     height: 28px;
@@ -1680,7 +1682,7 @@ export component TrackRow inherits Rectangle {
                     }
 
                     // With no number column to put it in, the play button goes over the cover.
-                    if !root.show-number && touch.has-hover && root.track.id != "": Rectangle {
+                    if !root.show-number && root.offers-play: Rectangle {
                         border-radius: 4px;
                         background: #000000a0;
 
