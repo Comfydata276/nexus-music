@@ -40,13 +40,13 @@ pub(super) struct PlayerSharing {
     last_wait: RefCell<Option<Rc<slint::Timer>>>,
 }
 
-/// What the music server was asked of the list another device plays. That list is saved again
-/// every minute and at every song, and the server allows an account so many calls (the contract:
-/// 5,000 in 15 minutes): each song this PC doesn't have is asked for once, not at every save.
+/// What the music server was asked of a list that is another device's too: what it plays, or
+/// Recently played. Such a list comes again every minute or at every song, and the server allows an account so many calls (the contract:
+/// 5,000 in 15 minutes): each song this PC doesn't have is asked for once, not every time.
 #[derive(Default)]
-struct Sought {
+pub(super) struct Sought {
     /// The newest save there is. Looking for the songs of an older one stops.
-    newest: AtomicU64,
+    pub(super) newest: AtomicU64,
     /// Which copy of the library it was that lacked them, and what the server said: the song, or
     /// that it hasn't got it.
     answers: Mutex<(u64, HashMap<String, Option<Song>>)>,

@@ -1,14 +1,16 @@
 //! Recently played is a whole projection of starts in one listening life.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, atomic::Ordering};
 
 use nexus_core::nexus::{client::JournalAccount, record::Start};
 
 use crate::config::Played;
-use crate::subsonic::Song;
+use crate::search::Index;
+use crate::subsonic::{ApiError, ApiResult, Song};
 
 use super::*;
+use super::player::Sought;
 
 #[derive(Default)]
 pub(super) struct Recent {
@@ -19,6 +21,7 @@ pub(super) struct Recent {
     loading: Cell<bool>,
     pending: Cell<Option<Fetch>>,
     retry: slint::Timer,
+    sought: RefCell<Arc<Sought>>,
 }
 
 impl Recent {
@@ -29,6 +32,7 @@ impl Recent {
         self.local.borrow_mut().clear();
         self.loading.set(false);
         self.retry.stop();
+        self.sought.take().newest.store(u64::MAX, Ordering::Release);
         if let Some(fetch) = self.pending.take() {
             fetch.done(None);
         }
@@ -131,22 +135,13 @@ impl Controller {
                 if ctl.sharing.recent.serial.get() != serial || !network.active() {
                     return ctl.finish_recent(network, serial, None);
                 }
-                let local = ctl.recent_local_songs(wanted);
+                let (local, copy) = (ctl.recent_local_songs(wanted), crate::search::numbered());
+                let sought = ctl.sharing.recent.sought.borrow().clone();
+                sought.newest.store(page.revision, Ordering::Release);
                 ctl.api_pool.spawn(move || {
-                    let mut reached = true;
-                    let played = resolve_recent(page.starts, &previous, local, |id| {
-                        if !reached || !network.active() {
-                            return None;
-                        }
-                        match music.song(id) {
-                            Ok(song) => Some(song),
-                            Err(error) => {
-                                reached = matches!(error, crate::subsonic::ApiError::Server { .. }) && !error.sign_in_refused();
-                                None
-                            }
-                        }
-                    });
-                    let result = reached.then(|| (page.revision, Arc::new(played)));
+                    let ask = |id: &str| if network.active() { music.song(id) } else { Err(ApiError::Network(String::new())) };
+                    let result = resolve_recent(&sought, page.revision, page.starts, &previous, local, copy, ask)
+                        .map(|played| (page.revision, Arc::new(played)));
                     post(move |ctl| ctl.finish_recent(network, serial, result));
                 });
             });
@@ -216,18 +211,28 @@ fn needed(starts: &[Start], previous: &[Played]) -> HashSet<String> {
     ids
 }
 
+/// The songs of `starts` that there are, looked for as those of another device's list are. None
+/// if the server didn't answer for one of them.
 fn resolve_recent(
-    starts: Vec<Start>, previous: &[Played], local: Vec<Song>, mut lookup: impl FnMut(&str) -> Option<Song>,
-) -> Vec<Played> {
-    let mut metadata: HashMap<_, _> = previous.iter().map(|played| played.song.clone()).chain(local)
+    sought: &Sought, revision: u64, starts: Vec<Start>, previous: &[Played], local: Vec<Song>, copy: Option<(u64, Arc<Index>)>,
+    ask: impl Fn(&str) -> ApiResult<Song>,
+) -> Option<Vec<Played>> {
+    let _ = (sought, revision, copy);
+    let reached = Cell::new(true);
+    let mut known: HashMap<_, _> = previous.iter().map(|played| played.song.clone()).chain(local)
         .map(|song| (song.id.clone(), Some(song))).collect();
-    timed_songs(starts, |id| metadata.entry(id.to_owned()).or_insert_with(|| lookup(id)).clone())
+    let lookup = |id: &str| {
+        if !reached.get() {
+            return None;
+        }
+        ask(id).inspect_err(|error| reached.set(matches!(error, ApiError::Server { .. }) && !error.sign_in_refused())).ok()
+    };
+    let songs: Vec<_> = starts.iter().map(|start| known.entry(start.song.clone()).or_insert_with(|| lookup(&start.song)).clone()).collect();
+    reached.get().then(|| timed_songs(starts, songs))
 }
 
-fn timed_songs(starts: Vec<Start>, mut resolve: impl FnMut(&str) -> Option<Song>) -> Vec<Played> {
-    starts.into_iter().filter_map(|start| {
-        Some(Played { song: resolve(&start.song)?, at: (start.at_ms / 1000) as i64 })
-    }).collect()
+fn timed_songs(starts: Vec<Start>, songs: Vec<Option<Song>>) -> Vec<Played> {
+    starts.into_iter().zip(songs).filter_map(|(start, song)| Some(Played { song: song?, at: (start.at_ms / 1000) as i64 })).collect()
 }
 
 #[cfg(test)]
@@ -238,13 +243,55 @@ mod tests {
     fn another_start_does_not_resolve_the_previous_projection_again() {
         let song = |id: &str| Song { id: id.into(), ..Default::default() };
         let start = |id: &str, at_ms| Start { song: id.into(), at_ms };
-        let first = resolve_recent(vec![start("remote-first", 1000)], &[], vec![], |id| Some(song(id)));
-        let mut looked_up = vec![];
-        let next = resolve_recent(vec![start("new", 3000), start("remote-first", 1000)], &first, vec![], |id| {
-            looked_up.push(id.to_owned());
-            Some(song(id))
-        });
-        assert_eq!(looked_up, ["new"]);
+        let sought = Sought::default();
+        let looked_up = RefCell::new(vec![]);
+        let read = |revision, starts, previous: &[Played]| {
+            sought.newest.store(revision, Ordering::Release);
+            resolve_recent(&sought, revision, starts, previous, vec![], None, |id| {
+                looked_up.borrow_mut().push(id.to_owned());
+                Ok(song(id))
+            }).unwrap()
+        };
+        let first = read(1, vec![start("remote-first", 1000)], &[]);
+        looked_up.take();
+        let next = read(2, vec![start("new", 3000), start("remote-first", 1000)], &first);
+        assert_eq!(looked_up.take(), ["new"]);
         assert_eq!(next.iter().map(|played| played.song.id.as_str()).collect::<Vec<_>>(), ["new", "remote-first"]);
+    }
+
+    /// AUR-CALLS S2: the songs of a flow that has filled itself again are gone, and stay in
+    /// Recently played's list of starts. Each is asked for once, not at every song begun on any
+    /// device; what the library has isn't asked for at all; and what was found before the server
+    /// stopped answering isn't asked for again.
+    #[test]
+    fn a_song_that_is_gone_is_asked_for_once_not_at_every_start() {
+        let song = |id: String| Song { id, ..Default::default() };
+        let had = crate::search::Library { songs: (0..40).map(|n| song(format!("song:recording:{n}"))).collect(), ..Default::default() };
+        let copy = Some((1, Arc::new(Index::new(had))));
+        let ids: Vec<_> = (0..30).map(|n| format!("flow-song:6f0d2f2e:{n}")).chain((0..40).map(|n| format!("song:recording:{n}"))).collect();
+        let (sought, calls, mut previous) = (Sought::default(), Cell::new(0), Vec::new());
+        for revision in 1..=5 {
+            sought.newest.store(revision, Ordering::Release);
+            let begun = (0..revision).rev().map(|n| format!("song:recording:{n}"));
+            let starts = begun.chain(ids.iter().cloned()).map(|song| Start { song, at_ms: 1000 }).collect();
+            previous = resolve_recent(&sought, revision, starts, &previous, vec![], copy.clone(), |_| {
+                calls.set(calls.get() + 1);
+                Err(ApiError::Server { code: 70, message: "not found".into() })
+            }).expect("answered");
+            assert_eq!(previous.len(), 40 + revision as usize);
+        }
+        assert_eq!(calls.get(), 30);
+
+        let (sought, asked) = (Sought::default(), RefCell::new(Vec::new()));
+        let starts = || ["one", "two", "three"].map(|song| Start { song: song.into(), at_ms: 1000 }).to_vec();
+        for (revision, away) in [(1, true), (2, false)] {
+            sought.newest.store(revision, Ordering::Release);
+            let read = resolve_recent(&sought, revision, starts(), &[], vec![], None, |id| {
+                asked.borrow_mut().push(id.to_owned());
+                if away && id == "two" { Err(ApiError::Busy(60)) } else { Ok(song(id.into())) }
+            });
+            assert_eq!(read.map(|played| played.len()), (!away).then_some(3));
+        }
+        assert_eq!(asked.take(), ["one", "two", "two", "three"]);
     }
 }
