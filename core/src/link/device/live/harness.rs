@@ -2719,6 +2719,85 @@ fn the_live_device_in_one_host_mode_at_random() {
     }
 }
 
+/// AGE: the same, with devices that fall asleep and wake. Presses wait in their lines for up to
+/// a minute; the runs must have refused some for it, and carried out others that were slow and
+/// still in time.
+#[test]
+fn devices_that_sleep_at_random() {
+    let (mut late, mut long_way) = (0, 0);
+    for (count, seeds) in [(2, 0..200), (3, 1_000..1_150)] {
+        for seed in seeds {
+            let mut world = World::new(count);
+            let (path, result) = run_in(&mut world, count, seed, 300, true);
+            if let Err(why) = result {
+                panic!("{}", shortened(count, seed, path, why));
+            }
+            late += world.age.late;
+            long_way += world.age.long_way;
+        }
+    }
+    eprintln!("AGE: {late} presses refused as late, {long_way} carried out after {LONG_WAY_MS} ms or more");
+    assert!(late > 0 && long_way > 0, "{late} refused, {long_way} slow and in time");
+}
+
+/// The walk's trace of 26 December (L28f), with the judge. The PC is paused and sleeps, a song
+/// of its queue is tapped on the phone, and the PC wakes 26 seconds later: it stays quiet.
+#[test]
+fn a_press_read_after_a_long_sleep_starts_nothing() {
+    use Action::*;
+    let mut world = World::new(2);
+    for action in WOKEN_TO_AN_OLD_PRESS {
+        world.apply(*action).unwrap();
+    }
+    assert_eq!(world.age.late, 1, "the press was read, and refused");
+    world.apply(Rest).unwrap();
+    assert_eq!(world.who_sounds().0, [false, false]);
+    // Asleep for a moment only, the PC still carries it out.
+    let mut world = World::new(2);
+    for action in [TryStart(0), Pause(0), Rest, Advance(5_000), Rest, Sleep(0), FJump(1), Advance(5_000), Wake(0), DeliverPeer(1, 0), Rest] {
+        world.apply(action).unwrap();
+    }
+    assert_eq!((world.age.late, world.age.long_way), (0, 1));
+    assert_eq!(world.who_sounds().0, [true, false]);
+}
+
+/// (The phone looks at the PC again after the pause, as it does every five seconds: a song
+/// tapped on what it saw before would be refused as "changed", however old.)
+const WOKEN_TO_AN_OLD_PRESS: &[Action] = &[Action::TryStart(0), Action::Pause(0), Action::Rest, Action::Advance(5_000), Action::Rest,
+    Action::Sleep(0), Action::FJump(1), Action::Advance(13_000), Action::Advance(13_000), Action::Wake(0), Action::DeliverPeer(1, 0)];
+
+/// AGE: the harness notices the rule broken on purpose, each way; with the rule whole the same
+/// sequences pass.
+#[test]
+fn age_harness_catches_the_rule_broken_on_purpose() {
+    use Action::*;
+    use super::press_age::{AGE_BROKEN, AgeBroken};
+    let run = |broken: AgeBroken, actions: &[Action]| {
+        AGE_BROKEN.with(|cell| cell.set(broken));
+        let mut world = World::new(2);
+        let result = actions.iter().try_for_each(|action| world.apply(*action));
+        AGE_BROKEN.with(|cell| cell.set(AgeBroken::No));
+        result
+    };
+    // The phone's look is answered at once, and the answer waits ten seconds in the phone's line.
+    let old_answer: &[Action] = &[TryStart(0), Advance(5_000), Housekeep(1), DeliverPeer(1, 0), Advance(5_000), Advance(5_000),
+        DeliverPeer(0, 1), FJump(1), Advance(5_000), DeliverPeer(1, 0), Rest];
+    // The same, and it is the first answer the phone has on a new line.
+    let slow_first: &[Action] = &[TryStart(0), Close(1), Open(1), DeliverReady(1), WriteWord(1), DeliverWord(1), WriteReport(1),
+        DeliverReport(1), WriteWord(1), DeliverWord(1), WriteReport(1), DeliverReport(1), Housekeep(1), DeliverPeer(1, 0),
+        Advance(5_000), Advance(5_000), DeliverPeer(0, 1), FJump(1), Advance(5_000), DeliverPeer(1, 0), Rest];
+    for (broken, actions) in [
+        (AgeBroken::NotJudged, WOKEN_TO_AN_OLD_PRESS),
+        (AgeBroken::NewestAnswer, old_answer),
+        (AgeBroken::LeastAlone, slow_first),
+    ] {
+        assert_eq!(run(AgeBroken::No, actions), Ok(()), "{broken:?}'s sequence, with the rule whole");
+        let failure = run(broken, actions).expect_err(&format!("{broken:?} went unnoticed"));
+        eprintln!("{broken:?}: {failure}");
+        assert!(failure.starts_with("AGE:"), "{broken:?}: {failure}");
+    }
+}
+
 #[derive(Debug)]
 enum RunFailure {
     Violation(Vec<Action>, String),
@@ -2924,8 +3003,9 @@ fn long_search_propagates_the_winning_panic() {
 }
 
 /// By hand, in a release build: `NEXUS_HARNESS_RUNS` runs for each of two and three devices
-/// (default 5,000), stopping at `NEXUS_HARNESS_SECONDS` (default 900). Set
-/// `NEXUS_HARNESS_SERIAL=1` to run on the calling thread alone.
+/// (default 5,000), then half as many with devices that sleep, stopping at
+/// `NEXUS_HARNESS_SECONDS` (default 900). Set `NEXUS_HARNESS_SERIAL=1` to run on the calling
+/// thread alone.
 #[test]
 #[ignore]
 fn the_live_device_in_one_host_mode_at_random_long() {
@@ -2944,12 +3024,17 @@ fn the_live_device_in_one_host_mode_at_random_long() {
     };
     let (total, paused_gives) = long_search(n, workers, Some(deadline), generate)
         .unwrap_or_else(|failure| failure.report());
+    let (sleepy, _) = long_search(n.div_ceil(2), workers, Some(deadline), generate_sleepy).unwrap_or_else(|failure| {
+        eprintln!("\nwith devices that sleep:");
+        failure.report()
+    });
     // Share libtest's stdout lock. When two streams are merged, its result can
     // otherwise split the run count from the rest of the gate's evidence.
     use std::io::Write as _;
     let report = format!(
         "the live device at random: {total} runs of 300 steps, no failure\n\
-         H2 source Pause after a timed-out Give: {paused_gives} runs\n"
+         H2 source Pause after a timed-out Give: {paused_gives} runs\n\
+         with devices that sleep: {sleepy} more, no failure\n"
     );
     std::io::stdout().lock().write_all(report.as_bytes()).expect("write the long search report");
 }
