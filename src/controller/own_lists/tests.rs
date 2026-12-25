@@ -3059,6 +3059,13 @@ fn home_stays_as_it_was_kept_when_requests_goes_off_and_no_server_answers() {
     rig.until("Home read again", |_| rig.asked(LISTS) > asked);
     none_answers(&rig);
     stands(&rig, "Requests went off");
+    // Not what happens to be on screen, as after another person's sign-in: what is kept of this one's.
+    rig.ctl.apply_page(PageData { title: "Good evening".into(), shelves: vec![shelf("Most played", "another")], ..Default::default() }, 0.);
+    let asked = rig.asked(LISTS);
+    rig.ctl.requests_source_changed(true);
+    rig.until("Home read again", |_| rig.asked(LISTS) > asked);
+    none_answers(&rig);
+    stands(&rig, "another's Home on screen");
 
     // Offline mode, which takes Requests off too; Home is pressed, and the app started again.
     rig.ctl.set_offline_mode(true);

@@ -3633,9 +3633,6 @@ impl Controller {
                 false
             }
         };
-        // Home stands there while it is read again: if that comes to nothing, it goes on standing.
-        let stands = force && route == Route::Home && *self.asking.drawn.borrow() == Some(Route::Home)
-            && !view.get_loading() && view.get_error().is_empty();
         view.set_error("".into());
         let (Some(client), Some(dir)) = (self.client(), self.pages_dir()) else {
             crate::journal::search_results(search_ticket, 0, None);
@@ -3663,7 +3660,8 @@ impl Controller {
                 Ok(page) => page,
                 Err(e) => {
                     let network = matches!(e, crate::subsonic::ApiError::Network(_));
-                    let offline_home = matches!(route, Route::Home) && network;
+                    let home = matches!(route, Route::Home);
+                    let offline_home = home && network;
                     return post(move |ctl| {
                         if search {
                             if !pages::search_current(&key, generation) {
@@ -3678,9 +3676,13 @@ impl Controller {
                             ctl.set_unreachable(true);
                         }
                         // A failed background check leaves the stored copy on screen.
-                        if ctl.nav.borrow().generation == generation && !shown && !stands {
+                        if ctl.nav.borrow().generation == generation && !shown {
                             let view = ctl.ui.global::<ui::View>();
                             view.set_loading(false);
+                            // Home was to be read again, so its kept copy wasn't drawn: it is what stays.
+                            if home && let Some((_, kept)) = ctl.cached_page(&key) {
+                                return ctl.apply_if_changed(kept);
+                            }
                             ctl.page_failed(&e);
                             // With the server out of reach, open on what can still be played.
                             if offline_home && !ctl.downloads.borrow().is_empty() {
