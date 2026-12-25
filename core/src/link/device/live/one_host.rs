@@ -361,9 +361,11 @@ impl LiveDevice {
 
     /// `host`'s queue as last heard here, which is what the screen shows: from the song playing
     /// there and the place last heard in it, or from the start of the song tapped (`from`: its
-    /// place among those to come, and its ID). It ends where a Full does: 200 songs to come, or
-    /// fewer. A song tapped that the kept queue no longer has is played alone, never another
-    /// one in its place. None: nothing was heard of the queue, or nothing is in it.
+    /// place among those to come, and its ID). Songs queued by hand stay next, after the song it
+    /// starts with, as they do when that song is tapped on the host itself (L28s). It ends where a
+    /// Full does: 200 songs to come, or fewer. A song tapped that the kept queue no longer has is
+    /// played alone, never another one in its place. None: nothing was heard of the queue, or
+    /// nothing is in it.
     fn kept_queue(&self, host: DeviceId, from: Option<(u64, &String)>) -> Option<Adopt> {
         let kept = self.selection.as_ref().filter(|selection| selection.device == host)
             .and_then(|selection| selection.last_view.as_ref()).map(|view| &view.player.full);
@@ -383,8 +385,11 @@ impl LiveDevice {
                 }
             }
         };
-        let queued = songs[start + 1..].iter().take_while(|song| song.queued).count();
-        let ids: Vec<String> = songs[start..].iter().map(|song| song.id.clone()).collect();
+        let by_hand = now.len()..now.len() + kept.queue.iter().take_while(|song| song.queued).count();
+        let after = (start + 1).max(by_hand.end)..songs.len();
+        let next: Vec<usize> = by_hand.filter(|at| *at != start).collect();
+        let queued = next.len();
+        let ids: Vec<String> = std::iter::once(start).chain(next).chain(after).map(|at| songs[at].id.clone()).collect();
         Adopt::fitted(&ids, 0, queued, position, &kept.context).map(|(adopt, _)| adopt)
     }
 
