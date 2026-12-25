@@ -25,21 +25,30 @@ and 25 December 2026; what has changed since is not tried again by itself.
 - [x] The installer, and 0.x updating itself to 1.x: what 0.x has stays, 1.x says that it starts
       fresh, going back to 0.x and to 1.x again works, and uninstalling leaves the songs, settings
       and sign-ins. Installing by hand while the app plays; an installer stopped half-way, a folder
-      it may not write to, a full disk; a download that is cut off, damaged or stalls. An update
-      offered and installed on the sign-in screen, and looked for again by itself.
-- [ ] The rest of updates: a download that is no program though its checksum is right, that no
-      update is looked for in ten minutes of failed sign-ins, the sign-in screen's Update button
-      from the keyboard (Shift+Tab and Enter did not press it in the one try), and choosing
-      between Stable and Beta.
+      it may not write to, a full disk; a download that is cut off, damaged, stalls, or is no
+      program though its checksum is right. An update offered and installed on the sign-in screen,
+      and looked for again by itself.
+- [ ] The rest of updates: that no update is looked for in ten minutes of failed sign-ins,
+      choosing between Stable and Beta, and the keyboard in the window that the installer has just
+      opened again: under Wine no key arrives there, and only real Windows can show whether that is
+      Wine's doing. (Elsewhere Shift+Tab and Enter press the sign-in screen's Update button: 10 of
+      12 tries did, and the two that didn't were in that window.)
 - [x] A newer build of 1.x over one that has been used: pins, theme, sorting, the queue and its
       place, Recently played, a download and settings are as they were.
 - [ ] Playlists: moving a song, renaming, deleting, pinning, a picture made from the songs'
       covers, and bringing playlists over from Spotify.
 - [x] A playlist that Aurral makes itself: playing it and Next, playing on from the PC when Aurral
       has filled it anew, and Play after the app was closed meanwhile. The menu of its songs offers
-      neither liking them nor adding them to a playlist.
-- [ ] Keeping such a playlist downloaded. In the one try the right songs were there in the end, but
-      three of the last filling were asked for again.
+      neither liking them nor adding them to a playlist. Kept downloaded, it plays on from the PC
+      when it has been filled anew; its old songs go when it is opened after something else has
+      played; and nothing goes while Aurral is away.
+- [ ] What is fetched when such a playlist, kept downloaded, is filled anew. In the one try the
+      right songs were there in the end, but three of the last filling were asked for again.
+- [x] Home's "It's been a while": an album played goes from it and stays gone after a new start,
+      also when another PC played it while this one was closed; with three albums left it isn't
+      shown; and it fits a small window.
+- [ ] Home in Offline mode. In the one try there was none at a start: Downloads opened, and
+      pressing Home stayed there. That is cured, and not tried again.
 - [x] Of downloads: a song of a low sample rate at a chosen quality, playing one with no server, and
       a downloads folder of your own, in which your own files stay as they are.
 - [ ] The rest without the server: downloads and their quality, Offline mode, songs kept as they
@@ -52,9 +61,16 @@ and 25 December 2026; what has changed since is not tried again by itself.
       that follow an account.
 - [ ] Jams: hosting one, joining as a guest, and their history.
 - [x] The notices of what is recorded: before OK nothing is, before the recap's own notice is
-      answered its details aren't, and that notice comes again at the next start.
-- [ ] Your stats, the December recap, and "Delete history".
+      answered its details aren't, and that notice comes again at the next start. "Delete history":
+      what was recorded is gone, the next play is recorded again, and the answer stands.
+- [ ] Your stats.
 - [ ] Media keys, the mini player and diagnostics.
+- [x] The server, most of it tried without the app: folders that Docker made itself (it says what
+      to do, and starts once that is done), a wrong address in its settings, a mistake in the file
+      with the reader's sign-in, that name typed with other capitals, Aurral with password sign-in
+      switched off, a full disk, its own damaged data put back from a night's copy, Aurral put back
+      from an older copy (who can't play then is put right on the admin page), and that no name,
+      email address or password is in its log.
 - [ ] All of it with a library of many thousands of songs.
 
 Open from 0.x:
