@@ -2686,7 +2686,7 @@ impl Controller {
                 title: report.name.clone(),
                 subtitle: match (report.found, report.existed) {
                     _ if !report.failed.is_empty() && report.added == 0 => "Not brought over".into(),
-                    _ if !report.failed.is_empty() => format!("Only {} of {} added", report.added, count(report.found as u32, "song")),
+                    _ if !report.failed.is_empty() => format!("{} added, then it stopped", report.added),
                     (0, _) => format!("None of its {} found", count(report.total as u32, "song")),
                     (_, true) => format!("{} of {} found, {} added", report.found, report.total, report.added),
                     (_, false) => format!("{} of {} found", report.found, count(report.total as u32, "song")),
