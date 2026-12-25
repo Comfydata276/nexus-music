@@ -262,6 +262,35 @@ fn a_late_refusal_says_nothing_more() {
     }
 }
 
+/// 4.6: the person took the offer, and this device plays. The refusal that comes when the
+/// other device wakes says nothing, under the controls or elsewhere, and brings no offer back.
+/// No rule of its own is needed for it: a refusal as late always comes after the sender's own
+/// limit, and that says nothing once the offer is taken.
+#[test]
+fn a_late_refusal_is_quiet_once_the_offer_is_taken() {
+    for (host, follower) in [(pc(), phone()), (phone(), pc())] {
+        for (library, limit) in [(false, GOOD_MS), (true, LONG_MS)] {
+            for gave_up_first in [true, false] {
+                let case = format!("on {:?}, library {library}, gave up first {gave_up_first}", follower.kind);
+                let mut pair = Pair::new(host.clone(), follower.clone(), CLOCKS[0]);
+                pair.look(10, 0, 0, 0);
+                let sent = if library { pair.tap(11, 1_000) } else { pair.press(Press::Jump(0), 11, 1_000) };
+                let mut told = pair.follower.turn(pair.from + 6_000, |device, turn| device.poll(None, turn));
+                assert!(pair.follower.turn(pair.from + 7_000, |device, turn| device.host_take_offer(turn.now_ms)).is_some(), "{case}: the offer stands");
+                let refusal = pair.read(sent, 1_000 + limit + 1).remove(0);
+                assert_eq!(answer(std::slice::from_ref(&refusal)), Some(LiveAnswer::Refused(Why::Late)), "{case}");
+                if gave_up_first {
+                    told.extend(pair.follower.turn(pair.from + 1_000 + limit, |device, turn| device.poll(None, turn)));
+                }
+                let read_at = pair.from + 1_000 + limit + 100;
+                told.extend(pair.follower.receive_at(&host, refusal, read_at));
+                assert!(said(&told).is_empty(), "{case}: {told:?}");
+                assert_eq!(pair.follower.device.host_view(read_at, &|_, _| true).unwrap().trouble, "", "{case}");
+            }
+        }
+    }
+}
+
 fn said(effects: &[LiveEffect]) -> Vec<String> {
     effects.iter().filter_map(|effect| match effect {
         LiveEffect::Say(words) => Some(words.clone()),
