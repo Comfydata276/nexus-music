@@ -35,22 +35,57 @@ and 25 December 2026; what has changed since is not tried again by itself.
       12 tries did, and the two that didn't were in that window.)
 - [x] A newer build of 1.x over one that has been used: pins, theme, sorting, the queue and its
       place, Recently played, a download and settings are as they were.
-- [ ] Playlists: moving a song, renaming, deleting, pinning, a picture made from the songs'
-      covers, and bringing playlists over from Spotify.
+- [x] Playlists: moving a song, renaming, deleting; an open page follows what another device
+      changes. Songs that the library no longer has, where Aurral still lists them, stay in the
+      list, dimmed, and pressing one starts nothing. Of several rows only the library's songs are
+      liked, added, dragged in or saved from the queue, and adding or saving says that the others
+      are left out.
+- [x] A playlist's picture made from its songs' covers: it follows a change made here, on another
+      device or while the app was closed, stays when Aurral is away, and gives way to a picture
+      given in Aurral. (As a rule a playlist shows the picture that Aurral draws itself, and that
+      stays as first drawn; the covers were tried on playlists whose picture had been taken off in
+      Aurral. After a start without the server the side bar has no playlists until the server is
+      back.)
+- [x] Bringing playlists over from Spotify: a name spelled a little differently is found, what isn't
+      in the library is listed and written to a file, a list that Aurral refuses doesn't stop the
+      others, a list brought over again gets only what is new, and a second press makes nothing
+      twice.
+- [ ] The rest of playlists: pinning, asking for the songs an import didn't find, and what can't be
+      changed in Offline mode.
 - [x] A playlist that Aurral makes itself: playing it and Next, playing on from the PC when Aurral
       has filled it anew, and Play after the app was closed meanwhile. The menu of its songs offers
-      neither liking them nor adding them to a playlist. Kept downloaded, it plays on from the PC
-      when it has been filled anew; its old songs go when it is opened after something else has
-      played; and nothing goes while Aurral is away.
-- [ ] What is fetched when such a playlist, kept downloaded, is filled anew. In the one try the
-      right songs were there in the end, but three of the last filling were asked for again.
+      neither liking them nor adding them to a playlist, and it can't be renamed, deleted or
+      changed. Kept downloaded, it plays on from the PC when it has been filled anew; its old songs
+      go when it is opened after something else has played, but not one that a downloaded album has
+      too; and nothing goes while Aurral is away.
+- [ ] The rest of such a playlist. What is fetched when it is kept downloaded and filled anew: in
+      the one try the right songs were there in the end, but three of the last filling were asked
+      for again. And playing it just while Aurral fills it: in the one try, in a Jam, Next stopped
+      the music, as the list was still empty. That is cured, and not tried again.
+- [x] Songs that are gone from the server when their turn comes: several in a row are said in one
+      sentence, and until then each of the next three is asked for once in five minutes.
+- [x] The rest of an album arriving while its page is open: the songs come onto the page by
+      themselves, and into the queue if the album plays from it.
+- [x] A song that Aurral has recognised, and so given another ID: once this PC has read the library
+      anew, its download goes along, with its lyrics; and a downloaded one that waits in the queue
+      still plays.
+- [ ] The rest of that: in one of two tries such a song, downloaded, was fetched once more as its
+      playlist was opened, and another, downloaded by itself, was fetched whole when only its
+      playlist had been read. That is cured, and not tried again. On a search page that is still
+      open such a song wasn't played until something else had been searched for. That is cured, and
+      not tried again. One that isn't downloaded is passed over when its turn in the queue comes
+      (seen in a Jam).
 - [x] Home's "It's been a while": an album played goes from it and stays gone after a new start,
       also when another PC played it while this one was closed; with three albums left it isn't
       shown; and it fits a small window.
-- [ ] Home in Offline mode. In the one try there was none at a start: Downloads opened, and
-      pressing Home stayed there. That is cured, and not tried again.
+- [x] Home after a start in Offline mode: it is there, whole, and an album played offline goes from
+      "It's been a while". (One that another device played today still stands there until the server
+      is back.)
 - [x] Of downloads: a song of a low sample rate at a chosen quality, playing one with no server, and
-      a downloads folder of your own, in which your own files stay as they are.
+      a downloads folder of your own, in which your own files stay as they are. A downloaded song's
+      lyrics stay when the server no longer has them; a song added to a downloaded playlist while
+      the app was closed is fetched at the next start; and a song that is on two albums plays from
+      the one download on both, also when Aurral goes away in the middle of it.
 - [ ] The rest without the server: downloads and their quality, Offline mode, songs kept as they
       play and fetched ahead.
 - [ ] Sound: gapless, crossfade, evening out volume, the equaliser, mono, exclusive mode and the
@@ -59,13 +94,27 @@ and 25 December 2026; what has changed since is not tried again by itself.
 - [ ] Lyrics, and searching in them.
 - [ ] More than one device: playing on another and steering it, "Continue here", and the choices
       that follow an account.
-- [ ] Jams: hosting one, joining as a guest, and their history.
+- [x] Jams: hosting one, and guests in their browser: they see each song's cover, also one that is
+      only on the web, find songs and add them, and the host's PC plays them; a song already waiting
+      is said to be, results that are too old are looked for again, music that only waits as a
+      request isn't offered, and an album that has just come is found. A song that has gone is
+      passed over. A playlist that Aurral makes itself can be the music. The host's new music
+      password doesn't disturb it. While a Jam is on there is no listening to files that need a
+      check, and with an empty library none can be started. Past Jams names the songs. (When the
+      host's account gets another music user meanwhile, the Jam goes on over an empty queue until
+      the first one is back.)
+- [ ] The rest of Jams: that one ends after 15 minutes without music, and Next just while Aurral
+      fills the playlist that plays: in the one try the music stopped, and the Jam went on. That is
+      cured, and not tried again.
 - [x] The notices of what is recorded: before OK nothing is, before the recap's own notice is
       answered its details aren't, and that notice comes again at the next start. "Delete history":
       what was recorded is gone, the next play is recorded again, and the answer stands.
-- [ ] Your stats.
+- [x] Of your stats: a song among the top songs plays when pressed; one that isn't in the library is
+      dimmed, and pressing it says so, as it does for an artist who isn't; and an artist with songs
+      in the library and outside it stands there once.
+- [ ] The rest of your stats.
 - [ ] Media keys, the mini player and diagnostics.
-- [x] The server, most of it tried without the app: folders that Docker made itself (it says what
+- [x] The server, all of it tried without the app: folders that Docker made itself (it says what
       to do, and starts once that is done), a wrong address in its settings, a mistake in the file
       with the reader's sign-in, that name typed with other capitals, Aurral with password sign-in
       switched off, a full disk, its own damaged data put back from a night's copy, Aurral put back
