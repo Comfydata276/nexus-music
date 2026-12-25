@@ -187,10 +187,10 @@ pub(super) fn sign_in(state: SignInState, kind: DeviceKind, wait_s: u64) -> Stri
         SignInState::NoPassword => "Type your password.".to_owned(),
         SignInState::NoNexusServer => "There's no Nexus server at this address. Check it with whoever runs your server.".to_owned(),
         SignInState::CantReach => "Your Nexus server can't be reached. Check the address and your connection, then try again.".to_owned(),
-        // Which of the two it is, nobody can tell from here: a clock that is ahead looks the same
-        // as a certificate that has run out.
+        // Which it is, nobody can tell from here (a clock that is ahead looks the same as a
+        // certificate that has run out): the likelier first.
         SignInState::NotSecure => format!(
-            "A secure connection to this server couldn't be made. Check {}'s date and time. If they're right, check the address with whoever runs your server.",
+            "A secure connection to this server couldn't be made. Check the address. If it's right, check {}'s date and time, or ask whoever runs your server.",
             this(kind)
         ),
         SignInState::WrongClock => format!(

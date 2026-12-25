@@ -884,11 +884,11 @@ fn a_wrong_clock_is_not_called_a_fault_of_the_address() {
     for now_ms in [1_798_156_800_000, START_MS, 4_102_444_800_000] {
         assert_eq!(
             refused_securely(DeviceKind::Phone, now_ms),
-            "A secure connection to this server couldn't be made. Check this phone's date and time. If they're right, check the address with whoever runs your server."
+            "A secure connection to this server couldn't be made. Check the address. If it's right, check this phone's date and time, or ask whoever runs your server."
         );
         assert_eq!(
             refused_securely(DeviceKind::Pc, now_ms),
-            "A secure connection to this server couldn't be made. Check this PC's date and time. If they're right, check the address with whoever runs your server."
+            "A secure connection to this server couldn't be made. Check the address. If it's right, check this PC's date and time, or ask whoever runs your server."
         );
     }
     // Any other failure says nothing of the clock.

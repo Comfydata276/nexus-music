@@ -74,7 +74,8 @@ pub(super) fn request_id(given: &Given) -> Option<account::RequestId> {
     account::RequestId::new(u64::from_le_bytes(bytes) & ((1 << 53) - 1))
 }
 
-/// 25 December 2026, UTC, when this was written: a clock before it is wrong.
+/// 25 December 2026, UTC, when this was written: a clock before it is wrong. (Never the day of a
+/// build: that machine's clock may be the wrong one.)
 const WRITTEN_MS: u64 = 1_798_156_800_000;
 
 /// Forgets notes too old to matter (the session they would end is gone by itself, 8.7),
