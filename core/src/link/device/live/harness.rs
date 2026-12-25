@@ -633,7 +633,7 @@ impl World {
         self.age_held(i);
         // A dependent press can now end before it ever gets a request number.
         // Read the same terminal drain as the player adapters on each turn.
-        effects.extend(dev.device.take_press_outcomes());
+        effects.extend(self.devs[i].device.take_press_outcomes());
         self.effects(i, effects);
         // A pause carried out on the host clears what was expected there (as the judge's model
         // has it), and ends a winner that was paused.
