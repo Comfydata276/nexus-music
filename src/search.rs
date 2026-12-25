@@ -156,6 +156,8 @@ pub struct Reads {
     last: Option<u64>,
     /// Somebody pressed what this PC's copy hasn't got, and no look has ended since.
     wanted: bool,
+    /// This PC's copy lists a song that the server no longer has, and no look has settled it since.
+    pub wrong: bool,
 }
 
 impl Reads {
@@ -183,7 +185,7 @@ impl Reads {
 /// Looks at the server's library, and fetches a new copy if `current`, the one in use, is out
 /// of date, or there is none; `anew`: in any case; `later`: only if there is none. Not while the server
 /// is scanning: half a library is no use.
-pub fn renew(client: &Client, current: Option<&Library>, anew: bool, later: bool) -> Looked {
+pub fn renew(client: &Client, current: Option<&Library>, anew: bool, later: bool, _wrong: bool) -> Looked {
     let Ok((stamp, scanning)) = client.library_stamp() else { return Looked::Unsure };
     let look = match current {
         _ if scanning => Look::Wait,
@@ -406,7 +408,7 @@ mod tests {
 
     /// The new copy, if the look made one.
     fn renewed(client: &Client, current: Option<&Library>) -> Option<Library> {
-        match renew(client, current, false, false) { Looked::New(library, _) => Some(library), _ => None }
+        match renew(client, current, false, false, false) { Looked::New(library, _) => Some(library), _ => None }
     }
     use crate::pages::Kind;
 
@@ -502,7 +504,7 @@ mod tests {
         let (client, shelf) = library_server(3, |_, _| {});
         let first = renewed(&client, None).expect("read");
         shelf.lock().unwrap().songs.push("new".into());
-        let look = |current, anew| renew(&client, current, anew, true);
+        let look = |current, anew| renew(&client, current, anew, true, false);
         assert!(matches!(look(Some(&first), false), Looked::Later));
         assert!(matches!(look(Some(&first), true), Looked::New(..)), "a download waits for it");
         assert!(matches!(look(None, false), Looked::New(..)), "there is no copy yet");

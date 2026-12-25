@@ -776,7 +776,7 @@ pub struct Controller {
     preview_latest: std::sync::Arc<std::sync::atomic::AtomicU64>,
     library_timer: slint::Timer,
     library_busy: Cell<bool>,
-    library_reads: Cell<crate::search::Reads>,
+    pub(crate) library_reads: Cell<crate::search::Reads>,
     /// For the look that reads what had to wait: so the last of what arrives is seen too, whatever
     /// else looks meanwhile.
     pub(crate) library_later: slint::Timer,
@@ -2774,6 +2774,9 @@ impl Controller {
         self.load_library();
     }
 
+    /// The server no longer has the song `id`.
+    pub(crate) fn library_lost(self: &Rc<Self>, _id: &str) {}
+
     pub(crate) fn load_library_at(self: &Rc<Self>, now: u64) {
         let (Some(client), Some(dir)) = (self.client(), self.pages_dir()) else { return };
         if self.library_busy.replace(true) {
@@ -2800,7 +2803,7 @@ impl Controller {
                     });
                 }
             }
-            let renew = || crate::search::renew(&client, crate::search::current().as_ref().map(|index| &index.library), !waited.is_empty(), later);
+            let renew = || crate::search::renew(&client, crate::search::current().as_ref().map(|index| &index.library), !waited.is_empty(), later, false);
             let looked = if online { renew() } else { crate::search::Looked::Unsure };
             let put_off = matches!(looked, crate::search::Looked::Later);
             // What was found out of it, if anything: whether it was read.

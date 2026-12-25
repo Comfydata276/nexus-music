@@ -4056,6 +4056,8 @@ mod tests {
             });
             ctl.unreachable.set(false);
             ctl.set_test_client(crate::subsonic::Client::new(&address, "walker", "made-up"));
+            crate::search::set_current(Some(crate::search::Index::new(crate::search::Library { songs: vec![named("A")], ..Default::default() })));
+            ctl.library_reads.set(Default::default());
             ctl.play_songs(vec![named("A"), named("B")], 0, "", Asked::Song);
             let token = ctl.playback.borrow().current_token;
             let message = "The server no longer has it.".to_string();
@@ -4066,6 +4068,7 @@ mod tests {
             }
             let now = ctl.playback.borrow().current().map(|song| song.id.clone());
             assert_eq!((now.as_deref(), ctl.waits_for_server()), if there { (Some("B"), false) } else { (Some("A"), true) });
+            assert_eq!(ctl.library_reads.get().wrong, there, "this PC's copy of the library lists it");
             if there {
                 assert_eq!(ctl.ui.global::<ui::Toast>().get_text(), "Couldn't play “”. The server no longer has it.");
             }
@@ -4105,6 +4108,7 @@ mod tests {
             assert_eq!(fail(true), (next.to_string(), true));
         }
         assert_eq!(fail(true), ("E".to_string(), false), "the last one: there is no next");
+        assert_eq!(ctl.ui.global::<ui::Toast>().get_text(), "Couldn't play the last 5 songs. The server no longer has them.");
         play();
         ctl.set_repeat(1);
         for next in ["B", "C", "D", "E"] {

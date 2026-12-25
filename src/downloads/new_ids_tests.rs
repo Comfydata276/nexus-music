@@ -838,3 +838,33 @@ fn what_is_pressed_has_the_library_read_at_once_while_music_arrives() {
     assert_eq!(known(), 3);
     rig.close(ctl);
 }
+
+/// Aurral gives a file another id once it knows what it is, and has as many songs as before: this PC's
+/// copy, which would be left for an hour, lists a song under an id that is gone. Once that has shown,
+/// the copy is read; not if nothing has changed on the server, and not again and again.
+#[test]
+fn a_song_that_is_gone_from_the_server_has_a_copy_that_lists_it_read_again() {
+    let rig = Rig::new("copy-lost");
+    rig.holds(&[song(UNTAGGED, 5), song("song:1", 11)]);
+    let ctl = rig.start();
+    let reads = || rig.server.lock().unwrap().reads;
+    let look = || { rig.settle(&ctl); (reads(), crate::search::current().unwrap().library.songs[0].id.clone()) };
+    let first = look().0;
+    // Its file is away, and the server knows of no change.
+    ctl.library_lost(UNTAGGED);
+    assert_eq!(look(), (first, UNTAGGED.to_string()));
+    rig.holds(&[song(PLAIN, 5), song("song:1", 11)]);
+    ctl.load_library();
+    assert_eq!(look(), (first, UNTAGGED.to_string()), "it is left for its hour");
+    ctl.library_lost("flow-song:6f0d2f2e:one");
+    assert_eq!(look(), (first, UNTAGGED.to_string()), "the copy never had that one");
+    ctl.library_lost(UNTAGGED);
+    assert_eq!(look(), (first + 1, PLAIN.to_string()));
+    // Another right after it waits, as every change does.
+    rig.holds(&[song(FOUR, 5), song("song:1", 11)]);
+    ctl.library_lost(PLAIN);
+    ctl.library_lost(PLAIN);
+    assert_eq!(look(), (first + 1, PLAIN.to_string()));
+    assert!(ctl.library_reads.get().wrong, "and is read at a look after that");
+    rig.close(ctl);
+}
