@@ -17,6 +17,10 @@
 //! Seeded runs alternate stretches of random actions with rests: everything in flight is
 //! delivered on healthy lines, and the properties of the judge's model are checked there. A
 //! failing run prints its seed and its action list, shortened as far as it still fails.
+//!
+//! Each device has a clock of its own, a different one from its neighbour's, and a device can
+//! sleep: its app and its player stand still, its clock and everybody else go on, and what is
+//! sent to it waits in its line. How old a press may be is checked as each one is read (AGE).
 
 use super::*;
 use crate::link::host::{Authority, ClaimHold, RivalRetirements, Shown, REPORT_WATCHDOG_MS, REPORT_WRITE_MS};
@@ -33,6 +37,17 @@ use crate::{
 };
 
 const NEAR_MS: u64 = 3_000;
+
+/// How far each device's clock is ahead of the world's: a day and a bit, nothing, an hour and
+/// a bit. Nothing makes two devices' clocks agree.
+const AHEAD_MS: [u64; 3] = [86_400_500, 0, 3_661_003];
+
+/// A device that has slept this long does nothing more until it wakes: the server ends a line
+/// that has been silent for 75 seconds.
+const MOST_ASLEEP_MS: u64 = 55_000;
+
+/// A press that waited this long in the line, and was in time, is counted as evidence.
+const LONG_WAY_MS: u64 = 5_000;
 
 /// C52: how far apart painted presses come: together, a quick double tap, and the walk's 60 ms.
 const PRESS_GAPS: [u64; 3] = [0, 30, 60];
@@ -358,6 +373,9 @@ pub(super) enum Action {
     HandOver(usize),
     /// C31 round 2: the line's writes are stuck from now, while its words still arrive.
     StallWrites(usize),
+    /// The device falls asleep (a laptop closed, a phone's app frozen), and wakes.
+    Sleep(usize),
+    Wake(usize),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -426,6 +444,31 @@ pub(super) struct World {
     takes_sent: std::collections::BTreeSet<Nonce>,
     /// C52's model: every press made with a view, what reached the player, and when.
     c52: C52Model,
+    /// The device asleep, and since when. One at a time.
+    asleep: Option<(usize, u64)>,
+    /// The roster changed while it slept.
+    roster_owed: bool,
+    age: AgeModel,
+}
+
+/// AGE: how old each press may be, by the world's own time, whatever the devices' clocks show.
+#[derive(Debug, Default)]
+struct AgeModel {
+    sent: BTreeMap<Nonce, SentPress>,
+    /// The press a device is reading now.
+    reading: Option<Nonce>,
+    /// Presses refused as late, and presses carried out after `LONG_WAY_MS` or more.
+    late: usize,
+    long_way: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SentPress {
+    at: u64,
+    /// Until when it says it is good, on the clock of the device it is for.
+    until: u64,
+    /// How long that was, as it was sent.
+    good_for: u64,
 }
 
 /// C52: the driver's own record of presses with a view (C52 (a) to (c)), kept apart from
@@ -515,7 +558,17 @@ impl World {
                 other_act_at: 0,
             }
         }).collect();
-        World { devs, kept: Kept::new(), now: 1_000_000, lines: 0, peers: BTreeMap::new(), nonces: 0, expected: None, follower_presses: BTreeMap::new(), press_fault: None, cancelled_paused_give: false, paused_since_start: None, stalled_out: None, handing: false, bounded_takes: Default::default(), takes_ended: Default::default(), takes_sent: Default::default(), c52: C52Model::default() }
+        World { devs, kept: Kept::new(), now: 1_000_000, lines: 0, peers: BTreeMap::new(), nonces: 0, expected: None, follower_presses: BTreeMap::new(), press_fault: None, cancelled_paused_give: false, paused_since_start: None, stalled_out: None, handing: false, bounded_takes: Default::default(), takes_ended: Default::default(), takes_sent: Default::default(), c52: C52Model::default(),
+            asleep: None, roster_owed: false, age: AgeModel::default() }
+    }
+
+    /// What device `i`'s own clock shows.
+    fn clock(&self, i: usize) -> u64 {
+        self.now + AHEAD_MS[i]
+    }
+
+    fn sleeps(&self, i: usize) -> bool {
+        self.asleep.is_some_and(|(asleep, _)| asleep == i)
     }
 
     fn nonce(&mut self) -> Nonce {
@@ -545,20 +598,28 @@ impl World {
     /// The server tells every other device's line the new roster. (Applied at once, not
     /// queued behind that line's frames: a simplification of the harness.)
     fn tell_roster(&mut self, except: usize) {
-        let roster = self.roster();
         for j in (0..self.devs.len()).filter(|j| *j != except) {
-            let Some(id) = self.devs[j].sock.as_ref().filter(|sock| sock.ready).map(|sock| sock.id) else { continue };
-            let Ok(list) = PlaceList::new(roster.clone()) else { continue };
-            let now = self.now;
-            self.call(j, |device, _| device.places(id, list, now));
+            if self.sleeps(j) {
+                self.roster_owed = true;
+            } else {
+                self.tell_places(j);
+            }
         }
+    }
+
+    fn tell_places(&mut self, j: usize) {
+        let Some(id) = self.devs[j].sock.as_ref().filter(|sock| sock.ready).map(|sock| sock.id) else { return };
+        let Ok(list) = PlaceList::new(self.roster()) else { return };
+        let now = self.clock(j);
+        self.call(j, |device, _| device.places(id, list, now));
     }
 
     /// Call into device `i` on a player turn, with today's roster check, and handle its effects.
     fn call<T>(&mut self, i: usize, f: impl FnOnce(&mut LiveDevice, &mut LiveTurn<'_>) -> T) -> T
     where T: Effects {
+        assert!(!self.sleeps(i), "the harness called a device that sleeps");
         let authorized = self.authorized(i);
-        let now = self.now;
+        let now = self.clock(i);
         let dev = &mut self.devs[i];
         let mut result = f(&mut dev.device, &mut LiveTurn { now_ms: now, authorized: &authorized, player: &mut dev.player });
         let mut effects = result.take();
@@ -601,6 +662,7 @@ impl World {
                     {
                         self.c52.sent.insert(peer.nonce, (self.now, player_order(against)));
                     }
+                    self.age_sent(&peer);
                     let from = self.current_place(i).filter(|_| self.devs[i].sock.as_ref().is_some_and(|sock| sock.id == line));
                     let to = self.devs.iter().position(|dev| dev.sock.as_ref().is_some_and(|sock| sock.place == peer.to));
                     match (from, to) {
@@ -610,7 +672,10 @@ impl World {
                         _ => {}
                     }
                 }
-                LiveEffect::Work { id, .. } => self.devs[i].works.push_back(id),
+                LiveEffect::Work { id, .. } => {
+                    self.age_admitted(i, id.nonce);
+                    self.devs[i].works.push_back(id);
+                }
                 LiveEffect::LoadPull { id, .. } => {
                     if let Some(expect) = self.expected.as_mut().filter(|expect| expect.take && expect.press == Some(id.nonce)) {
                         expect.loaded = true;
@@ -656,6 +721,50 @@ impl World {
         }
         for (line, reply) in not_there {
             self.call(i, |device, _| device.delivery(line, reply));
+        }
+    }
+
+    /// AGE, on every frame a device sends. A press is given twelve seconds from when it is
+    /// sent, whatever the two clocks show and however old what was heard before it is; and at
+    /// most what a look may take to be answered besides. A press refused as late was late.
+    fn age_sent(&mut self, frame: &ToPeer) {
+        let fault = match frame.kind {
+            PeerKind::Ask => {
+                let Some(AskRead { ask: LiveAsk::Do { command, .. }, until, .. }) = LiveAsk::read_all(&frame.payload) else { return };
+                let Some(to) = self.devs.iter().position(|dev| dev.sock.as_ref().is_some_and(|sock| sock.place == frame.to)) else { return };
+                let Some(until) = until else {
+                    self.press_fault.get_or_insert_with(|| format!("AGE: {command:?} was sent without its time"));
+                    return;
+                };
+                // (The same press sent again says the same time.)
+                if self.age.sent.get(&frame.nonce).is_some_and(|sent| sent.until == until) {
+                    return;
+                }
+                let good_for = until.saturating_sub(self.clock(to));
+                self.age.sent.insert(frame.nonce, SentPress { at: self.now, until, good_for });
+                (!(WAIT_MS..=2 * WAIT_MS).contains(&good_for)).then(|| format!("AGE: {command:?} to device {to} was given {good_for} ms to arrive"))
+            }
+            PeerKind::Answer if self.age.reading == Some(frame.nonce)
+                && LiveAnswer::read(&frame.payload) == Some(LiveAnswer::Refused(Why::Late)) =>
+            {
+                self.age.late += 1;
+                self.age.sent.get(&frame.nonce).filter(|sent| self.now - sent.at <= sent.good_for)
+                    .map(|sent| format!("AGE: a press {} ms old was refused as late", self.now - sent.at))
+            }
+            _ => None,
+        };
+        if let Some(fault) = fault {
+            self.press_fault.get_or_insert(fault);
+        }
+    }
+
+    /// AGE, the other half: a press taken in to be carried out was in time.
+    fn age_admitted(&mut self, i: usize, press: Nonce) {
+        let Some(sent) = self.age.sent.get(&press).filter(|_| self.age.reading == Some(press)) else { return };
+        let old = self.now - sent.at;
+        self.age.long_way += usize::from(old >= LONG_WAY_MS);
+        if old > sent.good_for {
+            self.press_fault.get_or_insert_with(|| format!("AGE: device {i} carries out a press {old} ms old"));
         }
     }
 
@@ -1007,6 +1116,7 @@ impl World {
     fn sync(&mut self, i: usize) {
         self.told_of_press();
         let now = self.now;
+        let clock = self.clock(i);
         let dev = &mut self.devs[i];
         let now_told = (dev.player.intends, dev.player.sounding);
         let act = dev.device.host_rule().and_then(|rule| rule.act());
@@ -1026,7 +1136,7 @@ impl World {
         if i == 0 && !self.handing {
             return;
         }
-        if let Some(state) = dev.device.host_report(now) {
+        if let Some(state) = dev.device.host_report(clock) {
             dev.policy = state;
             dev.rival_retirements.activation(state.act);
             if let Some(sock) = dev.sock.as_mut() {
@@ -1077,11 +1187,12 @@ impl World {
     fn close(&mut self, i: usize, cause: Cause) {
         if let Some(sock) = self.devs[i].sock.take() {
             let now = self.now;
+            let clock = self.clock(i);
             let dev = &mut self.devs[i];
             dev.rival_retirements.retire(dev.policy.sounding && !dev.policy.leaving);
             self.judge(Happened::Closed { line: sock.judge, cause, heard_at: now as i64 });
             if sock.ready {
-                self.call(i, |device, _| device.close(sock.id, now));
+                self.call(i, |device, _| device.close(sock.id, clock));
             }
             self.tell_roster(i);
         }
@@ -1097,7 +1208,7 @@ impl World {
 
     fn trouble(&self, i: usize) -> bool {
         let authorized = self.authorized(i);
-        self.devs[i].device.host_view(self.now, &authorized).is_some_and(|view| !view.trouble.is_empty())
+        self.devs[i].device.host_view(self.clock(i), &authorized).is_some_and(|view| !view.trouble.is_empty())
     }
 
     fn expect(&mut self, device: usize, moving: bool) {
@@ -1260,7 +1371,7 @@ impl World {
     }
 
     fn start_here(&mut self, i: usize, deliberate: bool) {
-        let now = self.now;
+        let now = self.clock(i);
         let dev = &mut self.devs[i];
         dev.local_pause_at = None;
         // A choice made on the player here: the order of choices moves on, as the app's Ways
@@ -1361,10 +1472,10 @@ impl World {
                 // Only rows the device lists, as the list shows them (3.1).
                 let authorized = self.authorized(i);
                 // PH1: a host to take from, or music left here (nobody the host).
-                if dev.device.may_take_here(self.now, &authorized).is_some() {
+                if dev.device.may_take_here(self.clock(i), &authorized).is_some() {
                     actions.push(Take(i));
                 }
-                let rows = dev.device.host_view(self.now, &authorized).map(|view| view.play_on).unwrap_or_default();
+                let rows = dev.device.host_view(self.clock(i), &authorized).map(|view| view.play_on).unwrap_or_default();
                 for j in (0..count).filter(|j| *j != i) {
                     let listed = self.peer_of(i, j).is_some_and(|peer| rows.iter().any(|row| row.peer == peer && row.tappable));
                     if rule.may_give() && p.sounding && listed {
@@ -1397,7 +1508,38 @@ impl World {
             // No start on a device before its first Ready.
             actions.retain(|action| !matches!(action, Press(i) | Offer(i) if self.rule(*i).is_none()));
         }
+        // Last, so that a run without sleep makes the same choices as it did before there was any.
+        match self.asleep {
+            Some((asleep, since)) => {
+                actions.retain(|action| self.now - since < MOST_ASLEEP_MS && self.goes_on(asleep, action));
+                actions.push(Wake(asleep));
+            }
+            None => actions.extend((0..count).filter(|i| self.may_sleep(*i)).map(Sleep)),
+        }
         actions
+    }
+
+    /// (A stop or a write under way is finished first.)
+    fn may_sleep(&self, i: usize) -> bool {
+        !self.devs[i].player.stopping && self.devs[i].sock.as_ref().is_some_and(|sock| sock.ready && sock.granted.is_none())
+    }
+
+    /// Whether an action goes on while a device sleeps: whatever that device has no part in,
+    /// and what is already on its way from it or to its line.
+    fn goes_on(&self, asleep: usize, action: &Action) -> bool {
+        use Action::*;
+        match *action {
+            DeliverReport(_) | WriteWord(_) | Advance(_) | Rest | TryStart(_) => true,
+            // Its own frame, if it can be handed over: "not there" would be its to hear.
+            DeliverPeer(i, j) if i == asleep => self.peers.get(&(i, j)).and_then(|queue| queue.front()).is_some_and(|(_, _, frame)|
+                self.devs[j].sock.as_ref().is_some_and(|sock| sock.ready && sock.place == frame.to)),
+            DeliverPeer(_, j) => j != asleep,
+            Open(i) | DeliverReady(i) | Close(i) | Flap(i) | Press(i) | Offer(i) | Pause(i) | Sound(i) | Stall(i) | Recover(i)
+            | Fail(i) | FinishStop(i) | RefuseStop(i) | FPlay(i) | FPause(i) | FNext(i) | FVolume(i) | FPlayThis(i) | FJump(i)
+            | Paint(i) | PNext(i, _) | PPlay(i, _) | PPause(i, _) | Take(i) | Give(i, _) | Pick(i, _) | CarOn(i) | CarOff(i)
+            | GrantReport(i) | WriteReport(i) | DeliverWord(i) | Finish(i) | Turn(i) | Housekeep(i) | LifeMove(i) | HandOver(i)
+            | StallWrites(i) | Sleep(i) | Wake(i) => i != asleep,
+        }
     }
 
     pub(super) fn apply(&mut self, action: Action) -> Result<(), String> {
@@ -1421,10 +1563,11 @@ impl World {
     fn advance_clock(&mut self, step: u64) -> Result<(), String> {
         let to = self.now + step;
         loop {
-            let completions = self.devs.iter().enumerate()
+            let completions = self.devs.iter().enumerate().filter(|(i, _)| !self.sleeps(*i))
                 .filter_map(|(i, dev)| dev.player.stop_requested_at.map(|at| (at + PLAYER_STOP_MS, false, i)))
                 .filter(|(at, _, _)| *at < to);
-            let closes = self.devs.iter().enumerate()
+            // (A device that sleeps finds its line's time over as it wakes.)
+            let closes = self.devs.iter().enumerate().filter(|(i, _)| !self.sleeps(*i))
                 .filter_map(|(i, dev)| {
                     let write_by = dev.sock.as_ref().and_then(|sock| sock.granted.as_ref()).map(|grant| grant.write_by);
                     Self::report_watchdog_due(dev).into_iter().chain(write_by).min().map(|at| (at, true, i))
@@ -1503,7 +1646,8 @@ impl World {
                 if let Some(sock) = self.devs[i].sock.as_mut() {
                     sock.ready = true;
                 }
-                self.call(i, |device, _| device.ready(id, ready, now));
+                let clock = self.clock(i);
+                self.call(i, |device, _| device.ready(id, ready, clock));
                 self.tell_roster(i);
             }
             Close(i) => self.close(i, Cause::Transport),
@@ -1515,7 +1659,8 @@ impl World {
                 let Some(new) = self.devs[i].sock.take() else { return Ok(()) };
                 self.judge(Happened::Closed { line: new.judge, cause: Cause::Transport, heard_at: now as i64 });
                 // The replacement's close reaches the device; its Ready never does.
-                self.call(i, |device, _| device.close(new.id, now));
+                let clock = self.clock(i);
+                self.call(i, |device, _| device.close(new.id, clock));
                 let _ = old;
                 self.tell_roster(i);
             }
@@ -1523,7 +1668,8 @@ impl World {
             Offer(i) => {
                 // Taken through core, as the apps take it: a plain Play on a player already
                 // sounding goes on sounding.
-                let Some(taken) = self.devs[i].device.host_take_offer(now) else { return Ok(()) };
+                let clock = self.clock(i);
+                let Some(taken) = self.devs[i].device.host_take_offer(clock) else { return Ok(()) };
                 let dev = &mut self.devs[i];
                 dev.device.counted(crate::ways::Owed { count: true, claim: true });
                 let keeps = taken.play.is_none() && dev.player.intends && dev.player.sounding;
@@ -1623,7 +1769,7 @@ impl World {
             RefuseStop(i) => self.devs[i].player.refuse_stop = true,
             Paint(i) => {
                 let authorized = self.authorized(i);
-                self.devs[i].painted = self.devs[i].device.view(now, &authorized);
+                self.devs[i].painted = self.devs[i].device.view(self.clock(i), &authorized);
             }
             FPlay(i) | FPause(i) | FNext(i) | FVolume(i) | FJump(i) | PNext(i, _) | PPlay(i, _) | PPause(i, _) => {
                 let painted = matches!(action, PNext(..) | PPlay(..) | PPause(..));
@@ -1656,7 +1802,7 @@ impl World {
                     }
                 }
                 let authorized = self.authorized(i);
-                let view = if painted { self.devs[i].painted.clone() } else { self.devs[i].device.view(now, &authorized) };
+                let view = if painted { self.devs[i].painted.clone() } else { self.devs[i].device.view(self.clock(i), &authorized) };
                 self.observe_follower_press(i, nonce, matches!(press, Key::Play(_) | Key::Next | Key::Previous | Key::Toggle),
                     matches!(press, Key::Volume(_)));
                 let earlier = self.c52_pressed(i, nonce, view.as_ref(), host, painted);
@@ -1764,17 +1910,19 @@ impl World {
             }
             CarOn(i) | CarOff(i) => {
                 let on = matches!(action, CarOn(_));
-                self.devs[i].device.host_car(on, now);
+                let clock = self.clock(i);
+                self.devs[i].device.host_car(on, clock);
                 self.sync(i);
             }
             GrantReport(i) => {
+                let clock = self.clock(i);
                 let dev = &mut self.devs[i];
                 let Some(sock) = dev.sock.as_mut().filter(|sock| sock.judging && !sock.stuck && sock.granted.is_none()) else { return Ok(()) };
                 let Some(owed_since) = sock.owed_since.take() else { return Ok(()) };
                 sock.owed = false;
                 sock.seq += 1;
                 sock.granted = Some(GrantedReport {
-                    sound: dev.policy.frame(sock.seq, now),
+                    sound: dev.policy.frame(sock.seq, clock),
                     owed_since,
                     hold_from: sock.hold_from.take(),
                     write_by: (now + REPORT_WRITE_MS).min(owed_since + REPORT_WATCHDOG_MS).min(sock.first_recovery_due.unwrap_or(u64::MAX)),
@@ -1800,6 +1948,7 @@ impl World {
                 }
             }
             DeliverWord(i) => {
+                let clock = self.clock(i);
                 let dev = &mut self.devs[i];
                 let held = dev.policy.held_claim();
                 let sounding = dev.player.sounding;
@@ -1831,7 +1980,7 @@ impl World {
                 if let Some(host) = other.filter(|_| seen_claim) {
                     self.devs[i].beaten_by = Some(host);
                 }
-                self.devs[i].device.host_heard(Heard::Word { line, word }, now);
+                self.devs[i].device.host_heard(Heard::Word { line, word }, clock);
                 self.sync(i);
             }
             DeliverPeer(i, j) => {
@@ -1840,8 +1989,10 @@ impl World {
                 let to = self.devs[j].sock.as_ref().filter(|sock| sock.ready && sock.place == message.to).map(|sock| sock.id);
                 match (sender_here, to) {
                     (true, Some(to)) => {
+                        self.age.reading = (message.kind == PeerKind::Ask).then_some(message.nonce);
                         let marked = MarkedPeer::at_ingress(to, message.forward(&from));
                         self.call(j, |device, turn| device.receive(marked, turn));
+                        self.age.reading = None;
                     }
                     (true, None) => {
                         let reply = line::Reply { to: message.to, nonce: message.nonce, delivery: line::Delivery::NotThere };
@@ -1878,7 +2029,8 @@ impl World {
             }
             Turn(i) => {
                 // As the Windows app does: the rule's time first, then the turn (C31 round 2).
-                self.devs[i].device.host_tick(now);
+                let clock = self.clock(i);
+                self.devs[i].device.host_tick(clock);
                 let refusing = self.devs[i].player.refuse_stop;
                 let winner = self.word_host(i);
                 let was_stalled = self.devs[i].player.stalled;
@@ -1922,14 +2074,15 @@ impl World {
                 self.bounded_hold(i, refusing)?;
             }
             Housekeep(i) => {
-                let due = self.devs[i].device.looks_due(now);
+                let clock = self.clock(i);
+                let due = self.devs[i].device.looks_due(clock);
                 for (peer, want) in due {
                     let nonce = self.nonce();
                     self.call(i, |device, turn| device.ask(peer, LiveAsk::Look(want), nonce, turn).into_iter().collect::<Vec<_>>());
                 }
                 let nonce = self.nonce();
                 let expired = self.devs[i].device.host.as_ref().and_then(|side| side.arriving)
-                    .filter(|(act, _, deadline)| now >= *deadline && self.rule(i).and_then(|rule| rule.act()) == Some(*act));
+                    .filter(|(act, _, deadline)| clock >= *deadline && self.rule(i).and_then(|rule| rule.act()) == Some(*act));
                 self.call(i, |device, turn| device.poll(Some(nonce), turn));
                 if let Some((act, Some(source), _)) = expired
                     && self.rule(i).is_some_and(|rule| rule.act().is_none())
@@ -1937,7 +2090,7 @@ impl World {
                 {
                     self.gave_up_give(i, act, source);
                 }
-                self.devs[i].device.host_tick(now);
+                self.devs[i].device.host_tick(clock);
                 self.sync(i);
             }
             LifeMove(i) => self.life_move(i)?,
@@ -1954,11 +2107,21 @@ impl World {
             Advance(step) => {
                 self.advance_clock(step)?;
                 self.judge(Happened::Tick);
-                for i in 0..self.devs.len() {
-                    let now = self.now;
-                    self.devs[i].device.host_tick(now);
-                    self.sync(i);
+                for i in (0..self.devs.len()).filter(|i| !self.sleeps(*i)).collect::<Vec<_>>() {
+                    self.tick(i);
                 }
+            }
+            Sleep(i) => self.asleep = Some((i, now)),
+            Wake(i) => {
+                if self.asleep.take_if(|(asleep, _)| *asleep == i).is_none() {
+                    return Ok(());
+                }
+                // The roster comes before anything sent by a place that is new in it.
+                if std::mem::take(&mut self.roster_owed) {
+                    self.tell_places(i);
+                }
+                self.advance_clock(0)?;
+                self.tick(i);
             }
             Rest => self.rest()?,
             TryStart(i) => {
@@ -1993,13 +2156,21 @@ impl World {
         self.own_shown()
     }
 
+    fn tick(&mut self, i: usize) {
+        let clock = self.clock(i);
+        self.devs[i].device.host_tick(clock);
+        self.sync(i);
+    }
+
     /// H5 (C26), after every action: a device that intends to sound (or holds) its own
     /// activation, not handed a stop, shows no other device as host (the car shows nobody).
     fn own_shown(&self) -> Result<(), String> {
         use crate::link::host::Shown;
         for (i, dev) in self.devs.iter().enumerate() {
             // W31 review, MUST 1: core's next deadline is absent or ahead after every action.
-            dev.device.deadline_kept(self.now).map_err(|fault| format!("core's next deadline on device {i}: {fault}"))?;
+            if !self.sleeps(i) {
+                dev.device.deadline_kept(self.clock(i)).map_err(|fault| format!("core's next deadline on device {i}: {fault}"))?;
+            }
             let Some(rule) = dev.device.host_rule() else { continue };
             let own = (dev.player.intends || dev.player.holding) && !dev.player.stopping
                 && rule.act().is_some() && rule.stopping().is_none();
@@ -2032,7 +2203,7 @@ impl World {
         let dev = &self.devs[i];
         let (Some(sock), Some(rule)) = (dev.sock.as_ref(), dev.device.host_rule()) else { return Ok(()) };
         // (A declined stop is tried again after a short wait.)
-        let retrying = dev.device.host.as_ref().and_then(|side| side.stop_retry_at.get()).is_some_and(|at| at > self.now);
+        let retrying = dev.device.host.as_ref().and_then(|side| side.stop_retry_at.get()).is_some_and(|at| at > self.clock(i));
         if refusing || retrying || dev.player.stopping || !dev.player.intends || rule.stopping().is_some() {
             return Ok(());
         }
@@ -2152,6 +2323,10 @@ impl World {
     /// lookup, take every player turn, until nothing moves.
     fn settle(&mut self) -> Result<(), String> {
         use Action::*;
+        // Nobody sleeps at rest.
+        if let Some((asleep, _)) = self.asleep {
+            self.apply(Wake(asleep))?;
+        }
         for _ in 0..200 {
             let before = self.fingerprint();
             for i in 0..self.devs.len() {
@@ -2215,9 +2390,9 @@ impl World {
 
     /// No press waiting or in flight anywhere, and nothing waiting to be carried out.
     fn quiet(&self) -> bool {
-        self.devs.iter().all(|dev| {
+        self.devs.iter().enumerate().all(|(i, dev)| {
             // (A declined stop is tried again after a short wait.)
-            dev.device.host.as_ref().is_none_or(|side| side.stop_retry_at.get().is_none_or(|at| at <= self.now)) &&
+            dev.device.host.as_ref().is_none_or(|side| side.stop_retry_at.get().is_none_or(|at| at <= self.clock(i))) &&
             dev.works.is_empty() && dev.pulls.is_empty() && dev.device.pending.is_none() && dev.device.pull.is_none()
                 && dev.device.session.as_ref().is_none_or(|session| session.peers.values()
                     .all(|peer| peer.pressed.is_empty() && peer.outgoing.is_none()))
@@ -2355,6 +2530,28 @@ fn generate(count: usize, seed: u64, steps: usize) -> (Vec<Action>, Result<bool,
 }
 
 fn generate_in(world: &mut World, count: usize, seed: u64, steps: usize) -> (Vec<Action>, Result<bool, String>) {
+    run_in(world, count, seed, steps, false)
+}
+
+/// The same, with devices that fall asleep: often enough, and long enough, that presses wait
+/// in their lines until past their time.
+fn generate_sleepy(count: usize, seed: u64, steps: usize) -> (Vec<Action>, Result<bool, String>) {
+    run_in(&mut World::new(count), count, seed, steps, true)
+}
+
+/// What a sleepy run does next about sleep; nothing, and it goes on as any other run does.
+fn sleepy_choice(world: &World, actions: &[Action], chance: &mut Seeded) -> Option<Action> {
+    let wanted: fn(&Action) -> bool = match (world.asleep, chance.below(24)) {
+        (None, 0) => |action| matches!(action, Action::Sleep(_)),
+        (Some(_), 0..=1) => |action| matches!(action, Action::Wake(_)),
+        (Some(_), 2..=4) => |action| matches!(action, Action::Advance(5_000 | 13_000)),
+        _ => return None,
+    };
+    let wanted: Vec<Action> = actions.iter().copied().filter(wanted).collect();
+    (!wanted.is_empty()).then(|| wanted[chance.below(wanted.len())])
+}
+
+fn run_in(world: &mut World, count: usize, seed: u64, steps: usize, sleepy: bool) -> (Vec<Action>, Result<bool, String>) {
     let mut chance = Seeded(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mut path = Vec::new();
     let mut stretch = 5 + chance.below(30);
@@ -2366,9 +2563,13 @@ fn generate_in(world: &mut World, count: usize, seed: u64, steps: usize) -> (Vec
             if chance.below(4) == 0 && !unready { Action::TryStart(tried) } else { Action::Rest }
         } else {
             stretch -= 1;
-            let actions = world.enabled();
+            let mut actions = world.enabled();
+            let slept = if sleepy { sleepy_choice(world, &actions, &mut chance) } else { None };
+            actions.retain(|action| !matches!(action, Action::Sleep(_)));
             let deliveries: Vec<Action> = actions.iter().copied().filter(is_delivery).collect();
-            if chance.below(3) == 0 || deliveries.is_empty() {
+            if let Some(action) = slept {
+                action
+            } else if chance.below(3) == 0 || deliveries.is_empty() {
                 actions[chance.below(actions.len())]
             } else {
                 deliveries[chance.below(deliveries.len())]
