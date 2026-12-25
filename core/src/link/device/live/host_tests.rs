@@ -2831,6 +2831,8 @@ fn s39_same_version_sounding_brief_keeps_full_details_and_seek_evidence() {
     full.playing = false; // The seek has been answered and the player is buffering.
 
     follower.turn(NOW + 10, |device, turn| {
+        // As `receive` notes it, which these two calls pass by.
+        device.peer_mut(peer).unwrap().clock = brief.clock.map(|theirs| press_age::ClockAhead::heard(None, theirs, NOW, turn.now_ms));
         assert!(device.hear_state(peer, full, NOW, turn.now_ms, None));
         device.notice_state(peer, &brief, turn.now_ms);
         assert!(device.host_summary(turn.now_ms, turn.authorized).is_none(),
