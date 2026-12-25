@@ -1296,6 +1296,13 @@ pub(crate) fn an_album_came_in(page: &PageData, library: &crate::search::Index) 
     })
 }
 
+/// Whether the library now has a song of the album `id` that this page of it doesn't show.
+pub(crate) fn a_song_came_in(page: &PageData, id: &str, library: &crate::search::Index) -> bool {
+    !page.local && library.library.songs.iter().any(|song| {
+        song.album_id == id && !page.songs.iter().any(|shown| crate::ids::same(&shown.id, &song.id))
+    })
+}
+
 /// An artist's page with the albums the library has now, as `now` gives them, and everything
 /// else on it left as it is: an album that came in goes from one shelf to the other in one step.
 pub(crate) fn with_library_albums(page: &PageData, now: PageData) -> PageData {

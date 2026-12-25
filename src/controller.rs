@@ -2837,6 +2837,7 @@ impl Controller {
                 if renewed { ctl.new_songs_may_be_there(); }
                 ctl.downloads_after_library(current, &waited);
                 ctl.look_for_arrived_albums();
+                ctl.look_for_arrived_songs();
                 if put_off { return ctl.library_put_off(); }
                 // Has anything that was asked for turned up?
                 ctl.library_looked();
@@ -2894,8 +2895,38 @@ impl Controller {
         );
     }
 
-    /// The same for the album whose page is open.
-    fn look_for_arrived_songs(self: &Rc<Self>) {}
+    /// The same for the songs of an album whose page is open: only when the copy has one of that
+    /// album that the page doesn't show is the music server asked for the album, once for a copy.
+    fn look_for_arrived_songs(self: &Rc<Self>) {
+        let Some(Route::Album(id)) = self.current_route() else { return };
+        let Some((number, index)) = crate::search::numbered() else { return };
+        let shows = { let id = id.clone(); move |page: &PageData| page.star.as_ref().is_some_and(|(kind, of)| kind == "albumId" && *of == id) };
+        let seen = (number, id.clone());
+        if !shows(&self.page.borrow()) || !pages::a_song_came_in(&self.page.borrow(), &id, index.as_ref())
+            || self.arrived_in_vain.borrow().as_ref() == Some(&seen)
+        {
+            return;
+        }
+        let route = Route::Album(id.clone());
+        let key = route.cache_key();
+        let generation = self.nav.borrow().generation;
+        self.request(
+            move |client| pages::load(client, &route),
+            move |ctl, now| {
+                if ctl.nav.borrow().generation != generation { return; }
+                let Ok(mut page) = now else { return };
+                if page.local || !shows(&ctl.page.borrow()) {
+                    return;
+                }
+                page.shelves.clone_from(&ctl.page.borrow().shelves);
+                if pages::a_song_came_in(&page, &id, index.as_ref()) {
+                    ctl.arrived_in_vain.replace(Some(seen));
+                }
+                ctl.remember(&key, Instant::now(), page.clone());
+                ctl.apply_if_changed(page);
+            },
+        );
+    }
 
     /// Looks up what's being typed in the search box and offers the best few matches.
     fn search_preview(self: &Rc<Self>, text: &str) {
@@ -3562,6 +3593,7 @@ impl Controller {
                 self.apply_page(data, scroll);
                 if age < FRESH_FOR {
                     self.look_for_arrived_albums();
+                    self.look_for_arrived_songs();
                     self.read_album_again();
                     return;
                 }
