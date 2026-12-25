@@ -79,6 +79,11 @@ fn several_are_answered_in_words() {
     assert_eq!(went(true, 1, 1, None), ("Asked for 1 song.".into(), "Requests"));
     assert_eq!(went(true, 463, 500, None), ("463 were asked for. Ask for the rest when some have arrived.".into(), "Requests"));
     assert_eq!(went(true, 1, 500, Some(Trouble::NoAnswer)), ("1 was asked for. Couldn't ask for the rest. Try again.".into(), "Requests"));
+    // More than one call's worth: the first filled the 500 that may be open, the next is refused.
+    let full = Some(Trouble::Refused { reason: Refusal::TooManyOpen });
+    assert_eq!(went(true, 500, 520, full), ("500 were asked for. Ask for the rest when some have arrived.".into(), "Requests"));
+    assert_eq!(went(true, 1, 520, full), ("1 was asked for. Ask for the rest when some have arrived.".into(), "Requests"));
+    assert_eq!(went(true, 500, 520, Some(Trouble::Refused { reason: Refusal::Busy })), ("500 were asked for. Couldn't ask for the rest. Try again.".into(), "Requests"));
     assert_eq!(went(false, 0, 9, Some(Trouble::NoAnswer)), ("Couldn't ask for 9 albums. Try again.".into(), ""));
     assert_eq!(went(false, 0, 9, Some(Trouble::Refused { reason: Refusal::TooManyOpen })), (Refusal::TooManyOpen.sentence().into(), ""));
     assert_eq!(went(false, 0, 9, Some(Trouble::Stopped)), (String::new(), ""));
