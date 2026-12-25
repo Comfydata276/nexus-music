@@ -192,6 +192,9 @@ pub(super) struct World {
     /// The winner's start reached the server more than three seconds later than it was made:
     /// a held-up report (b2).
     lost_to_late: bool,
+    /// The expected activation was a command carried out here that gave way to the word naming
+    /// the winner, without a claim of its own (L28, `link/host.rs`).
+    gave_way: bool,
     ages: Ages,
     /// The reduced action set: no car, no pick from the list.
     reduced: bool,
@@ -269,6 +272,7 @@ impl World {
             lost_to: None,
             lost_to_sounding: false,
             lost_to_late: false,
+            gave_way: false,
             ages,
             reduced: false,
         };
@@ -284,8 +288,8 @@ impl World {
     fn key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        format!("{:?}|{}|{:?}|{:?}|{}|{:?}|{}|{}", self.kept, self.now, self.devices, self.expected, self.expected_at, self.lost_to,
-            self.lost_to_sounding, self.lost_to_late).hash(&mut hasher);
+        format!("{:?}|{}|{:?}|{:?}|{}|{:?}|{}|{}|{}", self.kept, self.now, self.devices, self.expected, self.expected_at, self.lost_to,
+            self.lost_to_sounding, self.lost_to_late, self.gave_way).hash(&mut hasher);
         hasher.finish()
     }
 
@@ -378,6 +382,7 @@ impl World {
         self.lost_to = None;
         self.lost_to_sounding = false;
         self.lost_to_late = false;
+        self.gave_way = false;
     }
 
     /// A new activation on the device: a person's act, or a command it carries out.
@@ -501,6 +506,11 @@ impl World {
         }
         let record = device.clone();
         let now = self.now;
+        // A stop of an activation the line has no claim of: it gave way to the word (L28).
+        let unclaimed = record.act.zip(record.line.as_ref()).is_some_and(|(act, line)| {
+            [ClaimHold::Bounded, ClaimHold::GiveWay].into_iter()
+                .all(|hold| latest_claim(&record, now, client_line(line.id), act, hold).is_none())
+        });
         let latest = move |line: client::LineId, act: Act, hold| latest_claim(&record, now, line, act, hold);
         if self.devices[i].rule.turn(&latest).is_none() {
             return;
@@ -533,6 +543,7 @@ impl World {
                     let w = d.get() as usize - 1;
                     if w != i {
                         self.lost_to = Some((w, act));
+                        self.gave_way = unclaimed;
                     }
                 }
             }
@@ -638,18 +649,24 @@ impl World {
         // The activation belongs to the person's press that sent the command; if a later act
         // of theirs has replaced that press, it expects nothing of its own.
         let pending = self.expected == Some((i, None));
-        let before = (self.expected, self.expected_at, self.lost_to, self.lost_to_sounding, self.lost_to_late);
+        let before = (self.expected, self.expected_at, self.lost_to, self.lost_to_sounding, self.lost_to_late, self.gave_way);
         match command {
             Command::Play => self.activate(i, false, false),
             Command::Start => self.activate(i, true, false),
             Command::Adopt { paused, .. } => self.activate(i, true, paused),
         }
+        // As `carried_activation`: a press for the host gives way to the news that somebody
+        // else has the music, a move does not (L28).
+        if matches!(command, Command::Play | Command::Start) {
+            self.devices[i].rule.gives_way();
+        }
         if !pending && !matches!(command, Command::Adopt { paused: true, .. }) {
             // A later press of the person's stands; if it was on this device, the music it
             // expects is now this activation, which replaced it there.
-            let (expected, at, lost_to, sounding, late) = before;
+            let (expected, at, lost_to, sounding, late, gave_way) = before;
             self.expected = expected.map(|(d, act)| if d == i { (d, self.devices[i].act) } else { (d, act) });
-            (self.expected_at, self.lost_to, self.lost_to_sounding, self.lost_to_late) = (at, lost_to, sounding, late);
+            (self.expected_at, self.lost_to, self.lost_to_sounding, self.lost_to_late, self.gave_way)
+                = (at, lost_to, sounding, late, gave_way);
         }
     }
 
@@ -1043,11 +1060,14 @@ impl World {
         //  - the race went to it at a verdict made while it still sounded at the server (its end
         //    still on its way), or because its held-up report made its start look more than three
         //    seconds later than it was (b2: "the window is as wide as the delay").
+        // Or the expected press was a command that gave way to the word naming the winner (L28):
+        // the word cannot say that the winner has been paused since, so nobody plays until Play
+        // is pressed again. Accepted with the cure, whenever the winner ended.
         // No verdict can see an ending that has not arrived. Finding 1 (a short delay, the host
         // already quiet at the server when the claim was judged) is not this family, and is caught.
         let winner_ended = self.lost_to.is_some_and(|(w, act)| {
             self.devices[w].ended.iter().any(|(ended, at)| {
-                *ended == act && (*at >= self.expected_at || self.lost_to_sounding || self.lost_to_late)
+                *ended == act && (*at >= self.expected_at || self.lost_to_sounding || self.lost_to_late || self.gave_way)
             })
         });
         // A command still in flight has not made its activation yet; at rest none are.
@@ -1126,6 +1146,34 @@ fn a_delayed_pause_report_does_not_silence_a_later_press() {
     rest.judge(Happened::Tick);
     rest.settle(None).unwrap();
     assert_eq!(rest.devices.iter().filter(|d| d.sounding).count(), 1);
+}
+
+/// L28, in the model: A, the host, sleeps while B's Play for it waits. B takes the music. A
+/// wakes, carries the Play out, and reads the word behind it: A stops without a claim, and B
+/// plays on.
+#[test]
+fn a_command_carried_out_just_before_the_news_gives_way() {
+    use Action::*;
+    let mut world = World::new("AB", Ages::Known);
+    world.apply(Press(0)).unwrap();
+    world.settle(None).unwrap();
+    for action in [Pause(0), WriteReport(0), DeliverReport(0)] {
+        world.apply(action).unwrap();
+    }
+    world.settle(None).unwrap();
+    assert_eq!(world.kept.seat().map(|seat| seat.device), Some(device_id(0)));
+    for action in [Follower(1), Press(1), Sound(1), DeliverReport(1), Advance(4_000), DeliverCommand(0), ApplyCommand(0)] {
+        world.apply(action).unwrap();
+    }
+    assert!(world.devices[0].intends, "the old Play is carried out");
+    for action in [WriteWord(0), DeliverWord(0), PlayerTurn(0)] {
+        world.apply(action).unwrap();
+    }
+    assert!(!world.devices[0].intends, "it gives way before it has sounded");
+    assert_eq!(world.check_at_rest(), Ok(()));
+    world.settle(None).unwrap();
+    assert!(world.devices[1].sounding && !world.devices[0].sounding);
+    assert_eq!(world.kept.seat().map(|seat| seat.device), Some(device_id(1)));
 }
 
 /// Replay a sequence, skipping actions that are not enabled; the first failure, if any.
