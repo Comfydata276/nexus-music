@@ -4810,3 +4810,40 @@ fn a_playlist_with_songs_that_never_came_keeps_its_count_in_the_side_bar() {
     ctl.reload_playlists();
     rig.until("another playlist than was read", |_| row().as_deref() == Some("6 songs"));
 }
+
+/// A playlist (or flow) kept downloaded opens with its older copy: what only that has is not fetched.
+/// The songs of the server's answer are, also where that says the same as the copy.
+#[test]
+fn a_kept_playlist_fetches_what_the_server_says_it_has_not_its_older_copy() {
+    let rig = Rig::new(&[], &["alder", "birch"]);
+    let ctl = &rig.ctl;
+    let to_come = || ["alder", "birch", "cedar"].map(|id| ctl.downloads.borrow().to_come(id));
+    rig.open_read(Route::Playlist("p".into()), &["alder", "birch"]);
+    rig.open(Route::Settings);
+    rig.later(6_000);
+    ctl.keep_downloaded("p", true);
+    rig.hold("/rest/stream", usize::MAX);
+    rig.hold("/rest/getPlaylist", 1);
+    rig.lib().playlist = ids(&["birch", "cedar"]);
+    rig.open(Route::Playlist("p".into()));
+    assert_eq!(rig.shown(), ids(&["alder", "birch"]), "the kept copy at once");
+    let read = rig.held("/rest/getPlaylist");
+    assert_eq!(to_come(), [false; 3], "nothing for an older copy");
+    rig.release(read, Release::Answer);
+    rig.until("the server's answer", |_| rig.shown() == ids(&["birch", "cedar"]));
+    rig.settle();
+    assert_eq!(to_come(), [false, true, true]);
+}
+
+#[test]
+fn a_kept_playlist_that_is_as_its_copy_said_is_fetched_once_that_is_known() {
+    let rig = Rig::new(&[], &["alder"]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Playlist("p".into()), &["alder"]);
+    rig.open(Route::Settings);
+    rig.later(6_000);
+    ctl.keep_downloaded("p", true);
+    rig.hold("/rest/stream", usize::MAX);
+    rig.open(Route::Playlist("p".into()));
+    rig.until("its song is on its way", |ctl| ctl.downloads.borrow().to_come("alder"));
+}
