@@ -362,6 +362,8 @@ A rule that lives in `core/` is written once and gives every app the same answer
 | `core/src/nexus/asks.rs` | Asking for music that isn't in the library: what an app asks of the Nexus server and what it answers, what a request's state is, whether it may be taken back or tried again, and what has arrived. The server asks Aurral; an app never does. |
 | `core/src/holdings.rs` | What the library holds, as an app's own copy of it is asked: albums, songs and artists by their names. |
 | `core/src/link/` | One person's devices finding and steering each other. |
+| `core/src/step.rs`, `sync.rs`, `notes.rs` | A choice changed on a device, kept until it is sent and shown meanwhile; a list's shuffle and sort as devices share it; when a song's place in a playlist gets a date. |
+| `core/src/handover.rs`, `time.rs` | How much of the queue is saved, how long one is offered, and the mark of one handed on; the times a server sends, and how far a device's clock may be from the server's. |
 | `core/src/model.rs`, `ids.rs`, `library.rs` | What the music server's answers are read into; what its ids look like; whether the library has changed. |
 | `core/src/text.rs`, `search.rs` | Comparing names, and how well what was typed matches one. |
 | `core/src/playlists.rs`, `own_lists.rs`, `likes.rs` | Changes to playlists and likes, described so they still mean the same if the server's copy has changed. |
