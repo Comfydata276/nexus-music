@@ -5122,12 +5122,12 @@ mod tests {
     const OFFER: &str = "Play on this computer";
 
     /// What was tapped for a device that is gone, played here because its offer was taken.
-    fn offer_taken(ctl: &Rc<Controller>, songs: &[&str], index: usize, settled: &dyn Fn()) {
+    fn offer_taken(ctl: &Rc<Controller>, songs: &[&str], index: usize, queued: usize, settled: &dyn Fn()) {
         let act = Act::new(7).unwrap();
         ctl.link.host.offer_start.set(Some(act));
         OFFERED.set(true);
         ctl.link_offer_play(act, OfferPlay {
-            songs: songs.iter().map(|id| (*id).to_owned()).collect(), index, queued: 0, position: 0.0, context: "Evening".into(),
+            songs: songs.iter().map(|id| (*id).to_owned()).collect(), index, queued, position: 0.0, context: "Evening".into(),
         });
         settled();
         OFFERED.set(false);
@@ -5139,7 +5139,7 @@ mod tests {
         if how == OFFER {
             let toast = ctl.ui.global::<ui::Toast>();
             toast.set_visible(false);
-            offer_taken(ctl, songs, index, settled);
+            offer_taken(ctl, songs, index, 0, settled);
             return if toast.get_visible() { toast.get_text().into() } else { String::new() };
         }
         if how == "Play here" {
@@ -5330,6 +5330,37 @@ mod tests {
     fn offer_does_not_wait_for_a_server_that_says_nothing() { a_server_that_says_nothing_is_not_waited_for(&crate::controller::test_loop::take(), OFFER); }
     #[test]
     fn offer_does_not_wait_for_an_unproven_sign_in() { an_unproven_sign_in_is_not_waited_for(&crate::controller::test_loop::take(), OFFER); }
+
+    /// The songs queued by hand on the screen, and no others, are so here: one that nobody has
+    /// does not hand its mark to the song after it.
+    #[test]
+    fn offer_marks_the_songs_queued_by_hand_though_one_of_them_is_missing() {
+        let events = crate::controller::test_loop::take();
+        let missing = Missing::new(&["zero", "one", "two", "three", "four"], &[]);
+        let marked = |ctl: &Rc<Controller>| -> Vec<String> {
+            ctl.playback.borrow().queue.iter().filter(|song| song.queued).map(|song| song.id.clone()).collect()
+        };
+        let rows: [(&[&str], usize, usize, &[&str]); 6] = [
+            // The first of the two is missing, then the second, then both.
+            (&["one", "gone", "two", "three", "four"], 0, 2, &["two"]),
+            (&["one", "two", "gone", "three", "four"], 0, 2, &["two"]),
+            (&["one", "gone", "lost", "three", "four"], 0, 2, &[]),
+            // One missing before the song that starts takes no mark away.
+            (&["gone", "one", "two", "three", "four"], 1, 2, &["two", "three"]),
+            // Nothing missing, and more marks than songs.
+            (&["zero", "one", "two", "three"], 1, 1, &["two"]),
+            (&["one", "two"], 0, 9, &["two"]),
+        ];
+        for (songs, index, queued, wanted) in rows {
+            with_lookup_window(&events, &missing, |ctl, settled| {
+                offer_taken(ctl, songs, index, queued, settled);
+                let had: Vec<String> = songs.iter().filter(|id| !["gone", "lost"].contains(*id)).map(|id| (*id).to_owned()).collect();
+                let at = had.iter().position(|id| id == songs[index]).unwrap();
+                assert_eq!(queue_ids(ctl), (had, at), "{songs:?}");
+                assert_eq!(marked(ctl), wanted, "{songs:?}, {queued} queued by hand after {}", songs[index]);
+            });
+        }
+    }
 
     /// CH1: this PC shares its queue, and the phone took the music from it: the queue it holds
     /// is marked as handed on, in memory and on the disk. It is at 41 s of the first of two songs.
