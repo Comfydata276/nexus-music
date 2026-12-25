@@ -519,6 +519,65 @@ fn lyrics_nobody_could_ask_for_are_not_said_to_be_missing_and_are_asked_for_agai
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The server may look elsewhere for a song that has no lyrics, for seconds. However many queues
+/// are begun meanwhile, a page is asked for at once; and the newest queue's lyrics come next.
+#[test]
+fn lyrics_fetched_ahead_never_hold_up_a_page() {
+    use crate::subsonic::fake;
+    let events = test_loop::take();
+    let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-lyrics-ahead")));
+    let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+    let (let_go, held) = std::sync::mpsc::channel::<()>();
+    let held = std::sync::Mutex::new(held);
+    let (asked, asks) = std::sync::mpsc::channel::<String>();
+    let asked = std::sync::Mutex::new(asked);
+    let address = fake::server(move |path, _, stream| {
+        if path.contains("getLyricsBySongId") {
+            let id = path.split(['?', '&']).find_map(|part| part.strip_prefix("id=")).unwrap_or_default().to_string();
+            let _ = asked.lock().unwrap().send(id);
+            let _ = held.lock().unwrap().recv();
+            return fake::ok(stream, r#""lyricsList":{}"#);
+        }
+        fake::ok(stream, r#""genres":{"genre":[{"value":"Harbour folk","songCount":1,"albumCount":1}]}"#);
+    });
+    ctl.set_test_client(crate::subsonic::Client::new(&address, "walker", "made-up"));
+    let begins = |queue: usize| {
+        {
+            let mut pb = ctl.playback.borrow_mut();
+            (pb.queue, pb.order, pb.cursor) = ((0..2).map(|n| song(&format!("q{queue}s{n}"))).collect(), vec![0, 1], 0);
+        }
+        ctl.fetch_lyrics_ahead();
+    };
+    let next = || asks.recv_timeout(Duration::from_secs(10)).expect("asked for");
+    begins(0);
+    assert_eq!(next(), "q0s0");
+    for queue in 1..6 { begins(queue); }
+    let drawn = Arc::new(AtomicBool::new(false));
+    let seen = drawn.clone();
+    ctl.request(|client| client.genres(), move |_, genres| seen.store(genres.is_ok_and(|genres| genres.len() == 1), Ordering::Release));
+    let end = Instant::now() + Duration::from_secs(10);
+    while !drawn.load(Ordering::Acquire) {
+        match events.jobs.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            Ok(job) => job(),
+            Err(_) => break,
+        }
+    }
+    let in_time = drawn.load(Ordering::Acquire);
+    // (Let go before anything is asserted, so that no worker is left waiting.)
+    let mut order = Vec::new();
+    for _ in 0..11 {
+        let_go.send(()).unwrap();
+        order.push(next());
+    }
+    drop(let_go);
+    events.rest(&ctl);
+    assert!(in_time, "the page waited for the lyrics");
+    assert_eq!(order[..4], ["q0s1", "q5s0", "q5s1", "q4s0"]);
+    events.finish();
+    ctl.release_test_window();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Aurral says "ok", and none, of a song without lyrics; and just the same of one that has left the
 /// library, and of one it has but couldn't look up just then. The lyrics kept here stay.
 #[test]

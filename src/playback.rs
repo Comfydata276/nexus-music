@@ -3315,7 +3315,8 @@ impl Controller {
         if wanted.is_empty() {
             return;
         }
-        self.api_pool.spawn(move || {
+        // (Not among the pages: for a song without any the server may look elsewhere, for seconds.)
+        self.lyrics_pool.spawn(move || {
             for id in wanted {
                 // Asked lately and it had some: no need. One that had none is asked about
                 // again, since lyrics get added to a library after the songs do.

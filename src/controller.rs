@@ -220,7 +220,7 @@ pub(crate) mod test_loop {
             *CURRENT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         }
 
-        /// Runs what comes until nothing is left to come: none of the four workers that what is asked of
+        /// Runs what comes until nothing is left to come: none of the five workers that what is asked of
         /// the music server goes through (not the quick one, nor that of Requests) has a job of this
         /// window's, and what they posted has been run. However slow the machine is.
         pub(crate) fn rest(&self, ctl: &super::Controller) {
@@ -228,7 +228,7 @@ pub(crate) mod test_loop {
             loop {
                 assert!(Instant::now() < until, "it never came to rest");
                 // (Looked at first: a job posts before it has ended.)
-                let idle = [&ctl.api_pool, &ctl.playlist_pool, &ctl.art_pool, &ctl.download_pool].iter().all(|pool| pool.idle());
+                let idle = [&ctl.api_pool, &ctl.playlist_pool, &ctl.art_pool, &ctl.download_pool, &ctl.lyrics_pool].iter().all(|pool| pool.idle());
                 match self.jobs.try_recv() {
                     Ok(job) => job(),
                     Err(_) if idle => return,
@@ -608,6 +608,8 @@ pub struct Controller {
     quick_pool: Pool,
     pub art_pool: Pool,
     pub download_pool: Pool,
+    /// For lyrics fetched ahead, one song at a time and those of the newest queue first.
+    pub lyrics_pool: Pool,
     /// The choices under way in the player: who chose what is being done to it now, from
     /// which both that order and whose the queue is are worked out (see `ways`).
     pub ways: crate::ways::Choices,
@@ -855,6 +857,7 @@ impl Controller {
             ways: Default::default(),
             link: crate::link::Link::new(),
             download_pool: Pool::new("download", 2, false),
+            lyrics_pool: Pool::new("lyrics", 1, true),
             // Nobody is signed in yet: whose downloads to show is known in `enter`.
             downloads: RefCell::new(crate::downloads::Downloads::load(
                 if settings.downloads_dir.is_empty() { paths.downloads.clone() } else { PathBuf::from(&settings.downloads_dir) },
