@@ -28,6 +28,7 @@ mod flows;
 mod new_ids;
 #[cfg(test)]
 mod new_ids_tests;
+mod resting;
 mod taken_out;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

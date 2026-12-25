@@ -363,6 +363,8 @@ export global App {
     in-out property <bool> queue-over;
     // Progress of downloads under way, e.g. "Downloading 3 of 12"; empty when idle.
     in property <string> download-status;
+    // Under it, while they rest: roughly when they go on.
+    in property <string> download-note;
     // The app draws its own title bar, so it needs its own minimise, maximise and close buttons.
     in property <bool> custom-frame;
     in property <bool> maximized;
@@ -432,6 +434,8 @@ export global View {
     // Something that went wrong on this page and what can be done about it, such as
     // downloads that failed and "Retry failed". Empty for nothing.
     in property <string> notice;
+    // Nothing went wrong: it only says how something stands.
+    in property <bool> notice-calm;
     in property <string> notice-action;
     callback notice-acted();
     // A second thing that can be done about it.

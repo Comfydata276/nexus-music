@@ -249,6 +249,9 @@ pub struct PageData {
     /// Something that went wrong on this page, and the name of what can be done about it.
     #[serde(default)]
     pub notice: String,
+    /// Nothing went wrong: it only says how something stands.
+    #[serde(default)]
+    pub notice_calm: bool,
     #[serde(default)]
     pub notice_action: String,
     /// A second thing that can be done about it.

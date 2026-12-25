@@ -986,6 +986,21 @@ impl Client {
         self.busy_for().max(rest)
     }
 
+    /// As if `calls` were sent this long ago.
+    #[cfg(test)]
+    pub(crate) fn as_if_sent(&self, calls: usize, ago: Duration) {
+        let at = std::time::Instant::now().checked_sub(ago).expect("this machine has been on for less");
+        let mut sent = self.inner.gate.sent.lock().unwrap();
+        sent.at.clear();
+        for _ in 0..calls { sent.at.push_back(at); }
+    }
+
+    /// As if the server had just refused, for so long.
+    #[cfg(test)]
+    pub(crate) fn as_if_refused(&self, wait: Duration) {
+        *self.inner.gate.busy.lock().unwrap() = Some(std::time::Instant::now() + wait);
+    }
+
     /// The error a JSON body holds where sound or a picture was asked for.
     fn stream_error(&self, response: &mut ureq::http::Response<ureq::Body>, otherwise: &str) -> ApiError {
         let text = response.body_mut().with_config().limit(16 * 1024).read_to_string().unwrap_or_default();
