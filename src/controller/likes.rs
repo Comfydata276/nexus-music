@@ -232,6 +232,9 @@ impl Controller {
                 };
                 let taken = ctl.likes.bar.borrow_mut().answered(ctl.list_now_ms(), reading.number, liked);
                 if let Some((id, liked)) = taken {
+                    if let Some(song) = &song {
+                        ctl.link_song_read(&id, &song.cover_art);
+                    }
                     let turned = ctl.likes.likes.borrow_mut().read_song(&id, liked, mark);
                     if turned {
                         ctl.bar_heart_heard(&id, liked, song.as_ref());

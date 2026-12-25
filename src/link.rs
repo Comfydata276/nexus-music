@@ -857,6 +857,10 @@ impl Controller {
         false
     }
 
+    /// The song `id` on the bar of a followed device was read for its heart, and the music server
+    /// names `cover` as its picture (B6).
+    pub(crate) fn link_song_read(self: &Rc<Self>, _id: &str, _cover: &str) {}
+
     /// The window (C58): this PC steers or follows a player whose summary is ahead of the Full
     /// painted.
     pub(crate) fn link_window(&self) -> bool {
@@ -4242,6 +4246,64 @@ mod tests {
                 shot("previous-summary");
                 c58_paint_full(ctl, &full, true, 5_500);
             }
+        });
+    }
+
+    /// B6: the picture a flow's song got by its heart's reading stays when the bar is drawn
+    /// again: by a Full after another song, under a summary that names it among the rows, and
+    /// under one that names a song of no row. That last one is not taken for another song at
+    /// every paint. Once nothing is followed it is forgotten.
+    #[test]
+    fn b6_a_flow_songs_picture_stays_when_the_bar_is_drawn_again() {
+        with_player_window(|ctl| {
+            const ALBUM: &str = "album:release-group:0f3b1c2d";
+            let player = ctl.ui.global::<ui::Player>();
+            let cover = || player.get_track().cover.to_string();
+            let flow = |mut full: RemoteView| {
+                for entry in full.player.full.now.iter_mut().chain(&mut full.player.full.queue) {
+                    entry.id = format!("flow-song:6f0d2f2e:{}", entry.id);
+                }
+                full
+            };
+            let one = flow(c58_full("Copper One", &["Copper Two"], 7));
+            let two = flow(c58_full("Copper Two", &["Copper Three"], 9));
+            let id = |title: &str| Some(format!("flow-song:6f0d2f2e:{title}"));
+            ctl.set_link_steering(true);
+            c58_paint_full(ctl, &one, false, 0);
+            assert_eq!(Some(cover()), id("copper-one"), "nothing read yet");
+            ctl.link_song_read(&id("copper-one").unwrap(), ALBUM);
+            assert_eq!(cover(), ALBUM);
+            // The answer for a song no longer on the bar draws nothing.
+            c58_paint_full(ctl, &two, true, 500);
+            assert_eq!(Some(cover()), id("copper-two"));
+            ctl.link_song_read(&id("copper-one").unwrap(), ALBUM);
+            assert_eq!(Some(cover()), id("copper-two"), "another song's picture");
+
+            c58_paint_full(ctl, &one, true, 1_000);
+            assert_eq!(cover(), ALBUM, "drawn again by a Full");
+            c58_paint_full(ctl, &two, true, 1_500);
+            ctl.link_song_read(&id("copper-two").unwrap(), ALBUM);
+            c58_paint_full(ctl, &one, true, 2_000);
+            assert_eq!(c58_paint_summary_with(ctl, &one, "Copper Two", true, id("copper-two"), 2_500), SummaryOverFull::Moved { row: Some(0) });
+            assert_eq!(cover(), ALBUM, "under a summary that names a row");
+
+            // Words only: the song before, not among the rows.
+            c58_paint_full(ctl, &two, true, 3_000);
+            ctl.link_song_read(&id("copper-two").unwrap(), ALBUM);
+            let three = flow(c58_full("Copper Three", &[], 11));
+            c58_paint_full(ctl, &three, true, 3_500);
+            assert_eq!(c58_paint_summary_with(ctl, &three, "Copper Two", true, id("copper-two"), 4_000), SummaryOverFull::Moved { row: None });
+            assert_eq!(cover(), ALBUM, "under a summary with its words only");
+            let mut marked = player.get_track();
+            marked.album = "drawn once".into();
+            player.set_track(marked);
+            c58_paint_summary_with(ctl, &three, "Copper Two", true, id("copper-two"), 4_250);
+            assert_eq!(player.get_track().album.as_str(), "drawn once", "the same song drawn again at a further paint");
+
+            ctl.set_link_steering(false);
+            ctl.show_link_rest(None, None, SummaryOverFull::Not, None, RemotePlayerFacts::default(), 4_500, false, true);
+            c58_paint_full(ctl, &two, false, 5_000);
+            assert_eq!(Some(cover()), id("copper-two"), "kept after following ended");
         });
     }
 

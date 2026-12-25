@@ -60,6 +60,8 @@ struct Library {
     album: Vec<String>,
     /// Popular songs returned by `/rest/getTopSongs`.
     top_songs: Vec<String>,
+    /// The picture `/rest/getSong` names for a song, by its id (none: it names no picture).
+    covers: HashMap<String, String>,
     name: String,
     deleted: bool,
     /// Requests by path ("/rest/getStarred2"), counted.
@@ -137,7 +139,11 @@ impl Library {
             "/rest/getTopSongs" => Reply::Ok(format!(r#""topSongs":{{"song":[{}]}}"#, entries(&self.top_songs, false))),
             "/rest/getSong" => {
                 let liked = self.likes(id);
-                Reply::Ok(format!(r#""song":{}"#, entries(&[id.to_string()], liked)))
+                let mut song = entries(&[id.to_string()], liked);
+                if let Some(cover) = self.covers.get(id) {
+                    song.insert_str(1, &format!(r#""coverArt":"{cover}","#));
+                }
+                Reply::Ok(format!(r#""song":{song}"#))
             }
             "/rest/getSimilarSongs" => Reply::Ok(r#""similarSongs":{"song":[]}"#.into()),
             "/rest/ping" => Reply::Ok(String::new()),
@@ -3013,6 +3019,70 @@ fn on_bar(ctl: &Rc<Controller>, id: &str) {
     let player = ctl.ui.global::<ui::Player>();
     player.set_track_id(id.into());
     player.set_track(ctl.track_row(&song));
+}
+
+/// B6: this PC steers a phone that plays a flow. A song names its picture by its own id there,
+/// and the music server has none under a flow song's: the bar gets the one named by the reading
+/// already made for the heart, with no reading more. A reading that fails, or names no picture,
+/// leaves the bar as it is; a library song keeps the picture it has; and playing here, nothing.
+#[test]
+fn b6_steering_a_phone_that_plays_a_flow_shows_the_picture_its_heart_reading_names() {
+    const FLOW: &str = "flow-song:6f0d2f2e:81c0a9f8";
+    const NO_PICTURE: &str = "flow-song:6f0d2f2e:92d1ba09";
+    const ALBUM: &str = "album:release-group:0f3b1c2d";
+    let rig = Rig::new(&[], &[]);
+    let ctl = &rig.ctl;
+    rig.open(Route::Settings);
+    rig.settle();
+    rig.lib().covers = [(FLOW, ALBUM), ("birch", ALBUM)].map(|(id, cover)| (id.to_string(), cover.to_string())).into();
+    let player = ctl.ui.global::<ui::Player>();
+    let followed = |id: &str| {
+        on_bar(ctl, id);
+        let mut track = player.get_track();
+        track.cover = id.into();
+        player.set_track(track);
+    };
+    // One reading of the song `id` for its heart: the picture on the bar after it.
+    let read = |id: &str| {
+        rig.later(60_000);
+        followed(id);
+        let asked = rig.asked("/rest/getSong");
+        ctl.bar_heart_look();
+        rig.until("the bar's song read", |_| rig.asked("/rest/getSong") > asked);
+        rig.settle();
+        player.get_track().cover.to_string()
+    };
+    assert_eq!(read(FLOW), FLOW, "playing here");
+    ctl.set_link_steering(true);
+
+    // Refused, and then answered with an error page: as it was.
+    rig.hold("/rest/getSong", 1);
+    rig.later(60_000);
+    ctl.bar_heart_look();
+    let refused = rig.held("/rest/getSong");
+    rig.release(refused, Release::Refuse(70));
+    rig.settle();
+    assert_eq!(player.get_track().cover.as_str(), FLOW, "not on the server");
+    rig.hold("/rest/getSong", 1);
+    rig.later(60_000);
+    ctl.bar_heart_look();
+    let garbage = rig.held("/rest/getSong");
+    rig.release(garbage, Release::Garbage);
+    rig.settle();
+    assert_eq!(player.get_track().cover.as_str(), FLOW, "the reading failed");
+
+    // Read: its picture, by that one reading.
+    let asked = rig.asked("/rest/getSong");
+    rig.later(120_000);
+    ctl.bar_heart_look();
+    rig.until("the picture the reading names", |_| player.get_track().cover.as_str() == ALBUM);
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getSong"), asked + 1, "the heart's reading, and no other");
+    assert_eq!(player.get_track().title.as_str(), title(FLOW), "the rest of the row stands");
+
+    assert_eq!(read(NO_PICTURE), NO_PICTURE, "the server names no picture");
+    assert_eq!(read("birch"), "birch", "a library song has its picture under its own id");
+    ctl.set_link_steering(false);
 }
 
 /// The heart drawn on the row of `id` in the list on screen.
