@@ -4208,6 +4208,11 @@ mod tests {
             held.store(true, Ordering::SeqCst);
             bare.store(!found, Ordering::SeqCst);
             ctl.play_radio(named("A"), "");
+            // (Where there is no device to play to, the player says so, and it is paused: that comes first.)
+            ctl.engine.set_playing(false);
+            ctl.engine.let_go(Duration::from_secs(10));
+            while let Ok(job) = events.jobs.try_recv() { job(); }
+            ctl.playback.borrow_mut().playing = true;
             gone();
             while !ctl.playback.borrow().autoplay_resume {
                 assert_ne!(ctl.playback.borrow().current_token, 0, "stopped, with its radio on the way (found: {found})");
