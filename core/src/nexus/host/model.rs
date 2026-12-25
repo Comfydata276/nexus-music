@@ -156,7 +156,8 @@ struct Device {
     /// start, given up as a taker), and when.
     ended: Vec<(Act, Time)>,
     next: u64,
-    commands: VecDeque<Command>,
+    /// Commands sent to this device and not yet read by it, and when each was sent.
+    commands: VecDeque<(Command, Time)>,
     /// Commands admitted and not yet applied.
     admitted: VecDeque<Command>,
 }
@@ -199,6 +200,9 @@ pub(super) struct World {
     /// The reduced action set: no car, no pick from the list.
     reduced: bool,
 }
+
+/// How long a command may take to arrive (`press_age::ARRIVE_MS`).
+const COMMAND_ARRIVES_MS: Time = 12_000;
 
 fn device_id(i: usize) -> DeviceId {
     DeviceId::new(i as u64 + 1).unwrap()
@@ -629,10 +633,15 @@ impl World {
         }
     }
 
-    /// Admission, on the newest word.
+    fn send_command(&mut self, i: usize, command: Command) {
+        self.devices[i].commands.push_back((command, self.now));
+    }
+
+    /// Admission, on the newest word, of a command that is still in time. (What a command may
+    /// be given besides its twelve seconds is left out: the harness has it.)
     fn deliver_command(&mut self, i: usize) {
-        let Some(command) = self.devices[i].commands.pop_front() else { return };
-        if self.allowed(i, command) {
+        let Some((command, sent)) = self.devices[i].commands.pop_front() else { return };
+        if self.now - sent <= COMMAND_ARRIVES_MS && self.allowed(i, command) {
             self.devices[i].admitted.push_back(command);
         } else {
             self.command_lost(i);
@@ -774,18 +783,18 @@ impl World {
             }
             Action::Follower(i) => {
                 if let Some(host) = self.routed(i) {
-                    self.devices[host].commands.push_back(Command::Play);
+                    self.send_command(host, Command::Play);
                     self.expect(host, None);
                 }
             }
             Action::Pick(i, j) => match self.word_host(i) {
                 Some(None) => {
-                    self.devices[j].commands.push_back(Command::Start);
+                    self.send_command(j, Command::Start);
                     self.expect(j, None);
                 }
                 Some(Some(host)) if host == i && self.devices[i].act.is_some() => {
                     let paused = !self.devices[i].intends;
-                    self.devices[j].commands.push_back(Command::Adopt { from: i, paused });
+                    self.send_command(j, Command::Adopt { from: i, paused });
                     if !paused {
                         self.expect(j, None);
                     }
@@ -1201,6 +1210,30 @@ fn a_command_gives_way_only_to_a_word_that_saw_the_claim_before_it() {
     assert_eq!(world.check_at_rest(), Ok(()));
     world.settle(None).unwrap();
     assert_eq!(world.devices.iter().filter(|device| device.sounding).count(), 1);
+}
+
+/// L28f: a follower's Play waits at the paused host, which sleeps. Read in time it is carried
+/// out; read later it makes nothing, and nobody is expected to play.
+#[test]
+fn a_command_read_after_its_time_makes_nothing() {
+    use Action::*;
+    for (waited, carried_out) in [(0, true), (12_000, true), (12_001, false), (60_000, false)] {
+        let mut world = World::new("AP", Ages::Known);
+        world.apply(Press(0)).unwrap();
+        world.settle(None).unwrap();
+        world.apply(Pause(0)).unwrap();
+        world.settle(None).unwrap();
+        assert_eq!(world.expected, None);
+        world.apply(Follower(1)).unwrap();
+        assert_eq!(world.expected, Some((0, None)), "the phone's Play is sent to the PC");
+        world.apply(Advance(waited)).unwrap();
+        world.apply(DeliverCommand(0)).unwrap();
+        assert_eq!(world.devices[0].admitted.len(), usize::from(carried_out), "read after {waited} ms");
+        assert_eq!(world.expected.is_some(), carried_out);
+        world.settle(None).unwrap();
+        assert_eq!(world.devices[0].sounding, carried_out, "read after {waited} ms");
+        assert_eq!(world.check_at_rest(), Ok(()));
+    }
 }
 
 /// Replay a sequence, skipping actions that are not enabled; the first failure, if any.
