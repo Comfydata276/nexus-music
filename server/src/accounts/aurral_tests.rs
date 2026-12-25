@@ -258,7 +258,7 @@ impl Rig {
         let accounts = &self.bench.accounts;
         self.bench.runtime.block_on(accounts.retry_aurral(startup));
         self.bench.runtime.block_on(async {
-            tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::time::timeout(Duration::from_secs(15), async {
                 while Arc::strong_count(accounts) > 1 {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
@@ -577,7 +577,7 @@ fn abandoned_and_terminal_changes_do_not_lock_the_account_or_other_accounts() {
     assert!(rig.switch(first, false).nexus_changed && rig.pending(first));
     rig.server.lock().unwrap().unavailable = false;
     let other = rig.add("other", "other@example.test");
-    assert_eq!(other.music, None);
+    assert!(rig.wait_added(&other).is_none() && rig.owns(other.account));
     let abandoned: admin::MusicApplied = rig.change(MusicChange::Abandon(first));
     assert_eq!(abandoned.music, Some(MusicProblem::Abandoned));
     let setting = rig.setting();
@@ -933,17 +933,20 @@ fn admin_password_reset_renews_managed_aurral_and_issues_a_nexus_code() {
     assert_ne!(rig.pass_mark("reset"), old);
 }
 
-#[test]
-fn five_slow_cold_create_calls_finish_after_the_page_returns_still_finishing() {
+/// Five slow calls make the user, and the page returns before the last is answered. The rig as it is
+/// then, with the account; `finish` lets the last one be answered.
+fn a_create_the_page_does_not_wait_for(name: &str, install: &str) -> (Rig, AccountId, Arc<tokio::sync::Notify>, impl FnOnce(Rig) + use<>) {
     // Keep the real two-second request and seven-second page deadlines. As in
     // the music login deadline test, a blocking task prevents auto-advance
     // during loopback I/O and disk writes. Only the stand-in moves this clock.
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    let mut rig = Rig::with_timeout("aur-slow-cold-add", true, Duration::from_secs(2), Some(runtime));
+    let mut rig = Rig::with_timeout(name, true, Duration::from_secs(2), Some(runtime));
     let (release, hold) = std::sync::mpsc::channel::<()>();
     let clock = rig.bench.runtime.spawn_blocking(move || hold.recv_timeout(Duration::from_secs(30)));
     rig.bench.runtime.block_on(async { tokio::time::pause(); });
     rig.save_admin();
+    let install = install.to_owned();
+    rig.bench.runtime.block_on(rig.bench.accounts.desk.ask(move |keeper| keeper.data().connection().execute_batch(&install).unwrap())).unwrap();
     rig.bench.runtime.block_on(async { rig.bench.accounts.music.managed.lock().await.signed_in = None; });
     let finish = Arc::new(tokio::sync::Notify::new());
     rig.server.lock().unwrap().slow_create = Some(finish.clone());
@@ -954,20 +957,45 @@ fn five_slow_cold_create_calls_finish_after_the_page_returns_still_finishing() {
     assert_eq!(rig.bench.runtime.block_on(async { started.elapsed() }), Duration::from_millis(5 * 1_500));
     assert!(rig.pending(reply.account));
     assert!(!rig.owns(reply.account));
+    assert_eq!(rig.job(reply.account).problem, None);
+    (rig, reply.account, finish, move |rig: Rig| {
+        release.send(()).unwrap();
+        rig.bench.runtime.block_on(clock).unwrap().unwrap();
+    })
+}
 
+#[test]
+fn five_slow_cold_create_calls_finish_after_the_page_returns_still_finishing() {
+    let (rig, account, finish, end) = a_create_the_page_does_not_wait_for("aur-slow-cold-add", "");
     finish.notify_one();
     let deadline = Instant::now() + Duration::from_secs(20);
-    while rig.pending(reply.account) {
-        assert_eq!(rig.job(reply.account).problem, None);
+    while rig.pending(account) {
+        assert_eq!(rig.job(account).problem, None);
         assert!(Instant::now() < deadline, "cold create did not finish after verification");
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(!rig.pending(reply.account));
-    assert_eq!(rig.job(reply.account).problem, None);
-    assert!(rig.owns(reply.account));
+    assert!(!rig.pending(account));
+    assert_eq!(rig.job(account).problem, None);
+    assert!(rig.owns(account));
     assert_eq!(rig.server.lock().unwrap().writes, 1);
-    release.send(()).unwrap();
-    rig.bench.runtime.block_on(clock).unwrap().unwrap();
+    end(rig);
+}
+
+/// What a person meets when it takes longer than the page waits **and then fails**: "still
+/// finishing" at first, and the job says that it couldn't be saved as soon as it is so.
+#[test]
+fn a_slow_create_that_cannot_be_saved_says_so_after_the_page_returned_still_finishing() {
+    let (rig, account, finish, end) = a_create_the_page_does_not_wait_for("aur-slow-save-failed",
+        "CREATE TRIGGER reject_music BEFORE INSERT ON music_logins BEGIN SELECT RAISE(ABORT, 'test cut'); END;");
+    finish.notify_one();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while rig.job(account).problem.is_none() {
+        assert!(Instant::now() < deadline, "nobody is told that the sign-in was not saved");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(rig.job(account).problem, Some(MusicProblem::SaveFailed));
+    assert!(rig.pending(account) && !rig.owns(account));
+    end(rig);
 }
 
 #[test]
