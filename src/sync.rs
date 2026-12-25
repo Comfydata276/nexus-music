@@ -158,12 +158,18 @@ impl Controller {
     /// and what it touches (`ways`), and this is called for the ones a person chose that
     /// touch what a saved queue holds: a row played, a song queued, moved or removed, the
     /// queue cleared or jumped in, Play, Pause, Next, Previous, a seek, shuffle; from the
-    /// window, the tray, the taskbar, the mini player, the media keys, a guest in a jam,
-    /// or another of the person's devices. What the app does by itself claims nothing.
+    /// window, the tray, the taskbar, the mini player, the media keys or a guest in a jam.
+    /// What the app does by itself claims nothing, nor, where the queue is shared, does a
+    /// press on another of the person's devices; but for a queue put in or started from there
+    /// (`queue_from_elsewhere`).
     pub(crate) fn claim_queue(&self, press: PlayerPress) {
         if self.shared_enabled().is_some() && !press.claims_shared_queue() {
             return;
         }
+        self.own_queue();
+    }
+
+    pub(crate) fn own_queue(&self) {
         self.queue_stamp.set(chrono::Utc::now().timestamp());
         self.queue_owner.claimed();
         self.shared_queue_press(self.queue_stamp.get());

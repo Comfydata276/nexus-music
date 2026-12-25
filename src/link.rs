@@ -14,7 +14,7 @@ use nexus_core::link::{
     bind::MarkedPeer,
     command::{Command, SourceList},
     device::{AskId, Brief, Carried, HostRow, HostView, LiveDevice, OfferPlay, LiveEffect, LiveFacts, PressFailure, PressRefusalReason, PressResult, RemotePlayerFacts, LivePeer, LivePlayer, LiveTurn, Ready, SteeringFullDelay, SteeringSummary, SummaryOverFull, KeptFull, WindowClock},
-    host::{Heard, Pressed, Route, Rule as HostRule, Shown},
+    host::{Asked, Heard, Pressed, Route, Rule as HostRule, Shown},
     message::{Against, Entry, Full, Handed, LiveAsk, SoundSample, Want, Why},
     news::News,
     moving::{InstalledMark, MarkKey, MarkResult, MarkRequest, PlayerVersion},
@@ -180,6 +180,9 @@ pub(crate) struct Link {
     mark: RefCell<Option<MarkAttempt>>,
     lookup: Cell<bool>,
     applying_continue: Cell<bool>,
+    /// What is being carried out is a `start`: this PC tapped in another device's list, with
+    /// nobody playing.
+    starting: Cell<bool>,
     news: RefCell<News>,
     telling: RefCell<VecDeque<LivePeer>>,
     pub(crate) host: HostDrive,
@@ -296,6 +299,7 @@ impl Link {
             mark: RefCell::default(),
             lookup: Cell::new(false),
             applying_continue: Cell::new(false),
+            starting: Cell::new(false),
             news: RefCell::default(),
             telling: RefCell::default(),
             host: HostDrive::default(),
@@ -760,10 +764,15 @@ impl Controller {
     fn link_finish(self: &Rc<Self>, id: AskId, purpose: Find, songs: Songs) {
         self.link.applying_continue.set(matches!(purpose, Find::Pull) && self.shared_queue_continuing() == Some(id.nonce));
         let effects = self.link_with(&songs, |device, turn| match purpose {
-            Find::Add | Find::Adopt => device.finish(id, &songs, &[], turn),
+            Find::Add | Find::Adopt => {
+                // (Core hands a `start` on as a Play. With nobody the host it lets nothing else by.)
+                self.link.starting.set(device.host_rule().is_some_and(|rule| rule.admits(Asked::Start).is_ok()));
+                device.finish(id, &songs, &[], turn)
+            }
             Find::Pull => device.finish_pull(id, &songs, turn),
         });
         self.link.applying_continue.set(false);
+        self.link.starting.set(false);
         if let Some(effects) = effects {
             self.link_effects(effects);
         }
@@ -2490,7 +2499,12 @@ impl LivePlayer for Player<'_> {
         }
         let _choice = ctl.begin_player_action(who, true);
         match (command, ready) {
-            (Command::Play, _) => ctl.set_playing_here(true),
+            (Command::Play, _) => {
+                if ctl.link.starting.get() {
+                    ctl.queue_from_elsewhere();
+                }
+                ctl.set_playing_here(true);
+            }
             (Command::Pause | Command::Moved, _) => ctl.set_playing_here(false),
             (Command::Next, _) => ctl.next_track_here(),
             (Command::Previous, _) => ctl.previous_track_here(),

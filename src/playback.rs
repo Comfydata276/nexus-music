@@ -3216,6 +3216,9 @@ impl Controller {
             return;
         }
         let _choice = self.way_in(Who::Here, What::Playing);
+        if self.ways.whose() == Some(Who::Elsewhere) {
+            self.queue_from_elsewhere();
+        }
         self.replace_queue_at(songs, start, position, queued, context);
         self.playback.borrow_mut().link_source = list;
         self.sync_playing();

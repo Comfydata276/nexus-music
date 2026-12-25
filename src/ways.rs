@@ -124,6 +124,18 @@ impl Controller {
             self.claim_queue(press);
         }
     }
+
+    /// Another of the person's devices put a whole queue in this PC's player (music moved
+    /// here, a song tapped there), or started the queue it holds: it is this PC's own from
+    /// now, whoever chose it. Its other presses claim nothing (`claims_shared_queue`).
+    /// Without this a queue handed on before stays marked so, and nothing of it is saved until
+    /// something is pressed here.
+    pub(crate) fn queue_from_elsewhere(&self) {
+        self.link_clear_mark();
+        self.own_queue();
+        // (The minute's save is not begun for a queue that was marked as the app started.)
+        crate::controller::post(|ctl| ctl.resume_shared_queue_if_running());
+    }
 }
 
 #[cfg(test)]
