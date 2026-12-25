@@ -2774,8 +2774,15 @@ impl Controller {
         self.load_library();
     }
 
-    /// The server no longer has the song `id`.
-    pub(crate) fn library_lost(self: &Rc<Self>, _id: &str) {}
+    /// The server no longer has the song `id`. If this PC's copy of the library lists it, search and
+    /// pages would offer it again and again: the copy is read again if the server has changed since.
+    pub(crate) fn library_lost(self: &Rc<Self>, id: &str) {
+        if !crate::search::current().is_some_and(|index| index.library.songs.iter().any(|song| song.id == id)) { return; }
+        let mut reads = self.library_reads.get();
+        reads.wrong = true;
+        self.library_reads.set(reads);
+        self.load_library();
+    }
 
     pub(crate) fn load_library_at(self: &Rc<Self>, now: u64) {
         let (Some(client), Some(dir)) = (self.client(), self.pages_dir()) else { return };
@@ -2786,7 +2793,8 @@ impl Controller {
         let online = !self.is_offline();
         // Songs that may be downloads under a new id: only a copy read from now on can tell.
         let waited = self.downloads.borrow().wait_for_library();
-        let later = self.library_reads.get().wait(now).is_some();
+        let reads = self.library_reads.get();
+        let later = reads.wait(now).is_some();
         self.api_pool.spawn(move || {
             let _ = std::fs::create_dir_all(&dir);
             let file = config::library_file(&dir);
@@ -2803,7 +2811,7 @@ impl Controller {
                     });
                 }
             }
-            let renew = || crate::search::renew(&client, crate::search::current().as_ref().map(|index| &index.library), !waited.is_empty(), later, false);
+            let renew = || crate::search::renew(&client, crate::search::current().as_ref().map(|index| &index.library), !waited.is_empty(), later, reads.wrong);
             let looked = if online { renew() } else { crate::search::Looked::Unsure };
             let put_off = matches!(looked, crate::search::Looked::Later);
             // What was found out of it, if anything: whether it was read.

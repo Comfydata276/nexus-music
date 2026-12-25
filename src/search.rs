@@ -173,7 +173,7 @@ impl Reads {
     pub fn looked(&mut self, began: u64, new: bool) {
         // (That look may have begun before what was pressed came: then the next change is read at once.)
         if new && self.looked { self.last = (!self.wanted).then_some(began); }
-        (self.looked, self.wanted) = (true, false);
+        (self.looked, self.wanted, self.wrong) = (true, false, false);
     }
 
     /// Somebody waits for it: it is read at once.
@@ -183,9 +183,9 @@ impl Reads {
 }
 
 /// Looks at the server's library, and fetches a new copy if `current`, the one in use, is out
-/// of date, or there is none; `anew`: in any case; `later`: only if there is none. Not while the server
-/// is scanning: half a library is no use.
-pub fn renew(client: &Client, current: Option<&Library>, anew: bool, later: bool, _wrong: bool) -> Looked {
+/// of date, or there is none; `anew`: in any case; `later`: only if there is none; `wrong`: at any
+/// change, as it lists a song that is gone. Not while the server is scanning: half a library is no use.
+pub fn renew(client: &Client, current: Option<&Library>, anew: bool, later: bool, wrong: bool) -> Looked {
     let Ok((stamp, scanning)) = client.library_stamp() else { return Looked::Unsure };
     let look = match current {
         _ if scanning => Look::Wait,
@@ -193,6 +193,9 @@ pub fn renew(client: &Client, current: Option<&Library>, anew: bool, later: bool
         _ => Look::Fetch,
     };
     match look {
+        // (Another id for a song moves the time alone, which else is left for an hour.)
+        Look::Same if wrong && !later && current.is_some_and(|library| library.stamp != stamp) =>
+            Library::fetch(client, stamp).map_or(Looked::Unsure, |(library, whole)| Looked::New(library, whole)),
         Look::Fetch if later && !anew && current.is_some() => Looked::Later,
         Look::Fetch => Library::fetch(client, stamp).map_or(Looked::Unsure, |(library, whole)| Looked::New(library, whole)),
         // (A change can wait for its hour, and the copy is in use until then.)

@@ -2061,14 +2061,18 @@ impl Controller {
             });
             return;
         }
-        let title = song.title.clone();
+        let (id, title) = (song.id.clone(), song.title.clone());
         self.ping_music(
             move |ctl, answer| {
                 if ctl.playback.borrow().current_token != token {
                     return;
                 }
                 match answer {
-                    Ok(_) | Err(ApiError::Server { .. }) => ctl.pass_over(&title, &message, shape, shape == FaultShape::Unavailable),
+                    Ok(_) | Err(ApiError::Server { .. }) => {
+                        let gone = shape == FaultShape::Unavailable;
+                        if gone { ctl.library_lost(&id); }
+                        ctl.pass_over(&title, &message, shape, gone);
+                    }
                     Err(ApiError::Busy(seconds)) => ctl.wait_for_the_server(Duration::from_secs(seconds)),
                     Err(error) => {
                         diagnostics::music_connection_failed(&error);
