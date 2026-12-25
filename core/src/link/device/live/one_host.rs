@@ -823,7 +823,10 @@ impl LiveDevice {
                 format!("{} can't be started from here. Open Nexus Music there and try again.", peer.name)
             }
         });
-        *side.trouble.borrow_mut() = Some(PressNotice { press, notice, words, tapped, since_ms: None });
+        // A song named here goes first; a plain Play keeps the one already offered in place of
+        // this host.
+        let kept = side.trouble.borrow().as_ref().filter(|shown| shown.notice.host == notice.host).and_then(|shown| shown.tapped.clone());
+        *side.trouble.borrow_mut() = Some(PressNotice { press, notice, words, tapped: tapped.or(kept), since_ms: None });
         true
     }
 
