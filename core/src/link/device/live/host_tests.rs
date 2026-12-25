@@ -2490,6 +2490,29 @@ fn two_starts_say_nothing_more_once_the_offer_is_taken() {
     }
 }
 
+/// The same with the second tap made while the first's words are up, and the offer taken before
+/// it has words of its own: it goes unsent, and its end counts as told.
+#[test]
+fn a_second_start_without_words_yet_says_nothing_once_the_offer_is_taken() {
+    let (_, mut follower, _) = silent_host(&phone(), &pc());
+    let tap = |follower: &mut Node, at: u64, number: u8| follower.turn(at, |device, turn|
+        device.play(&["lake".into(), "moor".into()], 0, "Evening", nonce(number), turn)).unwrap();
+    assert!(sends(&tap(&mut follower, NOW, 204)).iter().any(|frame| frame.nonce == nonce(204)));
+    follower.turn(NOW + 5_000, |device, turn| device.poll(None, turn));
+    assert!(sends(&tap(&mut follower, NOW + 6_000, 205)).is_empty(), "waits behind the first");
+    follower.device.take_press_outcomes();
+    assert_eq!(follower.device.host_trouble_press(), Some(nonce(204)), "the words are still the first's");
+    assert!(follower.turn(NOW + 8_000, |device, turn| device.host_take_offer(turn.now_ms)).is_some(), "the offer stands");
+    let ends = follower.device.take_press_outcomes();
+    assert!(matches!(&ends[..], [LiveEffect::PressRefused { nonce: ended, announced: true, .. }] if *ended == nonce(205)), "{ends:?}");
+    let mut after = Vec::new();
+    for at in (NOW + 8_000..=NOW + 40_000).step_by(500) {
+        assert_eq!(follower.device.host_view(at, &|_, _| true).unwrap().trouble, "", "at {at}");
+        after.extend(follower.turn(at, |device, turn| device.poll(None, turn)));
+    }
+    assert!(!after.iter().any(|effect| matches!(effect, LiveEffect::Say(_) | LiveEffect::PressNotice(_))), "{after:?}");
+}
+
 #[test]
 fn s37_review_not_host_does_not_claim_the_recipient_lost_the_seat() {
     let other = second_pc();
