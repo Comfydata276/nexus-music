@@ -101,6 +101,12 @@ pub fn artist_mbid(artist: &str) -> Option<Mbid> {
     Mbid::new(artist.strip_prefix("artist:mbid:")?)
 }
 
+/// Whether an artist's id is only their name: what Aurral gives for a song it has without the
+/// artist's MusicBrainz id, such as a flow's song or one without tags.
+pub fn artist_is_only_a_name(artist: &str) -> bool {
+    artist.starts_with("artist:name:")
+}
+
 /// The id an artist has in a library that knows their MusicBrainz id: the other way round.
 pub fn of_artist(artist: &Mbid) -> String {
     format!("artist:mbid:{}", artist.as_str())

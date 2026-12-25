@@ -41,6 +41,13 @@ pub(crate) struct Live {
     pub access: Access,
     pub recording: december::RecordingState,
     pub december_epoch: u64,
+    pub december: december::Policy,
+}
+
+/// The December entry as this build offers it: not at all, as core says for 1.x. The tests of the
+/// page read it all the same.
+pub(crate) fn december_policy() -> december::Policy {
+    december::Policy { offered: cfg!(test), ..Default::default() }
 }
 
 impl Live {
@@ -50,7 +57,7 @@ impl Live {
             signed_in: true, verified: a.session.verified, offline: a.session.offline,
             stats_lookback: a.overview && a.lookback,
         }, if a.held { december::HistoryState::Held } else { december::HistoryState::Open },
-        self.recording, december::Policy::default())
+        self.recording, self.december)
     }
 }
 

@@ -714,6 +714,7 @@ pub(crate) fn december_fixture() -> reads::Live {
             overview: true, lookback: true, held: false,
         },
         recording: events::december::RecordingState::On, december_epoch: 1,
+        december: reads::december_policy(),
     }
 }
 

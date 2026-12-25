@@ -10,7 +10,7 @@ use chrono::{DateTime, Datelike, Days, Months, NaiveDate, Offset, TimeZone};
 use serde::Serialize;
 use serde_json::value::RawValue;
 
-use super::plays::{LocalMoment, Play, Source};
+use super::plays::{ArtistCredit, LocalMoment, Play, Source};
 use super::{
     GENRES_MAX, GENRE_CHARS, PLAY_MAX_MS, TEXT_CHARS, TIME_MAX_MS, clean_text,
     disallowed_display_char,
@@ -536,6 +536,48 @@ fn album_artist_label(play: &Play) -> String {
     }
 }
 
+/// Whose a name is, among the artists credited on the counted plays: the one artist with an id of
+/// that name. An id that is only the name ([`crate::ids::artist_is_only_a_name`]) is an artist of
+/// its own only where nobody else has the name.
+#[derive(Default)]
+struct NameOwners<'a> {
+    known: HashMap<String, Option<(&'a str, &'a str)>>,
+    only_names: HashMap<String, Option<(&'a str, &'a str)>>,
+}
+
+impl<'a> NameOwners<'a> {
+    fn credited(&mut self, credit: &'a ArtistCredit) {
+        let name = norm_name(&credit.name);
+        if name.is_empty() {
+            return;
+        }
+        let owners =
+            if crate::ids::artist_is_only_a_name(&credit.id) { &mut self.only_names } else { &mut self.known };
+        owners
+            .entry(name)
+            .and_modify(|existing| match existing {
+                Some((id, name)) if *id == credit.id.as_str() => *name = credit.name.as_str(),
+                _ => *existing = None,
+            })
+            .or_insert(Some((credit.id.as_str(), credit.name.as_str())));
+    }
+
+    /// The id and the spelling an older play goes by, which has only the name.
+    fn of_name(&self, name: &str) -> Option<(&'a str, &'a str)> {
+        let name = norm_name(name);
+        *self.known.get(&name).or_else(|| self.only_names.get(&name))?
+    }
+
+    /// The id a credit counts under.
+    fn of_credit(&self, credit: &'a ArtistCredit) -> &'a str {
+        let id = credit.id.as_str();
+        if !crate::ids::artist_is_only_a_name(id) {
+            return id;
+        }
+        self.known.get(&norm_name(&credit.name)).copied().flatten().map_or(id, |(known, _)| known)
+    }
+}
+
 /// Count look-back figures over assembled plays for `query`.
 ///
 /// `account_fallback_offset_min`: when `Some`, supplies the account's most-recorded offset
@@ -575,7 +617,7 @@ pub fn tally(
     // Pass A: filter to counted plays in the window and collect unique recap artist/album IDs
     // so old-form plays fold into a recap ID ONLY on an exact, unique normalized-name match.
     let mut counted_plays: Vec<(&Play, LocalMoment, LocalDate, bool)> = Vec::new();
-    let mut artist_name_to_id: HashMap<String, Option<(&str, &str)>> = HashMap::new();
+    let mut name_owners = NameOwners::default();
     let mut album_key_to_id: HashMap<(String, String), Option<(&str, &str, String)>> = HashMap::new();
 
     for idx in order {
@@ -609,19 +651,7 @@ pub fn tally(
         }
 
         for credit in &play.artists {
-            let key = norm_name(&credit.name);
-            if key.is_empty() {
-                continue;
-            }
-            artist_name_to_id
-                .entry(key)
-                .and_modify(|existing| match existing {
-                    Some((id, name)) if *id == credit.id.as_str() => {
-                        *name = credit.name.as_str();
-                    }
-                    _ => *existing = None,
-                })
-                .or_insert(Some((credit.id.as_str(), credit.name.as_str())));
+            name_owners.credited(credit);
         }
         if let Some(album_id) = play.album_id.as_deref() {
             let alb_norm = norm_name(&play.album);
@@ -709,14 +739,15 @@ pub fn tally(
         if !play.artists.is_empty() {
             let mut seen_ids: Vec<&str> = Vec::with_capacity(play.artists.len());
             for credit in &play.artists {
-                if seen_ids.contains(&credit.id.as_str()) {
+                let id = name_owners.of_credit(credit);
+                if seen_ids.contains(&id) {
                     continue;
                 }
-                seen_ids.push(credit.id.as_str());
+                seen_ids.push(id);
                 let entry = artists
-                    .entry(ArtistBucketKey::Id(credit.id.as_str()))
+                    .entry(ArtistBucketKey::Id(id))
                     .or_insert_with(|| Rank {
-                        key: credit.id.clone(),
+                        key: id.to_owned(),
                         name: credit.name.clone(),
                         detail: String::new(),
                         album: String::new(),
@@ -728,12 +759,12 @@ pub fn tally(
                 entry.heard_ms = entry.heard_ms.saturating_add(play_heard);
             }
         } else if !play.artist.is_empty() {
-            if let Some(Some((unique_id, canonical_name))) = artist_name_to_id.get(&norm_name(&play.artist)) {
+            if let Some((unique_id, canonical_name)) = name_owners.of_name(&play.artist) {
                 let entry = artists
-                    .entry(ArtistBucketKey::Id(*unique_id))
+                    .entry(ArtistBucketKey::Id(unique_id))
                     .or_insert_with(|| Rank {
-                        key: (*unique_id).to_owned(),
-                        name: (*canonical_name).to_owned(),
+                        key: unique_id.to_owned(),
+                        name: canonical_name.to_owned(),
                         detail: String::new(),
                         album: String::new(),
                         plays: 0,

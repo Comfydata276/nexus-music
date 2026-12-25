@@ -206,6 +206,22 @@ fn december_entry_on_every_period_without_prefetch() {
 }
 
 #[test]
+fn december_has_no_entry_as_1_x_offers_it() {
+    run(|win, live| {
+        let ctl = &win.ctl;
+        let live = Live { december: core_page::Policy::default(), ..live };
+        for period in [0, 1, 2, 3, 2023] {
+            ctl.open_stats_fixture(period);
+            for at in [noon() - chrono::Duration::seconds(1), noon(), noon() + chrono::Duration::days(400)] {
+                listening::december_changed(ctl, Some(live), at);
+                assert!(ctl.ui.global::<ui::View>().get_december_entry().is_empty());
+                assert!(listening::next_wake(live, at) > at.timestamp_millis() as u64);
+            }
+        }
+    });
+}
+
+#[test]
 fn december_opens_at_noon_and_rekeys_at_midnight() {
     run(|win, live| {
         let ctl = &win.ctl;

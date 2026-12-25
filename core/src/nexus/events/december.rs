@@ -81,6 +81,9 @@ pub fn query(offset_min: i16) -> Query {
 /// Each default is one field so flipping a decision is a one-line change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Policy {
+    /// Offer the entry at all. Off in 1.x: its server starts empty, and these pages are of
+    /// December 2026 alone. The pages stay for a later year's to grow from.
+    pub offered: bool,
     /// Offer the entry to accounts whose detailed recording is off or not yet accepted.
     pub show_when_recording_off: bool,
     /// Automatically remove the entry after 31 January 2027 (viewer's local clock).
@@ -92,6 +95,7 @@ pub struct Policy {
 impl Default for Policy {
     fn default() -> Self {
         Self {
+            offered: false,
             show_when_recording_off: false,
             close_after_january: false,
             show_longest_run: false,
@@ -469,7 +473,8 @@ pub fn entry<T: TimeZone>(
     recording: RecordingState,
     policy: Policy,
 ) -> EntryDecision {
-    if !session.signed_in
+    if !policy.offered
+        || !session.signed_in
         || !session.verified
         || session.offline
         || !session.stats_lookback
@@ -2338,7 +2343,7 @@ mod view_tests {
     fn off_never_changes_the_notice() {
         let open_at = rfc3339("2027-01-05T09:00:00+10:00");
         let eligible = EntrySession::eligible();
-        let allow_off = Policy { show_when_recording_off: true, ..Policy::default() };
+        let allow_off = Policy { show_when_recording_off: true, ..OFFERED };
 
         // Ineligible session states or held history always hide the entry.
         for bad in [
@@ -2359,7 +2364,7 @@ mod view_tests {
 
         // Pending switch-off and unconfirmed choice state are ALWAYS hidden regardless of policy.
         for state in [RecordingState::SwitchingOff, RecordingState::Unknown] {
-            for policy in [Policy::default(), allow_off] {
+            for policy in [OFFERED, allow_off] {
                 assert_eq!(
                     entry(&open_at, eligible, HistoryState::Open, state, policy),
                     EntryDecision::Hidden { next_boundary_ms: None }
@@ -2369,7 +2374,7 @@ mod view_tests {
 
         // Default policy hides Off and NotAccepted.
         assert_eq!(
-            entry(&open_at, eligible, HistoryState::Open, RecordingState::Off, Policy::default()),
+            entry(&open_at, eligible, HistoryState::Open, RecordingState::Off, OFFERED),
             EntryDecision::Hidden { next_boundary_ms: None }
         );
         assert_eq!(
@@ -2378,7 +2383,7 @@ mod view_tests {
                 eligible,
                 HistoryState::Open,
                 RecordingState::NotAccepted,
-                Policy::default()
+                OFFERED
             ),
             EntryDecision::Hidden { next_boundary_ms: None }
         );
@@ -2425,7 +2430,7 @@ mod view_tests {
     #[test]
     fn window_uses_viewer_clock() {
         let eligible = EntrySession::eligible();
-        let policy = Policy::default();
+        let policy = OFFERED;
 
         // Same UTC instant 2027-01-02T02:00:00Z: noon in Brisbane (+10), 2am in UTC, 6pm Jan 1 in LA (-8).
         let brisbane_open = rfc3339("2027-01-02T12:00:00+10:00");
@@ -2466,7 +2471,7 @@ mod view_tests {
         );
 
         // With January closing enabled, expiry also follows the viewer's local clock.
-        let closing = Policy { close_after_january: true, ..Policy::default() };
+        let closing = Policy { close_after_january: true, ..OFFERED };
         let last_sec_jan = rfc3339("2027-01-31T23:59:59+10:00");
         let feb_brisbane = rfc3339("2027-02-01T00:00:00+10:00");
         let same_utc_honolulu = rfc3339("2027-01-31T04:00:00-10:00");
@@ -2713,6 +2718,14 @@ mod view_tests {
         assert_eq!(got, expected);
     }
 
+    /// The entry's own rules, for a server that has a December 2026.
+    const OFFERED: Policy = Policy {
+        offered: true,
+        show_when_recording_off: false,
+        close_after_january: false,
+        show_longest_run: false,
+    };
+
     /// A 1.x server starts empty, so it has no December 2026 to show: whoever asks, and whenever.
     #[test]
     fn december_2026_is_not_offered_on_1_x() {
@@ -2733,11 +2746,13 @@ mod view_tests {
         assert_eq!(
             default,
             Policy {
+                offered: false,
                 show_when_recording_off: false,
                 close_after_january: false,
                 show_longest_run: false,
             }
         );
+        let default = Policy { offered: true, ..default };
 
         let eligible = EntrySession::eligible();
         let feb = rfc3339("2027-02-01T00:00:00+10:00");
@@ -2886,14 +2901,14 @@ mod view_tests {
             EntrySession::eligible(),
             HistoryState::Open,
             RecordingState::On,
-            Policy { close_after_january: true, ..Policy::default() },
+            Policy { close_after_january: true, ..OFFERED },
         );
         let hidden = entry(
             &rfc3339("2027-01-02T11:59:59+10:00"),
             EntrySession::eligible(),
             HistoryState::Open,
             RecordingState::On,
-            Policy::default(),
+            OFFERED,
         );
         for decision in [shown, hidden] {
             let encoded = serde_json::to_string(&decision).unwrap();

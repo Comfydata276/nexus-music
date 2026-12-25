@@ -238,7 +238,8 @@ fn read_access(machine: &Machine) -> Option<Live> {
         session, held: client.held_status().is_some(),
         overview: client.stats_overview_supported(), lookback: client.stats_lookback_supported(),
     };
-    Some(Live { access, recording: client.december_recording(), december_epoch: machine.december_epoch })
+    Some(Live { access, recording: client.december_recording(), december_epoch: machine.december_epoch,
+        december: crate::listening::reads::december_policy() })
 }
 
 pub(crate) fn with_stats_access<T>(check: impl FnOnce(Option<Live>) -> T) -> T {

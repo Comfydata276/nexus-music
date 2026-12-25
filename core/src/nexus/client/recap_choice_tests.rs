@@ -1298,7 +1298,7 @@ fn december_recording_stays_switching_off_if_choices_disappear_after_cut_write()
     };
 
     let open_at = DateTime::parse_from_rfc3339("2027-01-05T09:00:00+10:00").unwrap();
-    let allow_off = Policy { show_when_recording_off: true, ..Policy::default() };
+    let allow_off = Policy { offered: true, show_when_recording_off: true, ..Policy::default() };
     let notice_only_hello = || {
         hello_from(
             backend(),

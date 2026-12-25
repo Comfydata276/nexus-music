@@ -38,7 +38,7 @@ pub const RECAP_ONCE_BODY: &str = concat!(
     "so it can make you a yearly recap. It starts when you press OK. Press Switch off to leave it off. Later, recaps will be able to show ",
     "how your listening compares with other people on this server, by name; you can leave comparisons in Settings, ",
     "About. You can switch this off at any time in Settings, About. Switching off keeps what was already recorded ",
-    "until you use Delete my listening data.",
+    "until you use Delete history in Settings.",
 );
 /// Its buttons. OK and Switch off settle it; Read what is recorded opens the existing text of
 /// what is recorded and settles nothing.
@@ -49,7 +49,7 @@ pub const RECAP_ONCE_READ: &str = "Read what is recorded";
 pub const RECAP_RECORDING_ROW: &str = "Yearly recap recording";
 pub const RECAP_RECORDING_ON: &str = "On";
 pub const RECAP_RECORDING_OFF: &str = "Off";
-pub const RECAP_RECORDING_LINE: &str = "Off stops the detailed record for your yearly recap. Your plays still count in Your stats, and what was already recorded is kept until you use Delete my listening data.";
+pub const RECAP_RECORDING_LINE: &str = "Off stops the detailed record for your yearly recap. Your plays still count in Your stats, and what was already recorded is kept until you use Delete history in Settings.";
 /// A2: Settings, About: the comparisons switch, shown only while recording is on.
 pub const RECAP_COMPARISONS_ROW: &str = "Include me in comparisons";
 /// A2: under the recording switch while its state is not known yet: being read, or Offline

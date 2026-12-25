@@ -22,6 +22,7 @@ use super::{TEXT_CHARS, december};
 use crate::nexus::account::{
     self, AccountId, Name, Reply, ReplyResult, RequestHead, SMALL_REQUEST_MAX_BYTES,
 };
+use crate::ids::artist_is_only_a_name;
 use crate::nexus::wire::{self, BadMessage, Fields, Value, WireBody};
 
 /// The most an answer may take, with everything around it.
@@ -294,6 +295,9 @@ fn count(person: &Person<'_>, period: Period, common_offset_min: i16) -> Option<
         for credit in &play.artists {
             credits.entry(&credit.id).or_insert(&credit.name);
         }
+        let known: Vec<String> =
+            credits.iter().filter(|(id, _)| !artist_is_only_a_name(id)).map(|(_, name)| norm_name(name)).collect();
+        credits.retain(|id, name| !artist_is_only_a_name(id) || !known.contains(&norm_name(name)));
         let share = WHOLE_PLAY / (credits.len().max(1) as u128);
         let credit_play = |artist: &mut ArtistCount, spelling: &str| {
             artist.plays += 1;
@@ -382,7 +386,11 @@ pub fn compared(people: &[Person<'_>], period: Period) -> Counted {
                 .enumerate()
                 .filter(|(_, (_, name))| !name.trim().is_empty())
                 .map(|(place, (id, name))| {
-                    let key = if id.is_empty() { artist_key(&norm_name(&name), &owners) } else { ArtistKey::Id(id) };
+                    let key = if id.is_empty() {
+                        artist_key(&norm_name(&name), &owners)
+                    } else {
+                        credit_key(&id, &name, &owners)
+                    };
                     TopArtist { place: place + 1, key, name }
                 })
                 .collect(),
@@ -394,21 +402,36 @@ pub fn compared(people: &[Person<'_>], period: Period) -> Counted {
 
 /// For every artist name in everybody's plays, the one id it belongs to; `None` when it
 /// belongs to several, and then an older play that has only the name is nobody's in particular.
+/// An id that is only the name owns it where no other does, as on the page.
 fn name_owners(everyone: &[Counts]) -> BTreeMap<String, Option<String>> {
-    let mut owners: BTreeMap<String, Option<String>> = BTreeMap::new();
-    for (id, artist) in everyone.iter().flat_map(|person| &person.artists_by_id) {
-        for spelling in artist.spellings.0.keys() {
-            owners
-                .entry(norm_name(spelling))
-                .and_modify(|owner| {
-                    if owner.as_ref() != Some(id) {
-                        *owner = None;
-                    }
-                })
-                .or_insert_with(|| Some(id.clone()));
+    let owners_among = |only_names: bool| {
+        let mut owners: BTreeMap<String, Option<String>> = BTreeMap::new();
+        let artists = everyone.iter().flat_map(|person| &person.artists_by_id);
+        for (id, artist) in artists.filter(|(id, _)| artist_is_only_a_name(id) == only_names) {
+            for spelling in artist.spellings.0.keys() {
+                owners
+                    .entry(norm_name(spelling))
+                    .and_modify(|owner| {
+                        if owner.as_ref() != Some(id) {
+                            *owner = None;
+                        }
+                    })
+                    .or_insert_with(|| Some(id.clone()));
+            }
         }
-    }
+        owners
+    };
+    let mut owners = owners_among(true);
+    owners.extend(owners_among(false));
     owners
+}
+
+/// The artist a credit is: one whose id is only a name is whoever owns the name, if one does.
+fn credit_key(id: &str, name: &str, owners: &BTreeMap<String, Option<String>>) -> ArtistKey {
+    if artist_is_only_a_name(id) && let ArtistKey::Id(owner) = artist_key(&norm_name(name), owners) {
+        return ArtistKey::Id(owner);
+    }
+    ArtistKey::Id(id.to_owned())
 }
 
 fn artist_key(name: &str, owners: &BTreeMap<String, Option<String>>) -> ArtistKey {
@@ -426,7 +449,10 @@ fn join_artists(everyone: &[Counts], owners: &BTreeMap<String, Option<String>>) 
     }
     let mut joined: BTreeMap<ArtistKey, Joined> = BTreeMap::new();
     for (person, counts) in everyone.iter().enumerate() {
-        let by_id = counts.artists_by_id.iter().map(|(id, artist)| (ArtistKey::Id(id.clone()), artist));
+        let by_id = counts
+            .artists_by_id
+            .iter()
+            .map(|(id, artist)| (credit_key(id, artist.spellings.most(), owners), artist));
         let by_name = counts.artists_by_name.iter().map(|(name, artist)| (artist_key(name, owners), artist));
         for (key, artist) in by_id.chain(by_name) {
             let joined = joined.entry(key).or_default();
