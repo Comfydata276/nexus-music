@@ -58,6 +58,16 @@ pub fn ask(client: &Client, dir: Option<&Path>, song: &str) -> ApiResult<Option<
     Ok(found)
 }
 
+/// Songs that are kept here under other ids from now on (`(the one it had, the one it has)`): their
+/// lyrics are there under those too, unless there are some already. They stay under the old ones,
+/// which the queue may hold.
+pub fn also_under(dir: &Path, ids: &[(String, String)]) {
+    let had = |id: &str| kept(dir, id).and_then(|kept| kept.lyrics);
+    // (All read first: one may get the id that another had.)
+    let found: Vec<_> = ids.iter().filter(|(_, new)| had(new).is_none()).filter_map(|(old, new)| Some((new, had(old)?))).collect();
+    for (id, lyrics) in found { keep(dir, id, &Some(lyrics)); }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

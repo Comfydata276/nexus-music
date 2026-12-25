@@ -186,6 +186,10 @@ impl Controller {
             stopped
         };
         self.playback.borrow_mut().downloads_have_new_ids(ids);
+        if let Some(dir) = self.lyrics_dir() {
+            let ids: Vec<_> = songs.iter().map(|(old, song)| (old.clone(), song.id.clone())).collect();
+            self.api_pool.spawn(move || crate::lyrics::also_under(&dir, &ids));
+        }
         if !stopped.is_empty() { self.stop_downloads(&stopped); }
         true
     }
