@@ -3946,7 +3946,7 @@ mod tests {
     }
 
     /// Aurral does 5,000 calls for a person in 15 minutes, all their devices together. Downloads
-    /// rest before that, at 4,000 of this PC's own, so that what plays is never refused for them.
+    /// rest before that, at 2,000 of this PC's own, so that what plays is never refused for them.
     #[test]
     fn downloads_rest_before_the_server_would_refuse_what_plays() {
         let dir = folder("rest");
@@ -3964,7 +3964,7 @@ mod tests {
         let song = |id: &str| Song { size: 5, ..entry(id, "", 5).song };
         std::thread::scope(|threads| {
             for _ in 0..4 {
-                threads.spawn(|| for _ in 0..999 { let _ = client.cover("al-1", 200); });
+                threads.spawn(|| for _ in 0..499 { let _ = client.cover("al-1", 200); });
             }
         });
         let none = || {};
@@ -3991,6 +3991,42 @@ mod tests {
         assert_eq!(so_far, (1, 1), "the next one rests, and says so");
         assert_eq!((busy, played.as_slice()), (None, &b"12345"[..]), "a song pressed meanwhile plays");
         assert!(matches!(ended, Err(FetchFailure::Cancelled)));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Refused once (429), this PC's downloads rest at 1,000 calls: others use more than was thought.
+    /// What is pressed plays all the same.
+    #[test]
+    fn after_a_refusal_downloads_rest_at_half_their_share() {
+        let dir = folder("rest-refused");
+        let streams = Arc::new(AtomicU32::new(0));
+        let seen = streams.clone();
+        let address = crate::subsonic::fake::server(move |target, _, stream| {
+            if target.contains("getCoverArt") {
+                let _ = write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            } else if seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                let _ = write!(stream, "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            } else {
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/flac\r\nContent-Length: 5\r\nConnection: close\r\n\r\n12345");
+            }
+        });
+        let client = Client::new(&address, "walker", "p");
+        let song = Song { size: 5, ..entry("one", "", 5).song };
+        std::thread::scope(|threads| {
+            for _ in 0..2 {
+                threads.spawn(|| for _ in 0..490 { let _ = client.cover("al-1", 200); });
+            }
+        });
+        assert_eq!(client.downloads_wait(), None);
+        // Refused, waited for and fetched: there is room yet, and after twenty more there is none.
+        fetch_in_turn(&client, &into(&dir), &song, 0, &AtomicU32::default(), &AtomicBool::default(), &|| {}).expect("there is room for one yet");
+        assert_eq!(client.downloads_wait(), None);
+        for _ in 0..20 { let _ = client.cover("al-1", 200); }
+        assert_eq!((client.busy_for(), client.downloads_wait().is_some()), (None, true), "Aurral would answer, and the downloads rest");
+        let mut played = Vec::new();
+        let (mut sound, _) = client.open_stream(&client.stream_url("pressed", 0, 0), None, std::time::Duration::from_secs(10)).expect("a pressed song plays");
+        let _ = sound.read_to_end(&mut played);
+        assert_eq!((played.as_slice(), streams.load(Ordering::SeqCst)), (&b"12345"[..], 3));
         let _ = fs::remove_dir_all(dir);
     }
 
