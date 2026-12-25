@@ -3,7 +3,8 @@
 //!
 //! The interface asks for art from inside property bindings, so `get` must answer at once.
 //! A miss lends whatever copy is ready and starts a load. When the new picture arrives it bumps `Covers.rev`,
-//! which makes every binding that reads it ask again.
+//! which makes every binding that reads it ask again. One that isn't on screen any more doesn't:
+//! by that a picture scrolled past is told from one that is wanted (`Asked`).
 //!
 //! A playlist that the server has no picture of gets one drawn from its songs' covers
 //! (`playlist_art`): held in memory like any other, and not kept on disk.
@@ -12,7 +13,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use image::GenericImageView;
@@ -45,7 +46,7 @@ pub struct Covers {
     usage: Cell<Footprint>,
     trace_usage: bool,
     clock: Cell<u64>,
-    pending: RefCell<HashSet<Key>>,
+    pending: Arc<Mutex<Asked>>,
     /// Pictures that couldn't be fetched, when, and why not: each is left alone for a while
     /// (`Miss::rest`), a playlist's no longer than until its covers change.
     failed: RefCell<HashMap<Key, (Instant, Miss, Option<u64>)>>,
@@ -54,6 +55,30 @@ pub struct Covers {
     tints: RefCell<HashMap<String, Color>>,
     bump: slint::Timer,
     bump_queued: Cell<bool>,
+}
+
+/// The pictures that are asked for and not here yet, each with the round it was last asked for in. A
+/// round ends when everything on screen is told to ask again (`redraw`).
+#[derive(Default)]
+struct Asked {
+    round: u64,
+    of: HashMap<Key, u64>,
+}
+
+impl Asked {
+    /// True: nothing is under way for it yet.
+    fn ask(&mut self, key: &Key) -> bool {
+        self.of.insert(key.clone(), self.round).is_none()
+    }
+
+    /// Its turn has come. One that wasn't asked for again for two rounds was scrolled past, and is let
+    /// go of. If it is on screen all the same (the window was slow to draw, or hidden), nothing is
+    /// lost: whatever shows it was told to ask again and hasn't yet, and then it is asked for anew.
+    fn still_wanted(&mut self, key: &Key) -> bool {
+        let wanted = self.of.get(key).is_some_and(|asked| self.round - asked < 2);
+        if !wanted { self.of.remove(key); }
+        wanted
+    }
 }
 
 /// How long a picture that couldn't be fetched is left before it's asked for again. The
@@ -81,6 +106,10 @@ impl Miss {
             Miss::Later => RETRY_AFTER,
         }
     }
+}
+
+fn held(pending: &Mutex<Asked>) -> MutexGuard<'_, Asked> {
+    pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Files being downloaded right now, so two requests for one picture share a single fetch.
@@ -122,15 +151,20 @@ impl Covers {
         let resting = self.failed.borrow().get(&key)
             .is_some_and(|(at, why, turn)| at.elapsed() < why.rest() && *turn == self.playlists.turn(id));
         if !resting && let Some(client) = ctl.client()
-            && self.pending.borrow_mut().insert(key.clone())
+            && self.pending().ask(&key)
         {
-            let (dir, playlists) = (self.dir.clone(), self.playlists.clone());
+            let (dir, playlists, pending) = (self.dir.clone(), self.playlists.clone(), self.pending.clone());
             ctl.art_pool.spawn(move || {
+                if !held(&pending).still_wanted(&key) { return; }
                 let (turn, loaded) = load_any(&client, &dir, &key.0, size, &playlists);
                 post(move |ctl| ctl.covers.finish(ctl, key, turn, loaded));
             });
         }
         picture
+    }
+
+    fn pending(&self) -> MutexGuard<'_, Asked> {
+        held(&self.pending)
     }
 
     fn remembered(&self, key: &Key, size: CoverSize, now: u64) -> (Image, bool) {
@@ -163,7 +197,7 @@ impl Covers {
     }
 
     fn finish(&self, ctl: &Controller, key: Key, turn: Option<u64>, loaded: Result<Loaded, Miss>) {
-        self.pending.borrow_mut().remove(&key);
+        self.pending().of.remove(&key);
         match loaded {
             Ok(loaded) => {
                 let [r, g, b] = loaded.tint;
@@ -259,7 +293,10 @@ impl Covers {
         if !self.bump_queued.replace(true) {
             let weak = ctl.ui.as_weak();
             self.bump.start(slint::TimerMode::SingleShot, Duration::from_millis(40), move || {
-                crate::controller::with(|ctl| ctl.covers.bump_queued.set(false));
+                crate::controller::with(|ctl| {
+                    ctl.covers.bump_queued.set(false);
+                    ctl.covers.pending().round += 1;
+                });
                 if let Some(ui) = weak.upgrade() {
                     let covers = ui.global::<ui::Covers>();
                     covers.set_rev(covers.get_rev().wrapping_add(1));
