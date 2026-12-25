@@ -201,8 +201,14 @@ pub(super) struct World {
     reduced: bool,
 }
 
-/// How long a command may take to arrive (`press_age::ARRIVE_MS`).
-const COMMAND_ARRIVES_MS: Time = 12_000;
+/// How long a command may take to arrive: as long as its sender waits for the answer. (A tapped
+/// song of the library, which has thirty seconds, is a `Play` here: the harness has that.)
+fn arrives_within(command: Command) -> Time {
+    match command {
+        Command::Adopt { .. } => 30_000,
+        Command::Play | Command::Start => 12_000,
+    }
+}
 
 fn device_id(i: usize) -> DeviceId {
     DeviceId::new(i as u64 + 1).unwrap()
@@ -638,10 +644,10 @@ impl World {
     }
 
     /// Admission, on the newest word, of a command that is still in time. (What a command may
-    /// be given besides its twelve seconds is left out: the harness has it.)
+    /// be given besides its sender's wait is left out: the harness has it.)
     fn deliver_command(&mut self, i: usize) {
         let Some((command, sent)) = self.devices[i].commands.pop_front() else { return };
-        if self.now - sent <= COMMAND_ARRIVES_MS && self.allowed(i, command) {
+        if self.now - sent <= arrives_within(command) && self.allowed(i, command) {
             self.devices[i].admitted.push_back(command);
         } else {
             self.command_lost(i);
@@ -1232,6 +1238,25 @@ fn a_command_read_after_its_time_makes_nothing() {
         assert_eq!(world.expected.is_some(), carried_out);
         world.settle(None).unwrap();
         assert_eq!(world.devices[0].sounding, carried_out, "read after {waited} ms");
+        assert_eq!(world.check_at_rest(), Ok(()));
+    }
+}
+
+/// A move is waited for longer: thirty seconds. Its giver plays on either way.
+#[test]
+fn a_move_read_after_its_time_moves_nothing() {
+    use Action::*;
+    for (waited, carried_out) in [(12_001, true), (30_000, true), (30_001, false)] {
+        let mut world = World::new("AP", Ages::Known);
+        world.apply(Press(0)).unwrap();
+        world.settle(None).unwrap();
+        world.apply(Pick(0, 1)).unwrap();
+        assert_eq!(world.devices[1].commands.len(), 1, "the PC gives its music to the phone");
+        world.apply(Advance(waited)).unwrap();
+        world.apply(DeliverCommand(1)).unwrap();
+        assert_eq!(world.devices[1].admitted.len(), usize::from(carried_out), "read after {waited} ms");
+        world.settle(None).unwrap();
+        assert_eq!([world.devices[0].sounding, world.devices[1].sounding], [!carried_out, carried_out], "read after {waited} ms");
         assert_eq!(world.check_at_rest(), Ok(()));
     }
 }
