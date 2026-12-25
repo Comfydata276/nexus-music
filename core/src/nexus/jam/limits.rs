@@ -112,8 +112,6 @@ pub const NOTES_IN_ONE: usize = 8;
 pub const NOTES_HELD: usize = 64;
 
 // Text.
-/// The music server's id for a song.
-pub const TRACK_BYTES: usize = crate::ids::LONGEST;
 pub const NAME_CHARS: usize = 24;
 pub const NAME_BYTES: usize = 96;
 pub const SHOWN_CHARS: usize = 120;
