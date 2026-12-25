@@ -150,23 +150,34 @@ struct Gate {
 /// Aurral does 5,000 calls for a person in 15 minutes, pictures and songs among them, and then
 /// refuses everything until those are over: what plays too, on all their devices.
 const COUNTED: Duration = Duration::from_secs(15 * 60);
-/// At this many of its own the app's downloads rest: the others are for what plays, the pages and
-/// the person's other devices.
-const DOWNLOADS_REST: usize = 4_000;
+/// At this many calls of its own the app's downloads rest. Every device has the same share, so two
+/// that download everything leave 1,000 for what plays: Aurral never says how many are left.
+const DOWNLOADS_REST: usize = 2_000;
+/// The share after Aurral has refused (429): others use more than was thought.
+const REST_ONCE_REFUSED: usize = 1_000;
+/// How long that smaller share lasts.
+const REFUSED_COUNTS: Duration = Duration::from_secs(2 * 60 * 60);
 
 /// When each request of the last 15 minutes was sent, oldest first.
 #[derive(Default)]
-struct Sent(std::collections::VecDeque<std::time::Instant>);
+struct Sent {
+    at: std::collections::VecDeque<std::time::Instant>,
+    /// When Aurral last refused one.
+    refused: Option<std::time::Instant>,
+}
 
 impl Sent {
     fn one(&mut self, now: std::time::Instant) {
-        while self.0.front().is_some_and(|at| now.duration_since(*at) >= COUNTED) { self.0.pop_front(); }
-        self.0.push_back(now);
+        while self.at.front().is_some_and(|at| now.duration_since(*at) >= COUNTED) { self.at.pop_front(); }
+        self.at.push_back(now);
     }
 
-    /// How long until fewer than [`DOWNLOADS_REST`] are of the last 15 minutes, if they aren't now.
+    /// How long until fewer of the last 15 minutes' calls are left than the downloads' share, if
+    /// there aren't now.
     fn rest(&self, now: std::time::Instant) -> Option<Duration> {
-        let at = self.0.get(self.0.len().checked_sub(DOWNLOADS_REST)?)?;
+        let refused = self.refused.is_some_and(|at| now.duration_since(at) < REFUSED_COUNTS);
+        let share = if refused { REST_ONCE_REFUSED } else { DOWNLOADS_REST };
+        let at = self.at.get(self.at.len().checked_sub(share)?)?;
         COUNTED.checked_sub(now.duration_since(*at)).filter(|left| !left.is_zero())
     }
 }
@@ -954,7 +965,9 @@ impl Client {
     fn too_many<B>(&self, response: &ureq::http::Response<B>) -> Option<ApiError> {
         let after = response.headers().get("retry-after").and_then(|after| after.to_str().ok());
         let wait = nexus_core::nexus::music::wait_s(response.status().as_u16(), after)?;
-        *self.inner.gate.busy.lock().unwrap_or_else(|held| held.into_inner()) = Some(std::time::Instant::now() + Duration::from_secs(wait));
+        let now = std::time::Instant::now();
+        *self.inner.gate.busy.lock().unwrap_or_else(|held| held.into_inner()) = Some(now + Duration::from_secs(wait));
+        self.inner.gate.sent.lock().unwrap_or_else(|held| held.into_inner()).refused = Some(now);
         Some(ApiError::Busy(wait))
     }
 
@@ -966,7 +979,8 @@ impl Client {
     }
 
     /// How long downloads are to wait: as long as the server does nothing, or until there is room
-    /// again for them beside what plays ([`DOWNLOADS_REST`]).
+    /// again for them beside what plays ([`DOWNLOADS_REST`]). Only downloads ask this: what plays, and
+    /// what is fetched ahead for the queue, never does.
     pub fn downloads_wait(&self) -> Option<Duration> {
         let rest = self.inner.gate.sent.lock().unwrap_or_else(|held| held.into_inner()).rest(std::time::Instant::now());
         self.busy_for().max(rest)
@@ -1625,23 +1639,39 @@ pub(crate) mod fake {
 mod tests {
     use super::*;
 
-    /// Of the calls of any 15 minutes, 4,000 are the most that downloads add to; they go on one by one
+    /// Of the calls of any 15 minutes, 2,000 are the most that downloads add to; they go on one by one
     /// as the oldest are over.
     #[test]
     fn downloads_wait_until_the_calls_of_the_last_quarter_of_an_hour_leave_room() {
         let start = std::time::Instant::now();
         let at = |seconds: u64| start + Duration::from_secs(seconds);
         let mut sent = Sent::default();
-        for call in 0..DOWNLOADS_REST as u64 - 1 { sent.one(at(call / 10)); }
+        for call in 0..DOWNLOADS_REST as u64 - 1 { sent.one(at(call / 5)); }
         assert_eq!(sent.rest(at(400)), None);
         sent.one(at(400));
         assert_eq!(sent.rest(at(400)), Some(Duration::from_secs(500)), "until the first is 15 minutes old");
         assert_eq!((sent.rest(at(899)), sent.rest(at(900))), (Some(Duration::from_secs(1)), None));
         // What plays goes on meanwhile, and counts.
         for _ in 0..10 { sent.one(at(500)); }
-        assert_eq!((sent.rest(at(900)), sent.rest(at(901))), (Some(Duration::from_secs(1)), None));
+        assert_eq!((sent.rest(at(900)), sent.rest(at(902))), (Some(Duration::from_secs(2)), None));
         sent.one(at(2_000));
-        assert_eq!((sent.0.len(), sent.rest(at(2_000))), (1, None));
+        assert_eq!((sent.at.len(), sent.rest(at(2_000))), (1, None));
+    }
+
+    /// Refused once, downloads leave more room, for two hours.
+    #[test]
+    fn downloads_have_half_their_share_for_two_hours_after_a_refusal() {
+        let start = std::time::Instant::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        let mut sent = Sent::default();
+        for _ in 0..1_000 { sent.one(at(10)); }
+        assert_eq!(sent.rest(at(20)), None);
+        sent.refused = Some(at(20));
+        assert_eq!((sent.rest(at(20)), sent.rest(at(910))), (Some(Duration::from_secs(890)), None));
+        for _ in 0..1_000 { sent.one(at(7_200)); }
+        assert_eq!((sent.rest(at(7_219)), sent.rest(at(7_220))), (Some(Duration::from_secs(881)), None));
+        for _ in 0..1_000 { sent.one(at(7_220)); }
+        assert_eq!(sent.rest(at(7_220)), Some(Duration::from_secs(880)));
     }
 
     /// PD1b: a pause in the middle of a song ends the fetch only if it is longer than the idle
