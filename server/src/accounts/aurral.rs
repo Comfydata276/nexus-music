@@ -614,10 +614,10 @@ impl Accounts {
                         && !aurral::installed(keeper, &current, &id)
                         && aurral::install(keeper, &current, &id, &password, now).is_err()
                     {
-                        if current.closing() {
-                            retry(&mut current, now, SaveFailed);
-                            let _ = replace(keeper, current);
-                        }
+                        // Kept with the job as well: the page may have stopped waiting for the answer.
+                        if current.closing() { retry(&mut current, now, SaveFailed); }
+                        else { current.last_problem = Some(SaveFailed); }
+                        let _ = replace(keeper, current);
                         return Err(SaveFailed);
                     }
                     settle(keeper, &current, None, now)?;

@@ -445,8 +445,11 @@ fn a_failed_install_is_retried_from_the_durable_candidate_and_exact_user_id() {
     rig.bench.runtime.block_on(rig.bench.accounts.desk.ask(|keeper| keeper.data().connection()
         .execute_batch("CREATE TRIGGER reject_music BEFORE INSERT ON music_logins BEGIN SELECT RAISE(ABORT, 'test cut'); END;").unwrap())).unwrap();
     let added = rig.add("recover", "recover@example.test");
-    assert_eq!(added.music, Some(MusicProblem::SaveFailed));
+    assert_eq!(rig.wait_added(&added), Some(MusicProblem::SaveFailed));
     assert!(rig.pending(added.account));
+    // The job says so itself, for a page that had stopped waiting for the answer.
+    let job = rig.setting().pending.0.into_iter().find(|job| job.account == added.account).unwrap();
+    assert_eq!(job.problem, Some(MusicProblem::SaveFailed));
     rig.bench.runtime.block_on(rig.bench.accounts.desk.ask(|keeper| keeper.data().connection()
         .execute_batch("DROP TRIGGER reject_music").unwrap())).unwrap();
     let resumed: admin::MusicApplied = rig.change(MusicChange::Resume(added.account));
