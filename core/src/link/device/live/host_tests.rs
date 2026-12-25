@@ -4426,7 +4426,7 @@ fn ids(songs: &[&str]) -> Vec<String> {
 
 /// L28b: a song of the host's QUEUE tapped here, and the host doesn't answer: "Play on this
 /// phone" plays that song and those after it, from the queue on the screen, not this
-/// device's own last queue.
+/// device's own last queue. The one queued by hand that it jumps over stays next.
 #[test]
 fn the_offer_after_a_song_of_the_hosts_queue_plays_it_and_those_after_it() {
     let (_, mut own, shown) = followed_queue();
@@ -4435,7 +4435,37 @@ fn the_offer_after_a_song_of_the_hosts_queue_plays_it_and_those_after_it() {
     assert!(matches!(LiveAsk::read(&jump.payload), Some((LiveAsk::Do { command: Command::Jump { at: 1, ref id }, .. }, _)) if id == "delta"));
     own.turn(NOW + 5_000, |device, turn| device.poll(None, turn));
     assert_eq!(offered(&mut own, NOW + 5_001, "Den isn't answering."),
-        Some((ids(&["delta", "cedar", "river"]), 0, 0, 0.0, "Evening".into())));
+        Some((ids(&["delta", "bay", "cedar", "river"]), 0, 1, 0.0, "Evening".into())));
+}
+
+/// L28s: songs queued by hand that haven't played yet stay next after the song tapped, as a tap
+/// on the host itself leaves them: jumped over, or tapped among them. Those of the list that are
+/// jumped over are passed by.
+#[test]
+fn the_offer_keeps_the_songs_queued_by_hand_next() {
+    let rows: [(usize, &[&str], usize); 5] = [
+        (0, &["copper", "lantern", "four", "two", "three"], 1),
+        (1, &["lantern", "copper", "four", "two", "three"], 1),
+        (2, &["four", "copper", "lantern", "two", "three"], 2),
+        (3, &["two", "copper", "lantern", "three"], 2),
+        (4, &["three", "copper", "lantern"], 2),
+    ];
+    for (at, songs, queued) in rows {
+        let (mut there, mut own, _) = followed_queue();
+        let by_hand = |id: &str| Entry { queued: true, ..song(id) };
+        there.player.facts.queue_number += 1;
+        there.player.full = Some(Full {
+            now: Some(song("one")), queue: vec![by_hand("copper"), by_hand("lantern"), song("four"), song("two"), song("three")],
+            context: "Evening".into(), volume: 0.75, ..Full::default()
+        });
+        look(&mut own, &mut there, 202);
+        let shown = own.device.view(NOW, &|_, _| true).unwrap();
+        let mut sent = own.turn(NOW, |device, turn| device.press_on_player(Some(&shown), Press::Jump(at), nonce(201), turn));
+        take_send(&mut sent);
+        own.turn(NOW + 5_000, |device, turn| device.poll(None, turn));
+        assert_eq!(offered(&mut own, NOW + 5_001, "Den isn't answering."),
+            Some((ids(songs), 0, queued, 0.0, "Evening".into())), "row {at} tapped");
+    }
 }
 
 /// After a plain Play the offer plays what the screen shows: the host's song, from the place
@@ -4460,7 +4490,7 @@ fn a_song_tapped_in_an_old_view_of_the_queue_is_what_the_offer_plays() {
     assert!(old.stale);
     let pressed = own.turn(at, |device, turn| device.press_on_player(Some(&old), Press::Jump(2), nonce(201), turn));
     assert!(sends(&pressed).is_empty(), "{pressed:?}");
-    assert_eq!(offered(&mut own, at, "Den couldn't do that."), Some((ids(&["cedar", "river"]), 0, 0, 0.0, "Evening".into())));
+    assert_eq!(offered(&mut own, at, "Den couldn't do that."), Some((ids(&["cedar", "bay", "river"]), 0, 1, 0.0, "Evening".into())));
 }
 
 /// The queue kept here no longer has the song that was tapped: that song alone, never another.
@@ -4496,5 +4526,5 @@ fn the_offer_of_a_host_that_cannot_be_started_plays_the_song_tapped() {
     let pressed = own.turn(NOW, |device, turn| device.press_on_player(Some(&shown), Press::Jump(3), nonce(201), turn));
     assert!(sends(&pressed).is_empty(), "{pressed:?}");
     let taken = own.turn(NOW, |device, turn| device.host_take_offer(turn.now_ms)).expect("the offer").play.expect("the song tapped");
-    assert_eq!((taken.songs, taken.index), (ids(&["river"]), 0));
+    assert_eq!((taken.songs, taken.index, taken.queued), (ids(&["river", "bay"]), 0, 1));
 }
