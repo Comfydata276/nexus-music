@@ -123,7 +123,7 @@ impl Covers {
             usage: Cell::default(),
             trace_usage: std::env::var_os("NEXUS_TRACE_COVERS").is_some(),
             clock: Cell::new(0),
-            pending: RefCell::default(),
+            pending: Arc::default(),
             failed: RefCell::default(),
             playlists: Playlists::default(),
             tints: RefCell::default(),

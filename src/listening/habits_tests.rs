@@ -322,6 +322,7 @@ fn a_song_with_nothing_to_play_offers_no_play_button() {
 /// library to go by.
 #[test]
 fn a_song_heard_that_isnt_in_the_library_says_so() {
+    use slint::Model;
     use crate::config::{Paths, temp_for};
     let _event_loop = crate::controller::test_loop::take();
     let folder = std::env::temp_dir().join(temp_for(std::path::Path::new("named-row")));
