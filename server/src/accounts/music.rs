@@ -12,7 +12,8 @@
 //!   `NEXUS_MUSIC_SERVER` (plain HTTP allowed: it is inside the container's network). A login
 //!   is checked there and nowhere else. **The address people use** is a plain HTTPS address
 //!   the admin sets with a grant ([`Accounts::set_music_server`]; its form is core's
-//!   `MusicAddress`): the backend **never connects to it**; it is handed to devices as it is.
+//!   `MusicAddress`): the backend asks it only
+//!   whether a music server answers there, and hands it to devices as it is.
 //!   A refusal is told apart from "could not reach it", and neither touches the login the
 //!   account had.
 //! - **A change of `NEXUS_MUSIC_SERVER`** between starts makes every login "cannot be used

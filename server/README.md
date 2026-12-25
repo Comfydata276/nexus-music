@@ -73,7 +73,7 @@ about 20 seconds, and touches only what it makes itself.
 
 | Setting | |
 |---|---|
-| `NEXUS_MUSIC_SERVER` | The music server as the container reaches it, for example `http://aurral:3001` (plain HTTP is fine: it is inside the container's network). **Must be given, and only here**: never set from the page. **The only music-server address the backend connects to**: a login typed in is checked here and nowhere else; a login checked at another value of this is "cannot be used now" until it is typed again. |
+| `NEXUS_MUSIC_SERVER` | The music server as the container reaches it, for example `http://aurral:3001` (plain HTTP is fine: it is inside the container's network). **Must be given, and only here**: never set from the page. **Every login typed in is checked here and nowhere else**; a login checked at another value of this is "cannot be used now" until it is typed again. |
 | `NEXUS_DATA_BUDGET` | How large the data may grow before new events wait (the log says so when it happens): bytes, or a whole number of MB, GB or TB (`4GB`), at least 1 MB. 4 GB unless given. |
 | `SSL_CERT_FILE` | Optional, and only if `NEXUS_MUSIC_SERVER` is HTTPS: a file of the certificates the backend trusts for it, in place of the container's own. |
 | `NEXUS_PROXY` | Who the proxy is: the one IP address it connects to this container from, for example `172.18.0.2`, or the name of the proxy's container on a network the two share, for example `Nginx-Proxy-Manager-Official` (see below). **Must be given.** Nothing else is answered. |
@@ -96,6 +96,11 @@ Use a dedicated non-admin Aurral account limited to the shared library. Nexus on
 reads its own user record, scan status, song lists, lyrics and the headers of M4A files. A non-admin login can still
 make personal changes in Aurral, so keep the credential private. The separate Aurral
 admin sign-in on the page has no part in indexing.
+
+**[reader-step.sh](reader-step.sh) writes the file for you.** Copy it to the server, run
+`bash reader-step.sh` in Unraid's terminal and answer its questions. It takes the user name and the
+password from the keyboard only, doesn't show the password, and writes the one file. Then mount that file
+as below. By hand it is this:
 
 Mount one private JSON file read-only at `/run/secrets/nexus-lyrics-reader`. Give only the
 container user (65532) read access, mode 0400. Use three string fields, `internal` matching
@@ -515,7 +520,7 @@ location (a header too large for it, say) is written to the host's own log.
 
 ## The music login (S9)
 
-**Two music-server addresses, and the backend connects to one.**
+**Two music-server addresses, and every login is checked at one.**
 
 - **`NEXUS_MUSIC_SERVER`**, a container setting (above): the music server as the container
   reaches it. Every login is checked there, and only there.

@@ -195,7 +195,7 @@ fn run(settings: Settings) -> ExitCode {
     };
     // 9.3: the music server's client, for the container's own address alone (the setting); it
     // trusts this machine's certificates if that address is HTTPS. The address people use is
-    // never connected to.
+    // only asked whether a music server answers there.
     let (client, roots) = MusicClient::from_this_machine();
     if roots == 0 && settings.music_server.starts_with("https:") {
         println!("No trusted certificates were found on this machine: NEXUS_MUSIC_SERVER is HTTPS, so the music server cannot be asked and no music login can be set.");
