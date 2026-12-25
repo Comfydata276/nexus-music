@@ -24,7 +24,6 @@ pub fn operation(name: &str) -> Operation {
         | "getGenres"
         | "getIndexes"
         | "getLyricsBySongId"
-        | "getPlayQueue"
         | "getPlaylist"
         | "getPlaylists"
         | "getRandomSongs"
@@ -421,7 +420,6 @@ mod tests {
             "unstar",
             "setRating",
             "scrobble",
-            "savePlayQueue",
             "startScan",
             "getUnknown",
             "Ping",
@@ -448,7 +446,6 @@ mod tests {
             "getGenres",
             "getIndexes",
             "getLyricsBySongId",
-            "getPlayQueue",
             "getPlaylist",
             "getPlaylists",
             "getRandomSongs",

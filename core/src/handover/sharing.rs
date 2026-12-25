@@ -1,5 +1,4 @@
-//! The player's side of Nexus saved-queue sharing. The legacy music-server
-//! handover still uses its original entry points.
+//! The player's side of Nexus saved-queue sharing.
 
 use super::{
     Authority, Capture, ClockReading, MAX_CONTEXT_CHARS, Queue, Sound, TimeRange, View, exact, signed,

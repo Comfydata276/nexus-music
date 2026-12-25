@@ -62,8 +62,7 @@ pub struct Owed {
     /// The order of choices moves on: one place (`link::rule::Rule::moved`).
     pub count: bool,
     /// The queue is this device's own from this moment: no longer one taken up from
-    /// another device (`handover::Here::taken`), changed now by this device's clock
-    /// (`handover::Here::stamp`), and to be saved.
+    /// another device, changed now by this device's clock, and to be saved.
     pub claim: bool,
 }
 

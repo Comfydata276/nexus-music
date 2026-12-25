@@ -209,30 +209,6 @@ pub struct ScanStatus {
     pub count: u64,
 }
 
-/// A play queue saved on the server.
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub struct PlayQueue {
-    #[serde(rename = "entry")]
-    pub songs: Vec<Song>,
-    /// The id of the song that was playing. (Some servers send a number.)
-    #[serde(deserialize_with = "text_or_number")]
-    pub current: String,
-    /// How far into that song, in milliseconds.
-    pub position: u64,
-    /// When it was saved, and by which app.
-    pub changed: String,
-    pub changed_by: String,
-}
-
-fn text_or_number<'de, D: serde::Deserializer<'de>>(from: D) -> Result<String, D::Error> {
-    Ok(match serde_json::Value::deserialize(from)? {
-        serde_json::Value::String(text) => text,
-        serde_json::Value::Number(number) => number.to_string(),
-        _ => String::new(),
-    })
-}
-
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Genre {
