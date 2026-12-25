@@ -782,6 +782,8 @@ pub struct Controller {
     preview_latest: std::sync::Arc<std::sync::atomic::AtomicU64>,
     library_timer: slint::Timer,
     library_busy: Cell<bool>,
+    /// A song that showed to be gone while a look was under way (`library_lost`).
+    lost_meanwhile: RefCell<Option<String>>,
     pub(crate) library_reads: Cell<crate::search::Reads>,
     /// For the look that reads what had to wait: so the last of what arrives is seen too, whatever
     /// else looks meanwhile.
@@ -988,6 +990,7 @@ impl Controller {
             preview_latest: Default::default(),
             library_timer: slint::Timer::default(),
             library_busy: Cell::new(false),
+            lost_meanwhile: RefCell::new(None),
             library_reads: Cell::default(),
             library_later: slint::Timer::default(),
             sharing: Default::default(),
@@ -2786,6 +2789,11 @@ impl Controller {
     /// pages would offer it again and again: the copy is read again if the server has changed since.
     pub(crate) fn library_lost(self: &Rc<Self>, id: &str) {
         if !crate::search::current().is_some_and(|index| index.library.songs.iter().any(|song| song.id == id)) { return; }
+        // That look may have begun before the song went, and then says nothing of it: asked again after it.
+        if self.library_busy.get() {
+            self.lost_meanwhile.replace(Some(id.into()));
+            return;
+        }
         let mut reads = self.library_reads.get();
         reads.wrong = true;
         self.library_reads.set(reads);
@@ -2864,6 +2872,8 @@ impl Controller {
                 ctl.look_for_arrived_albums();
                 ctl.look_for_arrived_songs();
                 ctl.look_for_gone_finds();
+                let lost = ctl.lost_meanwhile.take();
+                if let Some(id) = lost { ctl.library_lost(&id); }
                 if put_off { return ctl.library_put_off(); }
                 // Has anything that was asked for turned up?
                 ctl.library_looked();
