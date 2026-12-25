@@ -2,7 +2,7 @@
 //! points. Saving and resolving another device's queue happen on workers.
 
 use std::collections::HashMap;
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}};
 
 use nexus_core::{
     nexus::{account::DeviceId, queue::{self, AfterSave, Ownership, Queue, QueueClaim, SharingHere, SharingLook}, line::{Nonce, PlaceId}},
@@ -10,7 +10,8 @@ use nexus_core::{
 };
 use crate::config::{QueuePlace, SavedQueue};
 use crate::nexus::clock::Observation;
-use crate::subsonic::Song;
+use crate::search::Index;
+use crate::subsonic::{ApiError, ApiResult, Song};
 
 use super::*;
 use super::profile::Choice;
@@ -31,11 +32,37 @@ pub(super) struct PlayerSharing {
     settle: slint::Timer,
     sounding: slint::Timer,
     last_resolved: Cell<u64>,
+    sought: RefCell<Arc<Sought>>,
     /// The last save, asked for as this PC leaves (LEFT-PLACE B): set once its answer has come
     /// or it was given up on. Nothing else is saved after it.
     last: RefCell<Option<Arc<AtomicBool>>>,
     /// The quit's wait for that answer, kept until it has run.
     last_wait: RefCell<Option<Rc<slint::Timer>>>,
+}
+
+/// What the music server was asked of the list another device plays. That list is saved again
+/// every minute and at every song, and the server allows an account so many calls (the contract:
+/// 5,000 in 15 minutes): each song this PC doesn't have is asked for once, not at every save.
+#[derive(Default)]
+struct Sought {
+    /// The newest save there is. Looking for the songs of an older one stops.
+    newest: AtomicU64,
+    /// Which copy of the library it was that lacked them, and what the server said: the song, or
+    /// that it hasn't got it.
+    answers: Mutex<(u64, HashMap<String, Option<Song>>)>,
+}
+
+impl Sought {
+    /// The songs of the list `ids` as it was at `revision`: `known` here, in the `copy` of the
+    /// library (with its number), or on the server. None if there is a newer save meanwhile.
+    fn look_up(
+        &self, revision: u64, ids: &[String], known: &HashMap<String, Song>, copy: Option<(u64, Arc<Index>)>,
+        ask: impl Fn(&str) -> ApiResult<Song>,
+    ) -> Option<Vec<Option<Song>>> {
+        let _ = (revision, copy, &self.answers);
+        let mut known: HashMap<String, Option<Song>> = known.iter().map(|(id, song)| (id.clone(), Some(song.clone()))).collect();
+        Some(ids.iter().map(|id| known.entry(id.clone()).or_insert_with(|| ask(id).ok()).clone()).collect())
+    }
 }
 
 impl PlayerSharing {
@@ -63,6 +90,7 @@ impl Controller {
         player.continuing.set(None);
         player.dismissed.set(0);
         player.last_resolved.set(0);
+        player.sought.borrow().newest.store(0, Ordering::Release);
         player.sounding.stop();
         self.clear_shared_offer();
     }
@@ -79,6 +107,8 @@ impl Controller {
         // A quit already waiting keeps its own copy of the mark, so its wait is unchanged.
         player.last.borrow_mut().take();
         self.clear_shared_queue_network();
+        // (Another account's next: its songs are asked for anew.)
+        player.sought.take();
     }
 
     fn clear_shared_offer(&self) {
@@ -506,6 +536,7 @@ impl Controller {
             return player.revision.get();
         }
         player.revision.set(view.revision);
+        player.sought.borrow().newest.store(view.revision, Ordering::Release);
         if let Some(sample) = sample {
             player.clock.set(Some(sample));
         }
@@ -546,14 +577,13 @@ impl Controller {
         let source = offered.authority.device;
         let queue = offered.authority.queue.clone();
         let client = self.client();
-        let known = self.known_shared_songs();
+        let (known, copy) = (self.known_shared_songs(), crate::search::numbered());
+        let sought = player.sought.borrow().clone();
         let serial = self.sharing.network_serial.get();
         let generation = player.generation.get();
         self.api_pool.spawn(move || {
-            let mut known = known;
-            let resolved = queue.ids().iter().map(|id| {
-                known.entry(id.clone()).or_insert_with(|| client.as_ref().and_then(|client| client.song(id).ok())).clone()
-            }).collect::<Vec<_>>();
+            let ask = |id: &str| client.as_ref().map_or_else(|| Err(ApiError::Network(String::new())), |client| client.song(id));
+            let Some(resolved) = sought.look_up(revision, queue.ids(), &known, copy, ask) else { return };
             post(move |ctl| {
                 let player = &ctl.sharing.player;
                 if ctl.sharing.network_serial.get() != serial || player.revision.get() != revision
@@ -574,11 +604,11 @@ impl Controller {
         revision
     }
 
-    pub(super) fn known_shared_songs(&self) -> HashMap<String, Option<Song>> {
+    pub(super) fn known_shared_songs(&self) -> HashMap<String, Song> {
         self.playback.borrow().queue.iter().cloned()
             .chain(self.history.borrow().iter().map(|played| played.song.clone()))
             .chain(self.downloads.borrow().songs())
-            .map(|song| (song.id.clone(), Some(song)))
+            .map(|song| (song.id.clone(), song))
             .collect()
     }
 
@@ -729,6 +759,104 @@ mod tests {
             .map(|id| Song { id: id.to_string(), ..Default::default() }).collect();
         let refs: Vec<&Song> = songs.iter().collect();
         queue::saved_window(&refs, 1, at, 0, "Glass Walk").unwrap().unwrap()
+    }
+
+    fn listed(ids: impl IntoIterator<Item = String>) -> Vec<String> {
+        ids.into_iter().collect()
+    }
+
+    fn copy(number: u64, ids: &[String]) -> Option<(u64, Arc<Index>)> {
+        let songs = ids.iter().map(|id| Song { id: id.clone(), title: "Of the library".into(), ..Default::default() }).collect();
+        Some((number, Arc::new(Index::new(crate::search::Library { songs, ..Default::default() }))))
+    }
+
+    /// Looks up what a list holds at `revision`, as it is saved, with a server that knows the
+    /// songs of a flow and nothing else. How many calls it took is counted.
+    fn asked(sought: &Sought, revision: u64, ids: &[String], copy: Option<(u64, Arc<Index>)>) -> (Vec<Option<Song>>, usize) {
+        sought.newest.store(revision, Ordering::Release);
+        let calls = Cell::new(0);
+        let songs = sought.look_up(revision, ids, &HashMap::new(), copy, |id| {
+            calls.set(calls.get() + 1);
+            if id.starts_with("flow-song:") {
+                Ok(Song { id: id.into(), title: "Of the flow".into(), ..Default::default() })
+            } else {
+                Err(ApiError::Server { code: 70, message: "not found".into() })
+            }
+        });
+        (songs.expect("the newest"), calls.get())
+    }
+
+    /// AUR-DEVICES M1: a list of 400 songs on the phone, saved every minute, was 400 calls a
+    /// minute from every open PC: more than Aurral allows the account, and then the music stops.
+    #[test]
+    fn a_list_of_songs_this_pc_has_asks_the_server_nothing() {
+        let ids = listed((0..400).map(|n| format!("song:recording:{n}")));
+        let sought = Sought::default();
+        for revision in 1..=3 {
+            let (songs, calls) = asked(&sought, revision, &ids, copy(1, &ids));
+            assert_eq!(calls, 0, "save {revision}");
+            assert!(songs.iter().zip(&ids).all(|(song, id)| song.as_ref().is_some_and(|song| song.id == *id && song.title == "Of the library")));
+        }
+    }
+
+    /// What the library doesn't have is asked for once for as long as it is in the list: a flow's
+    /// own songs, and one that is gone. Only that last is asked for again, once the copy of the
+    /// library is another.
+    #[test]
+    fn a_song_this_pc_lacks_is_asked_for_once() {
+        let flow = |ids: std::ops::Range<usize>| ids.map(|n| format!("flow-song:6f0d2f2e:{n}"));
+        let had = listed((0..20).map(|n| format!("song:recording:{n}")));
+        let ids = listed(had.iter().cloned().chain(flow(0..30)).chain(["song:name:gone".into()]));
+        let sought = Sought::default();
+        let calls = [(1, 1), (2, 1), (3, 1), (4, 2), (5, 2)].map(|(revision, number)| {
+            let (songs, calls) = asked(&sought, revision, &ids, copy(number, &had));
+            assert_eq!(songs.iter().filter(|song| song.is_some()).count(), 50);
+            assert!(songs[25].as_ref().is_some_and(|song| song.title == "Of the flow") && songs[50].is_none());
+            calls
+        });
+        assert_eq!(calls, [31, 0, 0, 1, 0]);
+        // The list goes on by five songs: five calls.
+        let ids = listed(flow(5..35));
+        assert_eq!(asked(&sought, 6, &ids, copy(2, &had)).1, 5);
+        // With no copy yet, each is asked for once all the same.
+        let sought = Sought::default();
+        assert_eq!([1, 2].map(|revision| asked(&sought, revision, &ids, None).1), [30, 0]);
+    }
+
+    /// A recording the library has on another album than the list says plays under the ID the
+    /// list has, which is what the other device knows it by.
+    #[test]
+    fn a_song_from_another_album_is_found_in_the_copy() {
+        let ids = listed(["album-song:4:recording:low".into(), "album-song:9:recording:high".into()]);
+        let had = listed(["song:recording:low".into(), "album-song:12:recording:low".into(), "album-song:9:recording:high".into()]);
+        let (songs, calls) = asked(&Sought::default(), 1, &ids, copy(1, &had));
+        assert_eq!(calls, 0);
+        assert_eq!(songs.iter().flatten().map(|song| song.id.clone()).collect::<Vec<_>>(), ids);
+    }
+
+    /// A server that can't be asked is no answer: the rest isn't tried then, and all of it is at
+    /// the next save. A newer save ends the search for an older one, and what that found is kept.
+    #[test]
+    fn a_search_ends_with_the_connection_and_with_a_newer_save() {
+        let ids = listed((0..30).map(|n| format!("flow-song:6f0d2f2e:{n}")));
+        let sought = Sought::default();
+        sought.newest.store(1, Ordering::Release);
+        let calls = Cell::new(0);
+        let away = |_: &str| { calls.set(calls.get() + 1); Err(ApiError::Busy(60)) };
+        let songs = sought.look_up(1, &ids, &HashMap::new(), copy(1, &[]), away).expect("the newest");
+        assert_eq!((calls.get(), songs.iter().flatten().count()), (1, 0));
+        calls.set(0);
+        let lost = |_: &str| { calls.set(calls.get() + 1); Err(ApiError::Network("dropped".into())) };
+        assert!(sought.look_up(1, &ids, &HashMap::new(), copy(1, &[]), lost).is_some());
+        assert_eq!(calls.get(), 3);
+        calls.set(0);
+        let found = sought.look_up(1, &ids, &HashMap::new(), copy(1, &[]), |id| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 10 { sought.newest.store(2, Ordering::Release) }
+            Ok(Song { id: id.into(), ..Default::default() })
+        });
+        assert_eq!((calls.get(), found.is_none()), (10, true));
+        assert_eq!(asked(&sought, 2, &ids, copy(1, &[])).1, 20);
     }
 
     /// JAM-W1: "Continue here" waits for the other device to save its queue. In a Jam joined
