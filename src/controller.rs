@@ -2863,6 +2863,7 @@ impl Controller {
                 ctl.downloads_after_library(current, &waited);
                 ctl.look_for_arrived_albums();
                 ctl.look_for_arrived_songs();
+                ctl.look_for_gone_finds();
                 if put_off { return ctl.library_put_off(); }
                 // Has anything that was asked for turned up?
                 ctl.library_looked();
@@ -2950,6 +2951,34 @@ impl Controller {
                 ctl.remember(&key, Instant::now(), page.clone());
                 // (The queue first, as at any reading: the row that plays is marked by its place there.)
                 ctl.source_list_now(&key, &page.songs);
+                ctl.apply_if_changed(page);
+            },
+        );
+    }
+
+    /// LW4: a song that the search on screen found is no longer in the library under its id: pressed,
+    /// it would be passed over each time, and the same words searched for again change nothing. What
+    /// the library has for them is looked up again, in this PC's copy alone. What was found beyond the
+    /// library stays; and as long as nothing on the page has gone, so does all of it.
+    fn look_for_gone_finds(self: &Rc<Self>) {
+        let Some(Route::Search(query)) = self.current_route() else { return };
+        let Some(index) = crate::search::current() else { return };
+        // (Until the first drawing of new words, what was found is still the last ones'.)
+        let context = format!("“{query}”");
+        if !self.search_whole.borrow().as_ref().is_some_and(|page| page.context == context && pages::a_find_has_gone(page, &index)) {
+            return;
+        }
+        let route = Route::Search(query);
+        let key = route.cache_key();
+        let generation = self.nav.borrow().generation;
+        self.request(
+            move |client| pages::load(client, &route),
+            move |ctl, now| {
+                if ctl.nav.borrow().generation != generation { return; }
+                let Ok(now) = now else { return };
+                let page = ctl.search_whole.borrow().as_ref().filter(|page| page.context == context).map(|page| pages::with_library_finds(page, now));
+                let Some(page) = page else { return };
+                ctl.remember(&key, Instant::now(), page.clone());
                 ctl.apply_if_changed(page);
             },
         );
@@ -3639,6 +3668,7 @@ impl Controller {
                 if age < FRESH_FOR {
                     self.look_for_arrived_albums();
                     self.look_for_arrived_songs();
+                    self.look_for_gone_finds();
                     self.read_album_again();
                     return;
                 }
@@ -3818,6 +3848,8 @@ impl Controller {
                 if let Ok(mut searches) = pages::SEARCHES.lock() {
                     searches.finished(&key, generation);
                 }
+                // (It was put under what the library had when the search began.)
+                ctl.look_for_gone_finds();
             });
         });
     }

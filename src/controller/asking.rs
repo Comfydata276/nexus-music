@@ -265,6 +265,7 @@ impl Controller {
             self.remember(&route.cache_key(), Instant::now(), found.clone());
         }
         self.apply_if_changed(found);
+        self.look_for_gone_finds();
     }
 
     // ---- artists somebody might like ---------------------------------------------------------------

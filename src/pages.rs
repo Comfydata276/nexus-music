@@ -1331,6 +1331,38 @@ pub(crate) fn a_song_came_in(page: &PageData, id: &str, library: &crate::search:
     })
 }
 
+/// Whether a song, an album or an artist that this search found in the library is no longer there
+/// under its id (LW4): the song may well be there under another.
+pub(crate) fn a_find_has_gone(page: &PageData, library: &crate::search::Index) -> bool {
+    fn cards(page: &PageData, kind: Kind) -> impl Iterator<Item = &str> {
+        page.lead.iter().chain(&page.shelves).flat_map(|shelf| &shelf.cards).filter(move |card| card.kind == kind).map(|card| card.id.as_str())
+    }
+    fn gone<'a>(shown: impl Iterator<Item = &'a str>, there: impl Iterator<Item = &'a str>) -> bool {
+        let mut left: std::collections::HashSet<&str> = shown.collect();
+        if !left.is_empty() {
+            for id in there { left.remove(id); }
+        }
+        !left.is_empty()
+    }
+    let library = &library.library;
+    gone(page.songs.iter().map(|song| song.id.as_str()), library.songs.iter().map(|song| song.id.as_str()))
+        || gone(cards(page, Kind::Album), library.albums.iter().map(|card| card.id.as_str()))
+        || gone(cards(page, Kind::Artist), library.artists.iter().map(|card| card.id.as_str()))
+}
+
+/// A search with what the library has for its words now, as `now` gives it, and what was found
+/// beyond the library left as it is.
+pub(crate) fn with_library_finds(page: &PageData, now: PageData) -> PageData {
+    let mut shown = PageData { songs: now.songs, lead: now.lead, shelves: now.shelves, ..page.clone() };
+    let nothing = shown.songs.is_empty() && shown.lead.is_empty() && shown.shelves.is_empty() && shown.offers.is_empty() && shown.tail.is_empty();
+    if !nothing {
+        shown.empty.clear();
+    } else if shown.offers_title.is_empty() && shown.empty.is_empty() {
+        shown.empty = format!("No matches for {}.", shown.context);
+    }
+    shown
+}
+
 /// An artist's page with the albums the library has now, as `now` gives them, and everything
 /// else on it left as it is: an album that came in goes from one shelf to the other in one step.
 pub(crate) fn with_library_albums(page: &PageData, now: PageData) -> PageData {
@@ -1493,6 +1525,43 @@ mod tests {
     fn heard_song(recording: &str, album: &str, days_ago: Option<i64>) -> Song {
         let played = days_ago.map(|days| chrono::DateTime::from_timestamp(NOW - days * DAY, 0).unwrap().to_rfc3339()).unwrap_or_default();
         Song { id: format!("song:recording:{recording}"), album_id: album.into(), played, ..Default::default() }
+    }
+
+    /// LW4: only a song, an album or an artist of the library counts as gone, and only what the
+    /// library had for the words is exchanged.
+    #[test]
+    fn a_search_takes_what_the_library_has_now_once_something_it_found_has_gone() {
+        let card = |kind: Kind, id: &str| CardData { kind, id: id.into(), ..Default::default() };
+        let shelf = |title: &str, card: CardData| ShelfData { title: title.into(), cards: vec![card], ..Default::default() };
+        let song = |id: &str| Song { id: id.into(), ..Default::default() };
+        let holds = |songs: &[&str], albums: &[&str], artists: &[&str]| crate::search::Index::new(crate::search::Library {
+            songs: songs.iter().map(|id| song(id)).collect(),
+            albums: albums.iter().map(|id| card(Kind::Album, id)).collect(),
+            artists: artists.iter().map(|id| card(Kind::Artist, id)).collect(),
+            ..Default::default()
+        });
+        let page = PageData {
+            songs: vec![song("s")],
+            lead: vec![shelf("Artists", card(Kind::Artist, "r"))],
+            shelves: vec![shelf("Albums", card(Kind::Album, "a")), shelf("Playlists", card(Kind::Playlist, "flow:1"))],
+            tail: vec![shelf("Albums", card(Kind::Request, "elsewhere"))],
+            context: "\u{201c}tide\u{201d}".into(),
+            offers_title: "Not in your library".into(),
+            ..Default::default()
+        };
+        assert!(!a_find_has_gone(&page, &holds(&["s", "more"], &["a"], &["r"])));
+        assert!(a_find_has_gone(&page, &holds(&["new"], &["a"], &["r"])));
+        assert!(a_find_has_gone(&page, &holds(&["s"], &[], &["r"])));
+        assert!(a_find_has_gone(&page, &holds(&["s"], &["a"], &["a"])));
+        assert!(!a_find_has_gone(&PageData::default(), &holds(&[], &[], &[])));
+
+        let shown = with_library_finds(&page, PageData { songs: vec![song("new")], context: "other".into(), ..Default::default() });
+        assert_eq!(shown, PageData { songs: vec![song("new")], lead: Vec::new(), shelves: Vec::new(), ..page.clone() });
+        // Nothing at all is left: that is said, unless it still looks beyond the library.
+        let bare = PageData { tail: Vec::new(), offers_title: String::new(), ..page.clone() };
+        assert_eq!(with_library_finds(&bare, PageData::default()).empty, "No matches for \u{201c}tide\u{201d}.");
+        let looking = PageData { tail: Vec::new(), ..page };
+        assert_eq!(with_library_finds(&looking, PageData::default()).empty, "");
     }
 
     /// The cases are the phone's (`MixesTest.kt`, anAlbumWasLastHeardWhenTheNewestOfItsSongsWas):
