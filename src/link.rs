@@ -613,7 +613,7 @@ impl Controller {
 
     pub(crate) fn link_playlist_settled(self: &Rc<Self>, id: Option<&str>) {
         if !enabled() || self.is_offline() || self.link.device.is_none() { return; }
-        if id.is_some_and(|id| self.page.borrow().playlist.as_ref().is_some_and(|p| p.id == id && !nexus_core::playlists::page_may_be_kept(&p.name, &p.comment))) { return; }
+        if id.is_some_and(|id| self.page.borrow().playlist.as_ref().is_some_and(|p| p.id == id && !nexus_core::playlists::page_may_be_kept(&p.comment))) { return; }
         let now = crate::nexus::link_now_ms();
         self.link.playlist_outbox.borrow_mut().note(id, now);
         self.link_arm_playlist_flush(now);

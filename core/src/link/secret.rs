@@ -86,7 +86,7 @@ mod tests {
     fn released_playlist_protection_names_forward_to_playlists() {
         assert_eq!(kept_name(PLAYLIST_NAME, true), crate::playlists::kept_name(PLAYLIST_NAME, true));
         assert_eq!(unlisted(PLAYLIST_NAME, false), crate::playlists::unlisted(PLAYLIST_NAME, false));
-        assert_eq!(page_may_be_kept("Renamed elsewhere", COMMENT), crate::playlists::page_may_be_kept("Renamed elsewhere", COMMENT));
+        assert_eq!(page_may_be_kept(COMMENT), crate::playlists::page_may_be_kept(COMMENT));
     }
 
     const COMMENT: &str = r#"{"nexus_music_link":1,"secret":"ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8"}"#;
@@ -100,12 +100,9 @@ mod tests {
     }
 
     #[test]
-    fn each_feature_keeps_its_own_name_with_its_own_words() {
+    fn linking_keeps_one_name_and_only_that() {
         assert!(reserved("Nexus Music link") && reserved(" Nexus Music link ") && !reserved("Nexus Music sync") && !reserved("Morning mix"));
-        // The record that keeps devices in step has nothing to say about this name, nor this
-        // about that one: an app with linking off refuses only the first.
-        assert!(crate::step::reserved("Nexus Music sync") && !crate::step::reserved("Nexus Music link"));
-        assert!(RESERVED.contains("linking") && crate::step::RESERVED.contains("in step"));
+        assert!(RESERVED.contains("linking"));
         // Only the name itself is kept from a playlist of the person's own, where linking
         // is in use: there is no second name.
         assert_eq!((kept_name("Nexus Music link (being set up)", true), unlisted("Nexus Music link (being set up)", true)), (None, false));

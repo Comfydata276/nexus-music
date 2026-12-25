@@ -42,30 +42,22 @@ pub const RESERVED: &str = "Nexus Music keeps that name for itself, for linking 
 pub(crate) const LINK_MARK: &str = "nexus_music_link";
 pub(crate) const LINK_LAYOUT: u64 = 1;
 
-/// Why a playlist of the person's own may not have this name, if it may not. Each feature
-/// keeps a name to itself with its own words, and linking only where it is on (`linking`):
-/// with it off, nothing of it exists, and a playlist of its name is the person's own.
+/// Why a playlist of the person's own may not have this name, if it may not: linking keeps one
+/// to itself, where it is on (`linking`). With it off, nothing of it exists, and a playlist of
+/// its name is the person's own.
 pub fn kept_name(name: &str, linking: bool) -> Option<&'static str> {
-    if crate::step::reserved(name) {
-        Some(crate::step::RESERVED)
-    } else if linking && reserved(name) {
-        Some(RESERVED)
-    } else {
-        None
-    }
+    (linking && reserved(name)).then_some(RESERVED)
 }
 
 /// Whether a playlist of this name is left out of every ordinary listing of playlists:
-/// the one devices are kept in step through, always; and, where linking is on, the one
-/// that holds the secret. What is not listed is not opened, and a page that is not opened
+/// where linking is on, the one that holds the secret. What is not listed is not opened, and a page that is not opened
 /// is not written to an app's cache of pages.
 pub fn unlisted(name: &str, linking: bool) -> bool {
-    name == crate::sync::PLAYLIST_NAME || (linking && name == PLAYLIST_NAME)
+    linking && name == PLAYLIST_NAME
 }
 
-/// Whether a playlist's page may be written to an app's cache of pages on disk: never the
-/// one devices are kept in step through, whose comment is not a description; and never one
-/// whose comment is a linking record, **whatever the playlist is called**, and whether or
+/// Whether a playlist's page may be written to an app's cache of pages on disk: never one
+/// whose comment (`comment`) is a linking record, **whatever the playlist is called**, and whether or
 /// not linking is on in this copy (it may be on in another, and what that one keeps there
 /// is a secret). A playlist renamed somewhere else (on the music server's own page, in
 /// another app) is an ordinary playlist to every listing, and its comment is still the
@@ -75,8 +67,8 @@ pub fn unlisted(name: &str, linking: bool) -> bool {
 /// **By what it holds, and by nothing else.** A playlist that only has linking's name,
 /// with songs of the person's own or a description of their own, is theirs: its page is
 /// kept as any other is. So is one whose description merely looks like a record.
-pub fn page_may_be_kept(playlist: &str, comment: &str) -> bool {
-    playlist != crate::sync::PLAYLIST_NAME && !is_record(comment)
+pub fn page_may_be_kept(comment: &str) -> bool {
+    !is_record(comment)
 }
 
 /// Whether a comment is a linking record: whether it **reads as one**. That is the mark
@@ -340,21 +332,18 @@ mod tests {
 
     #[test]
     fn the_names_the_app_keeps_for_itself() {
-        // Not listed: the sync record's always; linking's where linking is on. With it
-        // off, a playlist of that name is the person's own and is listed like any other.
-        assert!(unlisted("Nexus Music sync", false) && unlisted("Nexus Music sync", true));
+        // Not listed: linking's, where linking is on. With it off, a playlist of that name is
+        // the person's own and is listed like any other.
         assert!(unlisted("Nexus Music link", true) && !unlisted("Nexus Music link", false));
-        assert!(!unlisted("Morning mix", true));
-        // Not to be given to a playlist of the person's own, each with its own words.
+        assert!(!unlisted("Morning mix", true) && !unlisted("Nexus Music sync", true));
+        // Not to be given to a playlist of the person's own.
         assert_eq!(kept_name("Nexus Music link", false), None);
         assert_eq!(kept_name("Nexus Music link", true), Some(RESERVED));
-        assert_eq!(kept_name("Nexus Music sync", false), Some(crate::step::RESERVED));
-        assert_eq!(kept_name("Nexus Music sync", true), Some(crate::step::RESERVED));
-        assert_eq!(kept_name("Morning mix", true), None);
+        assert_eq!((kept_name("Morning mix", true), kept_name("Nexus Music sync", true)), (None, None));
         // Never on disk, by what it holds, whether linking is on here or not.
-        assert!(page_may_be_kept("Morning mix", "For the walk to work"));
-        for (name, comment) in [("Nexus Music link", COMMENT), ("Nexus Music sync", ""), ("Renamed elsewhere", COMMENT), ("A later layout", r#"{"nexus_music_link":2,"key":"…"}"#)] {
-            assert!(!page_may_be_kept(name, comment), "{name}");
+        assert!(page_may_be_kept("For the walk to work"));
+        for comment in [COMMENT, r#"{"nexus_music_link":2,"key":"…"}"#] {
+            assert!(!page_may_be_kept(comment), "{comment}");
         }
     }
 
@@ -387,13 +376,10 @@ mod tests {
         for other in others {
             assert!(!is_record(other), "{other}");
         }
-        // And a page is kept or not by that alone, for every playlist but the one devices
-        // are kept in step through: an ordinary playlist that has the name, and one whose
+        // And a page is kept or not by that alone, for every playlist: an ordinary playlist that has the name, and one whose
         // description looks like a record and is not, are the person's own, cached as any.
-        assert!(!page_may_be_kept("Road trip", COMMENT) && !page_may_be_kept(PLAYLIST_NAME, COMMENT));
-        assert!(page_may_be_kept(PLAYLIST_NAME, "") && page_may_be_kept(PLAYLIST_NAME, "Songs for linking arms to"));
-        assert!(page_may_be_kept("Road trip", r#"{"nexus_music_link":null}"#) && page_may_be_kept("Road trip", ""));
-        assert!(!page_may_be_kept(crate::sync::PLAYLIST_NAME, ""));
+        assert!(!page_may_be_kept(COMMENT) && page_may_be_kept(""));
+        assert!(page_may_be_kept("Songs for linking arms to") && page_may_be_kept(r#"{"nexus_music_link":null}"#));
     }
 
 
