@@ -46,9 +46,49 @@ fn compare_or_capture(capture: &[(String, String)]) {
     assert_eq!(capture.len(), expected.len(), "number of fixture rows");
     for ((case, bytes), (expected_case, expected_bytes)) in capture.iter().zip(expected) {
         assert_eq!(case, expected_case);
-        assert_eq!(bytes, expected_bytes, "{case}");
+        // One-host mode has since gained two numbers: a state's clock and a press's time.
+        // Nothing else of these frames may differ, and a steering frame not at all.
+        if case.starts_with("one-host/") {
+            assert_eq!(&without(&without(bytes, "clock"), "until"), expected_bytes, "{case}");
+        } else {
+            assert_eq!(bytes, expected_bytes, "{case}");
+        }
     }
 }
+
+/// The frame's text without the number `member`, wherever an object says it.
+fn without(frame: &str, member: &str) -> String {
+    let key = format!("\"{member}\":");
+    let mut left = frame.to_owned();
+    while let Some(at) = left.find(&key) {
+        let digits = left[at + key.len()..].bytes().take_while(u8::is_ascii_digit).count();
+        assert!(digits > 0, "{member} is a number: {frame}");
+        let end = at + key.len() + digits;
+        if left[end..].starts_with(',') {
+            left.replace_range(at..=end, "");
+        } else {
+            left.replace_range(at.saturating_sub(1)..end, "");
+        }
+    }
+    left
+}
+
+// BEGIN C48 ADAPTER
+/// The two numbers one-host mode has gained are really there, and only where they belong.
+#[test]
+fn one_host_frames_say_the_clock_and_a_press_s_time() {
+    let (mut reader, mut target) = fresh_pair(Mode::OneHost, false, false, false);
+    let mut capture = Vec::new();
+    exchange_look(&mut capture, "look", &mut reader, &mut target, Want::Full, 10, NOW, false);
+    let ask = LiveAsk::Do { command: Command::Next, against: target.against() };
+    let (_, staged) = reader.turn(NOW + 10, |device, turn|
+        device.stage(address(&target), ask, nonce(31), Purpose::Command("Remote".into()), turn).unwrap());
+    keep(&mut capture, "press", staged.as_ref().unwrap());
+    let said: Vec<_> = capture.iter().map(|(case, frame)| (case.as_str(),
+        frame.contains(&format!("\"clock\":{NOW}")), frame.contains(&format!("\"until\":{}", NOW + 10 + press_age::ARRIVE_MS)))).collect();
+    assert_eq!(said, [("look/ask", false, false), ("look/answer", true, false), ("press", false, true)]);
+}
+// END C48 ADAPTER
 
 fn keep(capture: &mut Vec<(String, String)>, case: &str, effect: &LiveEffect) -> ToPeer {
     let LiveEffect::Send { peer, .. } = effect else { panic!("{case}: {effect:?}") };

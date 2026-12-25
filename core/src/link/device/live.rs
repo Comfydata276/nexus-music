@@ -9,7 +9,7 @@ use crate::{
         bind::{MarkedPeer, PeerPayload},
         command::{Adopt, Command, MOST_ADDED, MOST_STEP_NOTCHES, SourceList, id_ok},
         host::{Mode, Pressed as HostPress, Reply, Route},
-        message::{APPLIED_LIST, APPLIED_MUTE, APPLIED_SONG, APPLIED_SOUND, APPLIED_STEPS, APPLIED_VOLUME, Against, AppliedState, At, Full, Handed, LikeHint, LiveAnswer, LiveAsk, LiveState, PlayerApplied, PlaylistHint, SPEAKS, SoundSample, SoundStatus, Want, Why},
+        message::{APPLIED_LIST, APPLIED_MUTE, APPLIED_SONG, APPLIED_SOUND, APPLIED_STEPS, APPLIED_VOLUME, Against, AppliedState, AskRead, At, Full, Handed, LikeHint, LiveAnswer, LiveAsk, LiveState, PlayerApplied, PlaylistHint, SPEAKS, SoundSample, SoundStatus, Want, Why},
         moving::{Adopted, Adopting, Gave, Giving, MOVE_MS, MarkKey, MarkRequest, MarkResult, PlayerVersion, START_MS, Taking, Took},
         rule::{AskWindow, OPEN_MS, Reservation, Rule, SeenAsk, Waiting},
         steer::{MOST_PRESSED, Outcome, Wait},
@@ -30,6 +30,7 @@ use applied::AppliedVolume;
 mod end_look;
 use end_look::EndLooked;
 mod player_facts;
+mod press_age;
 mod window;
 pub use window::{ClockShown, KEPT_FULL_MS, KeptFull, WindowClock};
 use player_facts::{LEGACY_BITS, PLAYER_BITS, PlayerFacts};
@@ -466,6 +467,8 @@ struct Peer {
     confirming: Option<Against>,
     /// One-host mode: starts dropped unsent, to be resolved under their own press (4.6).
     unresolved: Vec<(Nonce, Reply, Option<Tapped>)>,
+    /// One-host mode: this device's clock, by its answers on this line (`press_age.rs`).
+    clock: Option<press_age::ClockAhead>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2003,6 +2006,7 @@ impl LiveDevice {
             queue: (want == Want::Queue).then(|| turn.player.handed()),
             can_start: self.one_host_mode().then(|| turn.player.can_start()),
             intends: self.one_host_mode().then_some(facts.playing),
+            clock: self.one_host_mode().then_some(turn.now_ms),
             applied: None,
             player_applied: None,
         }
@@ -2053,7 +2057,7 @@ impl LiveDevice {
         let id = |number| AskId { peer, number, nonce: frame.nonce };
         // Steer mode reads a state exactly as it always has: one-host mode's members are not its.
         let steer = !self.one_host_mode();
-        let plain = |state: Option<LiveState>| state.map(|state| if steer { LiveState { can_start: None, intends: None, ..state } } else { state });
+        let plain = |state: Option<LiveState>| state.map(|state| if steer { LiveState { can_start: None, intends: None, clock: None, ..state } } else { state });
         let decoded = match decoded {
             PeerPayload::Answer(answer, state) => PeerPayload::Answer(answer, plain(state)),
             PeerPayload::State(state) => PeerPayload::State(plain(state)),
@@ -2073,6 +2077,9 @@ impl LiveDevice {
             }
             (PeerPayload::State(state), None) => {
                 if let Some(state) = state.filter(|state| state.queue.is_none()) {
+                    if let Some(theirs) = state.clock && let Some(peer) = self.peer_mut(peer) {
+                        peer.clock = Some(press_age::ClockAhead::news(peer.clock, theirs, turn.now_ms));
+                    }
                     if state.is_sound_notice() {
                         if state.full.is_none() && self.peer(peer).is_some_and(|peer| peer.applied.confirmed_bit(APPLIED_SOUND)) {
                             self.observe_player_facts(peer, &state, false, turn);
@@ -2094,11 +2101,11 @@ impl LiveDevice {
         out
     }
 
-    fn receive_ask(&mut self, id: AskId, frame: FromPeer, ask: Option<(LiveAsk, u64, u64)>, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
+    fn receive_ask(&mut self, id: AskId, frame: FromPeer, ask: Option<AskRead>, turn: &mut LiveTurn<'_>) -> Vec<LiveEffect> {
         let Some(session) = self.session.as_mut() else { return Vec::new() };
         let can_judge = session.asks.allow(turn.now_ms);
         let Some(peer) = self.peer_mut(id.peer) else { return Vec::new() };
-        let read = matches!(ask, Some((LiveAsk::Look(_), _, _)));
+        let read = matches!(ask, Some(AskRead { ask: LiveAsk::Look(_), .. }));
         let window = if read { &mut peer.incoming_reads } else { &mut peer.incoming };
         match window.see(id.number, frame) {
             SeenAsk::Answer(answer) if can_judge => return vec![answer_to(id, answer)],
@@ -2123,7 +2130,7 @@ impl LiveDevice {
                 self.abort_mark(mark, Why::Changed, Some(turn), &mut out);
             }
         }
-        let Some((ask, speaks, offer)) = ask else {
+        let Some(AskRead { ask, speaks, offer, until }) = ask else {
             self.reply(id, LiveAnswer::Refused(Why::Invalid), &mut out);
             return out;
         };
@@ -2183,7 +2190,7 @@ impl LiveDevice {
                     out.push(answer_to(id, answer));
                 }
             }
-            LiveAsk::Do { mut command, against } => {
+            LiveAsk::Do { mut command, mut against } => {
                 if speaks != self.speaks() {
                     self.reply(id, LiveAnswer::Refused(Why::Invalid), &mut out);
                     return out;
@@ -2203,6 +2210,17 @@ impl LiveDevice {
                     // `moved` pauses nothing in one-host mode (5.3): the word stops the giver.
                     self.reply(id, LiveAnswer::Done, &mut out);
                     return out;
+                }
+                if self.one_host_mode() {
+                    // Checked here and nowhere later: a list that arrived in time may take its
+                    // own time to be looked up.
+                    if let Err(why) = press_age::arrived(until, turn.now_ms) {
+                        self.reply(id, LiveAnswer::Refused(why), &mut out);
+                        return out;
+                    }
+                    // The minute it quotes is that of the state it was made on, which may
+                    // rightly be 45 seconds old, and says nothing of the press.
+                    against.at.minute = minute(turn.now_ms);
                 }
                 if let Err(why) = self.host_admit(&command, id.peer.device) {
                     self.reply(id, LiveAnswer::Refused(why), &mut out);
@@ -3425,8 +3443,16 @@ impl LiveDevice {
             return Err(PressRefusalReason::QueueFull);
         }
         let number = last.checked_add(1).and_then(RequestId::new).ok_or(PressRefusalReason::RequestLimit)?;
-        let payload = ask.payload_for_peer(speaks, offered_applied, with_list)
-            .or_else(|| with_list.then(|| ask.payload_for_peer(speaks, offered_applied, false)).flatten())
+        // Worked out once, as the ask takes its slot: it then waits for the pace of asking at
+        // most, inside the same time as the wait here. (No press is made before the device was
+        // heard on this line: there is nothing to make it on.)
+        let until = if steer || matches!(ask, LiveAsk::Look(_)) {
+            None
+        } else {
+            Some(peer.clock.ok_or(PressRefusalReason::ViewUnavailable)?.good_until(turn.now_ms))
+        };
+        let payload = ask.payload_until(speaks, offered_applied, with_list, until)
+            .or_else(|| with_list.then(|| ask.payload_until(speaks, offered_applied, false, until)).flatten())
             .ok_or(PressRefusalReason::InvalidInput)?;
         let id = AskId { peer: target, nonce, number };
         if send_now && offered_applied != 0 {
@@ -3934,6 +3960,9 @@ impl LiveDevice {
                 self.send_waiting_step(id.peer, turn, &mut out);
             }
             return out;
+        }
+        if let Some(theirs) = state.as_ref().and_then(|state| state.clock) && let Some(peer) = self.peer_mut(id.peer) {
+            peer.clock = Some(press_age::ClockAhead::heard(peer.clock, theirs, sent.sent_ms, turn.now_ms));
         }
         out.extend(sent.press_ids().map(|id| LiveEffect::Answered { id, answer }));
         if let Purpose::Look(want) = &sent.purpose {
@@ -5611,7 +5640,7 @@ impl Peer {
             name: place.name.as_str().into(), device_name: place.name.as_str().into(), device: place.device, kind: place.kind, applied: AppliedVolume::default(), player_facts: PlayerFacts::default(), same_song_since: None, confirmed: None, run: None, last_press: None,
             incoming: AskWindow::default(), incoming_reads: AskWindow::default(), last_sent: 0,
             last_read: 0, last_look: None, discovery_prompted: false, last_look_sent_ms: None, notice_look_owed: None, look_owed: None, end_looked: None, volume_read_at: None, expect: None, outgoing: None, look: None, pressed: VecDeque::new(), changed_press: None, notice: None, state: None, confirming: None,
-            display: None, full_wait: None, full_delays: VecDeque::new(), last_volume: None, unresolved: Vec::new(),
+            display: None, full_wait: None, full_delays: VecDeque::new(), last_volume: None, unresolved: Vec::new(), clock: None,
         }
     }
 }

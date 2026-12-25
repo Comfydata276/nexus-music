@@ -934,6 +934,6 @@ mod tests {
 }
 
 pub use live::{Against, AppliedState, LikeHint, LiveAnswer, LiveAsk, LiveState, MAX_HINT_IDS, MOST_LIKE_HINT, PlaylistHint, SoundSample, SoundStatus};
-pub(crate) use live::{APPLIED_LIST, APPLIED_MUTE, APPLIED_SONG, APPLIED_SOUND, APPLIED_STEPS, APPLIED_VOLUME, PlayerApplied};
+pub(crate) use live::{AskRead, APPLIED_LIST, APPLIED_MUTE, APPLIED_SONG, APPLIED_SOUND, APPLIED_STEPS, APPLIED_VOLUME, PlayerApplied};
 
 mod live;

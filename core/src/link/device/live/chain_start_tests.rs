@@ -214,8 +214,7 @@ impl Rig {
         self.stranger += 1;
         let stranger = LiveEffect::Send { line: LINE, until_ms: None, peer: ToPeer {
             to: self.host.own.place, nonce: nonce(240 + self.stranger), kind: PeerKind::Ask, number: Some(RequestId::new(9 + u64::from(self.stranger)).unwrap()),
-            payload: LiveAsk::Do { command, against: self.host.against() }
-                .payload_speaking(self.speaks()).unwrap(),
+            payload: by_hand(command, self.host.against(), self.speaks(), self.now),
         }};
         let (id, _) = work(&self.host.receive_at(&tablet(), stranger, self.now));
         self.host.turn(self.now, |device, turn| device.finish(id, &LibraryHere, &[], turn));

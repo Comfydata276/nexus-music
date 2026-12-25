@@ -21,7 +21,7 @@ impl MarkedPeer {
 }
 
 pub(super) enum PeerPayload {
-    Ask(Option<(super::message::LiveAsk, u64, u64)>),
+    Ask(Option<super::message::AskRead>),
     Answer(Option<super::message::LiveAnswer>, Option<super::message::LiveState>),
     State(Option<super::message::LiveState>),
     Like(super::message::LikeHint),
@@ -34,7 +34,7 @@ impl MarkedPeer {
         use super::message::{LikeHint, LiveAnswer, LiveAsk, LiveState, PlaylistHint};
 
         let decoded = match frame.kind {
-            PeerKind::Ask => PeerPayload::Ask(LiveAsk::read_with_offer(&frame.payload)),
+            PeerKind::Ask => PeerPayload::Ask(LiveAsk::read_all(&frame.payload)),
             PeerKind::Answer => {
                 match LiveAnswer::read_with_state(&frame.payload) {
                     Some((result, state)) => PeerPayload::Answer(Some(result), state),

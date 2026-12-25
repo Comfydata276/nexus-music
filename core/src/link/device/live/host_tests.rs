@@ -348,7 +348,7 @@ impl Node {
 
     /// A command from `from`, said as a device speaking `speaks` says it.
     fn ask(&mut self, from: &line::Place, number: u64, command: Command, speaks: u64) -> Vec<LiveEffect> {
-        let payload = LiveAsk::Do { command, against: self.against() }.payload_speaking(speaks).unwrap();
+        let payload = by_hand(command, self.against(), speaks, NOW);
         let message = ToPeer { to: self.own.place, nonce: nonce(number as u8), kind: PeerKind::Ask, number: Some(RequestId::new(number).unwrap()), payload };
         let marked = MarkedPeer::at_ingress(LINE, message.forward(from));
         self.turn(NOW, |device, turn| device.receive(marked, turn))
@@ -357,6 +357,13 @@ impl Node {
     fn finish(&mut self, id: AskId) -> Vec<LiveEffect> {
         self.turn(NOW, |device, turn| device.finish(id, &LibraryHere, &[], turn))
     }
+}
+
+/// A command written by hand, as a device speaking `speaks` says it when the clock of the
+/// device it is for shows `now`: in one-host mode it says until when it is good.
+fn by_hand(command: Command, against: Against, speaks: u64, now: u64) -> line::Payload {
+    let until = (speaks == Mode::OneHost.speaks()).then_some(now + press_age::ARRIVE_MS);
+    LiveAsk::Do { command, against }.payload_until(speaks, 0, false, until).unwrap()
 }
 
 fn answer(effects: &[LiveEffect]) -> Option<LiveAnswer> {
@@ -659,7 +666,7 @@ fn older_transport_work_is_refused_by_today_s_rule() {
     let (id, _) = work(&node.ask(&tablet(), 1, Command::PlayThis(tapped), 3));
     assert_eq!(answer(&node.finish(id)), Some(LiveAnswer::Done));
     // A Pause made against the earlier state.
-    let payload = LiveAsk::Do { command: Command::Pause, against: old }.payload_speaking(3).unwrap();
+    let payload = by_hand(Command::Pause, old, 3, NOW);
     let message = ToPeer { to: node.own.place, nonce: nonce(9), kind: PeerKind::Ask, number: Some(RequestId::new(2).unwrap()), payload };
     let marked = MarkedPeer::at_ingress(LINE, message.forward(&phone()));
     let effects = node.turn(NOW, |device, turn| device.receive(marked, turn));
@@ -3528,7 +3535,7 @@ fn c50_second_another_controllers_next_breaks_the_chain() {
         let other = tablet();
         let stranger = LiveEffect::Send { line: LINE, until_ms: None, peer: ToPeer {
             to: host.own.place, nonce: nonce(203), kind: PeerKind::Ask, number: Some(RequestId::new(1).unwrap()),
-            payload: LiveAsk::Do { command: Command::Next, against: host.against() }.payload_speaking(mode.speaks()).unwrap(),
+            payload: by_hand(Command::Next, host.against(), mode.speaks(), at + 7),
         }};
         let (id, _) = work(&host.receive_at(&other, stranger, at + 7));
         assert!(answer(&host.turn(at + 8, |device, turn| device.finish(id, &LibraryHere, &[], turn))).is_some());
@@ -4086,7 +4093,7 @@ fn f16_a_take_end_after_its_host_moved_the_music_here_is_not_said() {
     pc_node.turn(pressed, |device, turn| device.play_here_with_bounded_wait(nonce(170), turn));
     // The phone moves its music onto the PC (Play on the PC, one-host: PlayThis).
     let adopt = Adopt::fitted(&["t1".to_string(), "t2".to_string()], 0, 0, 0.0, "Tapped").unwrap().0;
-    let payload = LiveAsk::Do { command: Command::Adopt(adopt), against: pc_node.against() }.payload_speaking(3).unwrap();
+    let payload = by_hand(Command::Adopt(adopt), pc_node.against(), 3, pressed + 150);
     let message = ToPeer { to: pc().place, nonce: nonce(175), kind: PeerKind::Ask, number: Some(RequestId::new(40).unwrap()), payload };
     let marked = MarkedPeer::at_ingress(LINE, message.forward(&phone()));
     let effects = pc_node.turn(pressed + 150, |device, turn| device.receive(marked, turn));

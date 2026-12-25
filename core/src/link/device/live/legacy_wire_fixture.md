@@ -8,6 +8,10 @@ step mask (17). The first outgoing Full probe has its own compatibility tests
 because its offer is the one allowed byte difference. The fixture does compare
 the first Full reply.
 
+One-host mode has gained two numbers since: `clock` in every state and `until` in
+every press (`press_age.rs`). The comparison takes exactly those two out of the
+one-host rows before it compares, and out of no steering row.
+
 To regenerate, archive `5680c59` in a scratch directory. Add
 `legacy_wire_cases.rs` as a test module under the archived
 `core/src/link/device/live/host_tests.rs` and copy the empty fixture file beside

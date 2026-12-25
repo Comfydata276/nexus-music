@@ -6,6 +6,8 @@ use crate::nexus::line::Payload;
 use crate::link::command::SourceList;
 
 const LIVE_OVERHEAD: usize = 64;
+/// The room a press's `until` takes, at its longest.
+const UNTIL_OVERHEAD: usize = 32;
 pub(crate) const APPLIED_VOLUME: u64 = 1;
 pub(crate) const APPLIED_SONG: u64 = 1 << 1;
 pub(crate) const APPLIED_SOUND: u64 = 1 << 2;
@@ -115,6 +117,17 @@ pub enum LiveAsk {
     Do { command: Command, against: Against },
 }
 
+/// An ask as it was read, with what is said beside it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AskRead {
+    pub ask: LiveAsk,
+    pub speaks: u64,
+    /// The applied facts a full look offers to keep.
+    pub offer: u64,
+    /// One-host mode: until when a press is good, on the clock of the device it is for.
+    pub until: Option<u64>,
+}
+
 impl LiveAsk {
     pub fn payload(&self) -> Option<Payload> {
         self.payload_speaking(SPEAKS)
@@ -130,12 +143,20 @@ impl LiveAsk {
     }
 
     pub(crate) fn payload_for_peer(&self, speaks: u64, offer: u64, with_list: bool) -> Option<Payload> {
+        self.payload_until(speaks, offer, with_list, None)
+    }
+
+    /// With `until` when a press is good, on the clock of the device it is for (one-host mode).
+    pub(crate) fn payload_until(&self, speaks: u64, offer: u64, with_list: bool, until: Option<u64>) -> Option<Payload> {
         let mut value = match self {
             Self::Look(want) => json!({"t": "look", "want": want.text(), "speaks": speaks}),
             Self::Do { command, against } => {
                 let mut ask = Value::Object(fields(Ask::Do { command: command.clone(), at: against.at }.text().as_bytes())?);
                 ask["queue_number"] = json!(against.queue_number);
                 ask["speaks"] = json!(speaks);
+                if let Some(until) = until {
+                    ask["until"] = json!(until);
+                }
                 let start = match (speaks, command) {
                     (SPEAKS, Command::Adopt(adopt)) | (super::super::host::SPEAKS_ONE_HOST, Command::PlayThis(adopt)) => Some(adopt),
                     _ => None,
@@ -155,15 +176,17 @@ impl LiveAsk {
     }
 
     pub fn read(payload: &Payload) -> Option<(Self, u64)> {
-        Self::read_with_offer(payload).map(|(ask, speaks, _)| (ask, speaks))
+        Self::read_all(payload).map(|read| (read.ask, read.speaks))
     }
 
-    pub(crate) fn read_with_offer(payload: &Payload) -> Option<(Self, u64, u64)> {
+    pub(crate) fn read_all(payload: &Payload) -> Option<AskRead> {
         let bytes = payload.bytes();
-        if bytes.len() > MOST_MESSAGE + LIVE_OVERHEAD {
+        if bytes.len() > MOST_MESSAGE + LIVE_OVERHEAD + UNTIL_OVERHEAD {
             return None;
         }
         let fields = fields(bytes)?;
+        let until = fields.get("until").and_then(Value::as_u64);
+        let overhead = LIVE_OVERHEAD + if until.is_some() { UNTIL_OVERHEAD } else { 0 };
         let speaks = speaks(&fields)?;
         let ask = match fields.get("t")?.as_str()? {
             "look" if bytes.len() <= MOST_LOOK => {
@@ -172,7 +195,7 @@ impl LiveAsk {
             }
             "do" => {
                 let name = fields.get("do")?.as_str()?;
-                if bytes.len() > Command::most(name) + LIVE_OVERHEAD {
+                if bytes.len() > Command::most(name) + overhead {
                     return None;
                 }
                 let with = fields.get("with");
@@ -199,7 +222,7 @@ impl LiveAsk {
                 .unwrap_or(0),
             _ => 0,
         };
-        Some((ask, speaks, offer))
+        Some(AskRead { ask, speaks, offer, until })
     }
 }
 
@@ -341,6 +364,11 @@ pub struct LiveState {
     /// One-host mode: the player's intent to play, sounding yet or not, so that a take from a
     /// host that is buffering is not taken as a paused move.
     pub intends: Option<bool>,
+    /// One-host mode: what the sender's own clock showed as it wrote this, in ms. It counts on
+    /// while the device sleeps, and is good for this line only: a press for the device says
+    /// until when it is good by it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clock: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub applied: Option<AppliedState>,
     #[serde(skip)]
@@ -371,6 +399,9 @@ impl LiveState {
         }
         if let Some(intends) = self.intends {
             value["intends"] = json!(intends);
+        }
+        if let Some(clock) = self.clock {
+            value["clock"] = json!(clock);
         }
         if let Some(applied) = self.applied {
             value["applied"] = json!(applied);
@@ -454,6 +485,7 @@ impl LiveState {
             // every member it did not know); a value that is not a flag is as good as absent.
             can_start: fields.get("can_start").and_then(Value::as_bool),
             intends: fields.get("intends").and_then(Value::as_bool),
+            clock: fields.get("clock").and_then(Value::as_u64),
             applied: fields.get("applied").map(|value| AppliedState::read(value).unwrap_or(AppliedState::Invalid)),
             player_applied,
         })

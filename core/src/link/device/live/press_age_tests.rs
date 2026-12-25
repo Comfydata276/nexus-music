@@ -197,6 +197,26 @@ fn an_old_answer_read_late_does_not_shorten_the_next_press() {
     }
 }
 
+/// A Pause may be pressed on news alone, before the phone's first look at the PC is answered.
+/// The news had waited 40 seconds in the line, and nobody can say so: the Pause is in time.
+#[test]
+fn a_pause_on_news_that_waited_is_in_time() {
+    for clocks in CLOCKS {
+        let mut pair = Pair::new(phone(), pc(), clocks);
+        pair.host.player.sound();
+        let follower = LivePeer { line: LINE, place: pair.follower.own.place, device: pair.follower.me() };
+        let news = pair.host.turn(pair.host_from + 100, |device, turn|
+            device.publish(follower, nonce(10), Want::Brief, turn)).unwrap();
+        pair.follower.receive_at(&phone(), news, pair.from + 40_000);
+        let now = pair.from + 40_100;
+        let shown = pair.follower.device.host_summary(now, &|_, _| true).unwrap();
+        let sent = sent_command(pair.follower.turn(now, |device, turn|
+            device.press_on_host_player(None, Some(&shown.aim()), Press::Play(false), nonce(11), turn)));
+        pair.is_carried_out(sent, 44_000);
+        assert_eq!(pair.host.player.applies[0].0, Command::Pause);
+    }
+}
+
 /// The very first answer took 11 seconds, and nothing else is known of the PC's clock. A press
 /// that then takes four seconds is in time.
 #[test]

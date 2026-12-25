@@ -1379,6 +1379,7 @@ fn real_state_payload(queue_number: u64, title: &str) -> line::Payload {
         queue: None,
         can_start: None,
         intends: None,
+        clock: None,
         applied: None,
         player_applied: None,
     };
