@@ -4046,10 +4046,14 @@ mod tests {
         let events = crate::controller::test_loop::take();
         let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-gone-song")));
         let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
-        let here = crate::subsonic::fake::server(|_, _, stream| crate::subsonic::fake::ok(stream, ""));
-        for (address, there) in [(here.as_str(), true), ("http://127.0.0.1:9", false)] {
+        for there in [true, false] {
+            // (No file to be had, so the player's own word for the song is the same as this test's.)
+            let address = crate::subsonic::fake::server(move |target, _, stream| match there && !target.starts_with("/rest/stream") {
+                true => crate::subsonic::fake::ok(stream, ""),
+                false => crate::subsonic::fake::gone(stream),
+            });
             ctl.unreachable.set(false);
-            ctl.set_test_client(crate::subsonic::Client::new(address, "walker", "made-up"));
+            ctl.set_test_client(crate::subsonic::Client::new(&address, "walker", "made-up"));
             ctl.play_songs(vec![named("A"), named("B")], 0, "", Asked::Song);
             let token = ctl.playback.borrow().current_token;
             let message = "The server no longer has it.".to_string();
@@ -4077,7 +4081,10 @@ mod tests {
         let events = crate::controller::test_loop::take();
         let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-gone-songs")));
         let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
-        let address = crate::subsonic::fake::server(|_, _, stream| crate::subsonic::fake::ok(stream, ""));
+        let address = crate::subsonic::fake::server(|target, _, stream| match target.starts_with("/rest/stream") {
+            true => crate::subsonic::fake::gone(stream),
+            false => crate::subsonic::fake::ok(stream, ""),
+        });
         ctl.set_test_client(crate::subsonic::Client::new(&address, "walker", "made-up"));
         ctl.settings.borrow_mut().autoplay = false;
         let fail = |gone: bool| {
@@ -4102,6 +4109,8 @@ mod tests {
             assert_eq!(fail(true), (next.to_string(), true));
         }
         assert_eq!(fail(true), ("E".to_string(), false), "once round, all of it gone");
+        ctl.toggle_play();
+        assert_eq!(fail(true), ("A".to_string(), true), "Play goes round once more, not one song and no further");
         play();
         assert_eq!([fail(false), fail(false), fail(false)].map(|(_, on)| on), [true, true, false], "three that won't play");
         // The last song gone, with Autoplay on: like the end of any queue, more is asked for.
@@ -4120,7 +4129,8 @@ mod tests {
     }
 
     /// Aurral has nothing like a flow's own song: what follows it is like its artist, not
-    /// anything at all.
+    /// anything at all. With nothing like the artist either, it isn't the artist's own songs over
+    /// and over that follow, but anything (the contract, 2.1.1).
     #[test]
     fn what_follows_a_flows_song_is_like_its_artist() {
         let events = crate::controller::test_loop::take();
@@ -4128,8 +4138,10 @@ mod tests {
         let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
         let address = crate::subsonic::fake::server(|target, _, stream| {
             let many = |name: &str| (0..6).map(|n| format!(r#"{{"id":"song:recording:{name}{n}"}}"#)).collect::<Vec<_>>().join(",");
-            crate::subsonic::fake::ok(stream, &if target.contains("getSimilarSongs") && target.contains("artist") {
+            crate::subsonic::fake::ok(stream, &if ["getSimilarSongs", "artist", "lanterns"].iter().all(|part| target.contains(part)) {
                 format!(r#""similarSongs":{{"song":[{}]}}"#, many("like"))
+            } else if target.contains("getTopSongs") {
+                format!(r#""topSongs":{{"song":[{}]}}"#, many("own"))
             } else if target.contains("getRandomSongs") {
                 format!(r#""randomSongs":{{"song":[{}]}}"#, many("any"))
             } else {
@@ -4137,13 +4149,15 @@ mod tests {
             });
         });
         ctl.set_test_client(crate::subsonic::Client::new(&address, "walker", "made-up"));
-        let flow = Song { id: "flow-song:6f0d2f2e:81c0a9f8".into(), title: "Low tide".into(), artist: "The Lanterns".into(), artist_id: "artist:name:artist:the lanterns".into(), ..Default::default() };
-        ctl.play_radio(flow, "");
-        while ctl.playback.borrow().queue.len() == 1 {
-            events.jobs.recv_timeout(Duration::from_secs(10)).expect("songs to follow")();
+        for (artist, follows) in [("lanterns", "like"), ("tallow", "any")] {
+            let flow = Song { id: format!("flow-song:6f0d2f2e:{artist}"), title: "Low tide".into(), artist: artist.into(), artist_id: format!("artist:name:artist:{artist}"), ..Default::default() };
+            ctl.play_radio(flow, "");
+            while ctl.playback.borrow().queue.len() == 1 {
+                events.jobs.recv_timeout(Duration::from_secs(10)).expect("songs to follow")();
+            }
+            let queue = ctl.playback.borrow().queue.iter().skip(1).map(|song| song.id.clone()).collect::<Vec<_>>();
+            assert_eq!(queue, (0..6).map(|n| format!("song:recording:{follows}{n}")).collect::<Vec<_>>());
         }
-        let queue = ctl.playback.borrow().queue.iter().skip(1).map(|song| song.id.clone()).collect::<Vec<_>>();
-        assert_eq!(queue, (0..6).map(|n| format!("song:recording:like{n}")).collect::<Vec<_>>());
         ctl.release_test_window();
         drop(ctl);
         let _ = std::fs::remove_dir_all(&dir);

@@ -1547,6 +1547,11 @@ pub(crate) mod fake {
         );
     }
 
+    /// Answers as Aurral does for the file of a song it no longer has: 404, in plain text.
+    pub fn gone(stream: &mut TcpStream) {
+        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot found");
+    }
+
     /// Answers with a picture, all of one colour.
     pub fn picture(stream: &mut TcpStream, colour: [u8; 3]) {
         let mut body = std::io::Cursor::new(Vec::new());
