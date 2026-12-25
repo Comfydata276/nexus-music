@@ -1176,6 +1176,31 @@ fn a_command_carried_out_just_before_the_news_gives_way() {
     assert_eq!(world.kept.seat().map(|seat| seat.device), Some(device_id(1)));
 }
 
+/// O10's case (L28): B, the host, is told that A has the music while a press on B itself has
+/// claimed and that claim is on its way; C's Play, sent before, is carried out at B over it.
+/// If B gave way to that word, the judge would then give it the music for the claim and stop
+/// A, and nobody would play. (Counted directly: the searches' own check takes the claim that
+/// won as ended here, when C's Play replaced it, and so lets a silence like this one pass.)
+#[test]
+fn a_command_gives_way_only_to_a_word_that_saw_the_claim_before_it() {
+    use Action::*;
+    let mut world = World::new("ABC", Ages::Known);
+    world.apply(Press(1)).unwrap();
+    world.settle(None).unwrap();
+    for action in [Advance(4_000), Follower(2), Press(0), Sound(0), WriteReport(0), DeliverReport(0), WriteWord(1), Advance(4_000),
+        Press(1), Sound(1), DeliverCommand(1), ApplyCommand(1), DeliverWord(1)]
+    {
+        world.apply(action).unwrap();
+    }
+    assert_eq!(world.word_host(1), Some(Some(0)), "B hears that A has the music");
+    assert!(!world.devices[1].line.as_ref().unwrap().outbox.is_empty(), "B's claim is on its way");
+    world.apply(PlayerTurn(1)).unwrap();
+    assert!(world.devices[1].intends, "B goes on until its claim is answered");
+    assert_eq!(world.check_at_rest(), Ok(()));
+    world.settle(None).unwrap();
+    assert_eq!(world.devices.iter().filter(|device| device.sounding).count(), 1);
+}
+
 /// Replay a sequence, skipping actions that are not enabled; the first failure, if any.
 fn replay(devices: &str, ages: Ages, actions: &[Action]) -> Result<(), String> {
     let mut world = World::new(devices, ages);

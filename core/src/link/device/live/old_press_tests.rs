@@ -139,6 +139,41 @@ fn a_carried_start_that_has_claimed_is_stopped_only_by_a_word_that_saw_the_claim
     assert_eq!(turn(&mut host).map(|(stop, _)| stop.act), Some(act));
 }
 
+/// Two starts here in a moment: a press on the PC itself, which has claimed, and another
+/// device's press carried out over it. The first claim is still on its way, and may win: the
+/// word that had not seen it stops nothing. The one that had does.
+#[test]
+fn a_carried_start_waits_for_the_answer_to_the_claim_before_it() {
+    let started = |unwritten: bool| {
+        let mut host = host_node();
+        host.host_here();
+        let before = host.seq;
+        host.device.activated(false, false, NOW).unwrap();
+        host.device.host_sounding(true);
+        let claim = host.report().expect("the press here is claimed");
+        if unwritten {
+            // Handed to the line, which has not written it.
+            host.claims.retain(|(_, seq)| *seq != claim);
+        }
+        let act = carried(&mut host, &tablet(), a_song());
+        (host, act, before, claim)
+    };
+    let (mut host, act, before, claim) = started(false);
+    host.word(elsewhere(&phone()), before);
+    assert!(turn(&mut host).is_none(), "the claim on its way may win");
+    assert!(host.player.facts.playing);
+    host.word(elsewhere(&phone()), claim);
+    gives_way(&mut host, act, "the claim before it lost");
+
+    // The same while the line still holds the claim, as the line client answers for it.
+    let (mut host, _, before, claim) = started(true);
+    host.word(elsewhere(&phone()), before);
+    let latest = move |_: LineId, _: Act, hold: crate::link::host::ClaimHold| {
+        (hold == crate::link::host::ClaimHold::UntilWritten).then_some(claim)
+    };
+    assert!(host.turn(NOW, |device, turn| device.host_turn(turn, &latest)).is_none(), "unwritten");
+}
+
 /// Paused before it sounded: it is not playing, so the news has nothing to stop.
 #[test]
 fn a_carried_start_paused_since_is_left_as_it_is() {

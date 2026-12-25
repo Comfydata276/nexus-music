@@ -20,12 +20,19 @@
 //! take the music back. So such a start gives way: from the word it was carried out under until
 //! its claim is handed to the line, the first word that names somebody else stops it, before it
 //! has claimed anything. Once the claim is out the ordinary rule holds, since the judge may
-//! have given this device the music by then, and a stop would leave both silent. A press made
-//! on this device argues its case as ever, and so does a move put here. The judge is unchanged.
+//! have given this device the music by then, and a stop would leave both silent. For the same
+//! reason the word must have seen the last claim this device made, for whatever start: one
+//! still on its way may yet win. A press made on this device argues its case as ever, and so
+//! does a move put here. The judge is unchanged.
 //!
 //! The price: when a press for the host and a start elsewhere come close together, the start
-//! elsewhere can win though the press was the later. What is left: a device that wakes, carries
-//! the press out and claims it before the other has sounded still takes the music, as b5 says.
+//! elsewhere can win though the press was the later. So can older music that comes back into
+//! reach just as `start` from the list is carried out here. If the music elsewhere has been
+//! paused since, nobody plays until Play is pressed again.
+//!
+//! What is left: a device that wakes, carries the press out and claims it before the other has
+//! sounded still takes the music, as b5 says; and so does one whose player sounds at once, with
+//! no gap, since it claims in the same turn.
 
 use std::collections::VecDeque;
 
@@ -421,6 +428,9 @@ pub struct Rule {
     stopping: std::cell::Cell<Option<Stop>>,
     /// The last state handed to the line claimed its activation.
     claimed: bool,
+    /// The activation this device claimed last, on any line: the line's record says under
+    /// which number, if it was on the line that is open.
+    last_claimed: Option<Act>,
     renew_at: Option<u64>,
     /// The latest time this rule was told (a word, a tick, a report, the car): what the owed
     /// claim's hold is measured by.
@@ -446,7 +456,7 @@ impl Rule {
     /// A rule made before the first Ready (review MUST 2): what the player does is kept, and
     /// handed over, until the line says who this device is.
     pub fn unnamed() -> Self {
-        Self { me: None, line: None, dropped: None, play: None, car: Car::default(), retired: VecDeque::new(), owed: false, owed_claim: None, owed_at: None, reported: false, leave: false, stopping: std::cell::Cell::new(None), claimed: false, renew_at: None, clock: 0, left: None }
+        Self { me: None, line: None, dropped: None, play: None, car: Car::default(), retired: VecDeque::new(), owed: false, owed_claim: None, owed_at: None, reported: false, leave: false, stopping: std::cell::Cell::new(None), claimed: false, last_claimed: None, renew_at: None, clock: 0, left: None }
     }
 
     pub fn me(&self) -> Option<DeviceId> {
@@ -742,8 +752,11 @@ impl Rule {
         let state = self.state();
         self.reported = state.act.is_some();
         self.claimed = state.claims();
-        if self.claimed && let Some(play) = self.play.as_mut() {
-            play.gives_way_after = None;
+        if self.claimed {
+            self.last_claimed = state.act;
+            if let Some(play) = self.play.as_mut() {
+                play.gives_way_after = None;
+            }
         }
         Some(state)
     }
@@ -795,15 +808,20 @@ impl Rule {
     /// When a word names a host, the deferral is bounded to limit overlap. Under Nobody,
     /// the recovered claim can wait for the write without silencing the only player.
     ///
-    /// A start carried out for another device needs no claim to be stopped (L28). A host whose
-    /// line is down (`away`) does not stop it: that seat is open to whoever plays.
+    /// A start carried out for another device needs no claim to be stopped (L28), but the word
+    /// must have seen the last claim made here, for the start before it: the judge may give this
+    /// device the music for that one, and stop the other. A host whose line is down (`away`)
+    /// does not stop it: that seat is open to whoever plays.
     pub fn due(&self, latest_claim: LatestClaim<'_>) -> Option<Stop> {
         let play = self.play?;
         let current = self.line.as_ref()?;
         let word = current.newest.as_ref()?;
         let stop = Stop { act: play.act, holding: play.holding && !play.sounding, lost: play.lost() };
         let elsewhere = word.device.is_some_and(|host| Some(host) != self.me);
-        if elsewhere && !word.away && play.gives_way_after.is_some_and(|under| word.n > under) {
+        if elsewhere && !word.away && play.gives_way_after.is_some_and(|under| word.n > under)
+            && self.last_claimed.and_then(|act| latest_claim(current.id, act, ClaimHold::UntilWritten))
+                .is_none_or(|claim| word.seen >= claim)
+        {
             return Some(stop);
         }
         if play.sounding && elsewhere
