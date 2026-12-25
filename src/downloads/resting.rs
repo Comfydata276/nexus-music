@@ -1,5 +1,57 @@
 //! What is said while the downloads rest, so that playing has room (`subsonic::Client::downloads_wait`).
 
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use slint::ComponentHandle;
+
+use super::Downloads;
+use crate::controller::Controller;
+use crate::ui;
+
+/// In whole minutes, never too few. None for less than one: as the oldest calls pass their quarter of
+/// an hour, downloads go on one by one, and a word of each wait would come and go.
+fn minutes(left: Duration) -> Option<u64> {
+    (left > Duration::from_secs(60)).then(|| left.as_secs().div_ceil(60))
+}
+
+/// Under the side bar's line, where there is room for some twenty letters.
+fn note(minutes: u64) -> String {
+    format!("Back in about {minutes} min")
+}
+
+/// "About": what plays meanwhile counts too, and can make it longer.
+pub(super) fn reason(minutes: u64) -> String {
+    format!("Downloads are resting, so that playing has room on your music server. They go on by themselves in about {minutes} minutes.")
+}
+
+impl Controller {
+    /// In about how many minutes the downloads go on, if they rest: some are to come, and none is on
+    /// its way. Not when they wait for something else: Offline mode, no connection, or a server that
+    /// refuses everything for now.
+    pub(super) fn downloads_rest(&self, downloads: &Downloads) -> Option<u64> {
+        let none_comes = downloads.jobs.iter().all(|job| job.progress.load(Ordering::Relaxed) == 0);
+        if downloads.jobs.is_empty() || !none_comes || self.is_offline() { return None; }
+        minutes(self.client()?.resting()?)
+    }
+
+    /// The side bar's line, and the one under it.
+    pub(super) fn downloads_line(&self, downloads: &Downloads) -> (String, String) {
+        if downloads.jobs.is_empty() { return Default::default(); }
+        if let Some(minutes) = self.downloads_rest(downloads) {
+            return ("Downloads resting".into(), note(minutes));
+        }
+        let (at, of) = ((downloads.batch_done + downloads.batch_failed + 1).min(downloads.batch_total), downloads.batch_total);
+        let paused = self.client().is_some_and(|client| client.busy_for().is_some() || self.is_offline() && client.resting().is_some());
+        (if paused { format!("Downloads paused: {at} of {of}") } else { format!("Downloading {at} of {of}") }, String::new())
+    }
+
+    /// Whether what stands under the side bar's line is still so: it counts down.
+    pub(super) fn download_note_is_old(&self) -> bool {
+        self.ui.global::<ui::App>().get_download_note() != self.downloads_line(&self.downloads.borrow()).1
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::rc::Rc;

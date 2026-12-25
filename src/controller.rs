@@ -3922,6 +3922,7 @@ impl Controller {
         view.set_can_play(data.can_play);
         view.set_has_menu(data.has_menu);
         view.set_notice(data.notice.as_str().into());
+        view.set_notice_calm(data.notice_calm);
         view.set_notice_action(data.notice_action.as_str().into());
         view.set_notice_other(data.notice_other.as_str().into());
         view.set_pending(data.pending);

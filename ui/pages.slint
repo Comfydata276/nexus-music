@@ -108,7 +108,7 @@ component Hero inherits Rectangle {
                 Text {
                     horizontal-stretch: 1;
                     text: View.notice;
-                    color: Theme.danger;
+                    color: View.notice-calm ? Theme.muted : Theme.danger;
                     font-size: 13px;
                     wrap: word-wrap;
                     vertical-alignment: center;

@@ -18,6 +18,8 @@ global Lane {
 component NavItem inherits Rectangle {
     in property <image> icon;
     in property <string> text;
+    // A smaller line under it, where there is more to say.
+    in property <string> note;
     in property <bool> selected;
     // Something is going on behind it: drawn in the accent colour.
     in property <bool> lit;
@@ -29,7 +31,7 @@ component NavItem inherits Rectangle {
     animate background { duration: 120ms; }
 
     accessible-role: button;
-    accessible-label: self.text;
+    accessible-label: self.note == "" ? self.text : self.text + ". " + self.note;
     accessible-action-default => { touch.clicked(); }
 
     touch := TouchArea {
@@ -51,13 +53,23 @@ component NavItem inherits Rectangle {
             }
         }
 
-        Text {
-            text: root.text;
-            color: root.lit ? Theme.accent-bright : root.selected || touch.has-hover ? Theme.text : Theme.muted;
-            font-size: 14px;
-            font-weight: 600;
-            vertical-alignment: center;
-            overflow: elide;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Text {
+                text: root.text;
+                color: root.lit ? Theme.accent-bright : root.selected || touch.has-hover ? Theme.text : Theme.muted;
+                font-size: 14px;
+                font-weight: 600;
+                overflow: elide;
+            }
+
+            if root.note != "": Text {
+                text: root.note;
+                color: Theme.muted;
+                font-size: 12px;
+                overflow: elide;
+            }
         }
     }
 }
@@ -323,6 +335,7 @@ export component Sidebar inherits Rectangle {
                     NavItem {
                         icon: Icons.download;
                         text: App.download-status == "" ? "Downloads" : App.download-status;
+                        note: App.download-note;
                         selected: App.route == "downloads";
                         clicked => { App.navigate("downloads"); }
                     }

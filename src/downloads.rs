@@ -1448,9 +1448,11 @@ impl Controller {
             return;
         }
         if !quiet {
-            self.toast(match started.len() {
-                1 => format!("Downloading “{}”", started[0].0.title),
-                n => format!("Downloading {n} songs"),
+            let rest = self.downloads_rest(&self.downloads.borrow());
+            self.toast(match (rest, started.len()) {
+                (Some(minutes), _) => resting::reason(minutes),
+                (None, 1) => format!("Downloading “{}”", started[0].0.title),
+                (None, n) => format!("Downloading {n} songs"),
             });
         }
         self.keep_waiting();
@@ -2314,6 +2316,7 @@ impl Controller {
         for id in ids {
             self.mark_download(&id);
         }
+        if self.download_note_is_old() { return self.sync_downloads(); }
         self.sync_download_button();
         self.sync_download_progress();
     }
@@ -2331,16 +2334,10 @@ impl Controller {
     /// page's download button, and the Downloads page itself when it's showing.
     pub fn sync_downloads(self: &Rc<Self>) {
         let downloads = self.downloads.borrow();
-        let status = if downloads.jobs.is_empty() {
-            String::new()
-        } else {
-            let at = (downloads.batch_done + downloads.batch_failed + 1).min(downloads.batch_total);
-            match self.client().and_then(|client| client.downloads_wait()) {
-                Some(_) => format!("Downloads paused: {at} of {}", downloads.batch_total),
-                None => format!("Downloading {at} of {}", downloads.batch_total),
-            }
-        };
-        self.ui.global::<ui::App>().set_download_status(status.into());
+        let (status, note) = self.downloads_line(&downloads);
+        let app = self.ui.global::<ui::App>();
+        app.set_download_status(status.into());
+        app.set_download_note(note.into());
         let settings = self.ui.global::<ui::Settings>();
         // While a move is unfinished, said with it (X5): never a bare "Nothing downloaded".
         let shown = if downloads.is_empty() { String::new() } else { downloads.summary() };
@@ -2452,12 +2449,15 @@ impl Controller {
             (false, n) => format!("{summary}, and {n} more on their way"),
         };
         let trouble = self.downloads.borrow().trouble();
+        // (What went wrong comes first.)
+        let rest = if trouble.is_empty() { self.downloads_rest(&self.downloads.borrow()) } else { None };
         let page = PageData {
             label: "On this PC".into(),
             title: "Downloads".into(),
             meta,
             notice_action: if trouble.is_empty() { String::new() } else { "Retry failed".into() },
-            notice: trouble,
+            notice: rest.map_or(trouble, resting::reason),
+            notice_calm: rest.is_some(),
             cover: songs.first().map(|s| s.cover_art.clone()).unwrap_or_default(),
             can_play: !songs.is_empty(),
             show_album: true,

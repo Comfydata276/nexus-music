@@ -982,8 +982,16 @@ impl Client {
     /// again for them beside what plays ([`DOWNLOADS_REST`]). Only downloads ask this: what plays, and
     /// what is fetched ahead for the queue, never does.
     pub fn downloads_wait(&self) -> Option<Duration> {
-        let rest = self.inner.gate.sent.lock().unwrap_or_else(|held| held.into_inner()).rest(std::time::Instant::now());
-        self.busy_for().max(rest)
+        self.busy_for().max(self.rest())
+    }
+
+    /// The same, if it is only for room beside what plays, and the server refuses nothing.
+    pub fn resting(&self) -> Option<Duration> {
+        self.rest().filter(|_| self.busy_for().is_none())
+    }
+
+    fn rest(&self) -> Option<Duration> {
+        self.inner.gate.sent.lock().unwrap_or_else(|held| held.into_inner()).rest(std::time::Instant::now())
     }
 
     /// As if `calls` were sent this long ago.
