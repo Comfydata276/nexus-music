@@ -34,7 +34,8 @@ use slint::{ComponentHandle as _, Model as _};
 use super::{Controller, Route, file_name, let_go, post, read_page, store_page_within, with};
 use crate::pool::Pool;
 use crate::pages::PageData;
-use crate::subsonic::{ApiError, Song};
+use crate::playlist_art::Figures;
+use crate::subsonic::{ApiError, Playlist, Song};
 use crate::ui;
 
 /// Liked songs' key in the page cache.
@@ -53,6 +54,9 @@ pub struct OwnLists {
     /// When this PC last read or set each playlist's name (by id): a side bar listing asked
     /// before then does not put an older name over it (D4).
     named: RefCell<HashMap<String, Instant>>,
+    /// What the server's list of playlists last said of each (by id), and how many songs the
+    /// playlist itself had when it was read since.
+    counted: RefCell<HashMap<String, (Figures, Option<u32>)>>,
     copies: Copies,
     /// The own list on screen, and whether it is drawn from a kept copy or a taken answer
     /// (not a hint or a blank panel): an answer is then taken in without a jump.
@@ -189,6 +193,7 @@ impl Default for OwnLists {
         Self {
             lists: RefCell::new(Lists::new()),
             named: RefCell::default(),
+            counted: RefCell::default(),
             copies: Copies::default(),
             shown: RefCell::default(),
             timer: slint::Timer::default(),
@@ -1261,6 +1266,9 @@ impl Controller {
     fn listing_follows(&self, page: &PageData) {
         let Some(playlist) = &page.playlist else { return };
         let read = (page.title.as_str(), page.songs.len());
+        if let Some((_, songs)) = self.own_lists.counted.borrow_mut().get_mut(&playlist.id) {
+            *songs = Some(read.1 as u32);
+        }
         let changed = {
             let mut playlists = self.playlists.borrow_mut();
             let Some(listed) = playlists.iter_mut().find(|listed| listed.id == playlist.id) else { return };
@@ -1274,6 +1282,26 @@ impl Controller {
         };
         if changed {
             self.show_playlists();
+        }
+    }
+
+    /// The server lists these playlists. What was read of one stands while it is listed as before.
+    pub(super) fn counts_listed(&self, playlists: &[Playlist]) {
+        let mut counted = self.own_lists.counted.borrow_mut();
+        let mut before = std::mem::take(&mut *counted);
+        *counted = playlists.iter().map(|playlist| {
+            let now = Figures::of(playlist);
+            let read = before.remove(&playlist.id).and_then(|(listed, read)| read.filter(|_| listed.still(&now)));
+            (playlist.id.clone(), (now, read))
+        }).collect();
+    }
+
+    /// Aurral's list of playlists counts songs too that it hasn't got (yet), which the playlist itself
+    /// leaves out: the side bar says how many there were when it was read.
+    pub(super) fn counts_as_read(&self) {
+        let counted = self.own_lists.counted.borrow();
+        for listed in self.playlists.borrow_mut().iter_mut() {
+            if let Some((_, Some(songs))) = counted.get(&listed.id) { listed.song_count = *songs; }
         }
     }
 

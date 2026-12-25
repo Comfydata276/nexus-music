@@ -4786,11 +4786,14 @@ impl Controller {
         for id in self.covers.playlists_listed(self, &playlists) {
             self.playlist_picture(&format!("playlist:{id}"), false);
         }
+        self.counts_listed(&playlists);
         *self.playlists.borrow_mut() = playlists;
-        self.show_playlists();
         self.preload_playlists();
+        // (By the server's own counts, before those of the playlists as read take their place.)
         self.reload_changed_playlist();
         self.follow_playing_playlist();
+        self.counts_as_read();
+        self.show_playlists();
     }
 
     /// A playlist renamed here, taken by the server: the side bar shows the new name at once
@@ -4832,7 +4835,8 @@ impl Controller {
     }
 
     /// If the playlist on screen no longer has as many songs as the server says (they were
-    /// added or removed on another device), fetches it again.
+    /// added or removed on another device), fetches it again. One with songs that Aurral hasn't got
+    /// counts those too, so it is fetched at every look: nothing else says that one has arrived.
     fn reload_changed_playlist(self: &Rc<Self>) {
         let Some(Route::Playlist(id)) = self.current_route() else { return };
         let stale = {
