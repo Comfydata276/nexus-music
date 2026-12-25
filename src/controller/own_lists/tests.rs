@@ -3093,7 +3093,9 @@ fn a_mix_changed_in_offline_mode_leaves_home_as_it_was_kept_but_for_that_mix() {
     let shelf = |name: &str, cards: Vec<CardData>| ShelfData { title: name.into(), cards, ..Default::default() };
     let made = |cards| PageData { title: "Good evening".into(), shelves: vec![shelf("Made for you", cards), shelf("Recently played", vec![CardData { id: "a".into(), title: "Field".into(), ..Default::default() }])], ..Default::default() };
     crate::controller::store_page(&ctl.pages_dir().unwrap().join(file_name("home")), &made(vec![mix("rule:7", "Evenings"), mix("rule:8", "Rain"), mix("on-repeat", "On repeat")]));
+    // (From another page, as a person comes: Home pressed on Home does nothing.)
     let shown = || {
+        rig.open(Route::Settings);
         rig.open(Route::Home);
         rig.settle();
         let view = ctl.ui.global::<ui::View>();
@@ -3122,6 +3124,7 @@ fn a_mix_changed_in_offline_mode_leaves_home_as_it_was_kept_but_for_that_mix() {
     let asked = rig.asked(LISTS);
     ctl.settings.borrow_mut().rule_mixes.clear();
     ctl.rule_mixes_changed(7);
+    rig.open(Route::Settings);
     rig.open(Route::Home);
     rig.until("Home read again", |_| rig.asked(LISTS) >= asked + 4);
     rig.settle();
