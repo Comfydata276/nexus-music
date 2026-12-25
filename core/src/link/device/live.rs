@@ -3443,13 +3443,20 @@ impl LiveDevice {
             return Err(PressRefusalReason::QueueFull);
         }
         let number = last.checked_add(1).and_then(RequestId::new).ok_or(PressRefusalReason::RequestLimit)?;
-        // Worked out once, as the ask takes its slot: it then waits for the pace of asking at
-        // most, inside the same time as the wait here. (No press is made before the device was
-        // heard on this line: there is nothing to make it on.)
+        let wait = if matches!(ask, LiveAsk::Do { command: Command::Adopt(_) | Command::AdoptPaused(_) | Command::PlayThis(_), .. }) { MOVE_MS } else { WAIT_MS };
+        let until_ms = turn.now_ms.saturating_add(wait);
+        let until_ms = match &purpose {
+            Purpose::Pull { wait_until: Some(limit), .. } => until_ms.min(*limit),
+            _ => until_ms,
+        };
+        // One-host mode: a press is good for as long as this device waits for its answer, one
+        // limit for both. Worked out once, as the ask takes its slot: it then waits for the pace
+        // of asking at most, inside the same time. (No press is made before the device was heard
+        // on this line: there is nothing to make it on.)
         let until = if steer || matches!(ask, LiveAsk::Look(_)) {
             None
         } else {
-            Some(peer.clock.ok_or(PressRefusalReason::ViewUnavailable)?.good_until(turn.now_ms))
+            Some(peer.clock.ok_or(PressRefusalReason::ViewUnavailable)?.good_until(until_ms))
         };
         let payload = ask.payload_until(speaks, offered_applied, with_list, until)
             .or_else(|| with_list.then(|| ask.payload_until(speaks, offered_applied, false, until)).flatten())
@@ -3480,7 +3487,6 @@ impl LiveDevice {
                 peer.look_owed = None;
             }
         }
-        let wait = if matches!(ask, LiveAsk::Do { command: Command::Adopt(_) | Command::AdoptPaused(_) | Command::PlayThis(_), .. }) { MOVE_MS } else { WAIT_MS };
         let asked_against = match &ask {
             LiveAsk::Do { against, .. } => Some(*against),
             LiveAsk::Look(_) => None,
@@ -3509,11 +3515,6 @@ impl LiveDevice {
             _ => None,
         };
         *last = number.get();
-        let until_ms = turn.now_ms.saturating_add(wait);
-        let until_ms = match &purpose {
-            Purpose::Pull { wait_until: Some(limit), .. } => until_ms.min(*limit),
-            _ => until_ms,
-        };
         let packet = ToPeer { to: target.place, nonce, kind: PeerKind::Ask, number: Some(number), payload };
         let (effect, deferred_ask) = if send_now {
             (Some(LiveEffect::Send { line: target.line, peer: packet, until_ms: Some(until_ms) }), None)

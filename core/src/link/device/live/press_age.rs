@@ -3,16 +3,15 @@
 //! started to play by itself, 23 seconds after the tap in the walk of 26 December.
 //!
 //! So a press says until when it is good, as the clock of the device it is for shows it, and
-//! that device reads its own clock once, as it reads the press. Each device's clock counts on
-//! while it sleeps, and none can be set by hand; they are not compared with the time of day.
+//! that device reads its own clock once, as it reads the press. That is as long as its sender
+//! waits for the answer, whatever kind of press it is: nothing the sender still waits for is
+//! refused, and nothing it has given up on is carried out. What a song list then takes to look
+//! up has a limit of its own (`OPEN_MS`). Each device's clock counts on while it sleeps, and
+//! none can be set by hand; they are not compared with the time of day.
 //!
 //! A mistake here refuses good presses, which is worse than the fault. So wherever something
 //! is not known, the press is given the longer time.
 use super::*;
-
-/// How long a press may take to arrive, from when it is sent. The same for every kind: what
-/// a song list then takes to look up has a limit of its own (`OPEN_MS`).
-pub(super) const ARRIVE_MS: u64 = WAIT_MS;
 
 /// The longest anything waits in a line: the server ends one that has been silent this long.
 const LINE_MS: u64 = line::SILENCE_MS;
@@ -56,10 +55,10 @@ impl ClockAhead {
         Self::heard(known, theirs, read_ms.saturating_sub(LINE_MS), read_ms)
     }
 
-    /// Until when a press sent at `now_ms` here is good, on the other device's clock. Never
-    /// too soon: the most that clock can be ahead is allowed for.
-    pub(super) fn good_until(self, now_ms: u64) -> u64 {
-        let until = i128::from(now_ms) + self.most + i128::from(ARRIVE_MS);
+    /// When the other device's clock shows that it is `at_ms` here, the moment this one gives
+    /// a press up. Never too soon: the most that clock can be ahead is allowed for.
+    pub(super) fn good_until(self, at_ms: u64) -> u64 {
+        let until = i128::from(at_ms) + self.most;
         u64::try_from(until.max(0)).unwrap_or(u64::MAX)
     }
 }
@@ -113,8 +112,8 @@ mod tests {
         ClockAhead::heard(known, AHEAD + written, sent, read)
     }
 
-    /// Whatever the answers' ways took, a press is never given less than its 12 seconds, and
-    /// never more than those and the time the quickest look waited for its answer.
+    /// Whatever the answers' ways took, a press is never given less than its time, and never
+    /// more than that and the time the quickest look waited for its answer.
     #[test]
     fn a_press_is_never_given_less_than_its_time() {
         let ways = [(0, 0), (0, 40), (40, 0), (30, 30), (5_000, 0), (0, 5_000), (9_000, 2_900), (11_900, 0), (0, 11_900)];
@@ -128,9 +127,9 @@ mod tests {
                         known = Some(heard(known, at, at + there, at + there + back));
                         quickest = quickest.min(there);
                         at += there + back + 1_000;
-                        let good = known.unwrap().good_until(at) - (AHEAD + at);
-                        assert!(good >= ARRIVE_MS, "{first:?} {second:?} {third:?}: {good}");
-                        assert!(good <= ARRIVE_MS + quickest, "{first:?} {second:?} {third:?}: {good}");
+                        let good = known.unwrap().good_until(at + WAIT_MS) - (AHEAD + at);
+                        assert!(good >= WAIT_MS, "{first:?} {second:?} {third:?}: {good}");
+                        assert!(good <= WAIT_MS + quickest, "{first:?} {second:?} {third:?}: {good}");
                     }
                 }
             }
@@ -148,9 +147,9 @@ mod tests {
                 let parted = hour * 100;
                 let clock = |ms: u64| if faster { AHEAD + ms + parted } else { AHEAD + ms - parted };
                 known = Some(ClockAhead::heard(known, clock(at + 20), at, at + 40));
-                let good = known.unwrap().good_until(at + 50) - clock(at + 50);
-                assert!(good + 20 >= ARRIVE_MS, "hour {hour}, faster {faster}: {good}");
-                assert!(good <= ARRIVE_MS + 20 + parted, "hour {hour}, faster {faster}: {good}");
+                let good = known.unwrap().good_until(at + 50 + WAIT_MS) - clock(at + 50);
+                assert!(good + 20 >= WAIT_MS, "hour {hour}, faster {faster}: {good}");
+                assert!(good <= WAIT_MS + 20 + parted, "hour {hour}, faster {faster}: {good}");
             }
         }
     }
@@ -159,10 +158,10 @@ mod tests {
     #[test]
     fn news_waits_for_an_answer_to_say_it_better() {
         let news = ClockAhead::news(None, AHEAD + 100_000, 140_000);
-        assert_eq!(news.good_until(140_000), AHEAD + 100_000 + LINE_MS + ARRIVE_MS);
-        assert!(news.good_until(140_000) >= AHEAD + 140_000 + ARRIVE_MS);
+        assert_eq!(news.good_until(152_000), AHEAD + 112_000 + LINE_MS);
+        assert!(news.good_until(152_000) >= AHEAD + 152_000);
         let answered = heard(Some(news), 141_000, 141_010, 141_020);
-        assert_eq!(answered.good_until(142_000), AHEAD + 142_000 + 10 + ARRIVE_MS);
+        assert_eq!(answered.good_until(154_000), AHEAD + 154_000 + 10);
         assert_eq!(ClockAhead::news(Some(answered), AHEAD + 150_000, 190_000), answered);
     }
 
@@ -170,7 +169,7 @@ mod tests {
     #[test]
     fn a_clock_may_be_behind_or_at_its_end() {
         let behind = ClockAhead::heard(None, 5, 90_000_000, 90_000_000);
-        assert_eq!(behind.good_until(90_000_000), 5 + ARRIVE_MS);
+        assert_eq!(behind.good_until(90_012_000), 5 + 12_000);
         assert_eq!(behind.good_until(0), 0);
         assert_eq!(ClockAhead::heard(None, u64::MAX, 0, 10).good_until(10), u64::MAX);
         // An answer read before it was asked for is not one to sum with.

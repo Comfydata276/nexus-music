@@ -362,7 +362,7 @@ impl Node {
 /// A command written by hand, as a device speaking `speaks` says it when the clock of the
 /// device it is for shows `now`: in one-host mode it says until when it is good.
 fn by_hand(command: Command, against: Against, speaks: u64, now: u64) -> line::Payload {
-    let until = (speaks == Mode::OneHost.speaks()).then_some(now + press_age::ARRIVE_MS);
+    let until = (speaks == Mode::OneHost.speaks()).then_some(now + WAIT_MS);
     LiveAsk::Do { command, against }.payload_until(speaks, 0, false, until).unwrap()
 }
 

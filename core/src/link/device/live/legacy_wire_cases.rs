@@ -85,7 +85,7 @@ fn one_host_frames_say_the_clock_and_a_press_s_time() {
         device.stage(address(&target), ask, nonce(31), Purpose::Command("Remote".into()), turn).unwrap());
     keep(&mut capture, "press", staged.as_ref().unwrap());
     let said: Vec<_> = capture.iter().map(|(case, frame)| (case.as_str(),
-        frame.contains(&format!("\"clock\":{NOW}")), frame.contains(&format!("\"until\":{}", NOW + 10 + press_age::ARRIVE_MS)))).collect();
+        frame.contains(&format!("\"clock\":{NOW}")), frame.contains(&format!("\"until\":{}", NOW + 10 + WAIT_MS)))).collect();
     assert_eq!(said, [("look/ask", false, false), ("look/answer", true, false), ("press", false, true)]);
 }
 // END C48 ADAPTER
