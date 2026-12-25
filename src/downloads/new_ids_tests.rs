@@ -814,3 +814,27 @@ fn a_pressed_download_has_the_library_read_at_once_while_music_arrives() {
     assert_eq!((reads(), here(&ctl), rig.streams().len()), (before + 2, is(&[(PLAIN, 5)]), 1));
     rig.close(ctl);
 }
+
+/// What has come is pressed before this PC's copy of the library has it: it is read then. And what had
+/// to wait is read by itself, whatever else looks at the library meanwhile.
+#[test]
+fn what_is_pressed_has_the_library_read_at_once_while_music_arrives() {
+    let rig = Rig::new("reads-wanted");
+    let mut songs = vec![song("song:0", 10)];
+    rig.holds(&songs);
+    let ctl = rig.start();
+    let known = || crate::search::current().unwrap().library.songs.len();
+    let mut comes = |n: u64| { songs.push(song(&format!("song:{n}"), 10 + n)); rig.holds(&songs); };
+    comes(1);
+    ctl.load_library();
+    rig.settle(&ctl);
+    assert!((known(), ctl.library_later.running()) == (2, false));
+    comes(2);
+    ctl.load_library();
+    rig.settle(&ctl);
+    assert!((known(), ctl.library_later.running()) == (2, true));
+    ctl.library_wanted();
+    rig.settle(&ctl);
+    assert_eq!(known(), 3);
+    rig.close(ctl);
+}

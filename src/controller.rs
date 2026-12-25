@@ -768,6 +768,10 @@ pub struct Controller {
     preview_latest: std::sync::Arc<std::sync::atomic::AtomicU64>,
     library_timer: slint::Timer,
     library_busy: Cell<bool>,
+    library_reads: Cell<crate::search::Reads>,
+    /// For the look that reads what had to wait: so the last of what arrives is seen too, whatever
+    /// else looks meanwhile.
+    pub(crate) library_later: slint::Timer,
     /// Sharing with the person's other devices (see `sync`), and what is said in Account when
     /// this PC isn't sharing as it should.
     pub(crate) sharing: crate::sync::shared::Sharing,
@@ -970,6 +974,8 @@ impl Controller {
             preview_latest: Default::default(),
             library_timer: slint::Timer::default(),
             library_busy: Cell::new(false),
+            library_reads: Cell::default(),
+            library_later: slint::Timer::default(),
             sharing: Default::default(),
             sync_note: RefCell::default(),
             queue_owner: Default::default(),
@@ -2369,6 +2375,7 @@ impl Controller {
         self.reload_playlists();
         self.navigate(Route::Home);
         self.start_sync();
+        self.library_reads.set(Default::default());
         self.load_library();
         self.library_timer.start(slint::TimerMode::Repeated, Duration::from_secs(5 * 60), || {
             with(|ctl| ctl.load_library());
@@ -2750,7 +2757,16 @@ impl Controller {
         self.load_library_at(asking::clock());
     }
 
-    pub(crate) fn load_library_at(self: &Rc<Self>, _now: u64) {
+    /// Somebody pressed something the library has and this PC's copy doesn't: it is looked at now,
+    /// and read if it changed, however lately that was done.
+    pub(crate) fn library_wanted(self: &Rc<Self>) {
+        let mut reads = self.library_reads.get();
+        reads.wanted();
+        self.library_reads.set(reads);
+        self.load_library();
+    }
+
+    pub(crate) fn load_library_at(self: &Rc<Self>, now: u64) {
         let (Some(client), Some(dir)) = (self.client(), self.pages_dir()) else { return };
         if self.library_busy.replace(true) {
             return;
@@ -2759,6 +2775,7 @@ impl Controller {
         let online = !self.is_offline();
         // Songs that may be downloads under a new id: only a copy read from now on can tell.
         let waited = self.downloads.borrow().wait_for_library();
+        let later = self.library_reads.get().wait(now).is_some();
         self.api_pool.spawn(move || {
             let _ = std::fs::create_dir_all(&dir);
             let file = config::library_file(&dir);
@@ -2775,11 +2792,18 @@ impl Controller {
                     });
                 }
             }
-            let renew = || crate::search::renew(&client, crate::search::current().as_ref().map(|index| &index.library), !waited.is_empty());
+            let renew = || crate::search::renew(&client, crate::search::current().as_ref().map(|index| &index.library), !waited.is_empty(), later);
             let looked = if online { renew() } else { crate::search::Looked::Unsure };
+            let put_off = matches!(looked, crate::search::Looked::Later);
+            // What was found out of it, if anything: whether it was read.
+            let read = match &looked {
+                crate::search::Looked::Unsure | crate::search::Looked::Later => None,
+                crate::search::Looked::Same => Some(false),
+                crate::search::Looked::New(..) => Some(true),
+            };
             // Whole, and as the server has it now.
             let current = match &looked {
-                crate::search::Looked::Unsure => false,
+                crate::search::Looked::Unsure | crate::search::Looked::Later => false,
                 crate::search::Looked::Same => true,
                 crate::search::Looked::New(_, whole) => *whole,
             };
@@ -2797,13 +2821,31 @@ impl Controller {
             }
             post(move |ctl| {
                 ctl.library_busy.set(false);
+                if let Some(read) = read {
+                    let mut reads = ctl.library_reads.get();
+                    reads.looked(now, read);
+                    ctl.library_reads.set(reads);
+                }
                 if renewed { ctl.new_songs_may_be_there(); }
                 ctl.downloads_after_library(current, &waited);
                 ctl.look_for_arrived_albums();
+                if put_off { return ctl.library_put_off(); }
                 // Has anything that was asked for turned up?
                 ctl.library_looked();
             });
         });
+    }
+
+    /// The library has changed again, too soon after it was read. (Nothing is told of what arrived
+    /// until it was read: this PC's copy doesn't have it yet.)
+    fn library_put_off(self: &Rc<Self>) {
+        match self.library_reads.get().wait(asking::clock()) {
+            Some(left) => self.library_later.start(slint::TimerMode::SingleShot, Duration::from_millis(left), || {
+                with(|ctl| ctl.load_library());
+            }),
+            // Wanted while that look was under way, or time has gone by.
+            None => self.load_library(),
+        }
     }
 
     /// C98: an album that came in while its artist's page is open goes to the albums there by
@@ -3021,6 +3063,7 @@ impl Controller {
         self.sending.borrow_mut().clear();
         self.stop_sync();
         self.library_timer.stop();
+        self.library_later.stop();
         self.close_preview();
         crate::search::set_current(None);
         self.replace_client(None);

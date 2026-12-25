@@ -765,6 +765,8 @@ impl Controller {
     }
 
     fn open_asked(self: &Rc<Self>, asked: &beyond::Asked) {
+        let here = self.asking.known.borrow().mark(&asked.what) == Mark::Here;
+        if here && !self.playable(&asked.what) { self.library_wanted(); }
         if let Some(route) = self.page_asked(asked) {
             self.opened_for(&route, &asked.what);
             self.navigate(route);
@@ -838,7 +840,9 @@ impl Controller {
     fn already_here(self: &Rc<Self>, what: &What) {
         let index = crate::search::current();
         let on = what.own(&Here::of(index.as_deref())).and_then(|id| index.as_ref()?.song(&id).map(|song| song.album.clone()));
-        self.note(Some(Note::already_here(what, on.as_deref(), self.playable(what))));
+        let playable = self.playable(what);
+        self.note(Some(Note::already_here(what, on.as_deref(), playable)));
+        if !playable { self.library_wanted(); }
     }
 
     pub(crate) fn take_back(self: &Rc<Self>, row: RowId) {

@@ -142,12 +142,48 @@ pub enum Looked {
     Same,
     /// A new copy, and whether it is known to be as the server has it.
     New(Library, bool),
+    /// The server has another; it is not time yet to read it (`Reads`).
+    Later,
+}
+
+/// When a copy was last read because the library had changed. The whole of it is some thirty calls
+/// for ten thousand songs, and three hundred for a hundred thousand; while music arrives a song at a
+/// time, each look finds another library.
+#[derive(Clone, Copy, Default)]
+pub struct Reads {
+    /// The first look since the sign-in is over: what that read is no arrival.
+    looked: bool,
+    last: Option<u64>,
+    /// Somebody pressed what this PC's copy hasn't got, and no look has ended since.
+    wanted: bool,
+}
+
+impl Reads {
+    /// So long after one read begins the next, in ms.
+    const APART_MS: u64 = 5 * 60 * 1000;
+
+    /// How much longer a changed library is left at `now`; None: it is read at once.
+    pub fn wait(self, now: u64) -> Option<u64> {
+        self.last.map(|last| (last + Self::APART_MS).saturating_sub(now)).filter(|left| *left > 0)
+    }
+
+    /// A look that began at `began` found out how the library is, and read it if it was `new`.
+    pub fn looked(&mut self, began: u64, new: bool) {
+        // (That look may have begun before what was pressed came: then the next change is read at once.)
+        if new && self.looked { self.last = (!self.wanted).then_some(began); }
+        (self.looked, self.wanted) = (true, false);
+    }
+
+    /// Somebody waits for it: it is read at once.
+    pub fn wanted(&mut self) {
+        (self.last, self.wanted) = (None, true);
+    }
 }
 
 /// Looks at the server's library, and fetches a new copy if `current`, the one in use, is out
-/// of date, or there is none; `anew`: in any case. Not while the server is scanning: half a library
-/// is no use.
-pub fn renew(client: &Client, current: Option<&Library>, anew: bool) -> Looked {
+/// of date, or there is none; `anew`: in any case; `later`: only if there is none. Not while the server
+/// is scanning: half a library is no use.
+pub fn renew(client: &Client, current: Option<&Library>, anew: bool, later: bool) -> Looked {
     let Ok((stamp, scanning)) = client.library_stamp() else { return Looked::Unsure };
     let look = match current {
         _ if scanning => Look::Wait,
@@ -155,6 +191,7 @@ pub fn renew(client: &Client, current: Option<&Library>, anew: bool) -> Looked {
         _ => Look::Fetch,
     };
     match look {
+        Look::Fetch if later && !anew && current.is_some() => Looked::Later,
         Look::Fetch => Library::fetch(client, stamp).map_or(Looked::Unsure, |(library, whole)| Looked::New(library, whole)),
         // (A change can wait for its hour, and the copy is in use until then.)
         Look::Same if current.is_some_and(|library| library.stamp == stamp) => Looked::Same,
@@ -369,7 +406,7 @@ mod tests {
 
     /// The new copy, if the look made one.
     fn renewed(client: &Client, current: Option<&Library>) -> Option<Library> {
-        match renew(client, current, false) { Looked::New(library, _) => Some(library), _ => None }
+        match renew(client, current, false, false) { Looked::New(library, _) => Some(library), _ => None }
     }
     use crate::pages::Kind;
 
@@ -441,6 +478,34 @@ mod tests {
         assert_eq!(second.stamp, Stamp { count: 701, changed_ms: 2 });
         assert!(renewed(&client, Some(&second)).is_none());
         assert_eq!(shelf.lock().unwrap().pages, [0, 500, 1000, 0, 500, 1000]);
+    }
+
+    /// A change is read at once, and the next one five minutes after that; at once if somebody waits.
+    #[test]
+    fn a_library_that_keeps_changing_is_read_every_five_minutes() {
+        let mut reads = Reads::default();
+        reads.looked(1_000, true);
+        assert_eq!(reads.wait(2_000), None, "the first after a start is no arrival");
+        reads.looked(60_000, false);
+        reads.looked(120_000, true);
+        assert_eq!((reads.wait(120_000), reads.wait(419_000), reads.wait(420_000)), (Some(300_000), Some(1_000), None));
+        reads.looked(180_000, false);
+        assert_eq!(reads.wait(180_000), Some(240_000), "a look that read nothing changes nothing");
+        // Pressed while a look is out: that one's read doesn't count, the one after does.
+        reads.wanted();
+        assert_eq!(reads.wait(180_000), None);
+        reads.looked(175_000, true);
+        assert_eq!(reads.wait(181_000), None);
+        reads.looked(181_000, true);
+        assert_eq!(reads.wait(181_000), Some(300_000));
+
+        let (client, shelf) = library_server(3, |_, _| {});
+        let first = renewed(&client, None).expect("read");
+        shelf.lock().unwrap().songs.push("new".into());
+        let look = |current, anew| renew(&client, current, anew, true);
+        assert!(matches!(look(Some(&first), false), Looked::Later));
+        assert!(matches!(look(Some(&first), true), Looked::New(..)), "a download waits for it");
+        assert!(matches!(look(None, false), Looked::New(..)), "there is no copy yet");
     }
 
     #[test]
