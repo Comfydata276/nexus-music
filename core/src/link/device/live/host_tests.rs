@@ -2412,6 +2412,81 @@ fn a_late_full_after_isn_t_answering_ends_the_words() {
     }
 }
 
+/// 4.6: what is said when a SENT start's own time runs out ("changed, or didn't answer. Check
+/// what is playing…") is for a person still waiting for that host. Once they took the offer
+/// nothing more is said, whichever way that start then ends; untaken, it is said, once.
+#[test]
+fn a_sent_start_says_nothing_more_once_its_offer_is_taken() {
+    for (own, there) in [(phone(), pc()), (pc(), phone())] {
+        for kind in ["library", "queue", "play"] {
+            for (taken, leaves) in [(true, false), (true, true), (false, false)] {
+                let case = format!("{kind} on {:?}, taken {taken}, the host leaves {leaves}", own.kind);
+                let (mut host, mut follower, _) = silent_host(&own, &there);
+                host.player.full = Some(Full {
+                    now: Some(song("hill")), queue: vec![song("bay"), song("delta")], volume: 0.75, ..Full::default()
+                });
+                host.device.rule.moved();
+                look(&mut follower, &mut host, 203);
+                let shown = follower.device.view(NOW, &|_, _| true).unwrap();
+                let press = nonce(204);
+                let sent = follower.turn(NOW, |device, turn| match kind {
+                    "library" => device.play(&["lake".into(), "moor".into()], 0, "Evening", press, turn).unwrap(),
+                    "queue" => device.press_on_player(Some(&shown), Press::Jump(1), press, turn),
+                    _ => device.press(None, Press::Play(true), press, turn),
+                });
+                assert!(sends(&sent).iter().any(|frame| frame.nonce == press), "{case}: sent: {sent:?}");
+
+                let mut after = Vec::new();
+                for at in (NOW + 5_000..=NOW + 40_000).step_by(500) {
+                    if at == NOW + 6_000 && taken {
+                        assert!(follower.turn(at, |device, turn| device.host_take_offer(turn.now_ms)).is_some(), "{case}: the offer stands");
+                    }
+                    if at == NOW + 7_000 && leaves {
+                        after.extend(follower.device.places(LINE, PlaceList::new(vec![own.clone()]).unwrap(), at));
+                    }
+                    after.extend(follower.turn(at, |device, turn| device.poll(None, turn)));
+                    if at > NOW + 6_000 && taken {
+                        assert_eq!(follower.device.host_view(at, &|_, _| true).unwrap().trouble, "", "{case}, at {at}");
+                    }
+                }
+                let said = after.iter().filter(|effect| matches!(effect, LiveEffect::Say(_) | LiveEffect::PressNotice(_))).count();
+                assert_eq!(said, usize::from(!taken), "{case}: {after:?}");
+                let ends = after.iter().filter(|effect|
+                    matches!(effect, LiveEffect::Unknown(id) | LiveEffect::NotDelivered(id) if id.nonce == press)).count();
+                assert_eq!(ends, 1, "{case}: the app still hears that it ended: {after:?}");
+            }
+        }
+    }
+}
+
+/// Pressed again because nothing happened: the words and the offer are the second's, which
+/// waits behind the first and goes unsent as this device starts. Neither says anything, or
+/// brings the offer back, once it is taken.
+#[test]
+fn two_starts_say_nothing_more_once_the_offer_is_taken() {
+    for tapped in [false, true] {
+        let (_, mut follower, _) = silent_host(&phone(), &pc());
+        let start = |follower: &mut Node, at: u64, number: u8| follower.turn(at, |device, turn| if tapped {
+            device.play(&["lake".into(), "moor".into()], 0, "Evening", nonce(number), turn).unwrap()
+        } else {
+            device.press(None, Press::Play(true), nonce(number), turn)
+        });
+        let first = start(&mut follower, NOW, 204);
+        assert!(sends(&first).iter().any(|frame| frame.nonce == nonce(204)), "{first:?}");
+        assert!(sends(&start(&mut follower, NOW + 3_000, 205)).is_empty(), "waits behind the first");
+        follower.turn(NOW + 8_000, |device, turn| device.poll(None, turn));
+        assert_eq!(follower.device.host_trouble_press(), Some(nonce(205)));
+        assert!(follower.turn(NOW + 9_000, |device, turn| device.host_take_offer(turn.now_ms)).is_some(), "the offer stands");
+        let mut after = Vec::new();
+        for at in (NOW + 9_000..=NOW + 40_000).step_by(500) {
+            assert_eq!(follower.device.host_view(at, &|_, _| true).unwrap().trouble, "", "tapped {tapped}, at {at}");
+            after.extend(follower.turn(at, |device, turn| device.poll(None, turn)));
+        }
+        assert!(!after.iter().any(|effect| matches!(effect, LiveEffect::Say(_) | LiveEffect::PressNotice(_))), "tapped {tapped}: {after:?}");
+        assert!(after.iter().any(|effect| matches!(effect, LiveEffect::Unknown(id) if id.nonce == nonce(204))), "tapped {tapped}: {after:?}");
+    }
+}
+
 #[test]
 fn s37_review_not_host_does_not_claim_the_recipient_lost_the_seat() {
     let other = second_pc();
