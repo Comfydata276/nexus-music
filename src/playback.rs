@@ -2160,7 +2160,7 @@ impl Controller {
         journal::stop(Stopped::Error { fault: journal::Fault { place: journal::FaultPlace::Playback, shape } });
         let _way = self.way_in(Who::Nobody, What::Playing);
         self.ui.global::<ui::Player>().set_reconnecting(false);
-        let (give_up, carry_on) = {
+        let (give_up, carry_on, in_a_row) = {
             let mut pb = self.playback.borrow_mut();
             if gone { pb.gone += 1 } else { pb.failures += 1 }
             pb.reconnects = 0;
@@ -2168,9 +2168,13 @@ impl Controller {
             // (The last song: as at the end of any queue, more like it follows with Autoplay on.)
             let carry_on = gone && last && pb.gone < GONE && self.settings.borrow().autoplay;
             pb.autoplay_resume |= carry_on;
-            (last || pb.failures >= 3 || pb.gone >= pb.order.len().min(GONE), carry_on)
+            (last || pb.failures >= 3 || pb.gone >= pb.order.len().min(GONE), carry_on, pb.gone)
         };
-        self.toast(format!("Couldn't play “{title}”. {message}"));
+        // (They go by in moments: one sentence for each could not be read.)
+        self.toast(match in_a_row {
+            2.. if gone => format!("Couldn't play the last {in_a_row} songs. The server no longer has them."),
+            _ => format!("Couldn't play “{title}”. {message}"),
+        });
         if carry_on {
             self.load_autoplay();
         } else if give_up {
