@@ -2176,6 +2176,8 @@ impl Controller {
             pb.link_sound.failed();
             pb.playing = false;
             pb.current_token = 0;
+            // (Play after this goes round once more.)
+            pb.gone = 0;
             drop(pb);
             self.engine.set_playing(false);
             self.engine.stop();
@@ -2343,15 +2345,11 @@ impl Controller {
         self.request(
             move |client| {
                 // Best match first: songs the server considers similar, to the song or to its
-                // artist. If it has next to none:
-                // the same artist's, then the same genre's, then anything at all.
+                // artist. If it has next to none: the same genre's, then anything at all.
                 let fresh = |songs: Vec<Song>| -> Vec<Song> {
                     songs.into_iter().filter(|s| !known.contains(&*crate::ids::recording(&s.id))).collect()
                 };
                 let mut songs = fresh(client.songs_like(&seed, 40).unwrap_or_default());
-                if songs.len() < 5 && !seed.artist.is_empty() {
-                    songs.extend(fresh(client.top_songs(&seed.artist, 10).unwrap_or_default()));
-                }
                 if songs.len() < 5 && !seed.genre.is_empty() {
                     songs.extend(fresh(client.random_songs(30, Some(&seed.genre)).unwrap_or_default()));
                 }
