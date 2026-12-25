@@ -137,6 +137,10 @@ mod tests {
         ctl.settings.borrow_mut().offline = true;
         assert_eq!(said(&ctl), paused);
         ctl.settings.borrow_mut().offline = false;
+        // The server is gone: nor in so many minutes.
+        ctl.unreachable.set(true);
+        assert_eq!(said(&ctl), paused);
+        ctl.unreachable.set(false);
         // The drive is full: that is what the page has to say.
         ctl.downloads.borrow_mut().no_room.insert("four".into());
         let (_, _, notice, wrong) = said(&ctl);
