@@ -654,6 +654,69 @@ fn tick(client: &mut Client, scope: AppScope, at: u64) -> LineUpdate {
     drive(client, at, LineEvent::Tick { scope })
 }
 
+/// A start (act 2) told at 500 as not sounding, and claimed at 512: that report waits for the
+/// line's 100 ms.
+fn a_claim_that_waits() -> (Client, AppScope, LineId, line::Act) {
+    let (mut client, scope, open) = start_host(u64::MAX, play(1, 0));
+    let first = first_report(&mut client, open);
+    grant(&mut client, first, 3);
+    word(&mut client, open.line, 4, 2, 1);
+    let start = send(&report(&mut client, scope, 500, LineReport { sounding: false, ..play(2, 500) }));
+    grant(&mut client, start, 500);
+    host_event(&mut client, 501, HostLineEvent::Written { permit: start });
+    assert!(sends(&report(&mut client, scope, 512, play(2, 500))).is_empty(), "the line's 100 ms");
+    (client, scope, open.line, line::Act::new(2).unwrap())
+}
+
+/// L28 (A1's walk, 26 Dec): a claim that only waits for its turn is taken back, and the writer
+/// doesn't say it, also when it comes before the player's next report. That one, if the stop was
+/// declined, claims as ever.
+#[test]
+fn a_claim_that_waits_for_its_turn_can_be_taken_back() {
+    use crate::link::host::ClaimHold;
+    let (mut client, scope, line, act) = a_claim_that_waits();
+    assert_eq!(client.line_claim_for_stop(line, act, ClaimHold::Bounded), Some(3));
+    for _ in 0..2 {
+        assert_eq!(client.line_claim_for_stop(line, act, ClaimHold::TakeBack), Some(0));
+    }
+    for hold in [ClaimHold::Bounded, ClaimHold::UntilWritten] {
+        assert_eq!(client.line_claim_for_stop(line, act, hold), None);
+    }
+    let due = send(&tick(&mut client, scope, 600));
+    let (sound, write) = grant(&mut client, due, 600);
+    assert_eq!((sound.act, sound.sounding, sound.holding), (Some(act), false, false));
+    assert!(!write.report.sounding);
+    assert_eq!(client.line_claim_for_stop(line, act, ClaimHold::UntilWritten), None);
+    assert_eq!(client.line_claim_for_stop(line, act, ClaimHold::TakeBack), Some(0), "a stop tried again");
+
+    report(&mut client, scope, 610, play(2, 500));
+    let due = send(&tick(&mut client, scope, 700));
+    assert!(grant(&mut client, due, 700).0.sounding, "the stop was declined");
+}
+
+/// The other side: once the writer has the claim it may be out, and it can't be taken back.
+/// One it could not write waits again. One the line has not been handed is not known to it.
+#[test]
+fn a_claim_that_is_out_is_not_taken_back() {
+    use crate::link::host::ClaimHold;
+    let ask = |client: &Client, line, act| client.line_claim_for_stop(line, act, ClaimHold::TakeBack);
+    let (mut client, scope, line, act) = a_claim_that_waits();
+    assert_eq!(ask(&client, line, line::Act::new(3).unwrap()), None);
+    let due = send(&tick(&mut client, scope, 600));
+    assert!(grant(&mut client, due, 600).0.sounding);
+    assert_eq!(ask(&client, line, act), Some(3), "granted");
+    host_event(&mut client, 601, HostLineEvent::NotWritten { permit: due });
+    assert_eq!(ask(&client, line, act), Some(0), "not written after all");
+
+    let (mut client, scope, line, act) = a_claim_that_waits();
+    let due = send(&tick(&mut client, scope, 600));
+    grant(&mut client, due, 600);
+    host_event(&mut client, 601, HostLineEvent::Written { permit: due });
+    assert_eq!(ask(&client, line, act), Some(3), "written");
+    report(&mut client, scope, 610, LineReport { car: true, ..play(2, 500) });
+    assert_eq!(ask(&client, line, act), Some(4), "and claimed again");
+}
+
 /// C32 (the C31 round 2 review's LATER 3 a): the owed claim's hold is two seconds from when
 /// the claim became owed; a word, and a second word, during it do not restart it.
 #[test]

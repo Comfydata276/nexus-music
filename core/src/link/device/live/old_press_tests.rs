@@ -163,8 +163,7 @@ fn turn_unwritten(host: &mut Node, act: Act, claim: u64) -> Option<(crate::link:
             ClaimHold::Bounded | ClaimHold::UntilWritten => Some(claim),
             ClaimHold::GiveWay => None,
             // Asked to take it back, the line does: it has not written it.
-            #[allow(unreachable_patterns)]
-            _ => Some(0),
+            ClaimHold::TakeBack => Some(0),
         }
     };
     host.turn(NOW, |device, turn| device.host_turn(turn, &latest))

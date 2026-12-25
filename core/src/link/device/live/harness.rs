@@ -23,6 +23,7 @@
 //! sent to it waits in its line. How old a press may be is checked as each one is read (AGE).
 
 use super::*;
+use std::{cell::Cell, rc::Rc};
 use crate::link::host::{Authority, ClaimHold, RivalRetirements, Shown, REPORT_WATCHDOG_MS, REPORT_WRITE_MS};
 use crate::link::host::recovery_overlap::{FIRST_REOPEN_OVERLAP_MS, OLD_OVERLAP_MS, PLAYER_STOP_MS, REVIEW_GRANT_MS, TWO_RETIRED_OVERLAP_MS, successful_writes};
 use crate::{
@@ -270,6 +271,8 @@ struct Sock {
     hold_from: Option<u64>,
     /// The line's writes are stuck while its words still arrive (C31 round 2).
     stuck: bool,
+    /// The claim taken back before it was granted: not said until the next report (L28).
+    taken_back: Rc<Cell<Option<Act>>>,
 }
 
 impl Sock {
@@ -1167,6 +1170,7 @@ impl World {
             dev.rival_retirements.activation(state.act);
             if let Some(sock) = dev.sock.as_mut() {
                 sock.owed = true;
+                sock.taken_back.set(None);
                 if sock.judging {
                     sock.owed_since.get_or_insert(now);
                     sock.note_claim(now, state.held_claim());
@@ -1204,7 +1208,7 @@ impl World {
         bytes[15] = 0xA0 + i as u8;
         self.devs[i].sock = Some(Sock {
             id, place: PlaceId::from_bytes(bytes), judge, ready: false, judging: false, owed: true, owed_since: None, first_recovery_due: None, granted: None, seq: 0, claims: Vec::new(), up: VecDeque::new(), slot: None, down: None,
-            hold_from: None, stuck: false,
+            hold_from: None, stuck: false, taken_back: Rc::default(),
         });
         let device = self.devs[i].place.device;
         self.judge(Happened::Opened { line: judge, device, session: SessionId::new(100 + i as u64).unwrap() });
@@ -1358,19 +1362,34 @@ impl World {
         let rival_retirements = self.devs[i].rival_retirements;
         let now = self.now;
         let record = self.devs[i].sock.as_ref().map(|sock| {
-            (sock.id, sock.claims.clone(), sock.owed && sock.judging, sock.hold_from, sock.seq, sock.granted.clone())
+            (sock.id, sock.claims.clone(), sock.owed && sock.judging, sock.hold_from, sock.seq, sock.granted.clone(), sock.taken_back.clone())
         });
         move |line, act, hold| record.as_ref()
             .filter(|(id, ..)| *id == line)
-            .and_then(|(_, claims, owed, from, seq, granted)| {
+            .and_then(|(_, claims, owed, from, seq, granted, taken_back)| {
                 if hold == ClaimHold::GiveWay {
                     return rival_retirements.give_way(act);
+                }
+                let waiting = *owed && pending == Some(act);
+                if hold == ClaimHold::TakeBack {
+                    let out = granted.as_ref()
+                        .filter(|grant| grant.sound.act == Some(act) && (grant.sound.sounding || grant.sound.holding))
+                        .map(|grant| grant.sound.seq)
+                        .or_else(|| claims.iter().find(|(known, _)| *known == act).map(|(_, seq)| *seq));
+                    return match out {
+                        Some(_) if waiting => Some(seq + 1),
+                        None if waiting || taken_back.get() == Some(act) => {
+                            taken_back.set(Some(act));
+                            Some(0)
+                        }
+                        out => out,
+                    };
                 }
                 let anchor = from.iter().copied().chain(granted.as_ref().and_then(|grant| grant.hold_from)).min();
                 let held = hold == ClaimHold::UntilWritten
                     || anchor.is_some_and(|from| now < from + crate::link::host::OWED_HOLD_MS);
                 if held {
-                    if *owed && pending == Some(act) {
+                    if waiting && taken_back.get() != Some(act) {
                         return Some(seq + 1);
                     }
                     if let Some(grant) = granted.as_ref().filter(|grant| grant.sound.act == Some(act)
@@ -1947,8 +1966,12 @@ impl World {
                 let Some(owed_since) = sock.owed_since.take() else { return Ok(()) };
                 sock.owed = false;
                 sock.seq += 1;
+                let mut sound = dev.policy.frame(sock.seq, clock);
+                if sound.act.is_some() && sound.act == sock.taken_back.get() {
+                    (sound.sounding, sound.holding) = (false, false);
+                }
                 sock.granted = Some(GrantedReport {
-                    sound: dev.policy.frame(sock.seq, clock),
+                    sound,
                     owed_since,
                     hold_from: sock.hold_from.take(),
                     write_by: (now + REPORT_WRITE_MS).min(owed_since + REPORT_WATCHDOG_MS).min(sock.first_recovery_due.unwrap_or(u64::MAX)),

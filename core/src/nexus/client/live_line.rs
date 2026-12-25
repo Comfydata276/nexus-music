@@ -7,6 +7,7 @@ use crate::link::message::{LikeHint, LiveState, PlaylistHint};
 use crate::nexus::jam::{HAS_JAMS, JAM_HEADER, JAM_VALUE, app::ToHost};
 use crate::nexus::line::{self, ClientFrame, FromPeer, Kind, Nonce, PeerKind, PlaceId, PlaceList, Ready, ServerFrame, ToPeer};
 use serde::Deserialize;
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 
 const JUDGE_WITHIN_MS: u64 = 5_000;
@@ -410,6 +411,9 @@ struct HostSocket {
     /// hold is measured from then (C32; no word restarts it, C34: nor a newer claim, a pause
     /// or another activation while nothing has been written). Cleared by a write.
     hold_from: Option<u64>,
+    /// The claim taken back before its report was granted ([`ClaimHold::TakeBack`]): not said
+    /// until the player's next report, which is on its way (L28).
+    taken_back: Cell<Option<line::Act>>,
 }
 
 impl HostSocket {
@@ -425,6 +429,7 @@ impl HostSocket {
             seen_claims: HashMap::new(),
             closing: None,
             hold_from: None,
+            taken_back: Cell::new(None),
         }
     }
 
@@ -918,6 +923,7 @@ impl LiveLine {
         self.rival_retirements.activation(report.act);
         let at = self.at_ms;
         if let Some(host) = self.host_mut() {
+            host.taken_back.set(None);
             host.owe(at);
             host.note_claim(at, report.held_claim());
         }
@@ -1277,6 +1283,9 @@ impl Client {
                 let mut report = policy.report?;
                 let owed_since = host.owed_since?;
                 report.leaving = policy.leaving(at_ms);
+                if report.act.is_some() && report.act == host.taken_back.get() {
+                    (report.sounding, report.holding) = (false, false);
+                }
                 let eligible_until = policy.until?;
                 let limit = if report.leaving && eligible_until != u64::MAX {
                     eligible_until
@@ -1381,9 +1390,10 @@ impl Client {
             ClaimHold::Bounded => self.owed_hold(host).is_some(),
             ClaimHold::UntilWritten => host.status == LineJudging::Judging,
             ClaimHold::GiveWay => return self.line.rival_retirements.give_way(act),
+            ClaimHold::TakeBack => return self.take_back(host, act),
         };
         if protects_unwritten {
-            if host.report_unwritten() && self.owed_claims(act) {
+            if host.report_unwritten() && self.owed_claims(act) && host.taken_back.get() != Some(act) {
                 return Some(host.seq.saturating_add(1));
             }
             if let Some(report) = host.unfinished().rev().find(|report| report.claim == Some(act)) {
@@ -1391,6 +1401,25 @@ impl Client {
             }
         }
         host.latest_claim(act)
+    }
+
+    /// [`ClaimHold::TakeBack`]. The claim is noted as taken back in the same call that finds it
+    /// unwritten: the writer asks for its text under the same lock, so it can't send the claim
+    /// between this answer and the player's next report.
+    fn take_back(&self, host: &HostSocket, act: line::Act) -> Option<u64> {
+        let out = host.unfinished().rev().find(|report| report.claim == Some(act)).map(|report| report.ticket.seq)
+            .or_else(|| host.latest_claim(act));
+        let waiting = host.report_unwritten() && self.owed_claims(act);
+        match out {
+            Some(_) if waiting => Some(host.seq.saturating_add(1)),
+            // Asked again before the next report, it is the same answer: a stop the player
+            // declined is tried again later.
+            None if waiting || host.taken_back.get() == Some(act) => {
+                host.taken_back.set(Some(act));
+                Some(0)
+            }
+            out => out,
+        }
     }
 
     /// The report the line holds claims `act` (sounding or holding).

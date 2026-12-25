@@ -225,6 +225,17 @@ fn latest_claim(device: &Device, now: Time, line: client::LineId, act: Act, hold
     if hold == ClaimHold::GiveWay {
         return device.rival_retirements.give_way(act);
     }
+    if hold == ClaimHold::TakeBack {
+        // The report after a stop replaces the claim in the same step here, so there is nothing
+        // to remember. (The harness lets the writer come between.)
+        let out = current.granted.as_ref()
+            .filter(|grant| grant.sound.act == Some(act) && (grant.sound.sounding || grant.sound.holding))
+            .map(|grant| grant.sound.seq).or_else(|| written_claim(current, act));
+        if !current.owed || current.newest.is_none() || device.policy.held_claim() != Some(act) {
+            return out;
+        }
+        return Some(out.map_or(0, |_| current.seq + 1));
+    }
     let from = current.hold_from.into_iter().chain(current.granted.as_ref().and_then(|grant| grant.hold_from)).min();
     let held = hold == ClaimHold::UntilWritten
         || from.is_some_and(|from| now < from.saturating_add(crate::link::host::OWED_HOLD_MS as Time));
@@ -516,10 +527,10 @@ impl World {
         }
         let record = device.clone();
         let now = self.now;
-        // A stop of an activation the line has no claim of: it gave way to the word (L28).
+        // A stop of an activation whose claim is not out: it gave way to the word (L28).
         let unclaimed = record.act.zip(record.line.as_ref()).is_some_and(|(act, line)| {
-            [ClaimHold::Bounded, ClaimHold::GiveWay].into_iter()
-                .all(|hold| latest_claim(&record, now, client_line(line.id), act, hold).is_none())
+            let claim = |hold| latest_claim(&record, now, client_line(line.id), act, hold);
+            matches!(claim(ClaimHold::TakeBack), None | Some(0)) && claim(ClaimHold::GiveWay).is_none()
         });
         let latest = move |line: client::LineId, act: Act, hold| latest_claim(&record, now, line, act, hold);
         if self.devices[i].rule.turn(&latest).is_none() {

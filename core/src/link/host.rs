@@ -18,11 +18,13 @@
 //! then the news that somebody else has had the music since. The press is carried out, for the
 //! newest word still names this device, and as the later start it would win at the judge and
 //! take the music back. So such a start gives way: from the word it was carried out under until
-//! its claim is handed to the line, the first word that names somebody else stops it, before it
-//! has claimed anything. Once the claim is out the ordinary rule holds, since the judge may
-//! have given this device the music by then, and a stop would leave both silent. For the same
-//! reason the word must have seen the last claim this device handed to its line, though it was
-//! for the start before: one still on its way may yet win. Only that last one is remembered.
+//! its claim is written, the first word that names somebody else stops it, before anybody has
+//! been told of it. (A claim handed to the line waits there for up to 100 ms, and the player can
+//! sound before the news behind the press has been read: the line is asked to take it back, and
+//! does so only if it has not begun to write it.) Once the claim is out the ordinary rule holds,
+//! since the judge may have given this device the music by then, and a stop would leave both
+//! silent. For the same reason the word must have seen the last claim this device handed to its
+//! line for the start before: one still on its way may yet win. Only that last one is remembered.
 //! With three starts here within about a fifth of a second, where the second's claim is
 //! replaced before it is written, the first's is forgotten, and both can still fall silent. A
 //! press made on this device argues its case as ever, and so does a move put here. The judge is
@@ -34,8 +36,9 @@
 //! paused since, nobody plays until Play is pressed again.
 //!
 //! What is left: a device that wakes, carries the press out and claims it before the other has
-//! sounded still takes the music, as b5 says; and so does one whose player sounds at once, with
-//! no gap, since it claims in the same turn.
+//! sounded still takes the music, as b5 says; and so does one whose claim is written at once,
+//! before the news is read: a player that sounds with no gap, on a line that has written no
+//! report for 100 ms.
 
 use std::collections::VecDeque;
 
@@ -151,6 +154,12 @@ pub enum ClaimHold {
     /// Ask if the current line has a rival verdict after two uncovered retirements.
     /// The client answers with sequence zero (which is never a report number) or None.
     GiveWay,
+    /// Take back the claim of a start that gives way (L28). Zero: the line held it, had not
+    /// begun to write it, and will not: until the next report it says the start is not sounding.
+    /// A number: it is out, or on its way out, under that number. None: the line knows of none
+    /// (a report still on its way to it), and nothing was done. Asked last, by a stop that
+    /// follows from zero; asked again before the next report, it is zero again.
+    TakeBack,
 }
 
 /// The line client's latest claim, read at the player's turn. A pending claim covered by
@@ -307,9 +316,20 @@ struct Playing {
     holding: bool,
     /// Started to sound and not paused since (C26): a start under way counts as its own.
     under_way: bool,
-    /// Carried out for another device, not claimed or paused since: the number of the word it was
-    /// carried out under. A newer one that names somebody else stops it (L28).
-    gives_way_after: Option<u64>,
+    /// Carried out for another device, and not paused since: it gives way (L28).
+    gives_way: Option<GivesWay>,
+}
+
+/// A start carried out for another device stops at a word that names somebody else, while its
+/// own claim is not written (L28).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct GivesWay {
+    /// The number of the word it was carried out under: only a newer one counts.
+    under: u64,
+    /// The last claim handed to the line before this start: the word must have seen it.
+    before: Option<Act>,
+    /// Its own claim has been handed to the line, which must take it back first.
+    claimed: bool,
 }
 
 impl Playing {
@@ -537,7 +557,7 @@ impl Rule {
         if let Some(play) = self.play.as_mut() {
             play.naming_ended(now_ms);
             // Words are told apart by number on one line only.
-            play.gives_way_after = None;
+            play.gives_way = None;
         }
         // A replacement that closed before the judge spoke cannot change the held view.
         if let Some(word) = old.newest {
@@ -561,7 +581,7 @@ impl Rule {
         }
         self.play = Some(Playing {
             act, started_ms, deliberate, pressed_here: true, named_since: None, had: false, gave: false,
-            sounding: false, holding: paused, under_way: !paused, gives_way_after: None,
+            sounding: false, holding: paused, under_way: !paused, gives_way: None,
         });
         if paused || self.reported {
             self.owe();
@@ -578,12 +598,12 @@ impl Rule {
         }
     }
 
-    /// The start just carried out was another device's press for the host, not a move: until it
-    /// is claimed, it gives way to the first news that somebody else has the music (L28).
+    /// The start just carried out was another device's press for the host, not a move: until its
+    /// claim is written, it gives way to the first news that somebody else has the music (L28).
     pub fn gives_way(&mut self) {
-        let under = self.newest().map(|word| word.n);
+        let way = self.newest().map(|word| GivesWay { under: word.n, before: self.last_claimed, claimed: false });
         if let Some(play) = self.play.as_mut() {
-            play.gives_way_after = under;
+            play.gives_way = way;
         }
     }
 
@@ -617,7 +637,7 @@ impl Rule {
         if let Some(play) = self.play.as_mut() {
             play.under_way = false;
             // Paused, it takes the music from nobody: there is nothing to stop.
-            play.gives_way_after = None;
+            play.gives_way = None;
             if play.sounding || play.holding {
                 play.sounding = false;
                 play.holding = false;
@@ -757,8 +777,8 @@ impl Rule {
         self.claimed = state.claims();
         if self.claimed {
             self.last_claimed = state.act;
-            if let Some(play) = self.play.as_mut() {
-                play.gives_way_after = None;
+            if let Some(way) = self.play.as_mut().and_then(|play| play.gives_way.as_mut()) {
+                way.claimed = true;
             }
         }
         Some(state)
@@ -813,17 +833,21 @@ impl Rule {
     ///
     /// A start carried out for another device needs no claim to be stopped (L28), but the word
     /// must have seen the last claim made here, for the start before it: the judge may give this
-    /// device the music for that one, and stop the other. A host whose line is down (`away`)
-    /// does not stop it: that seat is open to whoever plays.
+    /// device the music for that one, and stop the other. Its own claim, if it was handed over,
+    /// must be taken back from the line first ([`ClaimHold::TakeBack`]), so whoever is told of a
+    /// stop here carries it out. A host whose line is down (`away`) does not stop it: that seat
+    /// is open to whoever plays.
     pub fn due(&self, latest_claim: LatestClaim<'_>) -> Option<Stop> {
         let play = self.play?;
         let current = self.line.as_ref()?;
         let word = current.newest.as_ref()?;
         let stop = Stop { act: play.act, holding: play.holding && !play.sounding, lost: play.lost() };
         let elsewhere = word.device.is_some_and(|host| Some(host) != self.me);
-        if elsewhere && !word.away && play.gives_way_after.is_some_and(|under| word.n > under)
-            && self.last_claimed.and_then(|act| latest_claim(current.id, act, ClaimHold::UntilWritten))
+        if elsewhere && !word.away && let Some(way) = play.gives_way && word.n > way.under
+            && way.before.and_then(|act| latest_claim(current.id, act, ClaimHold::UntilWritten))
                 .is_none_or(|claim| word.seen >= claim)
+            && (!way.claimed || latest_claim(current.id, play.act, ClaimHold::TakeBack)
+                .is_some_and(|claim| word.seen >= claim))
         {
             return Some(stop);
         }
