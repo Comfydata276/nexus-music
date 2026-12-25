@@ -166,6 +166,9 @@ pub(crate) struct Link {
     /// The song the followed host is on, as the player bar shows it (MARK): its row is marked
     /// on the page of the list the host names.
     shown_song: RefCell<Option<String>>,
+    /// B6: the last song of a playlist or flow read for its heart while its device was followed,
+    /// and the picture the music server names for it (`pictured`).
+    read_cover: RefCell<Option<(String, String)>>,
     steering: Cell<bool>,
     devices: RefCell<Vec<DeviceRow>>,
     rows: RefCell<Vec<(String, LivePeer)>>,
@@ -281,6 +284,7 @@ impl Link {
             tray_playing: Cell::new(None),
             shown_list: RefCell::default(),
             shown_song: RefCell::default(),
+            read_cover: RefCell::default(),
             steering: Cell::new(false),
             devices: RefCell::default(),
             rows: RefCell::default(),
@@ -858,8 +862,41 @@ impl Controller {
     }
 
     /// The song `id` on the bar of a followed device was read for its heart, and the music server
-    /// names `cover` as its picture (B6).
-    pub(crate) fn link_song_read(self: &Rc<Self>, _id: &str, _cover: &str) {}
+    /// names `cover` as its picture (B6). Another device's song is known here by its id, and its
+    /// picture is asked for by that: the server has one for a song of the library, and none for
+    /// a song that only a playlist or a flow has. Such a song gets the picture named here, on
+    /// the bar now and each time the bar is drawn again.
+    pub(crate) fn link_song_read(self: &Rc<Self>, id: &str, cover: &str) {
+        let of_a_list = id.starts_with("flow-song:") || id.starts_with("shared-song:");
+        let player = self.ui.global::<ui::Player>();
+        if !self.link_steering() || !of_a_list || cover.is_empty() || player.get_track_id() != id {
+            return;
+        }
+        self.link.read_cover.replace(Some((id.to_string(), cover.to_string())));
+        let mut track = player.get_track();
+        if track.cover == cover {
+            return;
+        }
+        track.cover = cover.into();
+        player.set_track(track);
+        // (Windows' own media panel: only with a song known, for none stops it.)
+        #[cfg(windows)]
+        if let Some(song) = self.link_song(-1).filter(|song| song.id == id) {
+            self.media_track(Some(&self.pictured(song)));
+        }
+    }
+
+    /// The picture of a followed device's song `id`: the one its reading named (B6), else its
+    /// own id.
+    fn picture_of(&self, id: &str) -> String {
+        self.link.read_cover.borrow().as_ref().filter(|(read, _)| read == id)
+            .map_or_else(|| id.to_string(), |(_, cover)| cover.clone())
+    }
+
+    fn pictured(&self, mut song: Song) -> Song {
+        song.cover_art = self.picture_of(&song.id);
+        song
+    }
 
     /// The window (C58): this PC steers or follows a player whose summary is ahead of the Full
     /// painted.
@@ -1658,6 +1695,7 @@ impl Controller {
             self.link.shown_summary.borrow_mut().take();
             self.link.shown_list.borrow_mut().take();
             self.link.shown_song.borrow_mut().take();
+            self.link.read_cover.borrow_mut().take();
             self.ui.global::<ui::Linked>().set_pending_seek_duration(0.0);
             self.show_window_flags(false, true, true, false);
             self.link.kept_over.set(SummaryOverFull::Not);
@@ -1864,7 +1902,7 @@ impl Controller {
             let (track_changed, queue_changed) = changed_link_rows(old_full, new_full);
             let words_only = summary.is_some() && matches!(kept, SummaryOverFull::Not | SummaryOverFull::Moved { row: None });
             let cover_changed = words_only
-                && self.ui.global::<ui::Player>().get_track().cover.as_str() != facts.song.as_deref().unwrap_or_default();
+                && self.ui.global::<ui::Player>().get_track().cover.as_str() != self.picture_of(facts.song.as_deref().unwrap_or_default());
             let track_changed = track_changed || cover_changed || summary_track(old_summary.as_ref()) != summary_track(summary.as_ref());
             let old_view = shown.as_ref().map(|view| (view.peer, view.against.queue_number, view.against.at.generation, view.stale));
             let new_view = view.as_ref().map(|view| (view.peer, view.against.queue_number, view.against.at.generation, view.stale));
@@ -1953,12 +1991,12 @@ impl Controller {
             let song = match kept {
                 SummaryOverFull::Moved { row } => row.and_then(|row| full.and_then(|full| full.queue.get(row))).map(song_of),
                 _ => full.and_then(|full| full.now.as_ref()).map(song_of),
-            };
+            }.map(|song| self.pictured(song));
             let track = match &summary {
                 Some(_) if song.is_some() => song.as_ref().map_or_else(ui::Track::default, |song| self.link_track(song)),
                 Some(summary) => ui::Track {
                     title: summary.title.as_str().into(), artist: summary.artist.as_str().into(),
-                    cover: facts.song.as_deref().unwrap_or_default().into(), ..Default::default()
+                    cover: self.picture_of(facts.song.as_deref().unwrap_or_default()).into(), ..Default::default()
                 },
                 None => song.as_ref().map_or_else(ui::Track::default, |song| self.link_track(song)),
             };
