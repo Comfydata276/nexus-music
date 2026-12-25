@@ -217,17 +217,14 @@ fn resolve_recent(
     sought: &Sought, revision: u64, starts: Vec<Start>, previous: &[Played], local: Vec<Song>, copy: Option<(u64, Arc<Index>)>,
     ask: impl Fn(&str) -> ApiResult<Song>,
 ) -> Option<Vec<Played>> {
-    let _ = (sought, revision, copy);
+    let known: HashMap<_, _> = previous.iter().map(|played| played.song.clone()).chain(local).map(|song| (song.id.clone(), song)).collect();
+    let ids: Vec<_> = starts.iter().map(|start| start.song.clone()).collect();
     let reached = Cell::new(true);
-    let mut known: HashMap<_, _> = previous.iter().map(|played| played.song.clone()).chain(local)
-        .map(|song| (song.id.clone(), Some(song))).collect();
-    let lookup = |id: &str| {
-        if !reached.get() {
-            return None;
+    let songs = sought.look_up(revision, &ids, &known, copy, |id| ask(id).inspect_err(|error| {
+        if !matches!(error, ApiError::Server { .. }) || error.not_accepted() {
+            reached.set(false);
         }
-        ask(id).inspect_err(|error| reached.set(matches!(error, ApiError::Server { .. }) && !error.sign_in_refused())).ok()
-    };
-    let songs: Vec<_> = starts.iter().map(|start| known.entry(start.song.clone()).or_insert_with(|| lookup(&start.song)).clone()).collect();
+    }))?;
     reached.get().then(|| timed_songs(starts, songs))
 }
 

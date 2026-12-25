@@ -41,8 +41,9 @@ pub(super) struct PlayerSharing {
 }
 
 /// What the music server was asked of a list that is another device's too: what it plays, or
-/// Recently played. Such a list comes again every minute or at every song, and the server allows an account so many calls (the contract:
-/// 5,000 in 15 minutes): each song this PC doesn't have is asked for once, not every time.
+/// Recently played. Such a list comes again every minute or at every song, and the server allows
+/// an account so many calls (the contract: 5,000 in 15 minutes): each song this PC doesn't have is
+/// asked for once, not every time.
 #[derive(Default)]
 pub(super) struct Sought {
     /// The newest save there is. Looking for the songs of an older one stops.
@@ -55,7 +56,7 @@ pub(super) struct Sought {
 impl Sought {
     /// The songs of the list `ids` as it was at `revision`: `known` here, in the `copy` of the
     /// library (with its number), or on the server. None if there is a newer save meanwhile.
-    fn look_up(
+    pub(super) fn look_up(
         &self, revision: u64, ids: &[String], known: &HashMap<String, Song>, copy: Option<(u64, Arc<Index>)>,
         ask: impl Fn(&str) -> ApiResult<Song>,
     ) -> Option<Vec<Option<Song>>> {
@@ -87,7 +88,9 @@ impl Sought {
             let song = match ask(id) {
                 Ok(song) if crate::ids::same(&song.id, id) => Some(Song { id: id.to_owned(), ..song }),
                 Ok(_) => None,
-                Err(error) if matches!(error, ApiError::Server { .. }) && !error.not_accepted() => None,
+                Err(ApiError::Server { code: 70, .. }) => None,
+                // (Refused for a reason of its own, which may pass.)
+                Err(error) if matches!(error, ApiError::Server { .. }) && !error.not_accepted() => continue,
                 // No answer: asked for at the next save. The rest too, if it isn't this song's doing.
                 Err(error) => {
                     failed += 1;
