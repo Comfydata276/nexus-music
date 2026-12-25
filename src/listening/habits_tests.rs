@@ -340,7 +340,10 @@ fn a_song_heard_that_isnt_in_the_library_says_so() {
     assert_eq!((rows(), said()), (vec![("Pine".to_string(), false), ("Pine".to_string(), false)], String::new()));
     // The copy of the library is there now, and changes nothing but that.
     ctl.apply_page(page(true), 0.);
-    assert_eq!((rows(), said()), (vec![("Pine".to_string(), false), ("Not in your library · Pine".to_string(), true)], "Not in your library".to_string()));
+    let dimmed = vec![("Pine".to_string(), false), ("Not in your library · Pine".to_string(), true)];
+    assert_eq!((rows(), said()), (dimmed.clone(), "Not in your library".to_string()));
+    ctl.redraw_unavailable();
+    assert_eq!(rows(), dimmed, "a look at what plays offline lit it");
     ctl.release_test_window();
     let _ = std::fs::remove_dir_all(folder);
 }

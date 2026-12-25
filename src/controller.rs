@@ -524,6 +524,12 @@ pub(crate) fn let_go(page: PageData) {
     }
 }
 
+/// Whether this song of the page is known not to be in the library: an entry the music server keeps
+/// for a song it lacks, or a row that only names one, once there was a copy of the library to go by.
+fn not_here(page: &PageData, song: &Song) -> bool {
+    crate::ids::not_in_library(song) || page.looked_up && song.id.is_empty()
+}
+
 /// The line under the title of a song that isn't in the library.
 fn not_in_library_by(song: &Song) -> SharedString {
     match song.artist_label() {
@@ -4291,7 +4297,7 @@ impl Controller {
         let map = self.track_view.borrow().map.clone();
         for (row, &index) in map.iter().enumerate() {
             let (Some(song), Some(mut track)) = (page.songs.get(index), self.tracks_model.row_data(row)) else { continue };
-            let unavailable = crate::ids::not_in_library(song) || offline && !self.plays_offline(song);
+            let unavailable = not_here(&page, song) || offline && !self.plays_offline(song);
             if std::mem::replace(&mut track.unavailable, unavailable) != unavailable {
                 self.tracks_model.set_row_data(row, track);
             }
@@ -4830,7 +4836,7 @@ impl Controller {
         ROWS_MADE.with(|made| made.set(made.get() + 1));
         let song = &data.songs[i];
         let mut row = self.track_row(song);
-        if data.looked_up && song.id.is_empty() {
+        if not_here(data, song) {
             (row.artist, row.unavailable) = (not_in_library_by(song), true);
         }
         if let Some(line) = data.lyric_matches.get(&song.id) {
