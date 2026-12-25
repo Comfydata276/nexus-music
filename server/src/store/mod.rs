@@ -9,6 +9,7 @@
 //! - [`lock`]: one program at a time on a backend's folders.
 //! - [`private`]: every file the owner's alone, from the moment it is made.
 //! - [`cache`]: files that can be thrown away and made again, beside the data and no part of it.
+//! - `trouble`: what the log says when writing fails while the backend serves.
 //! - [`crash`]: the points between durable steps, for X2's tests.
 
 pub mod apart;
@@ -22,3 +23,4 @@ pub mod private;
 pub mod sharing;
 
 pub(crate) mod aurral;
+pub(crate) mod trouble;

@@ -17,6 +17,14 @@ use std::fs::{self, File};
 use std::io;
 use std::path::Path;
 
+/// What to do about a folder of the owner's that this program may not use, said after why it
+/// can't: nothing, unless it is a matter of whose folder it is. In the container the program is
+/// user 65532, and neither Docker nor Unraid makes a folder that user's by itself.
+pub(crate) fn whose(folder: &Path, why: &io::Error) -> String {
+    if why.kind() != io::ErrorKind::PermissionDenied { return String::new(); }
+    format!(" The folder must belong to user 65532, which this server runs as in its container: on the machine itself, run `chown -R 65532:65532` on the folder that is mounted at {}, and start again.", folder.display())
+}
+
 /// A new file at `path`, empty and the owner's alone; refused if anything is there already.
 pub fn create(path: &Path) -> io::Result<File> {
     let mut options = fs::OpenOptions::new();
@@ -97,7 +105,10 @@ pub fn no_links(state: &Path, data: &Path) -> Result<(), String> {
 /// What cannot be narrowed is said, and stops the program: a file others can read is not
 /// served from.
 pub fn at_start(state: &Path, data: &Path) -> Result<(), String> {
-    let failed = |path: &Path, why: io::Error| format!("{} can't be made the owner's alone ({}). Nothing is served.", path.display(), why.kind());
+    let failed = |path: &Path, why: io::Error| {
+        let mount = if path.starts_with(data) { data } else { state };
+        format!("{} can't be made the owner's alone ({}). Nothing is served.{}", path.display(), why.kind(), whose(mount, &why))
+    };
     for mount in [state, data] {
         narrow(mount, 0o022).map_err(|why| failed(mount, why))?;
     }
@@ -122,4 +133,17 @@ pub fn at_start(state: &Path, data: &Path) -> Result<(), String> {
         file(&path).map_err(|why| failed(&path, why))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_that_is_not_this_programs_is_said_with_whose_it_must_be() {
+        let denied = io::Error::from(io::ErrorKind::PermissionDenied);
+        let said = whose(Path::new("/state"), &denied);
+        assert!(said.contains("65532") && said.contains("chown -R 65532:65532") && said.contains("mounted at /state"), "{said}");
+        assert_eq!(whose(Path::new("/state"), &io::Error::from(io::ErrorKind::StorageFull)), "");
+    }
 }

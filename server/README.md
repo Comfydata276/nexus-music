@@ -21,6 +21,29 @@ Nexus container:
   (`NEXUS_STATE`). The data folder holds the database and its copies. The state folder
   holds the server's identity and keys and stays separate when you restore the database.
 
+**Before the first start, give both folders to user 65532**, which the server runs as. Docker and
+Unraid make folders for another user, and the server then stops and says so. Keep them on one disk or
+pool (`/mnt/cache/…` or `/mnt/disk1/…`), not under `/mnt/user/…`. In Unraid's terminal, with your own
+folders' names:
+
+    chown -R 65532:65532 /mnt/cache/appdata/nexus/data /mnt/cache/appdata/nexus/state
+
+**Open the admin page at exactly the address in `NEXUS_PUBLIC_ORIGIN`.** Opened under any other name,
+it can't set the server up or sign anybody in, and says so.
+
+**Aurral needs its own HTTPS name too, and two of its paths open to everybody**: `/rest/` and
+`/api/image-proxy/`. The apps play music and show pictures through these two, with each person's own
+Aurral sign-in. If a sign-in page such as Authentik stands in front of Aurral, everything else can stay
+behind it. In Nginx Proxy Manager: **Hosts, Proxy Hosts**, the three dots of Aurral's host, **Edit**,
+then **Custom Locations**, **Add location**. Make one for `/rest/` and one for `/api/image-proxy/`,
+each with the same **Scheme**, **Forward Hostname / IP** and **Forward Port** as on **Details**. Leave
+the sign-in's own lines out of both. If the sign-in's lines on the **Advanced** tab stand outside a
+`location / { … }`, they cover the new locations as well: then each of the two needs `auth_request off;`
+behind its gear button. An Access List on that host covers every path: there must be none. To check, open
+`https://music.example.org/rest/ping`, with your Aurral name, in a private window: an error with
+`subsonic-response` in it is right, a sign-in page is not. Aurral must also allow signing in with a
+password: this server signs in to it that way.
+
 On the first start, find the one-time setup code in the Nexus server's container log. Open
 `https://nexus.example.org/nexus/admin/` using your own HTTPS name and use the code under
 **Set up this server for the first time** to create the first admin. The code lasts 15 minutes.
@@ -51,7 +74,7 @@ about 20 seconds, and touches only what it makes itself.
 | Setting | |
 |---|---|
 | `NEXUS_MUSIC_SERVER` | The music server as the container reaches it, for example `http://aurral:3001` (plain HTTP is fine: it is inside the container's network). **Must be given, and only here**: never set from the page. **The only music-server address the backend connects to**: a login typed in is checked here and nowhere else; a login checked at another value of this is "cannot be used now" until it is typed again. |
-| `NEXUS_DATA_BUDGET` | How large the data may grow before new events wait: bytes, or a whole number of MB, GB or TB (`4GB`), at least 1 MB. 4 GB unless given. |
+| `NEXUS_DATA_BUDGET` | How large the data may grow before new events wait (the log says so when it happens): bytes, or a whole number of MB, GB or TB (`4GB`), at least 1 MB. 4 GB unless given. |
 | `SSL_CERT_FILE` | Optional, and only if `NEXUS_MUSIC_SERVER` is HTTPS: a file of the certificates the backend trusts for it, in place of the container's own. |
 | `NEXUS_PROXY` | Who the proxy is: the one IP address it connects to this container from, for example `172.18.0.2`, or the name of the proxy's container on a network the two share, for example `Nginx-Proxy-Manager-Official` (see below). **Must be given.** Nothing else is answered. |
 | `NEXUS_DATA` | The data folder: `nexus.db`, its nightly copies in `copies/` and the optional rebuildable lyric index. `/data` unless given. On a disk of the machine's own, not a network folder. |
@@ -78,8 +101,10 @@ Mount one private JSON file read-only at `/run/secrets/nexus-lyrics-reader`. Giv
 container user (65532) read access, mode 0400. Use three string fields, `internal` matching
 the configured `NEXUS_MUSIC_SERVER` exactly without a trailing slash, `name` for the reader's
 user name and `password` for its password. Keep the file outside the data and state folders.
+Write the file first, then add the mount: where the file is missing, Docker makes a folder of that name.
 Restart after replacing or removing it. Without the file the worker stays off. A bad file
-leaves the rest of the service running. The admin page under **Aurral → Lyric search**
+leaves the rest of the service running, and the log says at the start what is wrong with it, without
+anything that is in it. The admin page under **Aurral → Lyric search**
 shows progress, errors and the last full library check. **Rebuild index** asks for confirmation
 before scheduling another pass. Existing results stay available while each song's search
 entries are replaced, even for unchanged lyrics. A change to the cache format or word
@@ -218,6 +243,32 @@ new people the numbers of accounts made after the backup. So, before it serves:
    switch them off again, and make no code for them.
 
 Once all is well, delete `kept-from-the-backup`: it holds the server's keys.
+
+**If the data is damaged**, the log says so at the start and the server stops. The state folder is
+whole, so this is not for `take-as-is`:
+
+1. Stop the backend.
+2. In the data folder, make a folder `damaged` and move `nexus.db`, `nexus.db-wal` and `nexus.db-shm`
+   into it, those that are there.
+3. Run `put-back`. It lists the nightly copies, the newest last. Run `put-back <copy>` with that one.
+4. Start the backend. Everybody signs in again. What came after that copy is lost here; the apps send
+   again the plays they still hold.
+
+Once all is well, delete `damaged`.
+
+**If the state folder is said to be missing**, change nothing yet: a disk that is not there looks the
+same. Check that the folder is mounted and the disk is there, then read on under `take-as-is` above.
+
+**When Aurral was put back from a backup**, this server can't see it: people still stand as "Ready to
+listen" though Aurral may no longer take their sign-in. On the admin page:
+
+1. If **Aurral** says that the admin sign-in is refused, type it again.
+2. For each person who can't play and whose Aurral account this server made, choose **Give them a new
+   Aurral password**.
+3. If that is refused, Aurral no longer has that user. Make one in Aurral with a password, then choose
+   **Use their Aurral account** on the person's row and type it.
+4. For a person with an Aurral account of their own, type its present password with **Update their
+   Aurral sign-in**.
 
 **Setting up with the log.** While the backend is not set up, each start writes a set-up code
 to its log, good for fifteen minutes and once; a restart makes a new one. **Whoever can read
@@ -467,12 +518,11 @@ location (a header too large for it, say) is written to the host's own log.
 **Two music-server addresses, and the backend connects to one.**
 
 - **`NEXUS_MUSIC_SERVER`**, a container setting (above): the music server as the container
-  reaches it. It is the only address the backend ever connects to.
+  reaches it. Every login is checked there, and only there.
 - **The address people use**, set on the admin's page (`/nexus/api/admin/set-music-server`,
   with a grant): the HTTPS address devices reach the music server at, for example
-  `https://music.example.org`. Only its form is checked; **the backend never connects to it**,
-  it only hands it to devices. A wrong one shows at once on a device ("the music server can't
-  be reached"), and is corrected on the page.
+  `https://music.example.org`. The backend asks it once when it is saved, and with **Check now**,
+  whether a music server answers there; apart from that it only hands it to devices.
 
 An admin types a person's music-server name and password once (the page's
 `/nexus/api/admin/set-music-login`, with a grant for that account). The backend asks the music
@@ -521,7 +571,7 @@ store end with one id, which both serve.
 - **Two backends sharing one host's folders is unsupported**: each backend's `NEXUS_DATA` and
   `NEXUS_STATE` are its own.
 - If the data in place cannot be read as data, `put-back` refuses (it keeps one checked copy of
-  what it replaces, or replaces nothing): move the damaged file out of `NEXUS_DATA` by hand.
+  what it replaces, or replaces nothing): see "If the data is damaged" above.
 - A `put-back` that has completed, run again with the same copy, is a second put-back.
 - **The general record of request numbers (design 12.2) is not in this build**: every call
   that changes something is safe to repeat by its own nature (above).

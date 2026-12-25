@@ -1679,6 +1679,29 @@ fn a_readable_store_of_this_backend_keeps_what_it_took_away_when_the_data_is_tak
     assert!(state(&mut keeper, ALICE).unwrap().password_reset_required);
 }
 
+/// Damaged data beside a whole store: the start says to put a copy back, and that is what helps.
+#[test]
+fn a_start_on_damaged_data_names_put_back_and_the_readmes_steps_lead_to_a_server() {
+    let root = Root::new("damaged-start");
+    world(&root);
+    let copy = copies::nightly(&root.data(), T0 + 2 * MINUTE).unwrap();
+    let place = root.data().join("nexus.db");
+    let mut bytes = fs::read(&place).unwrap();
+    bytes[4096..].fill(0x5a);
+    fs::write(&place, &bytes).unwrap();
+    let why = unlocked(|| Keeper::open(&root.state(), &root.data(), T0 + 5 * MINUTE)).err().unwrap();
+    assert!(why.0.contains("is damaged") && why.0.contains("put-back") && !why.0.contains("take-as-is"), "{why}");
+    let aside = root.data().join("damaged");
+    fs::create_dir(&aside).unwrap();
+    for name in ["nexus.db", "nexus.db-wal", "nexus.db-shm"] {
+        let _ = fs::rename(root.data().join(name), aside.join(name));
+    }
+    unlocked(|| keeper::put_back(&root.state(), &root.data(), &copy.path, T0 + 6 * MINUTE)).unwrap();
+    let (mut keeper, _) = settled(&root, T0 + 7 * MINUTE);
+    // The store was whole: nobody needs a new code, only to sign in again.
+    assert!(!state(&mut keeper, ALICE).unwrap().password_reset_required);
+}
+
 /// A whole machine backed up while the server wrote may hold a damaged `nexus.db`. It is refused
 /// and left alone, and the README's way out works: a nightly copy in its place, nothing beside it.
 #[test]

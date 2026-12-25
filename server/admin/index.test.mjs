@@ -2266,6 +2266,40 @@ test("A2: a person's row says at a glance whether they can listen, and the rail 
   assert.match(ready.children[1].children[0].children[2].textContent, /PixelPhone, app 0\.8\.0\. Last heard .*Sign this device out.*DeskPC, app 0\.8\.0\./);
 });
 
+test("a page opened at another address than the server's says so, at set-up and at sign-in", async () => {
+  const page = loadPage(async () => new Response(JSON.stringify({ refused: "malformed" }), { status: 400 }), { origin: "https://other.example.test" });
+  const words = /expects its admin page at another address.*NEXUS_PUBLIC_ORIGIN to https:\/\/other\.example\.test and restart/;
+  await page.submit("setup-form", {
+    "setup-code": "oia-l abc 234-56", "setup-email": "owner@example.test", "setup-name": "Owner",
+    "setup-password": "example setup password for tests", "setup-confirm": "example setup password for tests",
+  });
+  assert.match(page.from("setup-error").textContent, words);
+  await page.signIn("owner@example.test", adminPassword);
+  assert.match(page.from("status").textContent, words);
+  /* Any other trouble keeps its own words. */
+  const away = loadPage(async () => new Response("", { status: 502 }));
+  await away.signIn("owner@example.test", adminPassword);
+  assert.match(away.from("status").textContent, /Check your connection/);
+});
+
+test("an Aurral user is made only for a person who never had one", async () => {
+  for (const [state, made] of [["none_set", true], ["type_again", false], ["managed_unavailable", false]]) {
+    const mock = adminStandIn();
+    mock.setMusic(state);
+    mock.setAurral("music-administrator");
+    const page = loadPage(mock.fetch);
+    await page.signIn("owner@example.test", adminPassword);
+    await settle();
+    assert.equal(!!page.button("accounts-list", "Make them an Aurral account"), made, state);
+    assert.ok(page.button("accounts-list", "Use their Aurral account"), state);
+  }
+});
+
+test("a refused Aurral sign-in and a user that is gone say what to look at", () => {
+  assert.match(script, /login_refused: "[^"]*check that Aurral allows signing in with a password\."/);
+  assert.match(script, /user_changed: "[^"]*If it’s gone, make one there, then type its sign-in on the person’s row here\."/);
+});
+
 test("a sign-in to be typed again offers no new password, and says what to do if nobody knows it", async () => {
   for (const [state, renewed] of [["type_again", false], ["managed_unavailable", true]]) {
     const mock = adminStandIn();

@@ -37,7 +37,11 @@ impl Lyrics {
 
     pub(crate) fn from_file(accounts: &Accounts, dir: PathBuf, path: &Path) -> Self {
         let reader = match source::Reader::load(path, accounts) {
-            Err(()) => return Self::inactive("configuration"),
+            Err(why) => {
+                // Said here alone: the song facts are read with the same file, and start after this.
+                eprintln!("The lyric reader's file, {}, can't be used: {why}. Until it is put right and the server started again, there is no lyric search, and the apps show no kHz or bit depth.", path.display());
+                return Self::inactive("configuration");
+            }
             Ok(None) => return Self::disabled(),
             Ok(Some(reader)) => reader,
         };

@@ -493,6 +493,24 @@ pub fn full(error: &rusqlite::Error) -> bool {
     error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull)
 }
 
+/// The error of a step that `NEXUS_DATA_BUDGET` leaves no room for. To every caller it is a full
+/// disk; only the log tells the two apart, by these words.
+const OVER_BUDGET: &str = "over NEXUS_DATA_BUDGET";
+
+pub fn no_room() -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL), Some(OVER_BUDGET.into()))
+}
+
+pub fn over_budget(error: &rusqlite::Error) -> bool {
+    matches!(error, rusqlite::Error::SqliteFailure(_, Some(words)) if words == OVER_BUDGET)
+}
+
+/// Whether it is the disk or the file that is at fault, and not what the step asked for.
+pub fn the_disks(error: &rusqlite::Error) -> bool {
+    use rusqlite::ErrorCode::{CannotOpen, DatabaseCorrupt, DiskFull, NotADatabase, ReadOnly, SystemIoFailure};
+    matches!(error.sqlite_error_code(), Some(DiskFull | ReadOnly | CannotOpen | SystemIoFailure | DatabaseCorrupt | NotADatabase))
+}
+
 /// How large the data is, in bytes.
 pub fn size(connection: &Connection) -> rusqlite::Result<i64> {
     connection.query_row("SELECT page_count * page_size FROM pragma_page_count, pragma_page_size", [], |row| row.get(0))

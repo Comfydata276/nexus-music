@@ -351,8 +351,10 @@ async fn send(State(calls): State<Calls>, headers: HeaderMap, body: Bytes) -> Re
             let (answers, started) = if life == current_life {
                 // Receipt time is for human display and comparison with UTC
                 // playback times, without the authorization restart allowance.
-                keeper.write_data(now, |tx| insert(tx, number, device, current_life, life, budget, rows, now))
-                    .map_err(unavailable)?
+                let (answers, started, room) = keeper.write_data(now, |tx| insert(tx, number, device, current_life, life, budget, rows, now))
+                    .map_err(unavailable)?;
+                keeper.budget_heard(room);
+                (answers, started)
             } else {
                 // The client's core reader interprets the stamp as LifeMoved before
                 // applying any outcomes.
@@ -398,7 +400,7 @@ fn insert(
     budget: u64,
     rows: Vec<Prepared>,
     received: u64,
-) -> rusqlite::Result<((Vec<Answered>, bool), bool)> {
+) -> rusqlite::Result<((Vec<Answered>, bool, bool), bool)> {
     let account = sql(account)?;
     let device = sql(device.get())?;
     let mut size = tx.prepare(DATA_BYTES)?;
@@ -462,7 +464,7 @@ fn insert(
         };
         answers.push(Answered { id, outcome });
     }
-    Ok(((answers, started), changed))
+    Ok(((answers, started, room), changed))
 }
 
 fn secret_body<T>(body: Bytes, read: impl FnOnce(&[u8]) -> Result<T, account::BadMessage>) -> Result<T, account::BadMessage> {

@@ -222,12 +222,13 @@ fn run(settings: Settings) -> ExitCode {
         // The settings, none of them secret, and the id, which is not. What the owner typed is
         // written quoted and escaped, so that nothing in it can pass for another line.
         println!(
-            "Nexus server {} started, with id {} ({}). Listening on {}; answering the proxy at {}; music server {:?}; data {:?}; store kept apart {:?}; linking {} ({} live lines).",
+            "Nexus server {} started, with id {} ({}). Listening on {}; answering the proxy at {}; the admin's page only at {}; music server {:?}; data {:?}; store kept apart {:?}; linking {} ({} live lines).",
             nexus_music_server::version(),
             id.to_hex(),
             if started == keeper::Started::Made { "made now" } else { "kept" },
             settings.listen,
             settings.proxy,
+            settings.public_origin.as_deref().unwrap_or("no address, as NEXUS_PUBLIC_ORIGIN is not given"),
             settings.music_server,
             settings.data,
             settings.state,

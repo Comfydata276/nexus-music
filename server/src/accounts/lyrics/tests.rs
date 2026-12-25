@@ -1,6 +1,7 @@
 use super::*;
 use crate::{accounts::bench::{self, Bench}, head::Callers};
 use axum::http::{Request, StatusCode};
+use serde_json::json;
 use tower::ServiceExt;
 
 #[test]
@@ -34,6 +35,52 @@ fn disabled_by_default_and_only_the_admin_page_can_read_status() {
     assert_ne!(send(lyrics::PATH, &app, true).status(), StatusCode::OK);
     // Even a valid app session without a current music login cannot see the shared index.
     assert_ne!(send(lyrics::PATH, &app, false).status(), StatusCode::OK);
+}
+
+/// The reader's file is written by hand, once: which of its mistakes it is stands in the log,
+/// and nothing of what the file holds does.
+#[cfg(unix)]
+#[test]
+fn each_mistake_in_the_readers_file_has_words_of_its_own_and_none_of_its_content() {
+    use std::os::unix::fs::PermissionsExt;
+    use crate::lyrics::source::Reader;
+    let (bench, _) = Bench::new("lyrics-reader-words", &[]);
+    let nonce = u128::from_ne_bytes(*crate::accounts::setup::random().unwrap());
+    let root = std::env::temp_dir().join(format!("lyrics-reader-words-{nonce:x}"));
+    std::fs::create_dir(&root).unwrap();
+    let load = |name: &str, text: &str, mode: u32| {
+        let path = root.join(name);
+        std::fs::write(&path, text).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        Reader::load(&path, &bench.accounts).map(|reader| reader.is_some())
+    };
+    let internal = &bench.accounts.music.internal;
+    let file = |internal: &str, name: &str, password: &str| json!({"internal": internal, "name": name, "password": password}).to_string();
+    let good = file(internal, "Sample-Reader", "sample secret words");
+    assert_eq!(load("good", &good, 0o400), Ok(true));
+    std::fs::create_dir(root.join("folder")).unwrap();
+    std::os::unix::fs::symlink(root.join("good"), root.join("link")).unwrap();
+    let long = "x".repeat(1025);
+    let mistakes = [
+        ("0400", load("open", &good, 0o440)),
+        ("0400", load("writable", &good, 0o600)),
+        ("JSON", load("text", "Sample-Reader sample secret words", 0o400)),
+        ("JSON", load("field", &good.replace("internal", "address"), 0o400)),
+        ("4 KB", load("long", &" ".repeat(4097), 0o400)),
+        ("NEXUS_MUSIC_SERVER", load("slash", &file(&format!("{internal}/"), "Sample-Reader", "sample secret words"), 0o400)),
+        ("`name`", load("email", &file(internal, "Sample@Reader", "sample secret words"), 0o400)),
+        ("`password` is empty", load("empty", &file(internal, "Sample-Reader", ""), 0o400)),
+        ("1,024", load("password", &file(internal, "Sample-Reader", &long), 0o400)),
+        ("a folder is there", Reader::load(&root.join("folder"), &bench.accounts).map(|reader| reader.is_some())),
+        ("a link", Reader::load(&root.join("link"), &bench.accounts).map(|reader| reader.is_some())),
+    ];
+    for (words, said) in mistakes {
+        let said = said.expect_err(words);
+        assert!(said.contains(words), "{words}: {said}");
+        assert!(!said.contains("ample") && !said.contains(internal.as_str()), "{said}");
+    }
+    assert_eq!(Reader::load(&root.join("none"), &bench.accounts).map(|reader| reader.is_some()), Ok(false));
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

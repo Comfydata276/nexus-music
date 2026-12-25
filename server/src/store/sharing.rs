@@ -156,9 +156,7 @@ pub(super) fn expire(tx: &Transaction<'_>, now: u64) -> SqlResult<bool> {
 /// Check inside the write transaction after deciding the number is new.
 pub(super) fn check_write_budget(db: &Connection, budget: u64) -> SqlResult<()> {
     if events::data_bytes(db)? >= budget {
-        return Err(rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_FULL), None,
-        ));
+        return Err(super::data::no_room());
     }
     Ok(())
 }

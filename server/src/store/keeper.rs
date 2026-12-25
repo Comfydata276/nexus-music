@@ -21,6 +21,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+use std::time::Instant;
 
 use nexus_core::nexus::account::{AccountId, DeviceId, Email, SECRET_BYTES, SessionId};
 use nexus_core::nexus::diag;
@@ -35,6 +36,7 @@ use crate::store::crash;
 use crate::store::data::{self, Change, Data, Opened, why};
 use crate::store::lock;
 use crate::store::private;
+use crate::store::trouble::Trouble;
 
 /// How often, at most, the store hears how far the data's changes have got from a change the
 /// data alone has (12.3).
@@ -125,6 +127,10 @@ pub struct Keeper {
     /// may lag by, a floor kept in this process alone and never written back (core-fu's M1).
     loaded: Clock,
     broken: bool,
+    /// What the log was told of: the data's disk, the store's, and `NEXUS_DATA_BUDGET`.
+    data_trouble: Trouble,
+    store_trouble: Trouble,
+    budget_trouble: Trouble,
     pub(crate) live_registry: crate::live::RegistrySlot,
 }
 
@@ -175,6 +181,13 @@ fn contradiction(why: Contradiction) -> &'static str {
 /// The number of an account's live code, if one is live (its fingerprint is kept; any other goes).
 fn live(code: Option<LiveCode>) -> Option<u64> {
     code.filter(|code| !code.used).map(|code| code.number)
+}
+
+/// A start that finds damaged data beside a whole store kept apart: what to do, after what is
+/// wrong. `take-as-is` is not it: it is for a store that is lost.
+fn way_out(refused: Refused) -> Refused {
+    if !refused.0.contains("is damaged") { return refused; }
+    Refused(format!("{} Nothing is served. Put a copy back with `nexus-music-server put-back`: the server's README has the steps, under \"If the data is damaged\".", refused.0))
 }
 
 const TAKE_AS_IS: &str = "run `nexus-music-server take-as-is` to take the data as it is: every session is ended, and, since nothing then says which passwords changed, every account waits for a new one-time code (`nexus-music-server recover <email>` makes one)";
@@ -345,7 +358,7 @@ impl Keeper {
         let changes = data.meta().map_err(|error| unreadable(&error))?.changes;
         let (high_water, loaded) = (store.high_water, Clock::after_load(store.high_water, store.high_water));
         let sharing_clock = SharingClock::new(high_water);
-        Ok(Keeper { state: state.to_path_buf(), folder: folder.to_path_buf(), _lock: held, backend: store.backend, store, data, changes, high_water, sharing_clock, loaded, broken: false, live_registry: Default::default() })
+        Ok(Keeper { state: state.to_path_buf(), folder: folder.to_path_buf(), _lock: held, backend: store.backend, store, data, changes, high_water, sharing_clock, loaded, broken: false, data_trouble: Trouble::default(), store_trouble: Trouble::default(), budget_trouble: Trouble::default(), live_registry: Default::default() })
     }
 
     /// Opens both stores in `state` and `folder` (`NEXUS_STATE`, `NEXUS_DATA`) at `now`, and
@@ -388,7 +401,7 @@ impl Keeper {
             return Err(Refused(not_this_backends(state)));
         }
         // Whose the data is, before anything of it is changed (finding 9).
-        if let Some(theirs) = whose(folder)?.filter(|&theirs| theirs != store.backend) {
+        if let Some(theirs) = whose(folder).map_err(way_out)?.filter(|&theirs| theirs != store.backend) {
             return Err(another_backends(folder, theirs, store.backend));
         }
         prepare(state, folder)?;
@@ -398,7 +411,7 @@ impl Keeper {
             Err(held) => held,
         };
         copies::prune(folder);
-        let data = match Data::open(folder, now).map_err(Refused)? {
+        let data = match Data::open(folder, now).map_err(|why| way_out(Refused(why)))? {
             Opened::Open(data) => data,
             Opened::Absent => {
                 if !store.data_made {
@@ -602,9 +615,13 @@ impl Keeper {
             Ok(()) => {
                 self.store = next;
                 self.observe_store_time(self.store.high_water);
+                if self.store_trouble.worked(Instant::now()) { println!("The store kept apart can be written again."); }
                 Ok(())
             }
             Err(error) => {
+                if self.store_trouble.failed(Instant::now()) {
+                    eprintln!("{} Until it can be, people's changes and sign-ins are refused, and their apps are only told that it couldn't be done. Look at the free space, and at the disk, of the folder mounted there.", store_failed(&self.state, &error));
+                }
                 if let Reading::Found(on_disk) = apart::read(&self.state) {
                     self.store = on_disk;
                 }
@@ -1070,8 +1087,34 @@ impl Keeper {
         Ok(())
     }
 
+    /// What came of a step that writes the data, for the log. A step that asked for what may not
+    /// be is no trouble of the disk's, and says nothing of it either way.
+    fn data_heard(&mut self, failed: Option<&rusqlite::Error>) {
+        let now = Instant::now();
+        match failed {
+            None => if self.data_trouble.worked(now) { println!("The data can be written again."); },
+            Some(error) if data::over_budget(error) => self.budget_heard(false),
+            Some(error) if data::the_disks(error) => if self.data_trouble.failed(now) {
+                eprintln!("{} Until it can be, plays wait on people's devices and their changes are refused, and their apps are only told that it couldn't be done. Look at the free space, and at the disk, of the folder mounted at {}.", data_failed(error), self.folder.display());
+            },
+            Some(_) => {}
+        }
+    }
+
+    /// Whether what arrived found room within `NEXUS_DATA_BUDGET`.
+    pub(crate) fn budget_heard(&mut self, room: bool) {
+        let now = Instant::now();
+        if room {
+            if self.budget_trouble.worked(now) { println!("The data is within NEXUS_DATA_BUDGET again."); }
+        } else if self.budget_trouble.failed(now) {
+            eprintln!("The data has reached NEXUS_DATA_BUDGET: plays wait on people's devices, and what is newly queued or played is not kept here. If the disk has room, give NEXUS_DATA_BUDGET a larger size and start again.");
+        }
+    }
+
     fn apply_changes(&mut self, changes: &[Change<'_>], at: u64) -> rusqlite::Result<()> {
-        let (count, notices) = self.data.apply(changes, at)?;
+        let done = self.data.apply(changes, at);
+        self.data_heard(done.as_ref().err());
+        let (count, notices) = done?;
         self.changes = count;
         if let Some(registry) = self.live_registry.get() {
             for (account, written) in notices {
@@ -1121,6 +1164,7 @@ impl Keeper {
             Ok((value, changed)) => {
                 if let Some(changes) = changed {
                     self.changes = changes;
+                    self.data_heard(None);
                 }
                 Ok((value, changed.is_some()))
             }
@@ -1131,6 +1175,7 @@ impl Keeper {
                 if let Ok(meta) = self.data.meta() {
                     self.changes = meta.changes;
                 }
+                self.data_heard(Some(&error));
                 Err(Failed(data_failed(&error)))
             }
         }

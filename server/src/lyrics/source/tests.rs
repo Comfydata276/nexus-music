@@ -19,6 +19,9 @@ fn only_the_named_non_admin_can_fill_the_index() {
     assert_eq!(verify_reply(Ok(good.clone()), "reader"), Ok(()));
     assert_eq!(verify_reply(Err(Failure::BadItem), "reader"), Err(Failure::Denied));
     assert_eq!(verify_reply(Err(Failure::Later(91)), "reader"), Err(Failure::Later(91)));
+    // Aurral keeps names in small letters: the file's own spelling signs in, and is the same person.
+    assert_eq!(verify_reply(Ok(good.clone()), "Reader"), Ok(()));
+    assert_eq!(verify_reply(Ok(serde_json::json!({"user":{"username":"reader","adminRole":true}})), "Reader"), Err(Failure::Denied));
     assert_eq!(verify_reply(Ok(good), "someone"), Err(Failure::Denied));
     assert_eq!(verify_reply(Ok(serde_json::json!({"user":{"username":"reader"}})), "reader"), Err(Failure::Denied));
     assert_eq!(verify_reply(Ok(serde_json::json!({"user":{"username":"reader","adminRole":true}})), "reader"), Err(Failure::Denied));

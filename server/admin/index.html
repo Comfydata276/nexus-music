@@ -2333,7 +2333,8 @@ dialog .choice { border-color: #ffffff24; }
       group.row.className = "set stack";
       aurralActions(buttons, job, where, prefix);
     } else {
-      if ((row.music === "none_set" || row.music === "type_again") && aurral?.available) {
+      /* Only for a person who never had one: for any other the server refuses to make a user. */
+      if (row.music === "none_set" && aurral?.available) {
         buttons.append(keyedButton(prefix + ":make", own ? "Make me an Aurral account" : "Make them an Aurral account",
           () => openLogin(account, row, true, where)));
       }
@@ -3021,7 +3022,7 @@ dialog .choice { border-color: #ffffff24; }
   }
 
   const aurralProblems = {
-    login_refused: "Aurral didn’t accept that user name and password. Check both: they’re the ones for Aurral’s own page.",
+    login_refused: "Aurral didn’t accept that user name and password. Check both: they’re the ones for Aurral’s own page. If they’re right, check that Aurral allows signing in with a password.",
     admin_required: "That sign-in works but is not an Aurral admin. Use an Aurral user who is an admin.",
     address_changed: "The address this server uses for Aurral changed after this was started. Put the earlier address back to finish it, or abandon it.",
     unreachable: "This server can’t reach Aurral. Check it is running, then try again.",
@@ -3029,7 +3030,7 @@ dialog .choice { border-color: #ffffff24; }
     name_taken: "That Aurral user name already exists. Choose another user name.",
     invalid_name: "Use 1 to 64 letters, numbers, dots, underscores, plus signs or dashes for the Aurral user name.",
     needs_admin: "Add the Aurral admin sign-in under Aurral first.",
-    user_changed: "This server couldn’t confirm it made that Aurral user. Check the user in Aurral.",
+    user_changed: "This server couldn’t confirm it made that Aurral user. Check the user in Aurral. If it’s gone, make one there, then type its sign-in on the person’s row here.",
     pending: "An unfinished Aurral change needs attention first. Find it under Aurral.",
     save_failed: "This server couldn’t finish saving the Aurral change. Resume it under Aurral.",
     busy: "Aurral is busy. Find the next step under Aurral.",
@@ -3093,7 +3094,7 @@ dialog .choice { border-color: #ffffff24; }
   let lyricsRead = 0;
   const lyricStates = {
     off: "Off. No lyric reader is configured.",
-    configuration: "Check the reader file, its permissions and the Aurral address.",
+    configuration: "The reader file can’t be used. The server’s log says what is wrong with it.",
     starting: "Checking the library…", queued: "Rebuild queued.", filling: "Reading lyrics…",
     current: "Up to date.", scanning: "Waiting for a complete Aurral scan.",
     paused: "Paused for maintenance.", waiting: "Waiting for Aurral.",
@@ -4013,6 +4014,12 @@ dialog .choice { border-color: #ffffff24; }
     email.focus();
   });
 
+  /* The server takes the page only at the address in its settings, and says no more than that it won't. */
+  function anotherAddress(what) {
+    return what + " Check the email address. If it’s right, this server expects its admin page at another address: open the page there, " +
+      "or set NEXUS_PUBLIC_ORIGIN to " + window.location.origin + " and restart the server.";
+  }
+
   setupForm.addEventListener("submit", async event => {
     event.preventDefault();
     if (pending || session) return;
@@ -4066,6 +4073,7 @@ dialog .choice { border-color: #ffffff24; }
       }
       const text = reason === "wrong_login" || reason === "password_not_allowed" ?
         "Set-up didn’t go through: see the message above. Type the code and passwords again." :
+        response.status === 400 && reply?.refused === "malformed" ? anotherAddress("Set-up didn’t go through.") :
         response.status === 429 ? (waitSeconds(reply?.refused?.busy)
           ? waitWords(waitSeconds(reply.refused.busy), reply.refused.busy.too_many_tries === true)
           : "The Nexus server is busy. Wait a moment and try again.") :
@@ -4275,6 +4283,14 @@ dialog .choice { border-color: #ffffff24; }
         held = true;
         holdSignin(reply?.refused?.busy);
         return;
+      }
+      if (response.status === 400) {
+        const reply = response.body ? await readReply(response, 4096).catch(() => null) : null;
+        if (request.signal.aborted) return;
+        if (reply?.refused === "malformed") {
+          signinStatus(anotherAddress("Couldn’t sign in."), true);
+          return;
+        }
       }
       if (response.status !== 200) {
         signinStatus("Couldn’t sign in. Check your connection and try again.", true);

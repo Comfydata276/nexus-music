@@ -116,7 +116,8 @@ fn read_reply(status: u16, raw: Option<&[u8]>, retry: Option<&str>, now: u64) ->
 
 fn verify_reply(reply: Result<Value, Failure>, name: &str) -> Result<(), Failure> {
     match reply {
-        Ok(r) if r["user"]["username"].as_str() == Some(name)
+        // Aurral keeps every name in small letters and takes any spelling of it at sign-in.
+        Ok(r) if r["user"]["username"].as_str().is_some_and(|user| user.eq_ignore_ascii_case(name))
             && r["user"]["adminRole"].as_bool() == Some(false) => Ok(()),
         // An unreadable identity must close access even on an hourly recheck.
         Ok(_) | Err(Failure::BadItem) => Err(Failure::Denied),
@@ -188,7 +189,10 @@ fn private_reader(meta: &fs::Metadata) -> bool {
 }
 
 impl Reader {
-    pub fn load(path: &Path, accounts: &Accounts) -> Result<Option<Self>, ()> {
+    /// The reader whose sign-in the file at `path` holds; none if there is no file. What is wrong
+    /// with a file is said in words of this program's own: **nothing of what is in it**.
+    pub fn load(path: &Path, accounts: &Accounts) -> Result<Option<Self>, &'static str> {
+        const UNREADABLE: &str = "it can't be read by this server: it must belong to user 65532, mode 0400";
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct File { internal: String, name: String, password: String }
@@ -196,18 +200,24 @@ impl Reader {
         let meta = match fs::symlink_metadata(path) {
             Ok(meta) => meta,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(()),
+            Err(_) => return Err(UNREADABLE),
         };
-        if !private_reader(&meta) { return Err(()); }
-        let file = fs::File::open(path).map_err(|_| ())?;
-        if !private_reader(&file.metadata().map_err(|_| ())?) { return Err(()); }
+        if meta.is_dir() { return Err("a folder is there in its place. Docker makes one when the file is not there yet: remove the folder, write the file, and make the container again"); }
+        if !meta.is_file() { return Err("it is a link or something else than a file: mount the file itself"); }
+        if meta.len() > 4096 { return Err("it is longer than 4 KB"); }
+        if !private_reader(&meta) { return Err("others may read it or it may be written to: its mode must be 0400, and its owner user 65532"); }
+        let file = fs::File::open(path).map_err(|_| UNREADABLE)?;
+        if !private_reader(&file.metadata().map_err(|_| UNREADABLE)?) { return Err("it was changed while it was being read: start again"); }
         let mut raw = Zeroizing::new(Vec::with_capacity(4097));
-        file.take(4097).read_to_end(&mut raw).map_err(|_| ())?;
-        if raw.len() > 4096 { return Err(()); }
-        let File { internal, name, password } = serde_json::from_slice(&raw).map_err(|_| ())?;
+        file.take(4097).read_to_end(&mut raw).map_err(|_| UNREADABLE)?;
+        if raw.len() > 4096 { return Err("it is longer than 4 KB"); }
+        let File { internal, name, password } = serde_json::from_slice(&raw)
+            .map_err(|_| "it is not JSON with three texts, `internal`, `name` and `password`, and nothing else")?;
         let password = Zeroizing::new(password);
-        if internal != accounts.music.internal || !crate::music::aurral::valid_username(&name)
-            || password.is_empty() || password.len() > 1024 { return Err(()); }
+        if internal != accounts.music.internal { return Err("its `internal` is not letter for letter what NEXUS_MUSIC_SERVER is, or ends in a slash"); }
+        if !crate::music::aurral::valid_username(&name) { return Err("its `name` is not a user name Aurral has: only letters, numbers, dots, underscores, plus signs and dashes, 64 at most, and no email address"); }
+        if password.is_empty() { return Err("its `password` is empty"); }
+        if password.len() > 1024 { return Err("its `password` is longer than 1,024 characters"); }
         let mut digest = Sha256::new();
         digest.update(accounts.backend.as_bytes());
         digest.update(internal.as_bytes());

@@ -65,7 +65,7 @@ impl Quality {
 
     pub(crate) fn from_file(accounts: &Accounts, dir: PathBuf, path: &Path) -> Self {
         let reader = match Reader::load(path, accounts) {
-            Err(()) => return Self::inactive("configuration"),
+            Err(_) => return Self::inactive("configuration"),
             Ok(None) => return Self::disabled(),
             Ok(Some(reader)) => reader,
         };
