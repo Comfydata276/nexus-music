@@ -2682,6 +2682,23 @@ mod tests {
         (dir, paths)
     }
 
+    /// The machine left as a start finds it, nothing signed in: a later test's list must not
+    /// publish a rig's session (`app_calls::publish` compares with the machine's).
+    pub(super) fn leave_machine() {
+        *WORKER.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        let mut machine = machine();
+        machine.client = Client::default();
+        machine.epoch += 1;
+        machine.started = false;
+        machine.started_at = None;
+        machine.asks.clear();
+        machine.app = None;
+        machine.session = None;
+        machine.recap = None;
+        machine.recap_choice = None;
+        machine.held = None;
+    }
+
     pub(super) fn saved() -> Saved {
         let music = account::read::<MusicLogin>(
             br#"{"address":"https://music.example.org","name":"ada","salt":"0101010101010101010101010101010101010101010101010101010101010101","token":"0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f","count":3}"#,
@@ -3038,6 +3055,12 @@ mod tests {
 
     struct CallsRig {
         jobs: Receiver<Job>,
+    }
+
+    impl Drop for CallsRig {
+        fn drop(&mut self) {
+            leave_machine();
+        }
     }
 
     const ORIGIN: &str = "https://nexus.example.org";

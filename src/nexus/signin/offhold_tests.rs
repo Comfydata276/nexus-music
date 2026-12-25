@@ -14,7 +14,7 @@
 //! interval these cover.
 
 use super::*;
-use super::tests::{profile, saved};
+use super::tests::{leave_machine, profile, saved};
 use crate::journal::{self, ActionTime, StarAction};
 use crate::journal::tests::JournalProbe;
 use nexus_core::nexus::account::{Receipt, Reply, Stamp, StampTag};
@@ -155,20 +155,7 @@ impl OffRig {
 
 impl Drop for OffRig {
     fn drop(&mut self) {
-        *WORKER.lock().unwrap() = None;
-        // The machine left as a start finds it, nothing signed in: a later test's list must not
-        // publish this rig's session (`app_calls::publish` compares with the machine's).
-        let mut machine = machine();
-        machine.client = Client::default();
-        machine.epoch += 1;
-        machine.started = false;
-        machine.started_at = None;
-        machine.asks.clear();
-        machine.app = None;
-        machine.session = None;
-        machine.recap = None;
-        machine.recap_choice = None;
-        machine.held = None;
+        leave_machine();
     }
 }
 
