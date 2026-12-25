@@ -42,6 +42,10 @@ struct Server {
     hold: bool,
     /// Nor is the library.
     hold_library: bool,
+    /// Nor when it last changed: what is said once it is, is as it was when it was asked.
+    hold_changed: bool,
+    /// How often that was asked.
+    looks: usize,
     streams: Vec<String>,
     /// How often the whole library was read.
     reads: usize,
@@ -80,7 +84,16 @@ impl Rig {
                     if server.growing { server.more += 1; }
                     ok(stream, &format!(r#""scanStatus":{{"scanning":{},"count":{}}}"#, server.scanning, server.library.len() + server.more));
                 }
-                "/rest/getIndexes" => ok(stream, &format!(r#""indexes":{{"lastModified":{}}}"#, server.changed)),
+                "/rest/getIndexes" => {
+                    server.looks += 1;
+                    let changed = server.changed;
+                    while server.hold_changed {
+                        drop(server);
+                        std::thread::sleep(Duration::from_millis(5));
+                        server = served.lock().unwrap();
+                    }
+                    ok(stream, &format!(r#""indexes":{{"lastModified":{changed}}}"#));
+                }
                 "/rest/search3" => {
                     let first = of("songOffset") == "0";
                     if first { server.reads += 1; }
@@ -1013,5 +1026,39 @@ fn an_open_search_has_a_song_s_new_id_once_the_library_was_read() {
     ctl.navigate(search());
     rig.settle(&ctl);
     assert_eq!(found(), [FOUR, "song:1"]);
+    rig.close(ctl);
+}
+
+/// LW4: a song shows that it is gone while a look at the library is under way that began before it
+/// went, and finds nothing new. One press is enough all the same: the library is looked at once more,
+/// and read. Not if that look has the song's new id already.
+#[test]
+fn a_song_that_is_gone_while_the_library_is_looked_at_has_it_looked_at_once_more() {
+    let rig = Rig::new("copy-lost-meanwhile");
+    rig.holds(&[song(UNTAGGED, 5), song("song:1", 11)]);
+    let ctl = rig.start();
+    let counts = || { let server = rig.server.lock().unwrap(); (server.reads, server.looks) };
+    let has = || crate::search::current().unwrap().library.songs[0].id.clone();
+    let (reads, looks) = counts();
+    rig.server.lock().unwrap().hold_changed = true;
+    ctl.load_library();
+    rig.until("a look under way", || counts().1 == looks + 1);
+    rig.holds(&[song(PLAIN, 5), song("song:1", 11)]);
+    ctl.library_lost(UNTAGGED);
+    rig.server.lock().unwrap().hold_changed = false;
+    rig.settle(&ctl);
+    assert_eq!((counts(), has()), ((reads + 1, looks + 2), PLAIN.to_string()));
+
+    // It is read already when the song is pressed again.
+    let (reads, looks) = counts();
+    rig.holds(&[song(FOUR, 5), song("song:1", 11)]);
+    ctl.library_reads.set(Default::default());
+    rig.server.lock().unwrap().hold_library = true;
+    ctl.library_lost(PLAIN);
+    rig.until("the library being read", || counts().0 == reads + 1);
+    ctl.library_lost(PLAIN);
+    rig.server.lock().unwrap().hold_library = false;
+    rig.settle(&ctl);
+    assert_eq!((counts(), has()), ((reads + 1, looks + 1), FOUR.to_string()));
     rig.close(ctl);
 }
