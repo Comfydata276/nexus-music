@@ -740,3 +740,30 @@ fn a_song_taken_out_never_costs_a_download_its_new_id() {
     assert!(taken_out(&ctl).iter().all(|(id, also)| id != PLAIN && !also.iter().any(|id| id == PLAIN)));
     rig.close(ctl);
 }
+
+/// Its lyrics are kept by its id. They are there under the new one too, for when the server isn't.
+/// What is kept of the new id already stays; the old id, which the queue may hold, keeps its own.
+#[test]
+fn the_kept_lyrics_of_a_download_go_along() {
+    use crate::subsonic::{LyricLine, Lyrics};
+    let rig = Rig::new("ids-lyrics");
+    let words = |value: &str| Some(Lyrics { synced: false, line: vec![LyricLine { start: None, value: value.into() }] });
+    let high = |id: &str| Song { title: "High tide".into(), track: 4, ..song(id, 6) };
+    let (name, matched) = ("song:name:high-tide", "song:recording:high");
+    rig.holds(&[song(UNTAGGED, 5), high(name)]);
+    let ctl = rig.start();
+    rig.download(&ctl, &[song(UNTAGGED, 5), high(name)]);
+    let folder = ctl.lyrics_dir().unwrap();
+    fs::create_dir_all(&folder).unwrap();
+    for (id, lyrics) in [(UNTAGGED, words("a tin lantern")), (PLAIN, None), (name, words("a paper kite")), (matched, words("the server's own"))] {
+        fs::write(folder.join(format!("{}.json", crate::ids::file_key(id))), serde_json::to_vec(&lyrics).unwrap()).unwrap();
+    }
+    let kept = |id: &str| crate::lyrics::kept(&folder, id).and_then(|kept| kept.lyrics);
+    rig.holds(&[song(PLAIN, 5), high(matched)]);
+    rig.read_library(&ctl);
+    assert_eq!(here(&ctl), is(&[(PLAIN, 5), (matched, 6)]));
+    rig.until("the lyrics under the new id", || kept(PLAIN) == words("a tin lantern"));
+    rig.settle(&ctl);
+    assert_eq!([kept(UNTAGGED), kept(name), kept(matched)], [words("a tin lantern"), words("a paper kite"), words("the server's own")]);
+    rig.close(ctl);
+}
