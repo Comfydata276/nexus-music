@@ -850,6 +850,18 @@ impl LiveDevice {
         }
     }
 
+    /// A song tapped for `target` while words and their offer stand for it is what the offer
+    /// plays from now: the person wants the one tapped last. (Its own words come only when it
+    /// is five seconds old.) A press that names no song leaves the offer as it is.
+    pub(super) fn offer_last_tapped(&self, target: LivePeer) {
+        let tapped = self.peer(target).and_then(|peer| peer.pressed.back()).and_then(|press| press.action.tapped());
+        if tapped.is_some() && let Some(side) = self.host.as_ref()
+            && let Some(shown) = side.trouble.borrow_mut().as_mut().filter(|shown| shown.notice.host == target.device)
+        {
+            shown.tapped = tapped;
+        }
+    }
+
     /// Starts dropped unsent are resolved under their own press (review MUST 5).
     pub(super) fn resolve_dropped(&mut self) {
         let Some(session) = self.session.as_mut() else { return };

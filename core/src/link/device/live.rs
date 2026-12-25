@@ -2825,6 +2825,7 @@ impl LiveDevice {
             retry, discovery_requested: false, waiting_on_busy: false, await_volume,
         });
         self.note_press(nonce, starting);
+        self.offer_last_tapped(target);
         if stop {
             self.send_staged_asks(Some(target), turn, &mut out);
         }
