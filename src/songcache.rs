@@ -6,7 +6,7 @@
 //! chosen by hand or promised to stay: when the space allowed runs out, whatever was played
 //! longest ago goes first.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::subsonic::Client;
+use crate::subsonic::{ApiError, Client};
 
 /// A file that's still arriving ends in one of these.
 const ARRIVING: [&str; 2] = ["fetch", "adopt"];
@@ -268,6 +268,8 @@ impl Ahead {
         let (shared, halt) = (plan.clone(), stop.clone());
         let _ = std::thread::Builder::new().name("fetch-ahead".into()).spawn(move || {
             let (lock, wake) = &*shared;
+            // What the server no longer has, and when it said so.
+            let mut gone: HashMap<PathBuf, Instant> = HashMap::new();
             loop {
                 let next = {
                     let mut plan = lock.lock().unwrap_or_else(|stuck| stuck.into_inner());
@@ -283,8 +285,11 @@ impl Ahead {
                 halt.store(false, Ordering::Relaxed);
                 // (While the server does nothing more for a while it isn't asked; what is wanted
                 // is named again every few seconds.)
-                if !ready(&next.path) && next.client.busy_for().is_none() {
-                    fetch(&next, &halt);
+                gone.retain(|_, said| said.elapsed() < GONE_FOR);
+                if !ready(&next.path) && next.client.busy_for().is_none() && !gone.contains_key(&next.path)
+                    && fetch(&next, &halt)
+                {
+                    gone.insert(next.path, Instant::now());
                 }
             }
         });
@@ -310,6 +315,8 @@ impl Ahead {
 struct Transfer {
     arrived: AtomicU64,
     over: AtomicBool,
+    /// The server no longer has the song.
+    gone: AtomicBool,
     /// The file arriving, and whether the watcher has walked away. Every step a transfer takes
     /// with the file is taken holding this, and so is the watcher's walking away: once it has
     /// walked away, nothing of this transfer's touches the file again, so a later go at the
@@ -410,6 +417,10 @@ impl Transfer {
     }
 }
 
+/// How long a song that the server no longer has isn't asked for ahead of its turn. (What is
+/// wanted is named every few seconds. When its turn comes it is asked for all the same.)
+const GONE_FOR: Duration = Duration::from_secs(5 * 60);
+
 /// How long a fetch may bring nothing before it's walked away from.
 const QUIET: Duration = Duration::from_secs(30);
 
@@ -426,11 +437,12 @@ const IDLE: Duration = Duration::from_secs(2);
 const _: () = assert!(QUIET.as_secs() < IDLE.as_secs(), "QUIET must stay below IDLE");
 
 /// Downloads one song to where it's kept. Left unfinished if told to stop, the connection
-/// fails or it goes quiet; it'll be asked for again if it's still wanted.
+/// fails or it goes quiet; it'll be asked for again if it's still wanted. True if the server no
+/// longer has it.
 ///
 /// The transfer runs on a thread of its own, because a read from a connection that has died
 /// without closing never returns. This thread only watches, and so can always move on.
-fn fetch(want: &Wanted, stop: &AtomicBool) {
+fn fetch(want: &Wanted, stop: &AtomicBool) -> bool {
     let transfer = Arc::new(Transfer::default());
     let (job, theirs) = (want.clone(), transfer.clone());
     let spawned = std::thread::Builder::new().name("fetch-ahead-transfer".into()).spawn(move || {
@@ -438,7 +450,7 @@ fn fetch(want: &Wanted, stop: &AtomicBool) {
         theirs.over.store(true, Ordering::Relaxed);
     });
     if spawned.is_err() {
-        return;
+        return false;
     }
     let (mut had, mut since) = (0, Instant::now());
     while !transfer.over.load(Ordering::Relaxed) {
@@ -449,9 +461,10 @@ fn fetch(want: &Wanted, stop: &AtomicBool) {
         }
         if stop.load(Ordering::Relaxed) || since.elapsed() > QUIET {
             transfer.walk_away(&want.path.with_extension("fetch"));
-            return;
+            return false;
         }
     }
+    transfer.gone.load(Ordering::Relaxed)
 }
 
 fn bring(want: &Wanted, transfer: &Transfer) {
@@ -461,7 +474,9 @@ fn bring(want: &Wanted, transfer: &Transfer) {
         // Given up by itself when its connection brings nothing for IDLE (PD1b): by then the
         // watcher has walked away, and a connection that died without closing would otherwise
         // keep this thread and its socket until the app closes.
-        let (mut body, length) = want.client.open_stream(&want.url, None, IDLE).ok()?;
+        let opened = want.client.open_stream(&want.url, None, IDLE);
+        transfer.gone.store(matches!(opened, Err(ApiError::NoFile)), Ordering::Relaxed);
+        let (mut body, length) = opened.ok()?;
         if !step(Arrival::Answered, &[]) {
             return None;
         }
