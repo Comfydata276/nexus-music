@@ -337,13 +337,15 @@ impl Controller {
 
     pub(super) fn resume_shared_queue(self: &Rc<Self>) {
         let player = &self.sharing.player;
-        if self.link_handed_queue() {
-            return;
-        }
+        // (Begun for a queue handed on too, which `send_shared_queue` doesn't send: a press here
+        // may make it this PC's own, and nothing else begins this then.)
         player.sounding.start(
             slint::TimerMode::Repeated, Duration::from_secs(queue::SOUND_SAVE_EVERY),
             || { with(|ctl| { if ctl.shared_sounding() { ctl.save_shared_queue(); } }); },
         );
+        if self.link_handed_queue() {
+            return;
+        }
         if player.claim.get().pending().is_some() {
             self.settle_shared_queue();
             return;
