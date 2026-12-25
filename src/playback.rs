@@ -704,11 +704,19 @@ const NO_LYRICS_HERE: &str = "No lyrics kept on this PC";
 const LYRICS_OFFLINE: &str = "Your server can't be asked about this song while you're offline.";
 const LYRICS_UNASKED: &str = "Your server couldn't be asked about this song just now.";
 
+/// How long after an ask without an answer an open lyrics page asks by itself, each time twice as
+/// long as the time before; and how many times, in about eight minutes, before it leaves it.
+const LYRICS_AGAIN_MS: u64 = 15_000;
+const LYRICS_AGAIN_MOST: u32 = 5;
+
 #[derive(Default)]
 pub struct LyricsState {
     song_id: String,
     /// The server could not be asked about it: the next look asks.
     unasked: bool,
+    /// When the open page asks by itself (the lists' clock), and how often it has.
+    again_ms: Option<u64>,
+    again: u32,
     /// Start time of each line, for timed lyrics.
     times: Vec<f64>,
     active: i32,
@@ -2229,6 +2237,7 @@ impl Controller {
             self.check_server();
         }
         self.tick_requests();
+        self.tick_lyrics();
         if self.mini_open.get() {
             self.sync_mini();
         }
@@ -3284,6 +3293,12 @@ impl Controller {
     // ---- lyrics --------------------------------------------------------------------------------
 
     pub fn load_lyrics(self: &Rc<Self>) {
+        self.look_up_lyrics(0);
+    }
+
+    /// `again`: how many times the page has asked by itself since it was opened, with this one.
+    /// Then what stands there stays until there is an answer.
+    fn look_up_lyrics(self: &Rc<Self>, again: u32) {
         let lyrics = self.ui.global::<ui::Lyrics>();
         let Some(song) = self.playback.borrow().current().cloned() else {
             *self.lyrics.borrow_mut() = LyricsState::default();
@@ -3295,12 +3310,13 @@ impl Controller {
         if matches!(&*self.lyrics.borrow(), LyricsState { song_id, unasked: false, .. } if *song_id == song.id) {
             return;
         }
-        *self.lyrics.borrow_mut() = LyricsState { song_id: song.id.clone(), ..Default::default() };
+        *self.lyrics.borrow_mut() = LyricsState { song_id: song.id.clone(), again, ..Default::default() };
         // What's kept from the last time the server was asked shows at once.
         let dir = self.lyrics_dir();
         let had = dir.as_ref().and_then(|dir| crate::lyrics::kept(dir, &song.id)).map(|kept| kept.lyrics);
         match &had {
             Some(kept) => self.show_lyrics(kept.clone()),
+            None if again > 0 => {}
             None => {
                 lyrics.set_lines(ModelRc::default());
                 lyrics.set_status("Looking for lyrics…".into());
@@ -3326,7 +3342,12 @@ impl Controller {
                     // what is said, and nothing of what the server has. (Lines on screen are not
                     // drawn anew for another look.)
                     Err(_) => {
-                        ctl.lyrics.borrow_mut().unasked = !matches!(had, Some(Some(_)));
+                        {
+                            let mut state = ctl.lyrics.borrow_mut();
+                            state.unasked = !matches!(had, Some(Some(_)));
+                            state.again_ms = (state.unasked && again < LYRICS_AGAIN_MOST)
+                                .then(|| ctl.list_now_ms() + (LYRICS_AGAIN_MS << again));
+                        }
                         if had.is_none() {
                             ctl.no_lyrics(NO_LYRICS_HERE, if ctl.is_offline() { LYRICS_OFFLINE } else { LYRICS_UNASKED });
                         }
@@ -3424,6 +3445,21 @@ impl Controller {
     pub(crate) fn ask_for_lyrics_again(self: &Rc<Self>) {
         if self.lyrics.borrow().unasked && matches!(self.current_route(), Some(Route::Lyrics | Route::NowPlaying)) {
             self.load_lyrics();
+        }
+    }
+
+    /// The same, when nothing says that it can be asked again: the lyrics were all it gave no answer
+    /// about. The open page asks a few times by itself. Not offline (its return is seen elsewhere,
+    /// `came_online`), nor while the server refuses calls.
+    fn tick_lyrics(self: &Rc<Self>) {
+        let (due, again) = {
+            let state = self.lyrics.borrow();
+            (state.unasked && state.again_ms.is_some_and(|at| self.list_now_ms() >= at), state.again + 1)
+        };
+        if due && !self.is_offline() && matches!(self.current_route(), Some(Route::Lyrics | Route::NowPlaying))
+            && self.client().is_some_and(|client| client.busy_for().is_none())
+        {
+            self.look_up_lyrics(again);
         }
     }
 
