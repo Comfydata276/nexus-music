@@ -4165,6 +4165,72 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A song pressed in a search is gone, and its radio is still on its way: with Autoplay off too, the
+    /// music goes on with that once it is here, and stops if nothing was found. With no radio on its
+    /// way a last song stops at once, as ever.
+    #[test]
+    fn a_radio_whose_first_song_is_gone_goes_on_once_it_is_here() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let events = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-gone-radio")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        let (held, bare, asked) = (std::sync::Arc::new(AtomicBool::new(false)), std::sync::Arc::new(AtomicBool::new(false)), std::sync::Arc::new(AtomicUsize::new(0)));
+        let (hold, nothing, count) = (held.clone(), bare.clone(), asked.clone());
+        let address = crate::subsonic::fake::server(move |target, _, stream| {
+            if target.starts_with("/rest/stream") {
+                return crate::subsonic::fake::gone(stream);
+            }
+            if !target.contains("getSimilarSongs") {
+                return crate::subsonic::fake::ok(stream, "");
+            }
+            count.fetch_add(1, Ordering::SeqCst);
+            while hold.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let songs = (0..6).map(|n| format!(r#"{{"id":"song:recording:like{n}"}}"#)).collect::<Vec<_>>().join(",");
+            let songs = if nothing.load(Ordering::SeqCst) { String::new() } else { songs };
+            crate::subsonic::fake::ok(stream, &format!(r#""similarSongs":{{"song":[{songs}]}}"#));
+        });
+        ctl.set_test_client(crate::subsonic::Client::new(&address, "walker", "made-up"));
+        ctl.settings.borrow_mut().autoplay = false;
+        let gone = || {
+            let token = ctl.playback.borrow().current_token;
+            ctl.on_engine_event(Event::Failed { token, message: "It's gone.".into(), unsupported: false, network: true, silent: false, shape: FaultShape::Unavailable });
+        };
+        let step = |what: &str| events.jobs.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| panic!("waited for: {what}"))();
+        let stands = || {
+            let pb = ctl.playback.borrow();
+            (pb.current().map(|song| song.id.clone()).unwrap_or_default(), pb.playing, pb.current_token != 0)
+        };
+        for found in [true, false] {
+            held.store(true, Ordering::SeqCst);
+            bare.store(!found, Ordering::SeqCst);
+            ctl.play_radio(named("A"), "");
+            gone();
+            while !ctl.playback.borrow().autoplay_resume {
+                assert_ne!(ctl.playback.borrow().current_token, 0, "stopped, with its radio on the way (found: {found})");
+                step("the song passed over");
+            }
+            assert_eq!(stands(), ("A".to_string(), true, true));
+            held.store(false, Ordering::SeqCst);
+            while ctl.playback.borrow().autoplay_resume {
+                step("its radio");
+            }
+            assert_eq!(stands(), if found { ("song:recording:like0".to_string(), true, true) } else { ("A".to_string(), false, false) });
+        }
+        // One song and no radio of it.
+        let before = asked.load(Ordering::SeqCst);
+        ctl.play_songs(vec![named("A")], 0, "", Asked::Song);
+        gone();
+        while ctl.playback.borrow().current_token != 0 {
+            step("a stop");
+        }
+        assert_eq!((stands(), asked.load(Ordering::SeqCst)), (("A".to_string(), false, false), before));
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Aurral has nothing like a flow's own song: what follows it is like its artist, not
     /// anything at all. With nothing like the artist either, it isn't the artist's own songs over
     /// and over that follow, but anything (the contract, 2.1.1).
