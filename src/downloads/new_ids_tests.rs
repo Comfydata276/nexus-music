@@ -860,11 +860,13 @@ fn a_song_that_is_gone_from_the_server_has_a_copy_that_lists_it_read_again() {
     assert_eq!(look(), (first, UNTAGGED.to_string()), "the copy never had that one");
     ctl.library_lost(UNTAGGED);
     assert_eq!(look(), (first + 1, PLAIN.to_string()));
-    // Another right after it waits, as every change does.
+    // Another right after it waits, as every change does: five minutes from that read, and no more.
     rig.holds(&[song(FOUR, 5), song("song:1", 11)]);
     ctl.library_lost(PLAIN);
     ctl.library_lost(PLAIN);
     assert_eq!(look(), (first + 1, PLAIN.to_string()));
-    assert!(ctl.library_reads.get().wrong, "and is read at a look after that");
+    assert!(ctl.library_later.running() && ctl.library_reads.get().wrong, "the look after that is set");
+    ctl.load_library_at(u64::MAX / 2);
+    assert_eq!(look(), (first + 2, FOUR.to_string()));
     rig.close(ctl);
 }

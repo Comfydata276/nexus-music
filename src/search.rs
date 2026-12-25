@@ -194,7 +194,8 @@ pub fn renew(client: &Client, current: Option<&Library>, anew: bool, later: bool
     };
     match look {
         // (Another id for a song moves the time alone, which else is left for an hour.)
-        Look::Same if wrong && !later && current.is_some_and(|library| library.stamp != stamp) =>
+        Look::Same if wrong && later && current.is_some_and(|library| library.stamp != stamp) => Looked::Later,
+        Look::Same if wrong && current.is_some_and(|library| library.stamp != stamp) =>
             Library::fetch(client, stamp).map_or(Looked::Unsure, |(library, whole)| Looked::New(library, whole)),
         Look::Fetch if later && !anew && current.is_some() => Looked::Later,
         Look::Fetch => Library::fetch(client, stamp).map_or(Looked::Unsure, |(library, whole)| Looked::New(library, whole)),
