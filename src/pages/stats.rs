@@ -198,7 +198,8 @@ mod tests {
         };
         let page = project(0, &StatsData::Overview(overview.clone()), None, &[], None);
         assert_eq!(page.songs[0].title, "Recorded title");
-        assert!(page.songs[0].id.is_empty());
+        assert!(page.songs[0].id.is_empty() && !page.looked_up, "with no copy yet, nobody can say it isn't there");
+        assert!(project(0, &StatsData::Overview(overview.clone()), Some(&Library::default()), &[], None).looked_up);
         assert_eq!(page.song_notes[0], "1 start");
         assert_eq!(page.lead[0].cards[0].title, "Sample Artist");
         assert_eq!(page.shelves[0].cards[0].title, stats::UNNAMED_PLAYLIST);

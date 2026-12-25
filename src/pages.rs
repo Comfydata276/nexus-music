@@ -263,6 +263,9 @@ pub struct PageData {
     pub songs: Vec<Song>,
     /// Something to say beside each of `songs` (how often it was played), where there is.
     pub song_notes: Vec<String>,
+    /// The songs were looked up in this PC's copy of the library: one without an id isn't in it.
+    #[serde(skip)]
+    pub looked_up: bool,
     /// Finer choices under the page's chosen chip, as (name, what choosing it leads to), and
     /// which of them this page is.
     pub filters: Vec<(String, usize)>,

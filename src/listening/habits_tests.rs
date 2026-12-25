@@ -317,6 +317,34 @@ fn a_song_with_nothing_to_play_offers_no_play_button() {
     let _ = std::fs::remove_dir_all(folder);
 }
 
+/// A song that was heard and isn't in the library (a flow's own song never is): on "Your stats" it is
+/// dimmed and says so, as in a playlist, and so does a press on it. Not before there is a copy of the
+/// library to go by.
+#[test]
+fn a_song_heard_that_isnt_in_the_library_says_so() {
+    use crate::config::{Paths, temp_for};
+    let _event_loop = crate::controller::test_loop::take();
+    let folder = std::env::temp_dir().join(temp_for(std::path::Path::new("named-row")));
+    let ctl = Controller::test_window(Paths::in_dir(&folder));
+    ctl.open_stats_fixture(0);
+    let song = |id: &str| crate::subsonic::Song { id: id.into(), title: "Low tide".into(), artist: "Pine".into(), ..Default::default() };
+    let page = |looked_up: bool| PageData { songs: vec![song("a"), song("")], local: true, looked_up, ..Default::default() };
+    let rows = || ctl.ui.global::<ui::View>().get_tracks().iter().map(|row| (row.artist.to_string(), row.unavailable)).collect::<Vec<_>>();
+    let said = || {
+        let toast = ctl.ui.global::<ui::Toast>();
+        toast.set_text("".into());
+        ctl.play_page_track(1);
+        toast.get_text().to_string()
+    };
+    ctl.apply_page(page(false), 0.);
+    assert_eq!((rows(), said()), (vec![("Pine".to_string(), false), ("Pine".to_string(), false)], String::new()));
+    // The copy of the library is there now, and changes nothing but that.
+    ctl.apply_page(page(true), 0.);
+    assert_eq!((rows(), said()), (vec![("Pine".to_string(), false), ("Not in your library · Pine".to_string(), true)], "Not in your library".to_string()));
+    ctl.release_test_window();
+    let _ = std::fs::remove_dir_all(folder);
+}
+
 #[test]
 fn midnight_retires_only_the_read_that_crossed_the_boundary() {
     use chrono::{FixedOffset, TimeZone};

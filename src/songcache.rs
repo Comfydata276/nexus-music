@@ -654,6 +654,40 @@ mod tests {
         }
     }
 
+    /// A song further on in the queue that the server no longer has (a flow has filled itself
+    /// again) is asked for once, and not again every few seconds until its turn. One that
+    /// failed in another way is.
+    #[test]
+    fn a_song_that_is_gone_is_not_fetched_ahead_again_and_again() {
+        let dir = std::env::temp_dir().join(crate::config::temp_for(Path::new("nexus-songcache-gone")));
+        fs::create_dir_all(&dir).unwrap();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let heard = asked.clone();
+        let address = crate::subsonic::fake::server(move |target, _, stream| {
+            let gone = target.contains("id=gone&") || target.ends_with("id=gone");
+            heard.lock().unwrap().push(if gone { "gone" } else { "broken" });
+            if gone { return crate::subsonic::fake::gone(stream); }
+            let _ = stream.write_all(b"HTTP/1.1 500 Oh\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        });
+        let client = Client::new(&address, "walker", "fixture");
+        let ahead = Ahead::new();
+        for _ in 0..3 {
+            ahead.want(["gone", "broken"].map(|id| Wanted {
+                client: client.clone(), url: client.stream_url(id, 0, 0), path: dir.join(format!("{id}.raw.mp3")), least: Least::default(),
+            }).into());
+            let until = Instant::now() + Duration::from_secs(10);
+            loop {
+                let plan = ahead.plan.0.lock().unwrap();
+                if plan.wanted.is_empty() && plan.busy.is_none() { break; }
+                drop(plan);
+                assert!(Instant::now() < until, "the fetch ahead never got to the end");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert_eq!(*asked.lock().unwrap(), ["gone", "broken", "broken", "broken"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// The song's bytes, and a stand-in server for it whose first answer comes only once the
     /// second has sent half the song (and the rest after a pause): the first go at the song
     /// answered late, while the second is arriving. `first_asked` hears when the

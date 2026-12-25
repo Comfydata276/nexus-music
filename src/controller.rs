@@ -2886,6 +2886,9 @@ impl Controller {
         );
     }
 
+    /// The same for the album whose page is open.
+    fn look_for_arrived_songs(self: &Rc<Self>) {}
+
     /// Looks up what's being typed in the search box and offers the best few matches.
     fn search_preview(self: &Rc<Self>, text: &str) {
         let query = text.trim().to_string();
@@ -6763,6 +6766,57 @@ mod artist_revisit {
             while let Ok(job) = event_loop.jobs.recv_timeout(Duration::from_millis(500)) { job(); }
         }
         assert_eq!(*asked.lock().unwrap(), ["/rest/getArtist", "/rest/getArtist"]);
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// The rest of an album comes in while its page is open: its songs go onto the page by
+    /// themselves, by one question to the music server, and what else stands there stays.
+    #[test]
+    fn songs_that_came_in_go_onto_the_open_page_of_their_album_by_themselves() {
+        let event_loop = test_loop::take();
+        let song = |id: &str, album: &str| Song { id: id.into(), title: id.into(), album_id: album.into(), size: 1, ..Default::default() };
+        let enter = |ids: &[&str]| {
+            let songs = ids.iter().map(|id| song(id, "al")).chain([song("other", "another")]).collect();
+            crate::search::set_current(Some(crate::search::Index::new(crate::search::Library { songs, ..Default::default() })));
+        };
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let heard = asked.clone();
+        let server = fake::server(move |target, _, stream| {
+            heard.lock().unwrap().push(target.split('?').next().unwrap().to_string());
+            fake::ok(stream, r#""album":{"id":"al","name":"Tides","artist":"Slow Signal","song":[
+                {"id":"one","title":"one","albumId":"al"},{"id":"two","title":"two","albumId":"al"},{"id":"three","title":"three","albumId":"al"}]}"#);
+        });
+        let folder = std::env::temp_dir().join(config::temp_for(std::path::Path::new("album-arrival")));
+        let ctl = Controller::test_window(Paths::in_dir(&folder));
+        ctl.set_test_client(Client::new(&server, "fixture", "fixture"));
+        ctl.nav.borrow_mut().history.push(HistoryEntry { route: Route::Album("al".into()), scroll: 0. });
+        ctl.apply_page(PageData {
+            label: "Album".into(), title: "Tides".into(), star: Some(("albumId".into(), "al".into())),
+            songs: vec![song("one", "al")],
+            shelves: vec![ShelfData { title: "More by Slow Signal".into(), cards: vec![CardData { kind: Kind::Album, id: "a1".into(), title: "Long Hours".into(), ..Default::default() }], ..Default::default() }],
+            ..Default::default()
+        }, 0.);
+        let look = || {
+            ctl.look_for_arrived_songs();
+            while let Ok(job) = event_loop.jobs.recv_timeout(Duration::from_millis(500)) { job(); }
+            let page = ctl.page.borrow();
+            (page.songs.iter().map(|song| song.id.clone()).collect::<Vec<_>>().join(" "), page.shelves.len(), asked.lock().unwrap().len())
+        };
+        enter(&["one"]);
+        assert_eq!(look(), ("one".into(), 1, 0), "nothing came in: nothing is asked");
+        enter(&["one", "two", "three"]);
+        assert_eq!(look(), ("one two three".into(), 1, 1));
+        assert_eq!(look(), ("one two three".into(), 1, 1));
+        // One the server doesn't give with this album is asked about once for a copy.
+        enter(&["one", "two", "three", "four"]);
+        assert_eq!((look().2, look().2), (2, 2));
+        assert_eq!(asked.lock().unwrap()[0], "/rest/getAlbum");
+        // On another page nothing is asked.
+        enter(&["one", "two", "three", "four", "five"]);
+        ctl.nav.borrow_mut().history.last_mut().unwrap().route = Route::Settings;
+        assert_eq!(look().2, 2);
         ctl.release_test_window();
         drop(ctl);
         let _ = std::fs::remove_dir_all(folder);
