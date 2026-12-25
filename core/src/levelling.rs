@@ -2,9 +2,36 @@
 //!
 //! So far, when a song counts as playing as part of its album, which is when "Auto" levels
 //! by the album's value and not the song's own. The gain itself is worked out from the
-//! app's settings and stays with each app for now.
+//! app's settings and stays with each app for now. Whether one song runs on into the next
+//! in its album is asked by crossfade too (`crossfade.rs`).
 
 use crate::model::Song;
+
+/// Where a song stands in its album: what [`runs_on`] goes by. (Disc 0 is a file that names no
+/// disc and counts as the first; track 0 is one without a track number.)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AlbumPlace<'a> {
+    pub album_id: &'a str,
+    pub disc: u32,
+    pub track: u32,
+}
+
+impl<'a> From<&'a Song> for AlbumPlace<'a> {
+    fn from(song: &'a Song) -> Self {
+        Self { album_id: &song.album_id, disc: song.disc_number, track: song.track }
+    }
+}
+
+/// Whether `second` follows `first` directly in one album: the next track on the same disc, or
+/// the first track of the next disc. Without track numbers to go by, any two songs of the
+/// album do.
+pub fn runs_on(first: AlbumPlace, second: AlbumPlace) -> bool {
+    if first.album_id.is_empty() || first.album_id != second.album_id {
+        return false;
+    }
+    let ((d1, t1), (d2, t2)) = ((first.disc.max(1), first.track), (second.disc.max(1), second.track));
+    t1 == 0 || t2 == 0 || (d1 == d2 && t1 + 1 == t2) || (d1 + 1 == d2 && t2 == 1)
+}
 
 /// Whether a song is playing as part of its album, which is when Auto levels by album: shuffle
 /// is off and the song before or after it is the album's previous or next track. A playlist
@@ -12,28 +39,9 @@ use crate::model::Song;
 /// from one album, which keeps their levels relative to each other.
 /// Without track numbers to go by, any neighbour from the same album counts.
 pub fn in_album_order(song: &Song, before: Option<&Song>, after: Option<&Song>, shuffled: bool) -> bool {
-    if shuffled || song.album_id.is_empty() {
-        return false;
-    }
-    let key = |s: &Song| (s.disc_number.max(1), s.track);
-    // Whether `second` follows `first` directly in the album: the next track on the same
-    // disc, or the first track of the next disc.
-    let follows = |first: &Song, second: &Song| {
-        let ((d1, t1), (d2, t2)) = (key(first), key(second));
-        (d1 == d2 && t1 + 1 == t2) || (d1 + 1 == d2 && t2 == 1)
-    };
-    [(before, true), (after, false)].into_iter().any(|(other, is_before)| {
-        other.is_some_and(|other| {
-            other.album_id == song.album_id
-                && if song.track == 0 || other.track == 0 {
-                    true
-                } else if is_before {
-                    follows(other, song)
-                } else {
-                    follows(song, other)
-                }
-        })
-    })
+    !shuffled
+        && (before.is_some_and(|before| runs_on(before.into(), song.into()))
+            || after.is_some_and(|after| runs_on(song.into(), after.into())))
 }
 
 #[cfg(test)]
