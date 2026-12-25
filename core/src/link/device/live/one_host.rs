@@ -58,17 +58,10 @@ pub(super) struct HostSide {
     pub(super) stop_retry_at: std::cell::Cell<Option<u64>>,
     /// The line client's status, as the app last handed it (C25: "linking switched off").
     pub(super) line_status: Option<crate::nexus::client::LineStatus>,
-    /// The presses told "isn't answering" (their words were set): said once, so the words end
-    /// after `TROUBLE_MS` though the press is still out (C36, review MUST 2). A late answer still
-    /// replaces them. The last few; nonces are never reused.
-    pub(super) no_answer_said: std::cell::RefCell<VecDeque<Nonce>>,
     /// PH1: the press of a take of left music (nobody the host) under way: it loads only while
     /// that music is still left here.
     pub(super) left_take: Option<Nonce>,
 }
-
-/// How many presses told "isn't answering" are remembered (C36): far more than can be out.
-const NO_ANSWER_KEPT: usize = 8;
 
 /// A stop the player declined is tried again this long after.
 pub const STOP_RETRY_MS: u64 = 1_000;
@@ -193,7 +186,7 @@ impl LiveDevice {
     pub fn one_host(here: Here, seed: u64) -> Self {
         let mut device = Self::new(here);
         device.mode = Mode::OneHost;
-        device.host = Some(HostSide { rule: Some(HostRule::unnamed()), seed, minted: 0, trouble: Default::default(), newest_press: Default::default(), newest_any: Default::default(), names: BTreeMap::new(), arriving: None, arriving_stop_sent: false, moving_to: Default::default(), stop_sent: Default::default(), stop_retry_at: Default::default(), line_status: None, no_answer_said: Default::default(), left_take: None });
+        device.host = Some(HostSide { rule: Some(HostRule::unnamed()), seed, minted: 0, trouble: Default::default(), newest_press: Default::default(), newest_any: Default::default(), names: BTreeMap::new(), arriving: None, arriving_stop_sent: false, moving_to: Default::default(), stop_sent: Default::default(), stop_retry_at: Default::default(), line_status: None, left_take: None });
         device
     }
 
@@ -693,7 +686,7 @@ impl LiveDevice {
         let Some(side) = self.host.as_ref() else { return };
         // "Isn't answering" is said once for a press: at five seconds, or when the press's own
         // time limit ends, whichever comes first (C36). Its words then end after TROUBLE_MS.
-        if reply == Reply::NoAnswer && side.no_answer_said.borrow().contains(&press) {
+        if reply == Reply::NoAnswer && self.press_outcomes.told_no_answer(press) {
             return;
         }
         if reply != Reply::Done && side.moving_to.get().is_some_and(|(_, moving, _)| moving == press) {
@@ -727,11 +720,7 @@ impl LiveDevice {
             Some(notice) => {
                 // Told: only where the words are actually set (review MUST 2).
                 if reply == Reply::NoAnswer {
-                    let mut said = side.no_answer_said.borrow_mut();
-                    if said.len() == NO_ANSWER_KEPT {
-                        said.pop_front();
-                    }
-                    said.push_back(press);
+                    self.press_outcomes.tell_no_answer(press);
                 }
                 *side.trouble.borrow_mut() = Some(PressNotice { press, notice, words: None, tapped, since_ms: None });
             }
@@ -834,7 +823,7 @@ impl LiveDevice {
         let Some(side) = self.host.as_ref() else { return false };
         // Only the newest start's words are ever shown; an older press is never due.
         side.newest_press.get() == Some(press)
-            && !side.no_answer_said.borrow().contains(&press)
+            && !self.press_outcomes.told_no_answer(press)
             && side.trouble.borrow().as_ref().is_none_or(|shown| shown.press != press)
     }
 
@@ -847,7 +836,7 @@ impl LiveDevice {
             .map(|sent| sent.pressed_ms.saturating_add(NO_ANSWER_MS));
         let waiting = session.peers.values()
             .flat_map(|peer| peer.pressed.iter())
-            .filter(|press| !press.action.is_guarded_transport() && press.action.starts() && self.no_answer_due(press.nonce))
+            .filter(|press| press.action.starts() && self.no_answer_due(press.nonce))
             .map(|press| press.pressed_ms.saturating_add(NO_ANSWER_MS));
         let words = self.host.as_ref().and_then(|side| side.trouble.borrow().as_ref().and_then(|shown| shown.since_ms))
             .map(|since| since.saturating_add(TROUBLE_MS));
@@ -877,7 +866,8 @@ impl LiveDevice {
             {
                 self.resolved_press(sent.id.nonce, sent.id.peer.device, Reply::NoAnswer, true, sent.tapped.clone());
             }
-            for press in peer.pressed.iter().filter(|press| !press.action.is_guarded_transport() && press.action.starts()
+            // A Play that waits for the host's Full (`is_guarded_transport`) is one of them.
+            for press in peer.pressed.iter().filter(|press| press.action.starts()
                 && now_ms >= press.pressed_ms.saturating_add(NO_ANSWER_MS)) {
                 if self.no_answer_due(press.nonce) {
                     self.resolved_press(press.nonce, peer.device, Reply::NoAnswer, true, press.action.tapped());

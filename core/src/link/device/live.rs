@@ -1145,7 +1145,15 @@ struct PressOutcomes {
     /// F16: bounded takes ended where nothing could be said (the host shown changed, a peer
     /// retired); each is refused, with its one notice, by `say_ended_takes`.
     ended_takes: Vec<EndedTake>,
+    /// One-host mode: the presses told "isn't answering" (their words were set). Said once, so
+    /// the words end after `TROUBLE_MS` though the press is still out (C36, review MUST 2), and
+    /// the press's own end is then already announced. A late answer still replaces the words.
+    /// The last few; nonces are never reused.
+    no_answer_told: std::cell::RefCell<VecDeque<Nonce>>,
 }
+
+/// How many presses told "isn't answering" are remembered (C36): far more than can be out.
+const NO_ANSWER_KEPT: usize = 8;
 
 /// F16 closing round: why a bounded take ("This computer" on a one-host PC) ended before it
 /// went. While the host is live only its own deadline ends it (`expire_bounded_takes`); these
@@ -1190,7 +1198,26 @@ impl PressOutcomes {
         if std::mem::take(&mut self.lost) {
             kept.push(LiveEffect::PressOutcomesLost);
         }
+        // One notice a press: one that was told its host isn't answering has had it, however
+        // it ends after that. (Marked here, as it may be told in the turn that ends it.)
+        for outcome in &mut kept {
+            if let LiveEffect::PressRefused { nonce, announced, .. } = outcome {
+                *announced |= self.told_no_answer(*nonce);
+            }
+        }
         kept
+    }
+
+    fn told_no_answer(&self, press: Nonce) -> bool {
+        self.no_answer_told.borrow().contains(&press)
+    }
+
+    fn tell_no_answer(&self, press: Nonce) {
+        let mut told = self.no_answer_told.borrow_mut();
+        if told.len() == NO_ANSWER_KEPT {
+            told.pop_front();
+        }
+        told.push_back(press);
     }
 }
 
@@ -1486,7 +1513,11 @@ impl LiveDevice {
         // F16: a bounded take is not one of the plain count; it ends with its own notice.
         peer.end_takes(target, end, outcomes);
         let grouped = peer.pressed.iter().any(|press| press.playback_chain().is_some());
-        let count = peer.pressed.iter().filter(|press| grouped || !press.action.is_guarded_transport()).count();
+        // A guarded Play whose host gave no answer ends as any other start does: with "isn't
+        // answering" and the offer (4.6), once. It is not one of the plain count.
+        let offered = |press: &Pressed| press.action.is_guarded_transport() && press.action.starts()
+            && (reply == Reply::NoAnswer || outcomes.told_no_answer(press.nonce));
+        let count = peer.pressed.iter().filter(|press| (grouped || !press.action.is_guarded_transport()) && !offered(press)).count();
         let announced = count > 0 && out.is_some();
         if announced && let Some(out) = out {
             out.push(LiveEffect::Say(words::steering_presses_dropped(&peer.name, count)));
@@ -1495,8 +1526,9 @@ impl LiveDevice {
             // A guarded PC control still waiting on a Full never went out. Its
             // typed refusal supplies the cause and is its only terminal notice.
             let guarded = press.action.is_guarded_transport();
-            outcomes.push(peer_press_refused(target, press.nonce, reason, announced && (grouped || !guarded)));
-            if !guarded && press.action.starts() {
+            let offered = guarded && press.action.starts() && reply == Reply::NoAnswer;
+            outcomes.push(peer_press_refused(target, press.nonce, reason, announced && !offered && (grouped || !guarded)));
+            if press.action.starts() && (!guarded || offered) {
                 peer.unresolved.push((press.nonce, reply, press.action.tapped()));
             }
         }
@@ -3010,6 +3042,11 @@ impl LiveDevice {
                             let words = if reason == PressRefusalReason::OlderView { words::press_song_changed(&name) }
                                 else { words::press_song_unknown(&name) };
                             let changed = player_order(against) > player_order(song.against);
+                            // The host has answered: "isn't answering" goes, and these words
+                            // take its place.
+                            if outcomes.told_no_answer(press.nonce) {
+                                peer.unresolved.push((press.nonce, Reply::Done, None));
+                            }
                             peer.refuse_with_followers(target, press.nonce, reason, words, changed, outcomes, out);
                             continue;
                         }
