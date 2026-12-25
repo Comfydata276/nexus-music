@@ -1953,3 +1953,32 @@ fn timing() {
         println!("{people} people, {plays} plays each: counted in {counting:?}, all answered in {:?}", began.elapsed());
     }
 }
+
+/// The artist of a song the library does not have is known by the name alone.
+#[test]
+fn an_artist_known_only_by_name_is_the_same_one_for_everybody() {
+    const KESTREL: &str = "artist:mbid:11111111-2222-3333-4444-555555555555";
+    const OTHER: &str = "artist:mbid:66666666-7777-4888-8999-aaaaaaaaaaaa";
+    const BY_NAME: &str = "artist:name:artist:kestrel%20trio";
+    let own = song("Dusk", &[]).credited(KESTREL, "Kestrel Trio");
+    let by_name = song("Dawn", &[]).credited(BY_NAME, "Kestrel Trio");
+
+    // Sam has only a flow's song of theirs, Robin has their album.
+    let house = [robin().plays(60, &own), sam().plays(70, &by_name)];
+    assert_eq!(together(&house).artists.len(), 1);
+    assert_eq!(top_listener(&cards(&house, "Sam")), Some(("Kestrel Trio", Some(KESTREL))));
+    for (shown, other) in [("Robin", "Sam"), ("Sam", "Robin")] {
+        let cards = cards(&house, shown);
+        assert_eq!(shared(&cards), Some((other, "Kestrel Trio")));
+        assert_eq!(cards.shared_artist.unwrap().artist_id.as_deref(), Some(KESTREL), "{shown}");
+        assert_eq!(cards.closest.map(|closest| closest.percent), Some(99), "never 100%");
+    }
+    // Two artists of that name: nobody can tell which, so it stays apart.
+    let two = [robin().plays(60, &own), sam().plays(70, &by_name), priya().plays(80, &song("Noon", &[]).credited(OTHER, "Kestrel Trio"))];
+    assert_eq!(together(&two).artists.len(), 3);
+    // Both on one play: one play of one artist.
+    let mut both = by_name.clone();
+    both.credits.push((KESTREL.into(), "Kestrel Trio".into()));
+    let counted = together(&[robin().plays(60, &both), sam().plays(70, &own)]);
+    assert_eq!(counted.artists.iter().map(|artist| artist.by[&0]).collect::<Vec<_>>(), [(60, 60 * WHOLE_PLAY)]);
+}

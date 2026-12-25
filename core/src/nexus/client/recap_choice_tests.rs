@@ -1467,3 +1467,12 @@ fn december_recording_keeps_on_when_ordinary_refresh_fails_unlike_first_read() {
     rig.fail(refresh, How::Connect);
     assert_eq!(rig.client.december_recording(), RecordingState::On);
 }
+
+/// The words name the button as both apps have it.
+#[test]
+fn the_notice_and_the_switch_name_the_button_that_deletes_a_history() {
+    let button = ev::stats::DELETE_HISTORY.trim_end_matches('…');
+    for text in [words::RECAP_ONCE_BODY, words::RECAP_RECORDING_LINE] {
+        assert!(text.ends_with(&format!("until you use {button} in Settings.")), "{text}");
+    }
+}

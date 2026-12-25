@@ -2154,6 +2154,91 @@ mod tests {
         assert_eq!(res.albums[0].plays, 2);
     }
 
+    const KESTREL: &str = "artist:mbid:11111111-2222-3333-4444-555555555555";
+    const OTHER_KESTREL: &str = "artist:mbid:66666666-7777-4888-8999-aaaaaaaaaaaa";
+    const KESTREL_BY_NAME: &str = "artist:name:artist:kestrel%20trio";
+
+    /// One start for each line, a minute apart: the artists credited on it (none: an older play),
+    /// and how long it was heard.
+    fn starts_by(lines: &[(&[(&str, &str)], u32)]) -> Vec<Play> {
+        let t0 = 1_796_868_000_000;
+        let written: Vec<(String, String)> = lines
+            .iter()
+            .enumerate()
+            .map(|(n, (credits, heard))| {
+                let (n, at) = (n as u8, t0 + n as u64 * 60_000);
+                let mut facts = StartFacts::default();
+                facts.local = LocalTime { offset_min: Some(600), zone: Some("Australia/Brisbane".into()) };
+                facts.artists = credits
+                    .iter()
+                    .map(|(id, name)| Credit { id: Some((*id).into()), name: (*name).into(), mbid: None })
+                    .collect();
+                let shown = credits.first().map_or("Kestrel Trio", |(_, name)| name);
+                let song = song_start(&format!("s-{n}"), "Dusk", shown, "", PlayedFrom::Queue);
+                (
+                    recap_start(2 * n + 1, at, u64::from(2 * n + 1), song, facts),
+                    recap_stop(2 * n + 2, 2 * n + 1, at + 50_000, u64::from(2 * n + 2), Some(*heard), Stopped::Next),
+                )
+            })
+            .collect();
+        read_plays(written.iter().flat_map(|(start, stop)| {
+            [StoredRow::recap(dev(1), start, None), StoredRow::recap(dev(1), stop, None)]
+        }))
+    }
+
+    fn artists_of(plays: &[Play], rule: CountRule) -> Vec<(String, String, u64)> {
+        let counted = tally(plays, query_all(rule, 600), None, 0, None);
+        assert_eq!(counted.unique_artists, counted.artists.len() as u64);
+        counted.artists.into_iter().map(|row| (row.key, row.name, row.plays)).collect()
+    }
+
+    // Aurral names an artist by the name alone where it does not know the MusicBrainz id: a
+    // flow's song, or a song without tags.
+    #[test]
+    fn an_artist_known_only_by_name_is_the_one_musicbrainz_artist_of_that_name() {
+        let own: &[(&str, &str)] = &[(KESTREL, "Kestrel Trio")];
+        let by_name: &[(&str, &str)] = &[(KESTREL_BY_NAME, " kestrel trio")];
+        let one = |plays| vec![(KESTREL.to_owned(), "Kestrel Trio".to_owned(), plays)];
+        for lines in [
+            [(by_name, 45_000), (own, 45_000), (own, 45_000)],
+            [(own, 45_000), (by_name, 45_000), (own, 45_000)],
+            [(own, 45_000), (own, 45_000), (by_name, 45_000)],
+        ] {
+            let plays = starts_by(&lines);
+            for rule in [CountRule::AllStarts, CountRule::Heard30s] {
+                let counted = artists_of(&plays, rule);
+                assert_eq!(counted.len(), 1, "one artist stands once");
+                assert_eq!((counted[0].0.as_str(), counted[0].2), (KESTREL, 3));
+            }
+        }
+        // An older play that has only the name is theirs as well.
+        assert_eq!(artists_of(&starts_by(&[(&[], 45_000), (own, 45_000), (by_name, 45_000), (own, 45_000)]), CountRule::AllStarts), one(4));
+        // Both on one play: one play of one artist.
+        let both: &[(&str, &str)] = &[(KESTREL_BY_NAME, "Kestrel Trio"), (KESTREL, "Kestrel Trio")];
+        assert_eq!(artists_of(&starts_by(&[(both, 45_000)]), CountRule::AllStarts), one(1));
+    }
+
+    #[test]
+    fn an_artist_known_only_by_name_stays_apart_where_nobody_can_tell_whose_it_is() {
+        let own: &[(&str, &str)] = &[(KESTREL, "Kestrel Trio")];
+        let other: &[(&str, &str)] = &[(OTHER_KESTREL, "Kestrel Trio")];
+        let by_name: &[(&str, &str)] = &[(KESTREL_BY_NAME, "Kestrel Trio")];
+        let row = |key: &str, plays| (key.to_owned(), "Kestrel Trio".to_owned(), plays);
+
+        // Two artists of that name.
+        let two = starts_by(&[(own, 45_000), (own, 45_000), (own, 45_000), (other, 45_000), (other, 45_000), (by_name, 45_000)]);
+        assert_eq!(artists_of(&two, CountRule::AllStarts), [row(KESTREL, 3), row(OTHER_KESTREL, 2), row(KESTREL_BY_NAME, 1)]);
+        // None of that name: as it is, and an older play with it.
+        assert_eq!(artists_of(&starts_by(&[(by_name, 45_000), (&[], 45_000)]), CountRule::AllStarts), [row(KESTREL_BY_NAME, 2)]);
+        // A play that does not count says nothing about the name.
+        let short = starts_by(&[(own, 5_000), (by_name, 45_000)]);
+        assert_eq!(artists_of(&short, CountRule::Heard30s), [row(KESTREL_BY_NAME, 1)]);
+        assert_eq!(artists_of(&short, CountRule::AllStarts), [row(KESTREL, 2)]);
+        // Another name is another artist.
+        let guest: &[(&str, &str)] = &[("artist:name:artist:kestrel%20trio%20%26%20guest", "Kestrel Trio & Guest")];
+        assert_eq!(artists_of(&starts_by(&[(own, 45_000), (guest, 45_000)]), CountRule::AllStarts).len(), 2);
+    }
+
     #[test]
     fn local_date_filter_handles_midnight_and_dst_fall_back_hour() {
         let eve_ms = 1_775_307_300_000;

@@ -2713,6 +2713,20 @@ mod view_tests {
         assert_eq!(got, expected);
     }
 
+    /// A 1.x server starts empty, so it has no December 2026 to show: whoever asks, and whenever.
+    #[test]
+    fn december_2026_is_not_offered_on_1_x() {
+        for at in ["2027-01-02T11:59:59+10:00", "2027-01-02T12:00:00+10:00", "2027-06-01T09:00:00+10:00", "2028-01-02T12:00:00+10:00"] {
+            for recording in [RecordingState::On, RecordingState::Off, RecordingState::NotAccepted] {
+                assert_eq!(
+                    entry(&rfc3339(at), EntrySession::eligible(), HistoryState::Open, recording, Policy::default()),
+                    EntryDecision::Hidden { next_boundary_ms: None },
+                    "{at}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn policy_choices_toggle_recording_off_january_close_and_longest_run() {
         let default = Policy::default();
