@@ -3187,6 +3187,52 @@ fn a_song_that_joins_the_open_album_joins_the_queue_and_leaves_the_mark_where_it
     assert_eq!(stands(), (ids(&["cedar"]), Some("cedar".into()), whole));
 }
 
+/// J15: Aurral empties a flow before it fills it again. Read just then, it takes nothing out of the
+/// queue that plays it, and Next goes on; filled again, the queue has its new songs. A playlist
+/// somebody emptied empties the queue, as it did.
+#[test]
+fn a_flow_read_while_it_is_empty_leaves_the_queue_as_it_is() {
+    const FLOW: &str = "playlist:flow:6f0d2f2e";
+    let rig = Rig::new(&[], &[]);
+    let ctl = &rig.ctl;
+    rig.hold("/rest/stream", usize::MAX);
+    let plays = |key: &str| {
+        // (In the list's own order.)
+        let prefs = nexus_core::sync::ListPrefs { sort: 0, sort_chosen: true, ..ctl.list_prefs(key) };
+        ctl.settings.borrow_mut().lists.insert(key.into(), prefs);
+        let mut playback = ctl.playback.borrow_mut();
+        playback.queue = vec![song("alder"), song("birch"), song("cedar")];
+        playback.origins = vec![Some(0), Some(1), Some(2)];
+        playback.order = vec![0, 1, 2];
+        playback.cursor = 0;
+        playback.source = key.into();
+        playback.source_list = ids(&["alder", "birch", "cedar"]);
+        playback.source_list_emptied = false;
+    };
+    // What the queue has, in playing order, and what plays.
+    let stands = || {
+        let playback = ctl.playback.borrow();
+        (playback.order.iter().map(|&at| playback.queue[at].id.clone()).collect::<Vec<_>>(), playback.current().map(|song| song.id.clone()))
+    };
+    let all = ids(&["alder", "birch", "cedar"]);
+    plays(FLOW);
+    ctl.source_list_now(FLOW, &[]);
+    assert_eq!(stands(), (all.clone(), Some("alder".into())), "read while it is empty");
+    ctl.next_track_here();
+    assert_eq!(stands(), (all, Some("birch".into())), "Next goes on");
+    // Its songs come in one at a time.
+    ctl.source_list_now(FLOW, &[song("dogwood")]);
+    assert_eq!(stands(), (ids(&["birch", "dogwood"]), Some("birch".into())));
+    ctl.source_list_now(FLOW, &[song("dogwood"), song("elm")]);
+    assert_eq!(stands(), (ids(&["birch", "dogwood", "elm"]), Some("birch".into())));
+    ctl.next_track_here();
+    assert_eq!(stands().1, Some("dogwood".into()));
+
+    plays("playlist:p");
+    ctl.source_list_now("playlist:p", &[]);
+    assert_eq!(stands(), (ids(&["alder"]), Some("alder".into())), "somebody emptied it");
+}
+
 /// B6: this PC steers a phone that plays a flow. A song names its picture by its own id there,
 /// and the music server has none under a flow song's: the bar gets the one named by the reading
 /// already made for the heart, with no reading more. A reading that fails, or names no picture,
