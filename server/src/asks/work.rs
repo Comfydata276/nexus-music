@@ -37,7 +37,7 @@ const NO_JOB_EVERY: u64 = 10 * MINUTE;
 /// that could say so.
 const NO_JOB_FOR: u64 = 24 * HOUR;
 /// How long Aurral may take to put a finished download in its library.
-const PUT_AWAY_WITHIN: Duration = Duration::from_secs(60 * 60);
+const PUT_AWAY_WITHIN: u64 = HOUR;
 /// "Do we have it" is a call for each song: so many at one look, the rest at the next. With the
 /// handful of others and a look every 10 seconds that is about half of the 5,000 calls Aurral
 /// allows one account in 15 minutes.
@@ -74,7 +74,8 @@ pub(super) struct Shared {
 #[derive(Default)]
 struct Seen {
     missing: HashMap<RowId, u32>,
-    done: HashMap<RowId, Instant>,
+    /// Since when all that was fetched for it has ended, and is not in the library.
+    done: HashMap<RowId, u64>,
 }
 
 impl Default for Shared {
@@ -355,7 +356,7 @@ impl Asks {
             Step::Unwatch(album) => aurral.unwatch_album(who, album).await.map(|()| true),
             Step::Lacks(album) => {
                 let doing = aurral.albums(who, &[album.to_owned()]).await?;
-                Ok(doing.get(album).is_none_or(|doing| doing.state != State::Here))
+                Ok(doing.get(album).is_none_or(|album| album.doing.state != State::Here))
             }
         };
         match done {
@@ -507,7 +508,15 @@ impl Asks {
             for row in albums {
                 if !row.state.open() { found.still.push(row.row); }
                 let known = row.album.as_ref().and_then(|album| doing.get(album)).copied();
-                if let Some(doing) = known.or_else(|| self.gone(&row)) { found.changes.push((row, doing)); }
+                let how = match known {
+                    Some(album) if album.to_put_away => Some(self.put_away(&row, album.doing, now)),
+                    Some(album) => {
+                        self.known(row.row);
+                        Some(album.doing)
+                    }
+                    None => self.gone(&row),
+                };
+                if let Some(how) = how { found.changes.push((row, how)); }
             }
         }
 
@@ -564,7 +573,7 @@ impl Asks {
             };
             if finished.is_none() { finished = Some(aurral.jobs(admin, "done").await?); }
             let how = if finished.as_ref().is_some_and(|finished| finished.contains_key(&job)) {
-                Some(self.put_away(&row))
+                Some(self.put_away(&row, Doing { state: State::Coming, why: None, here: 0, of: 1 }, now))
             } else {
                 self.gone(&row)
             };
@@ -579,14 +588,16 @@ impl Asks {
         seen.done.remove(&row);
     }
 
-    /// Aurral has finished with it, and its library does not have it (yet).
-    fn put_away(&self, row: &Kept) -> Doing {
+    /// Aurral has finished with it, and its library does not have it (yet): it is `coming` for an
+    /// hour, and then it is not. One that was given up is not said to be coming again for this.
+    fn put_away(&self, row: &Kept, coming: Doing, now: u64) -> Doing {
         let mut seen = self.shared.seen.lock().unwrap();
         seen.missing.remove(&row.row);
-        let late = seen.done.entry(row.row).or_insert_with(Instant::now).elapsed() >= PUT_AWAY_WITHIN;
-        if late { seen.done.remove(&row.row); }
-        if late || !row.state.open() { Doing { state: State::Failed, why: Some(Why::NotFound), here: 0, of: 1 } }
-        else { Doing { state: State::Coming, why: None, here: 0, of: 1 } }
+        let waits = row.state.open() && now.saturating_sub(*seen.done.entry(row.row).or_insert(now)) < PUT_AWAY_WITHIN;
+        if waits { return coming; }
+        seen.done.remove(&row.row);
+        // What came of an album stays.
+        Doing { state: if coming.here > 0 { State::Part } else { State::Failed }, why: Some(Why::NotFound), ..coming }
     }
 
     /// Aurral does not know of it. Said only when it is so twice running.

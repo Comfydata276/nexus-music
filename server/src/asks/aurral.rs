@@ -93,6 +93,15 @@ pub(super) struct Doing {
     pub of: u32,
 }
 
+/// The same of an album, and what Aurral's word for it does not say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct AlbumDoing {
+    pub doing: Doing,
+    /// Nothing of it is being fetched any more: the downloads have ended, and the library does
+    /// not have all of their songs. Aurral calls that "downloading" for as long as it lasts.
+    pub to_put_away: bool,
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Found {
     pub looked: bool,
@@ -338,7 +347,7 @@ impl Aurral<'_> {
     }
 
     /// How these albums are doing, as the admin. One that is left out is not known: not done.
-    pub(super) async fn albums(&self, admin: Who<'_>, ids: &[String]) -> Result<HashMap<String, Doing>, Trouble> {
+    pub(super) async fn albums(&self, admin: Who<'_>, ids: &[String]) -> Result<HashMap<String, AlbumDoing>, Trouble> {
         let mut found = HashMap::new();
         for some in ids.chunks(LOOKUP_AT_ONCE) {
             let mut query = Query::new("/api/library/downloads/status");
@@ -634,11 +643,15 @@ struct AlbumStatus {
 #[derive(Debug, Deserialize)]
 struct Recovery { #[serde(default)] code: Option<String> }
 
-fn album_doing(album: &AlbumStatus) -> Doing {
+fn album_doing(album: &AlbumStatus) -> AlbumDoing {
     let code = album.recovery.as_ref().and_then(|recovery| recovery.code.as_deref());
     let (state, why) = asks::album_state(&album.status, &album.counts, code).unwrap_or_else(|| (unknown("an album", &album.status), None));
     let why = why.or(matches!(state, State::Failed | State::Part).then_some(Why::NotFound));
-    Doing { state, why, here: album.counts.available, of: album.counts.total }
+    let jobs = &album.counts;
+    AlbumDoing {
+        doing: Doing { state, why, here: jobs.available, of: jobs.total },
+        to_put_away: state == State::Coming && jobs.done > 0 && !AlbumJobs { done: 0, ..*jobs }.open(),
+    }
 }
 
 fn unknown(of: &str, status: &str) -> State {
