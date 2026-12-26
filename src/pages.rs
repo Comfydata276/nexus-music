@@ -1786,6 +1786,25 @@ mod tests {
         assert_eq!(playlist(&client, "p1").unwrap().empty, "This playlist is empty. Right-click any song and choose Add to playlist.");
     }
 
+    /// The name under a song recommended for a playlist leads to who performs it, not to the owner
+    /// of the compilation it is on.
+    #[test]
+    fn a_recommended_song_s_artist_is_its_performer() {
+        let server = crate::subsonic::fake::server(|path, _, stream| {
+            crate::subsonic::fake::ok(stream, if path.starts_with("/rest/getSimilarSongs?") {
+                r#""similarSongs":{"song":[{"id":"s2","title":"Shade","artist":"Acacia","artistId":"various","albumId":"sampler",
+                    "artists":[{"id":"acacia","name":"Acacia"}],"albumArtists":[{"id":"various","name":"Various Artists"}]}]}"#
+            } else { "" });
+        });
+        let page = PageData {
+            playlist: Some(crate::subsonic::Playlist { id: "p1".into(), ..Default::default() }),
+            songs: vec![Song { id: "s1".into(), title: "Leaves".into(), artist: "Birch".into(), size: 1, ..Default::default() }],
+            ..Default::default()
+        };
+        let page = playlist_extras(&Client::new(&server, "tester", "secret"), &page).expect("a recommendation");
+        assert_eq!(page.offers.iter().map(|offer| (offer.artist.as_str(), offer.artist_id.as_str())).collect::<Vec<_>>(), [("Acacia", "acacia")]);
+    }
+
     #[test]
     fn artist_page_with_popular_shows_all_songs_control_and_never_builds_or_requests_fans_also_like() {
         use std::io::Write;

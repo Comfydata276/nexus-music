@@ -6829,6 +6829,67 @@ fn a_search_gone_back_to_during_its_first_paint_starts_a_new_lookup_and_finishes
     let _ = std::fs::remove_dir_all(folder);
 }
 
+/// A song's `artist_id` can be the album's owner, whom the name under the song doesn't say: on a
+/// compilation "Various Artists". The name leads to who performs it.
+#[cfg(test)]
+mod artist_links {
+    use super::*;
+    use crate::subsonic::{Credit, fake};
+
+    fn credit(id: &str, name: &str) -> Credit {
+        Credit { id: id.into(), name: name.into(), ..Default::default() }
+    }
+
+    /// A song of a compilation, by these.
+    fn sampled(id: &str, title: &str, by: &[(&str, &str)]) -> Song {
+        Song {
+            id: id.into(), title: title.into(), album: "Quayside Sampler".into(), album_id: "sampler".into(),
+            artist: by.iter().map(|(_, name)| *name).collect::<Vec<_>>().join(", "), artist_id: "various".into(),
+            artists: by.iter().map(|(id, name)| credit(id, name)).collect(),
+            album_artists: vec![credit("various", "Various Artists")],
+            size: 1, duration: 200, ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_song_on_a_compilation_leads_to_its_performer_wherever_its_artist_is_a_link() {
+        let event_loop = test_loop::take();
+        let folder = std::env::temp_dir().join(config::temp_for(std::path::Path::new("artist-links")));
+        let ctl = Controller::test_window(Paths::in_dir(&folder));
+        let server = fake::server(|_, _, stream| fake::ok(stream, ""));
+        ctl.set_test_client(Client::new(&server, "fixture", "fixture"));
+        let one = sampled("s1", "Leaves", &[("acacia", "Acacia")]);
+        let two = sampled("s2", "Shade", &[("birch", "Birch"), ("acacia", "Acacia")]);
+        let own = Song { artist_id: "acacia".into(), ..sampled("s3", "Roots", &[("acacia", "Acacia"), ("birch", "Birch")]) };
+
+        // A list's row (and those of the queue, below).
+        let leads = |song: &Song| ctl.track_row(song).artist_id.to_string();
+        assert_eq!([leads(&one), leads(&two), leads(&own)], ["acacia", "birch", "acacia"]);
+
+        // The playing bar and Now Playing, and the queue.
+        ctl.play_songs(vec![one.clone(), two.clone(), own.clone()], 0, "", Asked::Song);
+        assert_eq!(ctl.ui.global::<ui::Player>().get_track().artist_id, "acacia");
+        ctl.sync_queue();
+        assert_eq!(ctl.queue_model.iter().map(|row| row.artist_id.to_string()).collect::<Vec<_>>(), ["birch", "acacia"]);
+
+        // The menu: one artist, or each by name.
+        let ways = |song: &Song| {
+            ctl.open_song_menu(song.clone(), 0., 0.);
+            ctl.ui.global::<ui::Menu>().get_entries().iter().filter(|entry| entry.id.starts_with("go-artist")).map(|entry| format!("{} {}", entry.id, entry.label)).collect::<Vec<_>>()
+        };
+        assert_eq!(ways(&two), ["go-artist:birch Go to Birch", "go-artist:acacia Go to Acacia"]);
+        assert_eq!(ways(&Song { artist_id: String::new(), ..one.clone() }), ["go-artist Go to artist"]);
+        assert_eq!(ways(&one), ["go-artist Go to artist"]);
+        ctl.menu_activated("go-artist");
+        assert_eq!(ctl.current_route(), Some(Route::Artist("acacia".into())));
+
+        event_loop.finish();
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+}
+
 #[cfg(test)]
 mod artist_revisit {
     use super::*;
