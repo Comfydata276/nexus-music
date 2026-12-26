@@ -112,6 +112,19 @@ impl Song {
         if self.display_artist.is_empty() { &self.artist } else { &self.display_artist }
     }
 
+    /// The artist that the name shown under this song leads to, by id; empty when there is none.
+    /// `artist_id` can be the album's owner, whom the name doesn't say ("Various Artists" on a
+    /// compilation): it is followed only when the song credits it, or credits nobody by id.
+    /// Otherwise it's the performer: the first credited who has an id, as the name lists them.
+    /// Chosen by id alone, so two artists with the same name are never mixed.
+    pub fn artist_link(&self) -> &str {
+        let credited = || self.artists.iter().map(|credit| credit.id.as_str()).filter(|id| !id.is_empty());
+        if credited().any(|id| id == self.artist_id) {
+            return &self.artist_id;
+        }
+        credited().next().unwrap_or(&self.artist_id)
+    }
+
     /// Whether `artist_id` is credited on this song: as its primary artist, among its
     /// track artists (e.g. a feature or compilation), or among its album artists.
     /// Matched strictly by id so two artists with the same name are never mixed.
@@ -384,6 +397,42 @@ mod tests {
 
     fn credit(id: &str, name: &str) -> Credit {
         Credit { id: id.into(), name: name.into(), music_brainz_id: String::new() }
+    }
+
+    #[test]
+    fn a_song_s_artist_leads_to_who_performs_it_not_to_the_owner_of_the_album() {
+        let link = |artist_id: &str, artists: &[(&str, &str)]| {
+            let song = Song {
+                artist: artists.iter().map(|(_, name)| *name).collect::<Vec<_>>().join(", "),
+                artist_id: artist_id.into(),
+                artists: artists.iter().map(|(id, name)| credit(id, name)).collect(),
+                album_artists: vec![credit(artist_id, "Owner")],
+                ..Default::default()
+            };
+            song.artist_link().to_string()
+        };
+        // Their own album, and a compilation, which somebody else owns.
+        assert_eq!(link("alder", &[("alder", "Alder")]), "alder");
+        assert_eq!(link("various", &[("alder", "Alder")]), "alder");
+        // A guest on the owner's album: the owner, wherever the credits name them.
+        assert_eq!(link("alder", &[("alder", "Alder"), ("bramble", "Bramble")]), "alder");
+        assert_eq!(link("alder", &[("bramble", "Bramble"), ("alder", "Alder")]), "alder");
+        // Several on somebody else's album: the one named first, never the owner, who isn't named.
+        assert_eq!(link("various", &[("bramble", "Bramble"), ("alder", "Alder")]), "bramble");
+        // The same name under two ids is two artists.
+        assert_eq!(link("alder-1", &[("alder-2", "Owner")]), "alder-2");
+    }
+
+    #[test]
+    fn a_song_s_artist_never_leads_to_an_empty_id() {
+        let song = |artist_id: &str, artists: Vec<Credit>| Song { artist_id: artist_id.into(), artists, ..Default::default() };
+        // Nobody credited, or nobody by id: the song's own, as it is.
+        assert_eq!(song("alder", vec![]).artist_link(), "alder");
+        assert_eq!(song("alder", vec![credit("", "Bramble")]).artist_link(), "alder");
+        assert_eq!(song("various", vec![credit("", "Bramble"), credit("cedar", "Cedar")]).artist_link(), "cedar");
+        assert_eq!(song("", vec![credit("", "Bramble"), credit("cedar", "Cedar")]).artist_link(), "cedar");
+        assert_eq!(song("", vec![credit("", "Bramble")]).artist_link(), "");
+        assert_eq!(song("", vec![]).artist_link(), "");
     }
 
     #[test]
