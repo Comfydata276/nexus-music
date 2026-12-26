@@ -4600,6 +4600,79 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A kept copy that finishes arriving after Offline mode went on undims its queue and up-next
+    /// rows at the next `keep_ahead` check, in place (without resetting the queue cursor), both
+    /// before and after the "Next in queue" heading.
+    #[test]
+    fn a_kept_song_arriving_offline_undims_its_queue_row_in_place() {
+        let _event_loop = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-queue-arrived-offline")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:9", "walker", "made-up"));
+        let flac = |id: &str| Song { suffix: "flac".into(), duration: 200, ..named(id) };
+        let (one, two, three, five) = (flac("one"), flac("two"), flac("three"), flac("five"));
+        ctl.downloads.borrow_mut().add(crate::downloads::Entry { song: one.clone(), file: "one.flac".into(), bytes: 5, at: 1 });
+
+        ctl.play_songs(vec![one, two.clone(), three.clone()], 0, "", Asked::List);
+        ctl.playback.borrow_mut().queue_up(vec![five.clone()], false);
+        ctl.sync_queue();
+
+        ctl.settings.borrow_mut().offline = true;
+        ctl.sync_offline();
+
+        // Row 0 is hand-queued ("five"), row 1 is the heading gap, rows 2 and 3 are "two" and "three".
+        assert_eq!(ctl.ui.global::<ui::Player>().get_queue_gap(), 1);
+        assert!(ctl.queue_model.row_data(1).unwrap().id.is_empty());
+        assert_eq!(
+            [0, 2, 3].map(|row| ctl.queue_model.row_data(row).unwrap().unavailable),
+            [true, true, true],
+        );
+        assert_eq!(
+            [0, 1, 2].map(|row| ctl.up_next_model.row_data(row).unwrap().unavailable),
+            [true, true, true],
+        );
+        ctl.ui.global::<ui::Player>().set_queue_cursor(2);
+
+        // Kept copies for "five" (before the heading) and "two" (after it) finish arriving.
+        for song in [&five, &two] {
+            let (kept, _) = ctl.kept_file(&ctl.playback.borrow(), song);
+            std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+            std::fs::write(&kept, b"music").unwrap();
+            assert!(ctl.plays_offline(song));
+        }
+        assert!(!ctl.plays_offline(&three));
+
+        // The next keep_ahead tick updates the dimmed state in place without moving the cursor.
+        ctl.keep_ahead();
+        assert_eq!(
+            [0, 2, 3].map(|row| ctl.queue_model.row_data(row).unwrap().unavailable),
+            [false, false, true],
+        );
+        assert!(ctl.queue_model.row_data(1).unwrap().id.is_empty());
+        assert_eq!(
+            [0, 1, 2].map(|row| ctl.up_next_model.row_data(row).unwrap().unavailable),
+            [false, false, true],
+        );
+        assert_eq!(ctl.ui.global::<ui::Player>().get_queue_cursor(), 2);
+
+        // Turning keeping off while still offline dims them again in place.
+        ctl.settings.borrow_mut().cache_limit_mb = 0;
+        ctl.keep_ahead();
+        assert_eq!(
+            [0, 2, 3].map(|row| ctl.queue_model.row_data(row).unwrap().unavailable),
+            [true, true, true],
+        );
+        assert_eq!(
+            [0, 1, 2].map(|row| ctl.up_next_model.row_data(row).unwrap().unavailable),
+            [true, true, true],
+        );
+        assert_eq!(ctl.ui.global::<ui::Player>().get_queue_cursor(), 2);
+
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The same, the server going away as a song is streamed: it goes on from the download of
     /// another album. One with nothing on this PC waits for the server, as ever.
     #[test]
