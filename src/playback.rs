@@ -4510,11 +4510,11 @@ mod tests {
         }
     }
 
-    /// OF2, in the queue: in Offline mode a song to come that isn't on this PC was pressed. It
-    /// says so, and what plays, or is paused, stays as it was. With the server only out of reach
-    /// the song is tried as before: that is how the app finds out the server is back.
+    /// OF2, in the queue: with no server, a song to come that isn't on this PC was pressed. It
+    /// says so, and what plays, or is paused, stays as it was. The app goes on asking for the
+    /// server by itself, and once that is back the same press plays the song.
     #[test]
-    fn a_song_of_the_queue_pressed_in_offline_mode_that_is_not_here_stops_nothing() {
+    fn a_song_of_the_queue_pressed_offline_that_is_not_here_stops_nothing() {
         const SAID: &str = "That isn't downloaded, so it can't play while you're offline";
         let _event_loop = crate::controller::test_loop::take();
         let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-queue-not-here")));
@@ -4542,8 +4542,10 @@ mod tests {
         assert_eq!(coming(&ctl.playback.borrow()), "one | five* two three four");
         said();
 
-        ctl.settings.borrow_mut().offline = true;
-        for playing in [true, false] {
+        // Offline mode, or a server that is out of reach.
+        for (by_choice, playing) in [(true, true), (true, false), (false, true), (false, false)] {
+            ctl.settings.borrow_mut().offline = by_choice;
+            ctl.set_unreachable(!by_choice);
             {
                 let mut pb = ctl.playback.borrow_mut();
                 (pb.playing, pb.position) = (playing, 42.0);
@@ -4551,8 +4553,9 @@ mod tests {
             let before = stands();
             for place in [0, 1, 2] {
                 ctl.jump_to_upcoming(place);
-                assert_eq!((said().as_str(), stands()), (SAID, before.clone()), "place {place}, playing: {playing}");
+                assert_eq!((said().as_str(), stands()), (SAID, before.clone()), "place {place}, playing: {playing}, by choice: {by_choice}");
             }
+            assert_eq!(ctl.reconnect_timer.running(), !by_choice, "the server is asked for as before");
         }
 
         // One that is here plays.
@@ -4560,9 +4563,8 @@ mod tests {
         assert_eq!((said().as_str(), coming(&ctl.playback.borrow()).as_str()), ("", "four | five*"));
         assert!(ctl.playback.borrow().playing);
 
-        // The server out of reach, and Offline mode off: the song is gone to, and tried.
-        ctl.settings.borrow_mut().offline = false;
-        ctl.unreachable.set(true);
+        // The server is back, and the app knows it: the song that was refused is gone to.
+        ctl.unreachable.set(false);
         ctl.jump_to_upcoming(0);
         assert_eq!((said().as_str(), coming(&ctl.playback.borrow()).as_str()), ("", "five | "));
         ctl.release_test_window();
