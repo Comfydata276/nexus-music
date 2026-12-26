@@ -376,7 +376,7 @@ impl Controller {
             for credit in credited {
                 entries.push(self.entry(&format!("go-artist:{}", credit.id), &format!("Go to {}", credit.name), icons.get_user_round()));
             }
-        } else if !song.artist_id.is_empty() {
+        } else if !song.artist_link().is_empty() {
             entries.push(self.entry("go-artist", "Go to artist", icons.get_user_round()));
         }
         entries.push(self.entry("details", "Song details", icons.get_info()));
@@ -1021,7 +1021,7 @@ impl Controller {
             ("go-album", Target::Song { song, .. }) => self.navigate(Route::Album(song.album_id.clone())),
             ("details", Target::Song { song, .. }) => self.show_song_details(song),
             ("go-artist", Target::Song { song, .. }) => {
-                self.navigate(Route::Artist(song.artist_id.clone()))
+                self.navigate(Route::Artist(song.artist_link().to_string()))
             }
             ("radio", Target::Song { song, .. }) => self.start_radio(song.clone()),
             ("remove-playlist", Target::Song { playlist: Some((playlist, chosen)), .. }) => {

@@ -1080,7 +1080,7 @@ fn playlist_extras(client: &Client, page: &PageData) -> Option<PageData> {
             album_title: song.album.clone(),
             title: song.title.clone(),
             artist: song.artist_label().to_string(),
-            artist_id: song.artist_id.clone(),
+            artist_id: song.artist_link().to_string(),
             artist_name: song.artist.clone(),
             year: String::new(),
             about: song.album.clone(),

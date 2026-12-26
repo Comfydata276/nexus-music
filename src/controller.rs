@@ -4951,7 +4951,7 @@ impl Controller {
             id: song.id.as_str().into(),
             title: song.title.as_str().into(),
             artist,
-            artist_id: song.artist_id.as_str().into(),
+            artist_id: song.artist_link().into(),
             album: song.album.as_str().into(),
             album_id: song.album_id.as_str().into(),
             cover: song.cover_art.as_str().into(),
