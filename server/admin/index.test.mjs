@@ -873,7 +873,7 @@ test("what has been asked for shows who, how it stands and goes on from the last
   assert.deepEqual(JSON.parse(calls[0]), { head: { speaks: [2, 2], restore: 2 }, call: { list: { before: null, which: "all" } } });
   assert.match(textOf(list.children[0]), /Porch Light <script>example\(\)<\/script> by The Lanterns/);
   assert.match(textOf(list.children[0]), /Album, asked for by Jamie <b>Chen<\/b> on/);
-  assert.match(textOf(list.children[0]), /Partly here\. 3 of 12 songs are here\. Nobody offers it\./);
+  assert.match(textOf(list.children[0]), /Partly here\. 3 of 12 songs are here\. Aurral may look again later\./);
   assert.match(textOf(list.children[1]), /Song, asked for by Robin on .*In the library\.$/);
   assert.equal(list.children[1].children.length, 1, "a finished one has nothing to press");
   await page.click("request-history-more");

@@ -33,7 +33,7 @@ const AGAIN_AFTER: [u64; 3] = [MINUTE, 5 * MINUTE, 30 * MINUTE];
 const AWAY: [u64; 4] = [5, 15, 30, 60];
 /// A song Aurral gave no job for is asked about this often.
 const NO_JOB_EVERY: u64 = 10 * MINUTE;
-/// And for so long, before it is said that nobody had it: with no job there is nothing in Aurral
+/// And for so long, before it is said that we could not get it: with no job there is nothing in Aurral
 /// that could say so.
 const NO_JOB_FOR: u64 = 24 * HOUR;
 /// How long Aurral may take to put a finished download in its library.
