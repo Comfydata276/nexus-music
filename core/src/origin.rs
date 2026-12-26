@@ -105,8 +105,9 @@ impl fmt::Display for Origin {
 }
 
 /// Whether two HTTPS addresses share the same origin once normalised (lower-case host,
-/// default `:443`, optional trailing slash). Refuses anything that is not a valid HTTPS
-/// address, and keeps distinct hosts or distinct ports strictly different.
+/// default `:443`, optional trailing slash). The path is not compared. Refuses anything
+/// that is not a valid HTTPS address, and keeps distinct hosts or distinct ports strictly
+/// different.
 pub fn same_origin(first: &str, second: &str) -> bool {
     let (Ok(a), Ok(b)) = (Address::parse(first), Address::parse(second)) else {
         return false;
@@ -804,6 +805,11 @@ mod music_tests {
             ("https://music.example.org", "http://music.example.org/api/image-proxy/abc"),
             ("http://music.example.org", "http://music.example.org/api/image-proxy/abc"),
             ("music.example.org", "https://music.example.org/api/image-proxy/abc"),
+            // User-info, trailing host dot, IPv4-in-IPv6, and non-canonical numeric host.
+            ("https://user:pass@music.example.org", "https://music.example.org/api/image-proxy/abc"),
+            ("https://music.example.org.", "https://music.example.org/api/image-proxy/abc"),
+            ("https://[::ffff:192.0.2.10]", "https://192.0.2.10/api/image-proxy/abc"),
+            ("https://192.000.2.10", "https://192.0.2.10/api/image-proxy/abc"),
         ] {
             assert!(!same_origin(first, second), "{first:?} vs {second:?}");
         }
