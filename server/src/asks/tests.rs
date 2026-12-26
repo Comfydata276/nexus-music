@@ -65,6 +65,9 @@ struct World {
     /// It takes a song and gives no number for it, as the real one does where the song is known
     /// to it on an album and it can fetch nothing now.
     numberless: bool,
+    /// Albums whose list of songs it does not have in full, by ID: how many files it has of
+    /// them, and how many songs it knows of.
+    unlisted: BTreeMap<String, (u32, u32)>,
     /// Hangs on to a question for the album or song asked for until told.
     hold: Option<Arc<tokio::sync::Notify>>,
     /// The same with a file that is kept, before it moves it.
@@ -213,6 +216,9 @@ fn answer(world: &Mutex<World>, method: Method, uri: Uri, headers: HeaderMap, by
         }
         ("POST", ["api", "library", "albums", "lookup", "batch"]) => {
             let mut rows = recorded()["lookup"].clone();
+            for (id, (files, tracks)) in &world.unlisted {
+                rows[id.as_str()] = json!({"inLibrary": true, "status": "partial", "trackListComplete": false, "trackCount": tracks, "trackFileCount": files, "ownedTrackMbids": []});
+            }
             rows.as_object_mut().unwrap().retain(|id, _| body["mbids"].as_array().unwrap().iter().any(|asked| asked == id.as_str()));
             say(200, rows)
         }
@@ -1395,6 +1401,25 @@ fn what_the_catalogue_lists_twice_is_found_once() {
     let once = [rig.call(1, find.clone()), rig.call(1, artist.clone())];
     rig.world().doubled = true;
     assert_eq!([rig.call(1, find), rig.call(1, artist)], once);
+}
+
+/// An album that came as files has, for Aurral, the songs of those files and no others: "6 of 6"
+/// would say that it is all here.
+#[test]
+fn an_album_whose_songs_aurral_does_not_all_know_is_partly_here_with_no_total() {
+    let rig = Rig::new("unlisted");
+    let find = Call::Find { words: Words::new("https://music.example.test/album/1").unwrap(), kinds: Kinds::All };
+    let found = |rig: &Rig| match rig.call(1, find.clone()) {
+        Answer::Found { albums, .. } => (albums[0].have, albums[0].here, albums[0].of),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(found(&rig), (false, Some(6), Some(8)), "its list is whole");
+    for (known, said) in [((6, 6), (false, Some(6), None)), ((0, 6), (false, None, None)),
+        // What is known to be missing is still said.
+        ((6, 8), (false, Some(6), Some(8)))] {
+        rig.world().unlisted.insert(SALT_LEDGER.into(), known);
+        assert_eq!(found(&rig), said, "{known:?}");
+    }
 }
 
 #[test]
