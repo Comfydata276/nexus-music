@@ -115,7 +115,7 @@ impl World {
         let (status, code) = if album.unreleased { ("unreleased", None) }
             else if counts["available"] == counts["total"] { ("complete", None) }
             else if some("blocked") { ("blocked", Some("review_required")) }
-            else if some("downloading") { ("downloading", None) }
+            else if some("downloading") || some("done") { ("downloading", None) }
             else if some("pending") { (if some("available") { "partial" } else { "queued" }, None) }
             else if some("available") { ("partial", Some("source_failed")) }
             else if some("failed") { ("failed", Some("source_failed")) }
@@ -954,6 +954,47 @@ fn an_album_counts_its_songs_and_stays_partly_here_when_the_rest_fails() {
     rig.look();
     let row = rig.mine(1).remove(0);
     assert_eq!((row.state, row.here, row.of), (State::Here, 3, 3));
+}
+
+/// The download has ended, and the library never gets the song: Aurral goes on calling that
+/// "downloading".
+#[test]
+fn what_is_finished_and_never_put_in_the_library_is_waited_for_an_hour() {
+    let mut rig = Rig::new("put-away");
+    known(&mut rig.world(), 1, &["One", "Two"]);
+    known(&mut rig.world(), 2, &["Four"]);
+    let some = rig.ask(1, album("Small Hours", 1));
+    let none = rig.ask(1, album("Late Hours", 2));
+    let alone = rig.ask(1, song("Isobar"));
+    rig.told();
+    rig.world().arrive("One");
+    for title in ["Two", "Four", "Isobar"] { rig.world().set(title, "done"); }
+    let look = |rig: &Rig| {
+        rig.look();
+        let rows = rig.mine(1);
+        [&some, &none, &alone].map(|asked| rows.iter().find(|row| row.row == asked.row).map(|row| (row.state, row.why, row.here, row.of)).unwrap())
+    };
+    let coming = [(State::Coming, None, 1, 2), (State::Coming, None, 0, 1), (State::Coming, None, 0, 1)];
+    assert_eq!(look(&rig), coming);
+    rig.bench.advance(59 * MINUTE);
+    assert_eq!(look(&rig), coming);
+    // One is fetched once more: its hour begins anew when that has ended.
+    rig.world().set("Two", "downloading");
+    look(&rig);
+    rig.world().set("Two", "done");
+    assert_eq!(look(&rig), coming);
+    rig.bench.advance(MINUTE);
+    let nobody = (State::Failed, Some(Why::NotFound), 0, 1);
+    assert_eq!(look(&rig), [(State::Coming, None, 1, 2), nobody, nobody]);
+    rig.bench.advance(59 * MINUTE);
+    let part = (State::Part, Some(Why::NotFound), 1, 2);
+    assert_eq!(look(&rig), [part, nobody, nobody]);
+    // It stays so for as long as Aurral says the same, and is here once the library has it.
+    rig.bench.advance(DAY);
+    assert_eq!(look(&rig), [part, nobody, nobody]);
+    for title in ["Two", "Four", "Isobar"] { rig.world().arrive(title); }
+    rig.bench.advance(DAY / 24);
+    assert_eq!(look(&rig), [(State::Here, None, 2, 2), (State::Here, None, 1, 1), (State::Here, None, 1, 1)]);
 }
 
 #[test]
