@@ -156,6 +156,7 @@ fn an_album_with_some_songs_here_and_no_total_says_so() {
     }
     assert_eq!((some.line(Mark::Free, true), some.page_line()), ("1998 • 4 songs here".into(), "1998 • 4 songs here".into()));
     assert_eq!(some.plus(), "Request any missing songs of “Tides”");
+    assert_eq!([some.entry(), part(1, "Tides").entry(), album(1, "Tides").entry()], ["Request any missing songs", "Request the rest", "Request album"]);
     assert_eq!(FoundAlbum { here: Some(1), ..some.clone() }.page_line(), "1998 • 1 song here");
     // A server that came before says as many here as it knows of, and not that it has all of it.
     assert_eq!(FoundAlbum { of: Some(4), ..some }.page_line(), "1998 • 4 songs here");

@@ -399,7 +399,8 @@ pub struct FoundAlbum {
     /// All of it is in the library already.
     pub have: bool,
     /// Where the library holds a part of it: the songs that are here, and all of them. The
-    /// rest can be asked for.
+    /// rest can be asked for. `here` alone: nobody knows how many songs it has, and it may be
+    /// all here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub here: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

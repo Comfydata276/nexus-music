@@ -34,8 +34,12 @@ impl Song {
 impl Album {
     /// The same for an album: only its release group says which it is.
     pub fn own(&self, own: &dyn Own) -> Option<String> {
-        let id = format!("album:release-group:{}", self.album_id.as_str());
+        let id = self.library_id();
         own.album(&id).then_some(id)
+    }
+
+    fn library_id(&self) -> String {
+        format!("album:release-group:{}", self.album_id.as_str())
     }
 }
 
@@ -144,7 +148,9 @@ pub fn under(found: Result<Found, Trouble>, own: &dyn Own, shown: impl Fn(&str) 
     let songs: Vec<UnderSong> = found.songs.into_iter().map(|found| UnderSong::of(found, own))
         .filter(|song| song.own.as_deref().is_none_or(|id| !shown(id))).collect();
     let albums: Vec<UnderAlbum> = found.albums.into_iter().map(|found| UnderAlbum::of(found, own))
-        .filter(|album| album.own.as_deref().is_none_or(|id| !shown(id))).collect();
+        .filter(|album| album.own.as_deref().is_none_or(|id| !shown(id)))
+        // One of which nobody knows that anything is missing is not offered under itself.
+        .filter(|album| album.found.some_here().is_none() || !shown(&album.found.album.library_id())).collect();
     let artists: Vec<FoundArtist> = found.artists.into_iter()
         .filter(|artist| !shown(&format!("artist:mbid:{}", artist.artist_id.as_str()))).collect();
     let nothing = songs.is_empty() && albums.is_empty() && artists.is_empty();
@@ -196,8 +202,15 @@ impl FoundAlbum {
         }
     }
 
+    /// Where the library has songs of it, and nobody knows of how many: Aurral has no whole list of
+    /// its songs. All of it may be here. (A server that came before gives as many as it knows of.)
+    fn some_here(&self) -> Option<u32> {
+        self.here.filter(|here| !self.have && *here > 0 && self.in_part().is_none())
+    }
+
     fn here_words(&self) -> Option<String> {
-        self.in_part().map(|(here, of)| format!("{here} of {of} here"))
+        let some = || self.some_here().map(|here| format!("{} here", counted(here as usize, true)));
+        self.in_part().map(|(here, of)| format!("{here} of {of} here")).or_else(some)
     }
 
     /// Under its title in a list: "Brindle Hollow • Requested". `by_year`: on the page of its
@@ -219,7 +232,7 @@ impl FoundAlbum {
         }
     }
 
-    /// Under its title on its own page: "1998 • 4 of 12 here".
+    /// Under its title on its own page: "1998 • 4 of 12 here", "1998 • 4 songs here".
     pub fn page_line(&self) -> String {
         let stands = self.here_words().unwrap_or_else(|| if self.have { "In your library" } else { "Not in your library" }.into());
         joined([self.year.map(|year| year.to_string()), Some(stands)])
@@ -232,15 +245,28 @@ impl FoundAlbum {
             (Mark::Asking, _) => "Asking…".into(),
             (Mark::Requested(_), _) => "Requested".into(),
             (_, Some((here, of))) => format!("Request the rest ({})", of - here),
-            (Mark::TryAgain(_), None) => "Try again".into(),
-            (Mark::Free, None) => "Request album".into(),
+            (Mark::TryAgain(_), None) if self.some_here().is_none() => "Try again".into(),
+            (_, None) => self.entry().into(),
         })
+    }
+
+    /// The entry in its menu that asks for it.
+    pub fn entry(&self) -> &'static str {
+        match (self.in_part(), self.some_here()) {
+            (Some(_), _) => "Request the rest",
+            // (Nobody knows that there is a rest.)
+            (_, Some(_)) => "Request any missing songs",
+            _ => "Request album",
+        }
     }
 
     /// What its plus is called.
     pub fn plus(&self) -> String {
         let title = self.album.title.as_str();
-        if self.in_part().is_some() { format!("Request the rest of “{title}”") } else { format!("Request “{title}”") }
+        match (self.in_part(), self.some_here()) {
+            (None, None) => format!("Request “{title}”"),
+            _ => format!("{} of “{title}”", self.entry()),
+        }
     }
 }
 
