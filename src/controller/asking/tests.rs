@@ -629,6 +629,42 @@ fn an_arrived_album_plays_from_its_first_song_that_is_here() {
     crate::search::set_current(None);
 }
 
+/// It is that album's list, as its card's Play is: by the album's own Shuffle, never by the one
+/// that was last on. Nobody has shuffled a new album: it begins with its first song.
+#[test]
+fn an_arrived_album_plays_by_its_own_shuffle() {
+    let _events = test_loop::take();
+    let page = Page::new("nexus-asks-play-shuffle");
+    let ctl = &page.ctl;
+    ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:9", "walker", "made-up"));
+    let own = format!("album:release-group:{}", scene::mbid(100).as_str());
+    let songs = [3, 1, 4, 2].map(|n| crate::subsonic::Song {
+        id: format!("song:recording:{}", scene::mbid(n).as_str()), title: format!("Song {n}"), album_id: own.clone(), track: n as u32, ..Default::default()
+    });
+    let albums = vec![crate::pages::CardData { kind: Kind::Album, id: own.clone(), title: "Cartography of Rain".into(), ..Default::default() }];
+    crate::search::set_current(Some(crate::search::Index::new(crate::search::Library { songs: songs.to_vec(), albums, ..Default::default() })));
+    let key = format!("album:{own}");
+    let plays = || {
+        let pb = ctl.playback.borrow();
+        (pb.order.iter().skip(pb.cursor).map(|&at| pb.queue[at].title.clone()).collect::<Vec<_>>(), pb.shuffle, pb.source.clone())
+    };
+    let whole = ["Song 1", "Song 2", "Song 3", "Song 4"].map(String::from).to_vec();
+    let album = What::Album(scene::album(100, "Cartography of Rain").album);
+
+    ctl.playback.borrow_mut().shuffle = true;
+    ctl.play_arrived(&album);
+    assert_eq!(plays(), (whole.clone(), false, key.clone()), "the Shuffle of what played before");
+    assert!(ctl.is_playing_from(&key), "its own page shows Pause");
+
+    ctl.settings.borrow_mut().lists.insert(key.clone(), config::ListPrefs { shuffle: true, ..Default::default() });
+    ctl.playback.borrow_mut().shuffle = false;
+    ctl.play_arrived(&album);
+    let (mut titles, shuffled, from) = plays();
+    titles.sort();
+    assert_eq!((titles, shuffled, from), (whole, true, key));
+    crate::search::set_current(None);
+}
+
 /// A server with one album of two songs, which it has or has not, and what it was asked.
 fn album_server() -> (scene::Scene, std::sync::Arc<std::sync::Mutex<(State, bool, Vec<&'static str>)>>) {
     let state = std::sync::Arc::new(std::sync::Mutex::new((State::Coming, false, Vec::new())));

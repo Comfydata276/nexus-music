@@ -421,6 +421,7 @@ fn an_album_that_arrived_asks_to_leave_and_a_song_goes_to_the_jam() {
             id: format!("song:recording:{}", scene::mbid(n).as_str()), title: format!("Rain {n}"), artist: "Brindle Hollow".into(), album_id: home.clone(), track: n as u32, duration: 200, ..Song::default()
         });
         let ids = songs.each_ref().map(|song| song.id.clone()).join(" ");
+        let list = format!("album:{home}");
         let albums = vec![crate::pages::CardData { kind: crate::pages::Kind::Album, id: home, title: "Cartography of Rain".into(), ..Default::default() }];
         crate::search::set_current(Some(crate::search::Index::new(crate::search::Library { songs: songs.to_vec(), albums, ..Default::default() })));
 
@@ -432,9 +433,12 @@ fn an_album_that_arrived_asks_to_leave_and_a_song_goes_to_the_jam() {
         ctl.play_arrived(&What::Song(scene::song(1, "Rain 1")));
         assert_eq!((server.presses(), asked(ctl), own(ctl)), (vec!["search Rain 1 Brindle Hollow".to_owned()], false, before));
 
+        // (Here it is that album's list, and shuffled only if that album is.)
+        ctl.playback.borrow_mut().shuffle = true;
         ctl.play_arrived(&What::Album(album));
         ctl.prompt_confirmed("");
         assert!(!ctl.in_a_jam() && server.is_let_go());
+        assert_eq!((ctl.playback.borrow().source.clone(), ctl.playback.borrow().shuffle), (list, false));
         assert_eq!(own(ctl), (ids, true));
         crate::search::set_current(None);
     });
