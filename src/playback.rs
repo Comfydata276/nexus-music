@@ -1120,7 +1120,11 @@ impl Controller {
             (settings.cache_ahead as usize, settings.cache_limit_mb as u64 * 1024 * 1024)
         };
         let Some(client) = self.client().filter(|_| limit > 0 && !self.is_offline()) else {
-            return self.fetch_ahead.want(Vec::new());
+            self.fetch_ahead.want(Vec::new());
+            if self.is_offline() {
+                self.redraw_queue_unavailable();
+            }
+            return;
         };
         let mut wanted = Vec::new();
         let mut in_use = HashSet::new();
@@ -2804,6 +2808,42 @@ impl Controller {
         let songs = pb.order.iter().skip(pb.cursor).filter_map(|&i| pb.queue.get(i)).map(|song| song.entry).collect();
         drop(pb);
         self.show_queue(songs, rows, ahead);
+    }
+
+    /// Updates each queue and up-next row's dimmed state in place where it has changed,
+    /// without rebuilding the models (for example when a kept song finishes arriving just
+    /// after Offline mode went on).
+    pub(crate) fn redraw_queue_unavailable(&self) {
+        if self.link_steering() {
+            return;
+        }
+        let offline = self.is_offline();
+        let states: Vec<(String, bool)> = {
+            let pb = self.playback.borrow();
+            pb.order
+                .iter()
+                .skip(pb.cursor + 1)
+                .take(QUEUE_ROWS)
+                .filter_map(|&i| pb.queue.get(i))
+                .map(|song| (song.id.clone(), crate::ids::not_in_library(song) || offline && !self.plays_offline(song)))
+                .collect()
+        };
+        let gap = self.ui.global::<ui::Player>().get_queue_gap();
+        for (place, (id, unavailable)) in states.iter().enumerate() {
+            let queue_row = if gap >= 0 && place >= gap as usize { place + 1 } else { place };
+            if let Some(mut track) = self.queue_model.row_data(queue_row) {
+                if track.id == id.as_str() && std::mem::replace(&mut track.unavailable, *unavailable) != *unavailable {
+                    self.queue_model.set_row_data(queue_row, track);
+                }
+            }
+            if place < UP_NEXT_ROWS {
+                if let Some(mut track) = self.up_next_model.row_data(place) {
+                    if track.id == id.as_str() && std::mem::replace(&mut track.unavailable, *unavailable) != *unavailable {
+                        self.up_next_model.set_row_data(place, track);
+                    }
+                }
+            }
+        }
     }
 
     /// Numbers the entries of the queue that have none (`Playback::stamp`), unless the queue is
