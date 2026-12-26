@@ -780,6 +780,10 @@ impl Controller {
         if self.link_play(&songs, selected, context, SourceList::from_route_key(&source)) {
             return;
         }
+        // The song that was pressed can't play: no other starts in its place, and what is here stays.
+        if asked == Asked::Song && songs.get(start).is_some_and(|song| self.cant_play_offline(song)) {
+            return self.not_while_offline();
+        }
         // Offline, only what's downloaded can play: skip the rest.
         let (songs, origins, start) = if self.is_offline() {
             let mut kept = Vec::new();
@@ -800,8 +804,7 @@ impl Controller {
         };
         if songs.is_empty() {
             if self.is_offline() {
-                diagnostics::fault(FaultPlace::Playback, FaultShape::Unavailable);
-                self.toast("That isn't downloaded, so it can't play while you're offline");
+                self.not_while_offline();
             }
             return;
         }
@@ -846,6 +849,11 @@ impl Controller {
         self.start_current(0.0);
         self.sync_transport();
         self.sync_page_shuffle();
+    }
+
+    fn not_while_offline(&self) {
+        diagnostics::fault(FaultPlace::Playback, FaultShape::Unavailable);
+        self.toast("That isn't downloaded, so it can't play while you're offline");
     }
 
     /// "Play first request": the song plays now, the other requests after it, and then what was
@@ -1095,6 +1103,11 @@ impl Controller {
             let (bitrate, kept_as) = stream_form(native, cap, song);
             self.song_cache.holds(&self.song_cache.file(&song.id, bitrate, &kept_as))
         })
+    }
+
+    /// There is no server to play it from, and it isn't here.
+    pub(crate) fn cant_play_offline(&self, song: &Song) -> bool {
+        self.is_offline() && !self.plays_offline(song)
     }
 
     /// Has the next few songs fetched ahead of time, so the music carries on if the
@@ -2354,9 +2367,11 @@ impl Controller {
     pub fn play_radio(self: &Rc<Self>, song: Song, search: &str) {
         let context = format!("{} radio", song.title);
         let from = journal::search_origin(search);
+        let refused = self.cant_play_offline(&song);
         self.play_songs_from_origin(vec![song], 0, &context, Asked::Song, from);
-        // (In a Jam it was for that: this PC's own queue is not added to.)
-        if !self.in_a_jam() {
+        // (In a Jam it was for that: this PC's own queue is not added to. Nor is it where the song
+        // didn't start.)
+        if !self.in_a_jam() && !refused {
             self.load_autoplay();
         }
     }
