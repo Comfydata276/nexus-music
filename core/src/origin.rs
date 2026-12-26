@@ -104,6 +104,16 @@ impl fmt::Display for Origin {
     }
 }
 
+/// Whether two HTTPS addresses share the same origin once normalised (lower-case host,
+/// default `:443`, optional trailing slash). Refuses anything that is not a valid HTTPS
+/// address, and keeps distinct hosts or distinct ports strictly different.
+pub fn same_origin(first: &str, second: &str) -> bool {
+    let (Ok(a), Ok(b)) = (Address::parse(first), Address::parse(second)) else {
+        return false;
+    };
+    a.origin() == b.origin()
+}
+
 #[derive(Clone, Eq, PartialEq)]
 pub struct Address {
     origin: Origin,
@@ -739,6 +749,63 @@ mod music_tests {
             assert!(base.request("ping", Some("x=#hidden")).is_err());
             assert!(base.request(&"a".repeat(MAX_ADDRESS_BYTES + 1), None).is_err());
             assert!(base.request("ping", Some(&"a".repeat(MAX_ADDRESS_BYTES + 1))).is_err());
+        }
+    }
+
+    #[test]
+    fn same_origin_normalises_host_case_default_port_and_trailing_slash() {
+        // Host letter case differs (would fail a raw prefix compare against place.wire()).
+        assert!(same_origin(
+            "https://Music.Example.ORG",
+            "https://music.example.org/api/image-proxy/abc?w=500"
+        ));
+        assert!(same_origin(
+            "https://Name-B.Example:8443",
+            "https://name-b.example:8443/api/image-proxy/abc?w=500"
+        ));
+        // Written-out default :443 differs from omitted port.
+        assert!(same_origin(
+            "https://music.example.org:443",
+            "https://music.example.org/api/image-proxy/abc?w=500"
+        ));
+        assert!(same_origin(
+            "https://music.example.org",
+            "https://music.example.org:443/api/image-proxy/abc?w=500"
+        ));
+        // Trailing slash at the end of the base address.
+        assert!(same_origin(
+            "https://music.example.org/",
+            "https://music.example.org/api/image-proxy/abc?w=500"
+        ));
+        assert!(same_origin(
+            "https://music.example.org:8443/",
+            "https://music.example.org:8443/api/image-proxy/abc?w=500"
+        ));
+        // Combined: scheme case, host case, explicit :443, and trailing slash.
+        assert!(same_origin(
+            "HTTPS://Music.Example.ORG:443/",
+            "https://music.example.org/api/image-proxy/abc?w=500"
+        ));
+    }
+
+    #[test]
+    fn same_origin_keeps_distinct_ports_hosts_and_non_https_separate() {
+        for (first, second) in [
+            // Different port (including :8443 vs implicit 443).
+            ("https://music.example.org:8443", "https://music.example.org/api/image-proxy/abc"),
+            ("https://music.example.org", "https://music.example.org:8443/api/image-proxy/abc"),
+            ("https://music.example.org:8443", "https://music.example.org:8444/api/image-proxy/abc"),
+            // Different host (including lookalike prefix host).
+            ("https://music.example.org", "https://other.example.org/api/image-proxy/abc"),
+            ("https://music.example.org", "https://music.example.org.evil.example/api/image-proxy/abc"),
+            ("https://music.example.org", "https://coverartarchive.org/release-group/1/front-500"),
+            // Non-HTTPS or missing scheme is always refused.
+            ("http://music.example.org", "https://music.example.org/api/image-proxy/abc"),
+            ("https://music.example.org", "http://music.example.org/api/image-proxy/abc"),
+            ("http://music.example.org", "http://music.example.org/api/image-proxy/abc"),
+            ("music.example.org", "https://music.example.org/api/image-proxy/abc"),
+        ] {
+            assert!(!same_origin(first, second), "{first:?} vs {second:?}");
         }
     }
 }

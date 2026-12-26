@@ -892,12 +892,16 @@ impl Client {
             let Some(place) = self.picture_at(&url, status, &places, size) else {
                 return Err(ApiError::Network("The picture is somewhere the app doesn't go.".into()));
             };
-            return if place.starts_with(&format!("{}/", self.inner.base)) { self.own_picture(&place) } else { self.outside_picture(&place) };
+            return if self.is_own_picture(&place) { self.own_picture(&place) } else { self.outside_picture(&place) };
         }
         if status == 404 {
             return Err(ApiError::Server { code: 70, message: "no picture".into() });
         }
         self.picture_in(&mut response, crate::covers::MOST_BYTES)
+    }
+
+    fn is_own_picture(&self, place: &str) -> bool {
+        nexus_core::origin::same_origin(&self.inner.base, place)
     }
 
     /// Where a cover's answer sends the app, if core's rule lets it go there: HTTPS, and nothing
@@ -1970,6 +1974,32 @@ mod tests {
         for nowhere in ["http://music.example.org/api/image-proxy/abc", "/rest/getSong?id=1", "http://pictures.example/a.jpg"] {
             assert_eq!(at(nowhere, 500), None, "{nowhere}");
         }
+    }
+
+    #[test]
+    fn own_picture_matches_origin_across_case_default_port_and_trailing_slash() {
+        for base in [
+            "https://Music.Example.ORG",
+            "https://music.example.org:443",
+            "https://music.example.org/",
+            "HTTPS://Music.Example.ORG:443/",
+        ] {
+            let client = Client::new(base, "someone", "secret");
+            let place = client
+                .picture_at(&client.cover_url("album:1", 500), 302, &[b"/api/image-proxy/abc?w=500"], 500)
+                .unwrap();
+            assert!(client.is_own_picture(&place), "{base} -> {place}");
+            assert!(!client.is_own_picture("https://coverartarchive.org/release-group/1/front-500"), "{base}");
+            assert!(!client.is_own_picture("https://music.example.org:8443/api/image-proxy/abc?w=500"), "{base}");
+            assert!(!client.is_own_picture("https://music.example.org.evil.example/api/image-proxy/abc?w=500"), "{base}");
+        }
+        let high_port = Client::new("https://Name-B.Example:8443/", "someone", "secret");
+        let place = high_port
+            .picture_at(&high_port.cover_url("album:1", 500), 302, &[b"/api/image-proxy/abc?w=500"], 500)
+            .unwrap();
+        assert!(high_port.is_own_picture(&place));
+        assert!(!high_port.is_own_picture("https://name-b.example/api/image-proxy/abc?w=500"));
+        assert!(!high_port.is_own_picture("https://name-b.example:8444/api/image-proxy/abc?w=500"));
     }
 
     /// The server's own picture is asked for with nothing of the sign-in. None is one request
