@@ -45,7 +45,8 @@ class Reader(unittest.TestCase):
         self.workspace(PASS)
         (self.run_dir / "harness.runs").write_text("1")
         (self.run_dir / "harness.log").write_text(
-            f"the live device at random: 2 runs of 300 steps, no failure\n{PASS}; finished in 0.1s\n")
+            "the live device at random: 2 runs of 300 steps, no failure\nwith devices that sleep: 2 more, no failure\n"
+            f"{PASS}; finished in 0.1s\n")
 
     def workspace(self, text):
         (self.run_dir / "workspace.log").write_text(text)

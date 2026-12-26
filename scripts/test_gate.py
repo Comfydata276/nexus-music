@@ -102,18 +102,22 @@ case "$step:$how" in
     echo "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1499 filtered out; finished in 0.0s" ;;
   harness:missing-summary|harness:cut-summary)
     echo "the live device at random: 40000 runs of 300 steps, no failure"
+    echo "with devices that sleep: 20000 more, no failure"
     if [ "$how" = cut-summary ]; then printf "test result: ok. 1 passed; 0 failed; 0 ignored;"; fi ;;
-  harness:interleaved|harness:interleaved-short)
-    # Captured from the Windows gate on 8bb4d8a7428a.
-    total=40000
+  harness:interleaved|harness:interleaved-short|harness:interleaved-short-asleep|harness:interleaved-none-asleep)
+    # Captured from the Windows gate on 8bb4d8a7428a; the line about devices that sleep came later.
+    total=40000 asleep=20000
     if [ "$how" = interleaved-short ]; then total=39999; fi
+    if [ "$how" = interleaved-short-asleep ]; then asleep=19999; fi
     echo "test result: okthe live device at random: $total runs of 300 steps, no failure"
     echo "H2 source Pause after a timed-out Give: 0 runs"
+    [ "$how" = interleaved-none-asleep ] || echo "with devices that sleep: $asleep more, no failure"
     echo ". 1 passed; 0 failed; 0 ignored; 0 measured; 1836 filtered out; finished in 166.48s" ;;
   harness:pass|harness:short|harness:lie)
     echo "    Finished \`harness\` profile [optimized] target(s) in 1m 05s"
     total=$(( 2 * runs )); [ "$how" = short ] && total=$(( runs + 300 ))
     [ "$how" = lie ] || echo "the live device at random: $total runs of 300 steps, no failure"
+    [ "$how" = lie ] || echo "with devices that sleep: $runs more, no failure"
     echo "test link::device::live::harness::the_live_device_in_one_host_mode_at_random_long ... ok"
     echo "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1498 filtered out; finished in 151.20s" ;;
   harness:fail)
@@ -292,7 +296,7 @@ class FullGate(Gate):
         self.assertIn("1873 passed, 0 failed, 2 ignored", out)
         self.assertIn("2 tests of the release scripts", out)
         self.assertNotIn("SKIPPED", out)
-        self.assertIn("40000 of 40000 runs, compile 1m05s, runs 2m31s", out)
+        self.assertIn("40000 of 40000 runs, compile 1m05s, runs 2m31s, 20000 of 20000 with devices that sleep", out)
         r = self.receipt()
         self.assertEqual((r["repo"], r["commit"], r["mode"], r["verdict"]), ("windows", self.commit, "full", "PASS"))
         self.assertEqual({k: v for k, v in r.items() if "server" in k}, {"server.suite": "not-needed"})
@@ -332,11 +336,11 @@ class FullGate(Gate):
         self.scenario(harness="interleaved")
         rc, out, err = self.gate()
         self.assertEqual(rc, 0, out + err)
-        self.assertIn("40000 of 40000 runs, runs 2m46s", out)
+        self.assertIn("40000 of 40000 runs, runs 2m46s, 20000 of 20000 with devices that sleep", out)
         self.assertEqual(self.receipt()["verdict"], "PASS")
 
     def test_harness_requires_both_the_full_count_and_a_complete_result(self):
-        for how in ("missing-summary", "cut-summary", "interleaved-short"):
+        for how in ("missing-summary", "cut-summary", "interleaved-short", "interleaved-short-asleep", "interleaved-none-asleep"):
             with self.subTest(how=how):
                 self.scenario(harness=how)
                 rc, out, _ = self.gate()
@@ -613,6 +617,7 @@ class Rounds(Gate):
         self.assertEqual(rc, 0, out + err)
         self.assertTrue(out.startswith("GATE PASSED  round gate (press_tests,link::host), windows"), out)
         self.assertIn("4000 of 4000 runs", out)
+        self.assertIn("2000 of 2000 with devices that sleep", out)
         calls = self.calls()
         self.assertEqual(calls[0], "cargo test --locked --workspace --no-fail-fast -- press_tests link::host")
         self.assertEqual(calls[1], "cargo test --locked --workspace --no-fail-fast")

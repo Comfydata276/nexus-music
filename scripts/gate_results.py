@@ -96,23 +96,30 @@ def judge(name, rc, secs, run, meta):
         if name == "server":
             detail = "server suite: " + detail
     elif name == "harness":
-        want = 2 * int(read(os.path.join(run, "harness.runs")).strip() or 0)
+        runs = int(read(os.path.join(run, "harness.runs")).strip() or 0)
+        # Two and three devices, each that often; then again half as often (rounded up) with
+        # devices that sleep. Out of time, the harness ends either part early without a failure.
+        want, want_asleep = 2 * runs, 2 * ((runs + 1) // 2)
         report = r"the live device at random: (\d+) runs of (\d+) steps, no failure"
-        m = re.search(report, log)
-        got = int(m.group(1)) if m else 0
+        asleep = r"with devices that sleep: (\d+) more, no failure"
+        m, n = re.search(report, log), re.search(asleep, log)
+        got, got_asleep = int(m.group(1)) if m else 0, int(n.group(1)) if n else 0
         built = re.search(r"Finished `harness` profile .* in ([\dm. ]+s)\s*$", log, re.M)
-        # The two stderr reports can land inside libtest's stdout result, even mid-word.
+        # The harness's own lines can land inside libtest's result, even mid-word.
         # Remove just those lines and their newlines before checking the complete result.
-        results = re.sub(rf"(?:{report}|H2 source Pause after a timed-out Give: \d+ runs)\n", "", log)
+        results = re.sub(rf"(?:{report}|H2 source Pause after a timed-out Give: \d+ runs|{asleep}|with devices that sleep:)\n", "", log)
         ran = re.search(r"^test result: ok\. 1 passed;.* finished in ([\d.]+)s", results, re.M)
         detail = f"{got} of {want} runs"
         if built:
             detail += f", compile {minutes(cargo_seconds(built.group(1)) or 0)}"
         if ran:
             detail += f", runs {minutes(float(ran.group(1)))}"
-        if result == "passed" and (got != want or want == 0 or not ran):
+        detail += f", {got_asleep} of {want_asleep} with devices that sleep"
+        if result == "passed" and (got != want or got_asleep != want_asleep or want == 0 or not ran):
             result = "FAILED"
-            notes.append(f"the harness reported {got} runs, not the {want} asked for")
+            notes.append(f"the harness reported {got} runs and {got_asleep} with devices that sleep, "
+                         f"not the {want} and {want_asleep} asked for" if (got, got_asleep) != (want, want_asleep) or want == 0
+                         else "the harness reported every run, but its test has no complete result")
         if rc != 0 and not timed_out:
             fail = re.search(r"panicked at .*\n(.+)", log)
             seed = re.search(r"(\d+ devices, seed \d+)", log)

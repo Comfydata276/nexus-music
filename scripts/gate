@@ -24,7 +24,8 @@
 #              against, or none); lead-merge takes that run instead of running the suite again
 #   msvc       scripts/dx cargo xwin check --release --locked --target x86_64-pc-windows-msvc
 #   harness    the randomized one-host harness, 40,000 runs of 300 steps (20,000 for each of two
-#              and three devices), built with [profile.harness]; it must report every run.
+#              and three devices) and 20,000 more with devices that sleep, built with
+#              [profile.harness]; it must report every run.
 #              Up to four workers, or one with NEXUS_HARNESS_SERIAL=1
 #   release    the release scripts' own tests (I1b: scripts/test_release*.py, scripts/release and
 #              scripts/release-beta run against stand-ins, never GitHub); release-beta's checks
