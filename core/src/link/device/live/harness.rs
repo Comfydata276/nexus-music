@@ -273,9 +273,30 @@ struct Sock {
     stuck: bool,
     /// The claim taken back before it was granted: not said until the next report (L28).
     taken_back: Rc<Cell<Option<Act>>>,
+    /// The newest word's number and `seen`, if it names another device that has not gone away.
+    elsewhere: Option<(u64, u64)>,
+    /// The last report granted did not say that a start that gives way sounds, for the line had
+    /// read the word that stops it (L28).
+    withheld: bool,
 }
 
 impl Sock {
+    fn claim_out(&self, act: Act) -> Option<u64> {
+        self.granted.as_ref()
+            .filter(|grant| grant.sound.act == Some(act) && (grant.sound.sounding || grant.sound.holding))
+            .map(|grant| grant.sound.seq)
+            .or_else(|| self.claims.iter().find(|(known, _)| *known == act).map(|(_, seq)| *seq))
+    }
+
+    /// As the line client's `start_gives_way`.
+    fn start_gives_way(&self, report: &State) -> bool {
+        let (Some(act), Some(way), Some((n, seen))) =
+            (report.held_claim(), report.gives_way.filter(|way| way.line == self.id), self.elsewhere)
+        else { return false };
+        n > way.under && self.claim_out(act).is_none()
+            && way.before.and_then(|before| self.claim_out(before)).is_none_or(|claim| seen >= claim)
+    }
+
     /// As the line client's `note_claim` (C32): a claim held unwritten is anchored when it
     /// first becomes owed while judging; another claim, or none, ends the old anchor.
     fn note_claim(&mut self, now: u64, claim: Option<Act>) {
@@ -1171,6 +1192,7 @@ impl World {
             if let Some(sock) = dev.sock.as_mut() {
                 sock.owed = true;
                 sock.taken_back.set(None);
+                sock.withheld = false;
                 if sock.judging {
                     sock.owed_since.get_or_insert(now);
                     sock.note_claim(now, state.held_claim());
@@ -1208,7 +1230,7 @@ impl World {
         bytes[15] = 0xA0 + i as u8;
         self.devs[i].sock = Some(Sock {
             id, place: PlaceId::from_bytes(bytes), judge, ready: false, judging: false, owed: true, owed_since: None, first_recovery_due: None, granted: None, seq: 0, claims: Vec::new(), up: VecDeque::new(), slot: None, down: None,
-            hold_from: None, stuck: false, taken_back: Rc::default(),
+            hold_from: None, stuck: false, taken_back: Rc::default(), elsewhere: None, withheld: false,
         });
         let device = self.devs[i].place.device;
         self.judge(Happened::Opened { line: judge, device, session: SessionId::new(100 + i as u64).unwrap() });
@@ -1362,11 +1384,12 @@ impl World {
         let rival_retirements = self.devs[i].rival_retirements;
         let now = self.now;
         let record = self.devs[i].sock.as_ref().map(|sock| {
-            (sock.id, sock.claims.clone(), sock.owed && sock.judging, sock.hold_from, sock.seq, sock.granted.clone(), sock.taken_back.clone())
+            (sock.id, sock.claims.clone(), sock.owed && sock.judging, sock.hold_from, sock.seq, sock.granted.clone(), sock.taken_back.clone(),
+                sock.withheld)
         });
         move |line, act, hold| record.as_ref()
             .filter(|(id, ..)| *id == line)
-            .and_then(|(_, claims, owed, from, seq, granted, taken_back)| {
+            .and_then(|(_, claims, owed, from, seq, granted, taken_back, withheld)| {
                 if hold == ClaimHold::GiveWay {
                     return rival_retirements.give_way(act);
                 }
@@ -1376,6 +1399,7 @@ impl World {
                         .filter(|grant| grant.sound.act == Some(act) && (grant.sound.sounding || grant.sound.holding))
                         .map(|grant| grant.sound.seq)
                         .or_else(|| claims.iter().find(|(known, _)| *known == act).map(|(_, seq)| *seq));
+                    let waiting = waiting || *withheld && pending == Some(act);
                     return match out {
                         Some(_) if waiting => Some(seq + 1),
                         None if waiting || taken_back.get() == Some(act) => {
@@ -1967,7 +1991,9 @@ impl World {
                 sock.owed = false;
                 sock.seq += 1;
                 let mut sound = dev.policy.frame(sock.seq, clock);
-                if sound.act.is_some() && sound.act == sock.taken_back.get() {
+                let taken_back = sound.act.is_some() && sound.act == sock.taken_back.get();
+                sock.withheld = !taken_back && !sound.leaving && sock.start_gives_way(&dev.policy);
+                if taken_back || sock.withheld {
                     (sound.sounding, sound.holding) = (false, false);
                 }
                 sock.granted = Some(GrantedReport {
@@ -1999,7 +2025,8 @@ impl World {
             DeliverWord(i) => {
                 let clock = self.clock(i);
                 let dev = &mut self.devs[i];
-                let held = dev.policy.held_claim();
+                let policy = dev.policy;
+                let held = policy.held_claim();
                 let sounding = dev.player.sounding;
                 let me = dev.place.device;
                 let Some(sock) = dev.sock.as_mut().filter(|sock| sock.ready) else { return Ok(()) };
@@ -2025,6 +2052,12 @@ impl World {
                         grant.sound.act != Some(act) || !(grant.sound.sounding || grant.sound.holding) || word.seen >= grant.sound.seq
                     })
                     && sock.claims.iter().any(|(known, seq)| *known == act && word.seen >= *seq));
+                sock.elsewhere = (other.is_some() && !word.away).then_some((word.n, word.seen));
+                if sock.withheld && !sock.start_gives_way(&policy) {
+                    (sock.withheld, sock.owed) = (false, true);
+                    sock.owed_since.get_or_insert(now);
+                    sock.note_claim(now, held);
+                }
                 dev.rival_retirements.word(other.is_some(), covers);
                 if let Some(host) = other.filter(|_| seen_claim) {
                     self.devs[i].beaten_by = Some(host);

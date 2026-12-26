@@ -69,6 +69,21 @@ pub struct LineReport {
     /// Use Android `elapsedRealtime` or Windows `GetTickCount64`. Use `None`
     /// if the boot or clock cannot be established, including a restored sample.
     pub started_at_ms: Option<u64>,
+    /// A start carried out for another device, which gives way to the news that somebody else
+    /// has the music (L28). Hand it over as the link gave it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gives_way: Option<LineGivesWay>,
+}
+
+/// The news a start gives way to: a word of this line, newer than `under`, which has seen the
+/// claim of `before`. On any other line the start argues its case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LineGivesWay {
+    pub line: LineId,
+    pub under: u64,
+    #[serde(deserialize_with = "read_activation")]
+    pub before: Option<line::Act>,
 }
 
 impl LineReport {
@@ -414,6 +429,11 @@ struct HostSocket {
     /// The claim taken back before its report was granted ([`ClaimHold::TakeBack`]): not said
     /// until the player's next report, which is on its way (L28).
     taken_back: TakenBack,
+    /// The newest word's number and `seen`, if it names another device that has not gone away.
+    elsewhere: Option<(u64, u64)>,
+    /// The report last granted said, of a start that gives way, that it does not sound: the line
+    /// had read the word that stops it, and the player has yet to come to that word (L28).
+    withheld: bool,
 }
 
 /// An activation, or none (0, which no activation is), that a look at the client can note. The
@@ -445,6 +465,8 @@ impl HostSocket {
             closing: None,
             hold_from: None,
             taken_back: TakenBack::default(),
+            elsewhere: None,
+            withheld: false,
         }
     }
 
@@ -486,6 +508,12 @@ impl HostSocket {
     fn latest_claim(&self, act: line::Act) -> Option<u64> {
         self.unseen.iter().rev().find(|report| report.written && report.claim == Some(act))
             .map(|report| report.ticket.seq).or_else(|| self.seen_claims.get(&act).copied())
+    }
+
+    /// The number the claim of `act` went out under, or is on its way out under.
+    fn claim_out(&self, act: line::Act) -> Option<u64> {
+        self.unfinished().rev().find(|report| report.claim == Some(act)).map(|report| report.ticket.seq)
+            .or_else(|| self.latest_claim(act))
     }
 
     fn covers_claim(&self, act: line::Act, seen: u64) -> bool {
@@ -939,6 +967,7 @@ impl LiveLine {
         let at = self.at_ms;
         if let Some(host) = self.host_mut() {
             host.taken_back.set(None);
+            host.withheld = false;
             host.owe(at);
             host.note_claim(at, report.held_claim());
         }
@@ -1281,6 +1310,7 @@ impl Client {
         let current = self.active_origin().map(|origin| self.epoch(origin));
         let confirmed = self.active_confirmed();
         let offers_jams = self.offers_jams();
+        let gives_way = self.start_gives_way();
         // (Given back whatever comes of it: the Jam asks again.)
         let jam = self.line.jam.take_if(|jam| jam.offered && jam.permit == permit).is_some();
         let policy = self.line.policy.as_ref()?;
@@ -1298,7 +1328,11 @@ impl Client {
                 let mut report = policy.report?;
                 let owed_since = host.owed_since?;
                 report.leaving = policy.leaving(at_ms);
-                if report.act.is_some() && report.act == host.taken_back.get() {
+                let taken_back = report.act.is_some() && report.act == host.taken_back.get();
+                // The permit was asked for whatever is true when it is used. The player may have
+                // sounded since, and the line may have read the word that stops it (L28).
+                let withheld = gives_way && !taken_back && !report.leaving;
+                if taken_back || withheld {
                     (report.sounding, report.holding) = (false, false);
                 }
                 let eligible_until = policy.until?;
@@ -1312,6 +1346,7 @@ impl Client {
                 let body = ClientFrame::Sound(report.sound(ticket.seq, age_at)).encode().ok()?;
                 let text = std::str::from_utf8(body.bytes()).ok()?;
                 host.owed_since = None;
+                host.withheld = withheld;
                 let hold_from = host.hold_from.take();
                 self.line.next_report_at = at_ms.saturating_add(REPORT_SPACING_MS);
                 let claim = report.act.filter(|_| report.sounding || report.holding);
@@ -1422,10 +1457,8 @@ impl Client {
     /// unwritten: the writer asks for its text under the same lock, so it can't send the claim
     /// between this answer and the player's next report.
     fn take_back(&self, host: &HostSocket, act: line::Act) -> Option<u64> {
-        let out = host.unfinished().rev().find(|report| report.claim == Some(act)).map(|report| report.ticket.seq)
-            .or_else(|| host.latest_claim(act));
-        let waiting = host.report_unwritten() && self.owed_claims(act);
-        match out {
+        let waiting = (host.report_unwritten() || host.withheld) && self.owed_claims(act);
+        match host.claim_out(act) {
             Some(_) if waiting => Some(host.seq.saturating_add(1)),
             // Asked again before the next report, it is the same answer: a stop the player
             // declined is tried again later.
@@ -1434,6 +1467,39 @@ impl Client {
                 Some(0)
             }
             out => out,
+        }
+    }
+
+    /// The report the line holds claims a start that gives way, none of whose claims is out, and
+    /// the newest word is one that stops it (the rule's `due`, asked of the line's newest word:
+    /// the player comes to that word later).
+    fn start_gives_way(&self) -> bool {
+        let claimed = || {
+            let conn = self.line.connection.as_ref()?;
+            let host = conn.host.as_ref()?;
+            let report = self.line.policy.as_ref()?.report?;
+            let way = report.gives_way.filter(|way| way.line == conn.id)?;
+            let (n, seen) = host.elsewhere.filter(|(n, _)| *n > way.under)?;
+            let unclaimed = host.claim_out(report.held_claim()?).is_none();
+            Some(unclaimed && way.before.and_then(|act| self.line_claim_for_stop(conn.id, act, ClaimHold::UntilWritten))
+                .is_none_or(|claim| seen >= claim))
+        };
+        claimed().unwrap_or(false)
+    }
+
+    /// After a word: a claim withheld for the word before it, which this one does not stop, is
+    /// owed again. (The player goes on, and somebody must be told.)
+    fn claim_again(&mut self) {
+        let withheld = self.line.connection.as_ref().and_then(|conn| conn.host.as_ref()).is_some_and(|host| host.withheld);
+        if !withheld || self.start_gives_way() {
+            return;
+        }
+        let at = self.line.at_ms;
+        let claim = self.line.policy.as_ref().and_then(|policy| policy.report).and_then(|report| report.held_claim());
+        if let Some(host) = self.line.host_mut() {
+            host.withheld = false;
+            host.owe(at);
+            host.note_claim(at, claim);
         }
     }
 
@@ -1815,8 +1881,11 @@ impl Client {
                 }
                 host.acknowledge(word.seen);
                 let covered = claim.is_some_and(|act| host.covers_claim(act, word.seen));
-                self.line.rival_retirements.word(word.device.is_some_and(|host| host != *device), covered);
+                let elsewhere = word.device.is_some_and(|host| host != *device);
+                host.elsewhere = (elsewhere && !word.away).then_some((word.n, word.seen));
+                self.line.rival_retirements.word(elsewhere, covered);
                 update.effects.push(LineEffect::Host(HostLineEffect::Word { line: id, word }));
+                self.claim_again();
             }
             ServerFrame::Places(new) => {
                 if new.places.find(*place).is_none_or(|own| own.device != *device) {

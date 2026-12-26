@@ -148,7 +148,7 @@ pub use app_calls::{AppResult, AppScope, AppSession, app_room_wait_ms};
 mod live_line;
 pub use live_line::{
     HostLineEffect, HostLineEvent, LineCursors, LineEffect, LineEvent, LineId, LineJudging, LineOpening, LinePage, LinePermit,
-    LineReport, LineReportWrite, LineSend, LineStatus, LineUpdate, ConnectReason, ConnectShows, CONNECT_HOLD_MS, LineRefusal,
+    LineGivesWay, LineReport, LineReportWrite, LineSend, LineStatus, LineUpdate, ConnectReason, ConnectShows, CONNECT_HOLD_MS, LineRefusal,
 };
 mod machine;
 mod confirmation;

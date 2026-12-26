@@ -818,6 +818,57 @@ fn an_old_press_does_not_claim_past_a_word_the_window_has_yet_to_read() {
     }
 }
 
+/// The claim withheld for one word is said after all when another word follows, before the
+/// window has come to the first, and that one stops nothing: nobody has the music, or the other
+/// device has gone away. The PC plays on, and everybody is told.
+#[test]
+fn a_withheld_claim_is_said_after_a_word_that_stops_nothing() {
+    let nobody = named(6, 3, None);
+    let away = line::Word { away: true, ..named(6, 3, Some((PHONE, 7))) };
+    for after in [nobody, away] {
+        let mut old = OldPress::carried_out();
+        let quiet = old.quiet;
+        let news = named(4, 2, Some((PHONE, 7)));
+        old.read(505, &news);
+        old.rule.sounding(true);
+        old.hand_over(512);
+        assert_eq!(old.said(quiet, 513), (Some(2), false));
+        host_event(&mut old.client, 514, HostLineEvent::Written { permit: quiet });
+        // The phone has the music as before: nothing to add.
+        assert!(sends(&old.read(530, &named(5, 3, Some((PHONE, 7))))).is_empty());
+        let again = send(&old.read(700, &after));
+        assert_eq!(old.said(again, 700), (Some(2), true), "{after:?}");
+        old.applied(710, news);
+        old.applied(711, after);
+        assert_eq!(old.turn(), None, "it plays on");
+    }
+}
+
+/// What it costs a person at the PC: nothing. A press on the PC itself, after the phone and over
+/// the old Play, is said at once. So is a start carried out under a line that has gone since:
+/// the words of the new one are numbered afresh.
+#[test]
+fn only_a_start_carried_out_on_this_line_gives_way_to_it() {
+    let mut old = OldPress::carried_out();
+    old.read(505, &named(4, 2, Some((PHONE, 7))));
+    old.rule.activate(line::Act::new(3).unwrap(), 510, false, false);
+    old.rule.sounding(true);
+    old.hand_over(512);
+    let quiet = old.quiet;
+    assert_eq!(old.said(quiet, 513), (Some(3), true));
+
+    let mut old = OldPress::carried_out();
+    old.read(505, &named(4, 2, Some((PHONE, 7))));
+    old.rule.sounding(true);
+    let mut state = old.rule.report(512).expect("the claim");
+    let way = state.gives_way.as_mut().expect("it gives way");
+    assert_eq!((way.line, way.under, way.before), (old.line, 3, line::Act::new(1)));
+    way.line.line_generation += 1;
+    report(&mut old.client, old.scope, 512, state);
+    let quiet = old.quiet;
+    assert_eq!(old.said(quiet, 513), (Some(2), true));
+}
+
 /// C32 (the C31 round 2 review's LATER 3 a): the owed claim's hold is two seconds from when
 /// the claim became owed; a word, and a second word, during it do not restart it.
 #[test]

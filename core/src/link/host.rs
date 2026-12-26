@@ -21,7 +21,10 @@
 //! its claim is written, the first word that names somebody else stops it, before anybody has
 //! been told of it. (A claim handed to the line waits there for up to 100 ms, and the player can
 //! sound before the news behind the press has been read: the line is asked to take it back, and
-//! does so only if it has not begun to write it.) Once the claim is out the ordinary rule holds,
+//! does so only if it has not begun to write it. The line reads a word before the player does.
+//! From then on it does not write such a claim, and says that the start is not sounding, until
+//! the player has come to the word, or another word follows that does not stop the start. So
+//! each report carries what its start gives way to.) Once the claim is out the ordinary rule holds,
 //! since the judge may have given this device the music by then, and a stop would leave both
 //! silent. For the same reason the word must have seen the last claim this device handed to its
 //! line for the start before: one still on its way may yet win. Only that last one is remembered.
@@ -37,14 +40,14 @@
 //!
 //! What is left: a device that wakes, carries the press out and claims it before the other has
 //! sounded still takes the music, as b5 says; and so does one whose claim is written at once,
-//! before the news is read: a player that sounds with no gap, on a line that has written no
-//! report for 100 ms.
+//! before the line has read the news: a player that sounds with no gap, on a line that has
+//! written no report for 100 ms.
 
 use std::collections::VecDeque;
 
 use crate::nexus::{
     account::DeviceId,
-    client::{HostLineEffect, LineId, LineJudging, LineReport},
+    client::{HostLineEffect, LineGivesWay, LineId, LineJudging, LineReport},
     line::{Act, Sound, Word},
 };
 
@@ -156,6 +159,7 @@ pub enum ClaimHold {
     GiveWay,
     /// Take back the claim of a start that gives way (L28). Zero: the line held it, had not
     /// begun to write it, and will not: until the next report it says the start is not sounding.
+    /// (Or it had read the word itself, before the player, and has said so already.)
     /// A number: it is out, or on its way out, under that number. None: the line knows of none
     /// (a report still on its way to it), and nothing was done. Asked last, by a stop that
     /// follows from zero; asked again before the next report, it is zero again.
@@ -751,8 +755,10 @@ impl Rule {
                 deliberate: play.deliberate,
                 leaving: self.leave,
                 started_at_ms: Some(play.started_ms),
+                gives_way: play.gives_way.zip(self.line())
+                    .map(|(way, line)| LineGivesWay { line, under: way.under, before: way.before }),
             },
-            None => State { act: None, sounding: false, holding: false, car: self.car.in_car, deliberate: false, leaving: self.leave, started_at_ms: None },
+            None => State { car: self.car.in_car, leaving: self.leave, ..State::default() },
         }
     }
 

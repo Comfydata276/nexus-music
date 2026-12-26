@@ -117,9 +117,26 @@ struct Line {
     /// When the first claim of the unwritten stretch became owed once the socket judged (C32,
     /// C34: the owed claim's hold is measured from then, as the line client's).
     hold_from: Option<Time>,
+    /// The report last granted did not say that a start that gives way sounds, for the line had
+    /// read the word that stops it (L28).
+    withheld: bool,
 }
 
 impl Line {
+    fn claim_out(&self, act: Act) -> Option<u64> {
+        self.granted.as_ref().filter(|grant| grant.sound.act == Some(act) && (grant.sound.sounding || grant.sound.holding))
+            .map(|grant| grant.sound.seq).or_else(|| written_claim(self, act))
+    }
+
+    /// As the line client's `start_gives_way`: asked when the writer takes its permit.
+    fn start_gives_way(&self, report: &State, me: DeviceId) -> bool {
+        let (Some(act), Some(way), Some(word)) =
+            (report.held_claim(), report.gives_way.filter(|way| way.line == client_line(self.id)), self.newest.as_ref())
+        else { return false };
+        word.device.is_some_and(|host| host != me) && !word.away && word.n > way.under && self.claim_out(act).is_none()
+            && way.before.and_then(|before| self.claim_out(before)).is_none_or(|claim| word.seen >= claim)
+    }
+
     /// As the line client's `note_claim` (C32, C34): the first claim of the unwritten stretch.
     fn note_claim(&mut self, now: Time, claim: Option<Act>) {
         if claim.is_some() && self.hold_from.is_none() {
@@ -228,10 +245,8 @@ fn latest_claim(device: &Device, now: Time, line: client::LineId, act: Act, hold
     if hold == ClaimHold::TakeBack {
         // The report after a stop replaces the claim in the same step here, so there is nothing
         // to remember. (The harness lets the writer come between.)
-        let out = current.granted.as_ref()
-            .filter(|grant| grant.sound.act == Some(act) && (grant.sound.sounding || grant.sound.holding))
-            .map(|grant| grant.sound.seq).or_else(|| written_claim(current, act));
-        if !current.owed || current.newest.is_none() || device.policy.held_claim() != Some(act) {
+        let out = current.claim_out(act);
+        if !(current.owed || current.withheld) || current.newest.is_none() || device.policy.held_claim() != Some(act) {
             return out;
         }
         return Some(out.map_or(0, |_| current.seq + 1));
@@ -338,6 +353,7 @@ impl World {
         device.rival_retirements.activation(state.act);
         if let Some(line) = device.line.as_mut() {
             line.owed = true;
+            line.withheld = false;
             if line.newest.is_some() {
                 line.note_claim(now, state.held_claim());
             }
@@ -362,6 +378,10 @@ impl World {
         line.seq += 1;
         let state = device.policy;
         let mut sound = state.frame(line.seq, now as u64);
+        line.withheld = !state.leaving && line.start_gives_way(&state, device_id(i));
+        if line.withheld {
+            (sound.sounding, sound.holding) = (false, false);
+        }
         if unknown {
             sound.age_ms = None;
         }
@@ -453,7 +473,7 @@ impl World {
         self.next_line += 1;
         let id = LineId(self.next_line);
         self.devices[i].left = false;
-        self.devices[i].line = Some(Line { id, seq: 0, granted: None, first_recovery_due: None, owed: true, claims: Vec::new(), outbox: VecDeque::new(), slot: None, wire: None, newest: None, hold_from: None });
+        self.devices[i].line = Some(Line { id, seq: 0, granted: None, first_recovery_due: None, owed: true, claims: Vec::new(), outbox: VecDeque::new(), slot: None, wire: None, newest: None, hold_from: None, withheld: false });
         let now = self.now;
         self.devices[i].rule.heard(Heard::Ready(client_line(id)), now as u64);
         self.judge(Happened::Opened { line: id, device: device_id(i), session: session(i) });
@@ -500,6 +520,10 @@ impl World {
             line.first_recovery_due = None;
         }
         line.newest = Some(word.clone());
+        if line.withheld && !line.start_gives_way(&device.policy, device_id(i)) {
+            (line.withheld, line.owed) = (false, true);
+            line.note_claim(self.now, device.policy.held_claim());
+        }
         let heard = Heard::Word { line: client_line(line.id), word };
         let now = self.now;
         device.rule.heard(heard, now as u64);
