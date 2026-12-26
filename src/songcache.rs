@@ -67,6 +67,12 @@ impl SongCache {
         path.file_name().is_some_and(|name| names.contains(name))
     }
 
+    /// Drops the cached folder listing so the next `holds` reads disk immediately.
+    #[cfg(test)]
+    pub(crate) fn forget_listing(&self) {
+        *self.listed.lock().unwrap_or_else(|stuck| stuck.into_inner()) = None;
+    }
+
     /// Where a song is (or would be) kept. `bitrate` is 0 for the file as the server has it,
     /// otherwise the rate it was converted to: the two are different files.
     pub fn file(&self, song: &str, bitrate: u32, suffix: &str) -> PathBuf {

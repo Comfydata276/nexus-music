@@ -4678,8 +4678,10 @@ mod tests {
             let (kept, _) = ctl.kept_file(&ctl.playback.borrow(), song);
             std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
             std::fs::write(&kept, b"music").unwrap();
-            assert!(ctl.plays_offline(song));
         }
+        ctl.song_cache.forget_listing();
+        assert!(ctl.plays_offline(&five));
+        assert!(ctl.plays_offline(&two));
         assert!(!ctl.plays_offline(&three));
 
         // The next keep_ahead tick updates the dimmed state in place without moving the cursor.
