@@ -139,18 +139,19 @@ jobs:
           $env:NEXUS_MUSIC_HOME = $homeDir
           $env:SLINT_BACKEND = 'winit-software'
           $env:NEXUS_TEST_QUIT_FILE = $quitFile
+          $env:NEXUS_TEST_LIVE_LINE = '0'
           $env:HTTPS_PROXY = 'http://127.0.0.1:9'
           $env:HTTP_PROXY = 'http://127.0.0.1:9'
           $env:ALL_PROXY = 'http://127.0.0.1:9'
 
-          $proc = Start-Process -FilePath $exe -PassThru -RedirectStandardOutput $outLog -RedirectStandardError $errLog
+          $proc = Start-Process -FilePath $exe -NoNewWindow -PassThru -RedirectStandardOutput $outLog -RedirectStandardError $errLog
           try {
             $hwnd = [IntPtr]::Zero
             $deadline = [DateTime]::UtcNow.AddSeconds(10)
             while ([DateTime]::UtcNow -lt $deadline) {
               if ($proc.HasExited) { break }
               $proc.Refresh()
-              if ($proc.MainWindowHandle -ne [IntPtr]::Zero) {
+              if ($proc.MainWindowHandle -ne [IntPtr]::Zero -and $proc.MainWindowTitle -eq 'Nexus Music') {
                 $hwnd = $proc.MainWindowHandle
                 break
               }
@@ -163,6 +164,7 @@ jobs:
             $alive = -not $proc.HasExited
             $title = $proc.MainWindowTitle
             Write-Host "smoke: alive=$alive hwnd=$hwnd title='$title'"
+            Write-Host "smoke: note=runner Credential Manager may hold a test sign-in from cargo test (not a clean first-start check)"
 
             if (-not $alive) {
               $proc.WaitForExit()
@@ -170,10 +172,10 @@ jobs:
               Write-Host "smoke: exited early exit_code=$code"
               if (Test-Path $errLog) { Write-Host "stderr:`n$(Get-Content -Raw $errLog)" }
               if (Test-Path $outLog) { Write-Host "stdout:`n$(Get-Content -Raw $outLog)" }
-              throw "App exited before showing a window (exit_code=$code); runner may have no desktop or startup failed."
+              throw "App exited before showing a window titled 'Nexus Music' (exit_code=$code); runner may have no desktop or startup failed."
             }
             if ($hwnd -eq [IntPtr]::Zero) {
-              throw "Runner has no desktop to make a window on (alive=True, MainWindowHandle=0 after 10 s)."
+              throw "No window titled 'Nexus Music' was found after 10 s (alive=True, hwnd=$($proc.MainWindowHandle), title='$title'); runner may have no desktop to make a window on."
             }
 
             [System.IO.File]::WriteAllText($quitFile, 'quit')
