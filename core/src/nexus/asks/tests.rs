@@ -310,7 +310,7 @@ fn what_aurrals_own_states_mean() {
     assert!(!some.open());
     assert_eq!((song_state("new", false), album_state("new", &some, None)), (None, None));
     for state in [State::Asked, State::Waiting, State::Coming, State::Check, State::Part, State::NotOut, State::Here, State::Failed, State::TakenBack] {
-        // On its way, still looked for once a day, or finished: one of the three.
+        // On its way, did not come (and may be looked for again), or finished: one of the three.
         let buttons = (state.may_take_back(), state.may_try_again());
         let expected = match state {
             State::Failed | State::Part => (true, true),
