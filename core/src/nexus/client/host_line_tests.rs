@@ -818,6 +818,29 @@ fn an_old_press_does_not_claim_past_a_word_the_window_has_yet_to_read() {
     }
 }
 
+/// O10's later 1 (26 Dec): the phone's report goes to the line by another thread. The turn for the
+/// word comes before that thread has handed the claim over: the line knows of no claim, and the
+/// start goes on. Then the line gets the claim and withholds it. Nobody else has anything more to
+/// say, so the rule must ask for a turn itself, soon, or both devices play.
+#[test]
+fn a_claim_that_reaches_the_line_after_the_turn_for_the_word_brings_another_turn() {
+    let mut old = OldPress::carried_out();
+    let quiet = old.quiet;
+    let news = named(4, 2, Some((PHONE, 7)));
+    old.read(505, &news);
+    old.rule.sounding(true);
+    let claim = old.rule.report(512).expect("the claim, on its way to the line");
+    old.applied(515, news);
+    assert_eq!(old.turn(), None, "the line knows of no claim yet");
+    report(&mut old.client, old.scope, 520, claim);
+    assert_eq!(old.said(quiet, 521), (Some(2), false), "withheld");
+
+    let at = old.rule.next_deadline().expect("another turn is asked for");
+    assert!((516..=765).contains(&at), "soon: {at}");
+    old.rule.tick(at);
+    assert_eq!(old.turn().map(|stop| stop.act), line::Act::new(2), "it gives way");
+}
+
 /// The claim withheld for one word is said after all when another word follows, before the
 /// window has come to the first, and that one stops nothing: nobody has the music, or the other
 /// device has gone away. The PC plays on, and everybody is told.

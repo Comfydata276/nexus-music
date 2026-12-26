@@ -192,6 +192,24 @@ fn a_carried_start_that_sounds_before_the_news_is_read_still_gives_way() {
     }
 }
 
+/// The phone, woken to an old press, hands its claim to the line by another thread. If the turn
+/// for the word comes first, the line knows of no claim, and the start goes on. The device must
+/// ask for another turn, soon, and stop then.
+#[test]
+fn a_carried_start_whose_claim_is_on_its_way_to_the_line_asks_for_another_turn() {
+    let mut host = paused(&phone(), vec![pc(), tablet()]);
+    let seen = host.seq;
+    let (act, claim) = carried_and_sounding(&mut host, &pc(), jump());
+    host.word(elsewhere(&pc()), seen);
+    assert!(turn(&mut host).is_none(), "the line knows of no claim yet");
+    let at = host.device.host_deadline().expect("another turn is asked for");
+    assert!(at > NOW && at <= NOW + 250, "soon: {}", at - NOW);
+    assert!(host.device.next_deadline_ms().is_some_and(|next| next <= at));
+    host.device.host_tick(at);
+    assert_eq!(turn_unwritten(&mut host, act, claim).map(|(stop, _)| stop.act), Some(act));
+    assert!(!host.player.facts.playing);
+}
+
 /// The same over a press on the PC itself, whose own claim is out: that one may win, so the
 /// word must have seen it, though the start's claim is not written.
 #[test]
