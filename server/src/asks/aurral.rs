@@ -572,6 +572,8 @@ impl Aurral<'_> {
             #[serde(default)] owned_track_mbids: Vec<String>,
             #[serde(default)] track_count: u32,
             #[serde(default)] track_file_count: u32,
+            /// False: these are the songs its files are of, and there may be more.
+            #[serde(default)] track_list_complete: Option<bool>,
         }
         let mut songs = HashSet::new();
         for some in albums.chunks_mut(LOOKUP_AT_ONCE) {
@@ -583,7 +585,10 @@ impl Aurral<'_> {
                 if let Some(row) = found.remove(album.album.album_id.as_str()) {
                     album.have = row.status.as_deref() == Some("available");
                     if !album.have && row.track_file_count > 0 {
-                        (album.here, album.of) = (Some(row.track_file_count), Some(row.track_count));
+                        album.here = Some(row.track_file_count);
+                        // As many as there are files is then no total: how many are missing is not known.
+                        let whole = row.track_list_complete != Some(false) || row.track_file_count < row.track_count;
+                        album.of = whole.then_some(row.track_count);
                     }
                     songs.extend(row.owned_track_mbids.iter().filter_map(|id| Mbid::new(id)));
                 }
