@@ -109,3 +109,111 @@ jobs:
       - name: Test
         shell: bash
         run: cargo test --locked --workspace --no-fail-fast
+
+      - name: Build debug app for start-up smoke
+        shell: bash
+        run: cargo build --locked --bin nexus-music
+
+      # Start-up smoke on real Windows: proves main() creates a window, survives the 400 ms
+      # taskbar/tray timer, rewrites config/v1/settings.json on clean quit, and leaves no
+      # crash.log. Never contacts GitHub or any server: check_updates=false and offline=true
+      # both block the 5 s update timer (src/controller.rs:1981, 2070), quit is requested
+      # before 5 s, and proxy env vars point at a closed loopback port as an extra guard.
+      - name: Start-up smoke on Windows
+        shell: pwsh
+        timeout-minutes: 1
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = (Resolve-Path 'target\debug\nexus-music.exe').Path
+          $homeDir = Join-Path $env:RUNNER_TEMP "nexus-smoke-$PID"
+          $cfgDir = Join-Path $homeDir 'config\v1'
+          $settings = Join-Path $cfgDir 'settings.json'
+          $quitFile = Join-Path $homeDir 'quit.now'
+          $outLog = Join-Path $homeDir 'stdout.log'
+          $errLog = Join-Path $homeDir 'stderr.log'
+          New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null
+          $seed = '{"check_updates":false,"offline":true,"close_to_tray":false}'
+          [System.IO.File]::WriteAllText($settings, $seed)
+          $beforeLen = (Get-Item $settings).Length
+
+          $env:NEXUS_MUSIC_HOME = $homeDir
+          $env:SLINT_BACKEND = 'winit-software'
+          $env:NEXUS_TEST_QUIT_FILE = $quitFile
+          $env:HTTPS_PROXY = 'http://127.0.0.1:9'
+          $env:HTTP_PROXY = 'http://127.0.0.1:9'
+          $env:ALL_PROXY = 'http://127.0.0.1:9'
+
+          $proc = Start-Process -FilePath $exe -PassThru -RedirectStandardOutput $outLog -RedirectStandardError $errLog
+          try {
+            $hwnd = [IntPtr]::Zero
+            $deadline = [DateTime]::UtcNow.AddSeconds(10)
+            while ([DateTime]::UtcNow -lt $deadline) {
+              if ($proc.HasExited) { break }
+              $proc.Refresh()
+              if ($proc.MainWindowHandle -ne [IntPtr]::Zero) {
+                $hwnd = $proc.MainWindowHandle
+                break
+              }
+              Start-Sleep -Milliseconds 200
+            }
+            if (-not $proc.HasExited -and $hwnd -ne [IntPtr]::Zero) {
+              Start-Sleep -Milliseconds 1000
+              $proc.Refresh()
+            }
+            $alive = -not $proc.HasExited
+            $title = $proc.MainWindowTitle
+            Write-Host "smoke: alive=$alive hwnd=$hwnd title='$title'"
+
+            if (-not $alive) {
+              $proc.WaitForExit()
+              $code = $proc.ExitCode
+              Write-Host "smoke: exited early exit_code=$code"
+              if (Test-Path $errLog) { Write-Host "stderr:`n$(Get-Content -Raw $errLog)" }
+              if (Test-Path $outLog) { Write-Host "stdout:`n$(Get-Content -Raw $outLog)" }
+              throw "App exited before showing a window (exit_code=$code); runner may have no desktop or startup failed."
+            }
+            if ($hwnd -eq [IntPtr]::Zero) {
+              throw "Runner has no desktop to make a window on (alive=True, MainWindowHandle=0 after 10 s)."
+            }
+
+            [System.IO.File]::WriteAllText($quitFile, 'quit')
+            $exited = $proc.WaitForExit(15000)
+            if (-not $exited) {
+              $proc.Kill($true)
+              $proc.WaitForExit(5000) | Out-Null
+              throw "App did not exit within 15 s after NEXUS_TEST_QUIT_FILE was written (killed by step)."
+            }
+            $proc.WaitForExit()
+            $exitCode = $proc.ExitCode
+            Write-Host "smoke: exit_code=$exitCode"
+
+            $entries = Get-ChildItem -Recurse $homeDir | ForEach-Object { $_.FullName.Substring($homeDir.Length + 1) }
+            Write-Host "smoke: entries=$($entries -join ', ')"
+            if (Test-Path $errLog) {
+              $errText = Get-Content -Raw $errLog
+              if ($errText) { Write-Host "smoke: stderr=$errText" }
+            }
+            if ($exitCode -ne 0) {
+              throw "App exited with non-zero code $exitCode."
+            }
+            $afterText = [System.IO.File]::ReadAllText($settings)
+            $afterLen = (Get-Item $settings).Length
+            Write-Host "smoke: settings_bytes before=$beforeLen after=$afterLen"
+            if ($afterText -eq $seed -or $afterText -notmatch '"theme"') {
+              throw "settings.json under config/v1 was not rewritten on clean quit (before=$beforeLen after=$afterLen)."
+            }
+            if (-not (Test-Path (Join-Path $homeDir 'cache\v1\covers'))) {
+              throw "cache/v1 folders were not created under NEXUS_MUSIC_HOME."
+            }
+            $crashLog = Join-Path $homeDir 'data\v1\crash.log'
+            if (Test-Path $crashLog) {
+              Write-Host "crash.log:`n$(Get-Content -Raw $crashLog)"
+              throw "data/v1/crash.log was written."
+            }
+          } finally {
+            if ($proc -and -not $proc.HasExited) {
+              try { $proc.Kill($true); $proc.WaitForExit(5000) | Out-Null } catch {}
+            }
+            Remove-Item -Force -ErrorAction SilentlyContinue 'target\debug\nexus-music.exe', 'target\debug\nexus-music.pdb'
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $homeDir
+          }
