@@ -6888,6 +6888,46 @@ mod artist_links {
         drop(ctl);
         let _ = std::fs::remove_dir_all(folder);
     }
+
+    /// The server has no page for a performer without an album of their own ("couldn't find that
+    /// item"): it is made from their songs in this PC's copy of the library. The server did answer,
+    /// so nothing is taken for out of reach. With no song of theirs, what the server said stands.
+    #[test]
+    fn a_performer_the_server_has_no_page_for_has_one_of_their_songs() {
+        let event_loop = test_loop::take();
+        let folder = std::env::temp_dir().join(config::temp_for(std::path::Path::new("artist-of-songs")));
+        let ctl = Controller::test_window(Paths::in_dir(&folder));
+        let server = fake::server(|target, _, stream| if target.starts_with("/rest/getArtist?") { fake::failed(stream, 70) } else { fake::ok(stream, "") });
+        ctl.set_test_client(Client::new(&server, "fixture", "fixture"));
+        crate::search::set_current(Some(crate::search::Index::new(crate::search::Library {
+            songs: vec![sampled("s1", "Leaves", &[("acacia", "Acacia")]), sampled("s2", "Shade", &[("birch", "Birch"), ("acacia", "Acacia")]), sampled("s3", "Roots", &[("cedar", "Acacia")])],
+            ..Default::default()
+        })));
+        let view = ctl.ui.global::<ui::View>();
+        let rows = || ctl.tracks_model.iter().map(|row| row.title.to_string()).collect::<Vec<_>>();
+        // Opened, and read again: the songs stay.
+        for _ in 0..2 {
+            ctl.navigate(Route::Artist("acacia".into()));
+            event_loop.rest(&ctl);
+            assert_eq!((view.get_title().as_str(), view.get_error().as_str(), view.get_empty().as_str(), view.get_loading()), ("Acacia", "", "", false));
+            assert_eq!(rows(), ["Leaves", "Shade"]);
+            assert!(view.get_can_play() && !ctl.unreachable.get());
+            ctl.refresh_page();
+            event_loop.rest(&ctl);
+            assert_eq!((view.get_title().as_str(), rows().len(), ctl.unreachable.get()), ("Acacia", 2, false));
+            ctl.navigate(Route::Settings);
+        }
+
+        ctl.navigate(Route::Artist("dogwood".into()));
+        event_loop.rest(&ctl);
+        assert_eq!((view.get_error().as_str(), ctl.unreachable.get()), ("The server couldn't find that item.", false));
+
+        crate::search::set_current(None);
+        event_loop.finish();
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(folder);
+    }
 }
 
 #[cfg(test)]

@@ -1947,6 +1947,56 @@ mod tests {
         assert!(asked.lock().unwrap().iter().any(|p| p.starts_with("/rest/getArtistInfo2?") && p.contains("count=0")));
     }
 
+    /// A performer without an album of their own: the server says it can't find them, and their page
+    /// is made from the songs that credit them, by id. What the server adds to it leaves them there.
+    #[test]
+    fn an_artist_the_server_can_t_find_has_a_page_of_the_songs_that_credit_them() {
+        use crate::subsonic::{ApiError, Credit, fake};
+        use std::sync::{Arc, Mutex};
+
+        let _turn = crate::controller::test_loop::apart();
+        let asked: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        let server = fake::server(move |path, _, stream| {
+            seen.lock().unwrap().push(path.split('?').next().unwrap().to_string());
+            match path.split('?').next().unwrap() {
+                "/rest/getArtist" if path.contains("id=refused") => fake::failed(stream, 0),
+                "/rest/getArtist" => fake::failed(stream, 70),
+                "/rest/getArtistInfo2" => fake::ok(stream, r#""artistInfo2":{"biography":"From the coast."}"#),
+                "/rest/getTopSongs" => fake::ok(stream, r#""topSongs":{"song":[{"id":"namesake","title":"Another's"}]}"#),
+                _ => fake::ok(stream, ""),
+            }
+        });
+        let client = Client::new(&server, "tester", "secret");
+        let credit = |id: &str, name: &str| Credit { id: id.into(), name: name.into(), ..Default::default() };
+        let song = |id: &str, title: &str, artist: Credit| Song {
+            id: id.into(), title: title.into(), artist: "As the row says it".into(), artist_id: "various".into(), cover_art: format!("cover-{id}"),
+            artists: vec![artist], album_artists: vec![credit("various", "Various Artists")], ..Default::default()
+        };
+        crate::search::set_current(Some(crate::search::Index::new(crate::search::Library {
+            songs: vec![song("s2", "Shade", credit("acacia", "Acacia")), song("s1", "Leaves", credit("acacia", "Acacia")), song("s3", "Roots", credit("cedar", "Acacia"))],
+            ..Default::default()
+        })));
+
+        let page = artist(&client, "acacia").expect("a page of their songs");
+        let titles = |page: &PageData| page.songs.iter().map(|song| song.title.clone()).collect::<Vec<_>>();
+        assert_eq!((page.label.as_str(), page.title.as_str(), page.meta.as_str(), page.cover.as_str()), ("Artist", "Acacia", "2 songs", "cover-s1"));
+        assert_eq!(titles(&page), ["Leaves", "Shade"]);
+        assert_eq!((page.tracks_title.as_str(), page.tracks_route.as_str(), page.tracks_action.as_str()), ("Songs", "artist-songs:acacia", "All songs"));
+        // Its Play button plays them; and it isn't a page made for want of the server.
+        assert!(page.can_play && page.play == PlaySource::Songs && page.empty.is_empty() && !page.local && page.shelves.is_empty());
+
+        let whole = artist_extras_with(&client, "acacia", &page, false, &mut |_| {}).expect("a biography");
+        assert_eq!((titles(&whole), whole.tracks_title.as_str(), whole.about.as_str()), (titles(&page), "Songs", "From the coast."));
+        assert!(!asked.lock().unwrap().iter().any(|path| path == "/rest/getTopSongs"), "Popular goes by the name alone");
+
+        // Nobody credited by that id, or another answer than "can't find": what the server said.
+        assert!(matches!(artist(&client, "dogwood"), Err(ApiError::Server { code: 70, .. })));
+        assert!(matches!(artist(&client, "refused"), Err(ApiError::Server { code: 0, .. })));
+        crate::search::set_current(None);
+        assert!(matches!(artist(&client, "acacia"), Err(ApiError::Server { code: 70, .. })));
+    }
+
     #[test]
     fn artist_all_songs_page_works_offline_from_library_copy_in_a_to_z_order() {
         use nexus_core::model::Credit;
