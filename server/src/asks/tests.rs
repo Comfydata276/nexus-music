@@ -1003,6 +1003,54 @@ fn what_is_finished_and_never_put_in_the_library_is_waited_for_an_hour() {
     assert_eq!(look(&rig), [(State::Here, None, 2, 2), (State::Here, None, 1, 1), (State::Here, None, 1, 1)]);
 }
 
+/// Its catalogue did not answer, so Aurral went by the songs it knows of the album, which are
+/// those it has: "complete", and no word that the rest was not looked up.
+#[test]
+fn an_album_is_not_said_to_be_here_by_a_list_that_is_not_whole() {
+    let mut rig = Rig::new("unlisted-ask");
+    rig.world().library.insert(("One".into(), "Brindle Hollow".into()));
+    known(&mut rig.world(), 1, &["One"]);
+    known(&mut rig.world(), 2, &["One"]);
+    rig.world().unlisted.insert(album_id(1), (1, 1));
+    rig.ask(1, album("Small Hours", 1));
+    rig.ask(2, album("Late Hours", 2));
+    rig.told();
+    assert_eq!(rig.state(1), (State::Asked, None), "asked once more, in a minute");
+    assert_eq!(rig.state(2), (State::Here, None), "one whose list is whole is here at once");
+    assert!(rig.world().calls.iter().all(|(who, _, _)| who != "admin"), "asked as the person");
+    // The catalogue answers again, and there is more of it.
+    rig.world().unlisted.clear();
+    rig.world().albums.get_mut(&album_id(1)).unwrap().songs.push("Two".into());
+    rig.bench.advance(MINUTE);
+    rig.told();
+    rig.look();
+    let row = rig.mine(1).remove(0);
+    assert_eq!((row.state, row.here, row.of), (State::Coming, 1, 2));
+    rig.world().arrive("Two");
+    rig.look();
+    let row = rig.mine(1).remove(0);
+    assert_eq!((row.state, row.here, row.of), (State::Here, 2, 2));
+}
+
+/// The same for as long as we ask: it ends, and does not say that anybody goes on looking.
+#[test]
+fn an_album_whose_list_never_gets_whole_could_not_be_taken() {
+    let mut rig = Rig::new("never-listed");
+    rig.world().library.insert(("One".into(), "Brindle Hollow".into()));
+    known(&mut rig.world(), 1, &["One"]);
+    rig.world().unlisted.insert(album_id(1), (1, 1));
+    rig.ask(1, album("Small Hours", 1));
+    rig.told();
+    for wait in [MINUTE, 5 * MINUTE, 30 * MINUTE] {
+        assert_eq!(rig.state(1), (State::Asked, None));
+        rig.bench.advance(wait);
+        rig.told();
+    }
+    let row = rig.mine(1).remove(0);
+    assert_eq!((row.state, row.why, row.may_try_again), (State::Failed, Some(Why::NotTaken), true));
+    assert_eq!(rig.look(), Pace::Never);
+}
+
 #[test]
 fn an_album_taken_back_leaves_the_song_somebody_else_wants() {
     let mut rig = Rig::new("album-shared");
