@@ -33,6 +33,9 @@ const AGAIN_AFTER: [u64; 3] = [MINUTE, 5 * MINUTE, 30 * MINUTE];
 const AWAY: [u64; 4] = [5, 15, 30, 60];
 /// A song Aurral gave no job for is asked about this often.
 const NO_JOB_EVERY: u64 = 10 * MINUTE;
+/// And for so long, before it is said that nobody had it: with no job there is nothing in Aurral
+/// that could say so.
+const NO_JOB_FOR: u64 = 24 * HOUR;
 /// How long Aurral may take to put a finished download in its library.
 const PUT_AWAY_WITHIN: Duration = Duration::from_secs(60 * 60);
 /// "Do we have it" is a call for each song: so many at one look, the rest at the next. With the
@@ -550,6 +553,11 @@ impl Asks {
             }
             let Some(job) = job else {
                 if !open { continue; }
+                // Aurral goes on looking for it with the rest of its album, and so do we, seldom.
+                if now.saturating_sub(row.changed_ms) >= NO_JOB_FOR {
+                    found.changes.push((row, Doing { state: State::Failed, why: Some(Why::NotFound), here: 0, of: 1 }));
+                    continue;
+                }
                 let id = row.row;
                 let _ = self.write(move |tx, now| Ok(((), rows::later(tx, id, None, 0, now + NO_JOB_EVERY)?))).await;
                 continue;
