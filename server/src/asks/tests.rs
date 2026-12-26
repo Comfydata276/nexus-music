@@ -1463,8 +1463,8 @@ fn an_album_whose_songs_aurral_does_not_all_know_is_partly_here_with_no_total() 
     };
     assert_eq!(found(&rig), (false, Some(6), Some(8)), "its list is whole");
     for (known, said) in [((6, 6), (false, Some(6), None)), ((0, 6), (false, None, None)),
-        // What is known to be missing is still said.
-        ((6, 8), (false, Some(6), Some(8)))] {
+        // That two are missing is known, and not that no more are.
+        ((6, 8), (false, Some(6), None))] {
         rig.world().unlisted.insert(SALT_LEDGER.into(), known);
         assert_eq!(found(&rig), said, "{known:?}");
     }
