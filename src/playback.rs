@@ -1810,9 +1810,19 @@ impl Controller {
 
     /// Plays the entry `offset` places after the current track now.
     pub fn jump_to_upcoming(self: &Rc<Self>, offset: usize) {
-        if !self.link_press(LinkPress::Jump(offset)) {
-            self.jump_to_upcoming_here(offset);
+        if self.link_press(LinkPress::Jump(offset)) {
+            return;
         }
+        // In Offline mode a song that isn't here can't play: what plays goes on. (With the server
+        // only out of reach it is tried: that is how its return is found out.)
+        let chosen = {
+            let pb = self.playback.borrow();
+            pb.order.get(pb.cursor + 1 + offset).and_then(|&entry| pb.queue.get(entry)).cloned()
+        };
+        if self.settings.borrow().offline && chosen.is_some_and(|song| self.cant_play_offline(&song)) {
+            return self.not_while_offline();
+        }
+        self.jump_to_upcoming_here(offset);
     }
 
     pub fn jump_to_upcoming_here(self: &Rc<Self>, offset: usize) {
