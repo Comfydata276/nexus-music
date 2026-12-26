@@ -4500,6 +4500,67 @@ mod tests {
         }
     }
 
+    /// OF2, in the queue: in Offline mode a song to come that isn't on this PC was pressed. It
+    /// says so, and what plays, or is paused, stays as it was. With the server only out of reach
+    /// the song is tried as before: that is how the app finds out the server is back.
+    #[test]
+    fn a_song_of_the_queue_pressed_in_offline_mode_that_is_not_here_stops_nothing() {
+        const SAID: &str = "That isn't downloaded, so it can't play while you're offline";
+        let _event_loop = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-queue-not-here")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:9", "walker", "made-up"));
+        for id in ["one", "four"] {
+            ctl.downloads.borrow_mut().add(crate::downloads::Entry { song: named(id), file: format!("{id}.flac"), bytes: 5, at: 1 });
+        }
+        let toast = ctl.ui.global::<ui::Toast>();
+        let said = || {
+            let said = if toast.get_visible() { toast.get_text().to_string() } else { String::new() };
+            toast.set_visible(false);
+            said
+        };
+        let stands = || {
+            let pb = ctl.playback.borrow();
+            let queue: Vec<_> = pb.queue.iter().map(|song| (song.id.clone(), song.entry, song.queued)).collect();
+            ((queue, pb.origins.clone(), pb.order.clone(), pb.cursor), (pb.playing, pb.current_token, pb.position, pb.turn, ctl.queue_number.get()))
+        };
+
+        // The queue was made with the server there: all four are in it, and one queued by hand.
+        ctl.play_songs(["one", "two", "three", "four"].map(named).to_vec(), 0, "", Asked::List);
+        ctl.playback.borrow_mut().queue_up(vec![named("five")], false);
+        ctl.stamp_queue();
+        assert_eq!(coming(&ctl.playback.borrow()), "one | five* two three four");
+        said();
+
+        ctl.settings.borrow_mut().offline = true;
+        for playing in [true, false] {
+            {
+                let mut pb = ctl.playback.borrow_mut();
+                (pb.playing, pb.position) = (playing, 42.0);
+            }
+            let before = stands();
+            for place in [0, 1, 2] {
+                ctl.jump_to_upcoming(place);
+                assert_eq!((said().as_str(), stands()), (SAID, before.clone()), "place {place}, playing: {playing}");
+            }
+        }
+
+        // One that is here plays.
+        ctl.jump_to_upcoming(3);
+        assert_eq!((said().as_str(), coming(&ctl.playback.borrow()).as_str()), ("", "four | five*"));
+        assert!(ctl.playback.borrow().playing);
+
+        // The server out of reach, and Offline mode off: the song is gone to, and tried.
+        ctl.settings.borrow_mut().offline = false;
+        ctl.unreachable.set(true);
+        ctl.jump_to_upcoming(0);
+        assert_eq!((said().as_str(), coming(&ctl.playback.borrow()).as_str()), ("", "five | "));
+        ctl.release_test_window();
+        drop(toast);
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Its download is removed with no server: the row is dim only if no copy is kept either.
     #[test]
     fn a_row_isnt_dimmed_with_its_download_while_a_kept_copy_plays() {
