@@ -363,10 +363,10 @@ fn the_sentence_under_a_request() {
     assert_eq!(line(What::Album(album()), State::Coming, None, 0, 0), "Downloading");
     assert!(one(State::Check, Some(Why::NeedsReview)).starts_with("Found something that may not be it."));
     assert_eq!(whole(State::NotOut, None), "Not released yet. It's looked for once it's out");
-    assert_eq!(whole(State::Part, None), "4 of 12 here. The rest is looked for again every day");
+    assert_eq!(whole(State::Part, None), "4 of 12 here. The rest may be looked for again later");
     assert!(whole(State::Part, Some(Why::SourceFailed)).ends_with("Tell its admin"));
     for why in [None, Some(Why::NotFound)] {
-        assert_eq!(one(State::Failed, why), "Nobody had it. It's looked for again every day");
+        assert_eq!(one(State::Failed, why), "Couldn't get it. It may be looked for again later");
     }
     assert_eq!(one(State::Failed, Some(Why::SourceFailed)), "The server has nowhere to download from. Tell its admin");
     assert_eq!(one(State::Failed, Some(Why::NotAllowed)), "You can't ask for this");
@@ -376,6 +376,22 @@ fn the_sentence_under_a_request() {
     assert_eq!(one(State::Failed, Some(Why::Gone)), "The server lost track of it");
     assert_eq!(one(State::Here, None), "In your library", "and not which album: it may be on another than was asked for");
     assert_eq!(whole(State::Here, None), "In your library");
+}
+
+/// Aurral says the same of a transfer that was refused, of a file that was wrong or too long, of
+/// one it could not put away, and of a song nobody has; and its daily search passes some by.
+#[test]
+fn what_did_not_come_says_neither_why_nor_that_it_is_surely_looked_for_again() {
+    let song = |why| Row { why, ..row(7, State::Failed) }.line();
+    let album = |state, why| Row { what: What::Album(album()), why, here: 4, of: 12, ..row(7, state) }.line();
+    for why in [None, Some(Why::NotFound)] {
+        for line in [song(why), album(State::Failed, why), album(State::Part, why)] {
+            for not in ["Nobody", "every day", "It's looked for", "is looked for"] {
+                assert!(!line.contains(not), "{line}");
+            }
+            assert!(line.ends_with(" may be looked for again later"), "{line}");
+        }
+    }
 }
 
 #[test]

@@ -38,7 +38,7 @@ fn the_page_lists_the_parts_there_are() {
     assert_eq!(drawn(&page), [("Arrived".into(), vec![30, 29, 27, 24]), ("On their way (2)".into(), vec![26, 2]), ("Couldn't get (1)".into(), vec![28])]);
     assert_eq!((page.opening, page.more_arrived, page.words), (false, true, None));
     let failed = &page.sections[2].rows[0];
-    assert_eq!((failed.line.as_str(), failed.may_take_back, failed.may_try_again, failed.here), ("Nobody had it. It's looked for again every day", true, true, false));
+    assert_eq!((failed.line.as_str(), failed.may_take_back, failed.may_try_again, failed.here), ("Couldn't get it. It may be looked for again later", true, true, false));
     let all = known.page(30 * DAY, true);
     assert_eq!((drawn(&all)[0].1.len(), all.more_arrived), (5, false));
     known.change(RowId(28.try_into().unwrap()));
