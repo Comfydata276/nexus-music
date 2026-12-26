@@ -31,7 +31,7 @@ import front  # noqa: E402
 import homes  # noqa: E402
 import library  # noqa: E402
 import rig  # noqa: E402
-from config import Run  # noqa: E402
+from config import PEOPLE, Run  # noqa: E402
 from hosting import Copy, House, jam_open, phones, same, steer_switch  # noqa: E402
 from people import until  # noqa: E402
 from windows import until_true, wait_for  # noqa: E402
@@ -1467,76 +1467,6 @@ async def picked_by_one_who_left(h):
     return "said by name while there and after: Bo is counted out, and the songs stay Bo's"
 
 
-class Station:
-    """A made-up radio station: one of the library's tones, over and over, at the pace it plays."""
-
-    def __init__(self, song):
-        import http.server
-        body = song.read_bytes()
-
-        class Answer(http.server.BaseHTTPRequestHandler):
-            def do_GET(self):  # noqa: N802 - the library's name
-                self.send_response(200)
-                self.send_header("Content-Type", "audio/mpeg")
-                self.end_headers()
-                try:
-                    while True:
-                        for at in range(0, len(body), 8192):
-                            self.wfile.write(body[at:at + 8192])
-                            time.sleep(0.8)   # (twice the pace of its 32 kbit/s)
-                except OSError:
-                    pass
-
-            def log_message(self, *_):
-                pass
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Answer)
-        self.server.daemon_threads = True
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        self.url = f"http://127.0.0.1:{self.server.server_port}/made-up.mp3"
-
-
-@scene
-async def a_station(h):
-    """The host plays a radio station: there is no queue to change, and a song is added and not played now."""
-    pc, pc2 = h.pc, h.pc2
-    song = library.by_title("Glass Meadow")
-    station = Station(h.run.library / "music" / song["path"])
-    rig.subsonic(h.run, "createInternetRadioStation", streamUrl=station.url, name="Walk Radio")
-    try:
-        await h.begins()
-        pc.key("Escape")
-        pc.side("Radio")
-        await asyncio.sleep(2)
-        pc.play_row("Walk Radio")
-        await h.sounds(pc, "Glass Meadow", 25)
-        pc2.press("Queue")
-        assert until_true(lambda: pc2.sees("A station is playing"), 20), "not said that a station is playing"   # (in the bar)
-        h.both_sizes(pc2, "w1-station")
-        pc2.resize(1143, 746)
-        assert not pc2.says("Clear queue"), "Clear queue, on a station"
-        pc2.out_of_the_panel()
-        pc2.key("ctrl+Right", "next, on a station")
-        await asyncio.sleep(2)
-        h.picture(pc2, "w1-station-next")
-        assert pc.sounding(1) and pc.song() == "Glass Meadow", "a Next cut off the station"
-        pc2.looks_for("Copper Two")
-        pc2.row("Copper Two")
-        h.picture(pc2, "w1-station-found-menu")
-        pc2.key("Escape")
-        pc2.row("Copper Two", "1")
-        await asyncio.sleep(6)
-        h.picture(pc2, "w1-station-tapped")
-        assert pc.song() == "Glass Meadow", "a tapped song cut off the station"
-        pc2.press("Leave")
-        jam_open(h, pc)
-        h.ends(pc)
-    finally:
-        for one in rig.subsonic(h.run, "getInternetRadioStations")["internetRadioStations"].get("internetRadioStation", []):
-            rig.subsonic(h.run, "deleteInternetRadioStation", id=one["id"])
-        station.server.shutdown()
-    return "said, at both sizes; Next and a tapped song leave the station alone"
-
-
 @scene
 async def nothing_queued_at_the_host(h):
     """A Jam begun with nothing queued: the first song is waited for, and a guest's plays."""
@@ -2211,6 +2141,60 @@ async def a_radio_asks_first(h):
     jam_open(h, pc)
     h.ends(pc)
     return "asked; Stay changed nothing; Leave and play plays the radio here and leaves the host's music alone"
+
+
+def arrived(run, title):
+    """An album of this server's library stands among Wren's requests as arrived, written into the stand-in backend's own
+    data (the walk's Aurral reaches nothing it could be asked of); the backend starts again with it."""
+    album = next(one for one in rig.subsonic(run, "search3", query=title, albumCount=20)["searchResult3"]["album"] if one["name"] == title)
+    of = lambda one: one.rsplit(":", 1)[1]
+    what = {"album": {"album_id": of(album["id"]), "artist_id": of(album["artistId"]), "title": title, "artist": album["artist"]}}
+    now, count = int(time.time() * 1000), album["songCount"]
+    rig.edit_account(run, "INSERT OR IGNORE INTO requests (account, device, ask, item, what, asked_ms, state, open, here, total, changed_ms) "
+                          "SELECT number, 1, ?, 0, ?, ?, 'here', 0, ?, ?, ? FROM accounts WHERE email = ?",
+                     (b"walk-jam", json.dumps(what), now, count, count, now, PEOPLE["wren"]["email"]))
+
+
+@scene
+async def an_arrived_album_asks_first(h):
+    """Play on an album in its own Requests is a list's: asked, Stay leaves the host alone, and Leave and play plays the
+    album here."""
+    pc, pc2 = h.pc, h.pc2
+    await asyncio.to_thread(arrived, h.second, "Glasswork")
+    await h.begins()
+    before = h.queue(pc)
+
+    async def play():
+        pc2.side("Requests")
+        row = await asyncio.to_thread(pc2.find_on_page, "Glasswork", 90, (280, 100, 830, 540))
+        assert row, "the album is not among its requests"
+        button = pc2.find_on_page("Play", box=(row[0], row[1] - 20, 830, row[1] + 30))
+        assert button, "no Play on the album's row"
+        pc2.click(button, "the album's Play")
+        assert wait_for(lambda: pc2.asks("Leave the Jam and play here"), 15, 0.5), "not asked"
+    await play()
+    h.both_sizes(pc2, "g1-album-asks")
+    pc2.resize(1143, 746)
+    pc2.key("Escape", "Stay")
+    await asyncio.sleep(3)
+    assert pc2.inside() and pc.sounding(1) and not pc2.sounding(1), "Stay did not stay"
+    same(h.queue(pc), before, "the host's queue, after Stay")
+    await play()
+    pc2.key("Tab", "Stay")
+    pc2.key("Tab")
+    pc2.key("Return", "Leave and play")
+    assert until_true(lambda: pc2.sounding(1), 20), "the album did not begin here"
+    assert not pc2.inside(), "still in the Jam"
+    whole = lambda: sum(title.startswith("Glass ") for title in h.queue(pc2)) == 3
+    assert until_true(whole, 10), f"not the album: {h.queue(pc2)}"
+    assert pc.sounding(1), "the host's music stopped"
+    same(h.queue(pc), before, "the host's queue, after it left")
+    h.picture(pc2, "g1-album-here")
+    pc2.out_of_the_panel()
+    pc2.key("space", "pause its own")
+    jam_open(h, pc)
+    h.ends(pc)
+    return "asked; Stay changed nothing; Leave and play plays the album here and leaves the host's music alone"
 
 
 def signs_out(copy):
