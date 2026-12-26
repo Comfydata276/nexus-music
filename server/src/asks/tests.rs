@@ -62,6 +62,9 @@ struct World {
     clip: Option<&'static str>,
     /// The kinds of file it takes.
     kinds: Vec<&'static str>,
+    /// It takes a song and gives no number for it, as the real one does where the song is known
+    /// to it on an album and it can fetch nothing now.
+    numberless: bool,
     /// Hangs on to a question for the album or song asked for until told.
     hold: Option<Arc<tokio::sync::Notify>>,
     /// The same with a file that is kept, before it moves it.
@@ -189,6 +192,7 @@ fn answer(world: &Mutex<World>, method: Method, uri: Uri, headers: HeaderMap, by
         ("POST", ["api", "library", "downloads", "track"]) => {
             let (title, artist) = (body["trackName"].as_str().unwrap(), body["artistName"].as_str().unwrap());
             if world.library.contains(&(title.into(), artist.into())) { return say(200, json!({"success": true, "alreadyOwned": true, "queued": false})); }
+            if world.numberless { return say(202, json!({"success": true, "queued": false, "jobId": null, "monitored": true})); }
             let id = world.job(title, artist, &who, true);
             say(202, json!({"success": true, "queued": true, "jobId": id}))
         }
@@ -777,6 +781,47 @@ fn a_failed_song_is_still_waited_for_and_comes_days_later() {
     rig.bench.advance(31 * DAY);
     rig.bench.runtime.block_on(rig.asks.look(true));
     assert!(rig.mine(1).is_empty(), "what is here is finished, and goes");
+}
+
+/// Aurral took it and gave no number, so that nothing there can be asked how it is doing.
+#[test]
+fn a_song_taken_without_a_number_is_given_up_after_a_day_and_still_found_when_it_comes() {
+    let mut rig = Rig::new("numberless");
+    rig.world().numberless = true;
+    let row = rig.ask(1, song("Isobar"));
+    rig.told();
+    rig.look();
+    assert_eq!(rig.state(1), (State::Waiting, None));
+    rig.bench.advance(DAY - MINUTE);
+    rig.look();
+    assert_eq!(rig.state(1), (State::Waiting, None), "not before the day is over");
+    rig.bench.advance(10 * MINUTE);
+    assert_eq!(rig.look(), Pace::Seldom);
+    let given_up = rig.mine(1).remove(0);
+    assert_eq!((given_up.state, given_up.why), (State::Failed, Some(Why::NotFound)));
+    assert_eq!((given_up.may_take_back, given_up.may_try_again), (true, true));
+
+    // Asked for again it has another day.
+    rig.call(1, Call::Again { row: row.row });
+    rig.told();
+    rig.bench.advance(DAY - MINUTE);
+    rig.look();
+    assert_eq!(rig.state(1), (State::Waiting, None));
+    rig.bench.advance(10 * MINUTE);
+    rig.look();
+    assert_eq!(rig.state(1).0, State::Failed);
+
+    // Aurral's own daily search has found it, long after: asked about once an hour, no more.
+    rig.bench.advance(40 * DAY);
+    rig.bench.runtime.block_on(rig.asks.look(true));
+    assert_eq!(rig.state(1), (State::Failed, Some(Why::NotFound)));
+    rig.world().calls.clear();
+    rig.look();
+    assert!(rig.world().calls.is_empty());
+    rig.world().library.insert(("Isobar".into(), "Brindle Hollow".into()));
+    rig.bench.advance(DAY / 24);
+    assert_eq!(rig.look(), Pace::Never);
+    assert_eq!(rig.state(1), (State::Here, None));
 }
 
 #[test]
