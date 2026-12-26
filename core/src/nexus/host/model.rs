@@ -316,6 +316,7 @@ impl World {
             world.reconnect(i);
             world.write_word(i);
             world.deliver_word(i).unwrap();
+            world.write(i);
         }
         world
     }
@@ -527,9 +528,9 @@ impl World {
         let heard = Heard::Word { line: client_line(line.id), word };
         let now = self.now;
         device.rule.heard(heard, now as u64);
-        // Device 0 can delay the first recovery write on a fresh rival line. Receiving
-        // another verdict before that write cannot complete it.
-        if line.granted.is_none() && line.first_recovery_due.is_none() {
+        // Device 0's line writes late, by its own action: also between a word and the player's
+        // turn. The others write what they owe at once.
+        if i != 0 && line.granted.is_none() && line.first_recovery_due.is_none() {
             self.write(i);
         }
         Ok(())
@@ -1227,6 +1228,38 @@ fn a_command_carried_out_just_before_the_news_gives_way() {
     world.settle(None).unwrap();
     assert!(world.devices[1].sounding && !world.devices[0].sounding);
     assert_eq!(world.kept.seat().map(|seat| seat.device), Some(device_id(1)));
+}
+
+/// The same, but A's player sounds before A has come to the word. While A's claim is not out it
+/// gives way, whichever comes first, the line's writer or the player's turn. Once the claim is
+/// out the judge has the last word, and A's later start wins. Never silence on both.
+#[test]
+fn a_command_that_sounds_just_before_the_news_gives_way_until_its_claim_is_out() {
+    use Action::*;
+    for (name, then, winner) in [
+        ("the turn comes first", &[Sound(0), WriteWord(0), DeliverWord(0), PlayerTurn(0)][..], 1),
+        ("the writer comes first", &[Sound(0), WriteWord(0), DeliverWord(0), WriteReport(0), DeliverReport(0), PlayerTurn(0)][..], 1),
+        ("the quiet start was written", &[WriteReport(0), WriteWord(0), DeliverWord(0), Sound(0), WriteReport(0), DeliverReport(0),
+            DeliverReport(0), PlayerTurn(0)][..], 1),
+        ("the writer has it", &[Sound(0), GrantReport(0), WriteWord(0), DeliverWord(0), PlayerTurn(0)][..], 0),
+        ("written", &[Sound(0), WriteReport(0), WriteWord(0), DeliverWord(0), PlayerTurn(0)][..], 0),
+    ] {
+        let mut world = World::new("AB", Ages::Known);
+        world.apply(Press(0)).unwrap();
+        world.settle(None).unwrap();
+        for action in [Pause(0), WriteReport(0), DeliverReport(0)] {
+            world.apply(action).unwrap();
+        }
+        world.settle(None).unwrap();
+        for action in [Follower(1), Press(1), Sound(1), DeliverReport(1), Advance(4_000), DeliverCommand(0), ApplyCommand(0)].iter().chain(then) {
+            world.apply(*action).unwrap_or_else(|why| panic!("{name}: {why}"));
+        }
+        assert_eq!(world.devices[0].sounding, winner == 0, "{name}");
+        assert_eq!(world.check_at_rest(), Ok(()), "{name}");
+        world.settle(None).unwrap();
+        assert_eq!([world.devices[0].sounding, world.devices[1].sounding], [winner == 0, winner == 1], "{name}");
+        assert_eq!(world.kept.seat().map(|seat| seat.device), Some(device_id(winner)), "{name}");
+    }
 }
 
 /// O10's case (L28): B, the host, is told that A has the music while a press on B itself has
