@@ -1813,13 +1813,13 @@ impl Controller {
         if self.link_press(LinkPress::Jump(offset)) {
             return;
         }
-        // In Offline mode a song that isn't here can't play: what plays goes on. (With the server
-        // only out of reach it is tried: that is how its return is found out.)
+        // With no server a song that isn't here can't play: what plays goes on, as when it is
+        // pressed in a list.
         let chosen = {
             let pb = self.playback.borrow();
             pb.order.get(pb.cursor + 1 + offset).and_then(|&entry| pb.queue.get(entry)).cloned()
         };
-        if self.settings.borrow().offline && chosen.is_some_and(|song| self.cant_play_offline(&song)) {
+        if chosen.is_some_and(|song| self.cant_play_offline(&song)) {
             return self.not_while_offline();
         }
         self.jump_to_upcoming_here(offset);
