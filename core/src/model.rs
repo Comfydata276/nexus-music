@@ -7,15 +7,20 @@
 
 use serde::{Deserialize, Serialize};
 
+mod numbers;
 #[cfg(test)]
 mod numbers_tests;
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ReplayGain {
+    #[serde(deserialize_with = "numbers::known_decimal")]
     pub track_gain: Option<f32>,
+    #[serde(deserialize_with = "numbers::known_decimal")]
     pub album_gain: Option<f32>,
+    #[serde(deserialize_with = "numbers::known_decimal")]
     pub track_peak: Option<f32>,
+    #[serde(deserialize_with = "numbers::known_decimal")]
     pub album_peak: Option<f32>,
 }
 
@@ -38,16 +43,24 @@ pub struct Song {
     pub music_brainz_id: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub album_music_brainz_id: String,
+    #[serde(deserialize_with = "numbers::whole")]
     pub track: u32,
+    #[serde(deserialize_with = "numbers::whole")]
     pub disc_number: u32,
+    #[serde(deserialize_with = "numbers::whole")]
     pub year: u32,
     pub cover_art: String,
+    #[serde(deserialize_with = "numbers::whole")]
     pub duration: u32,
     pub suffix: String,
     /// Size of the file on the server, in bytes.
+    #[serde(deserialize_with = "numbers::whole")]
     pub size: u64,
+    #[serde(deserialize_with = "numbers::whole")]
     pub bit_rate: u32,
+    #[serde(deserialize_with = "numbers::whole")]
     pub sampling_rate: u32,
+    #[serde(deserialize_with = "numbers::whole")]
     pub bit_depth: u32,
     pub genre: String,
     /// OpenSubsonic's per-song genre tags. Older servers send only `genre`.
@@ -57,9 +70,11 @@ pub struct Song {
     /// When the song was added to the library.
     pub created: String,
     /// How many times it's been played, and when last.
+    #[serde(deserialize_with = "numbers::whole")]
     pub play_count: u32,
     pub played: String,
     /// The user's star rating, 1 to 5; 0 when unrated.
+    #[serde(deserialize_with = "numbers::whole")]
     pub user_rating: u8,
     pub replay_gain: Option<ReplayGain>,
     /// Set (by this app, not the server) on entries that stand for an internet radio station.
@@ -139,8 +154,11 @@ pub struct Album {
     pub music_brainz_id: String,
     pub display_artist: String,
     pub cover_art: String,
+    #[serde(deserialize_with = "numbers::whole")]
     pub song_count: u32,
+    #[serde(deserialize_with = "numbers::whole")]
     pub duration: u32,
+    #[serde(deserialize_with = "numbers::whole")]
     pub year: u32,
     pub genre: String,
     pub starred: Option<String>,
@@ -163,6 +181,7 @@ pub struct Artist {
     pub id: String,
     pub name: String,
     pub cover_art: String,
+    #[serde(deserialize_with = "numbers::whole")]
     pub album_count: u32,
     pub starred: Option<String>,
     #[serde(rename = "album")]
@@ -184,7 +203,9 @@ pub struct Playlist {
     pub name: String,
     pub comment: String,
     pub owner: String,
+    #[serde(deserialize_with = "numbers::whole")]
     pub song_count: u32,
+    #[serde(deserialize_with = "numbers::whole")]
     pub duration: u32,
     pub cover_art: String,
     /// When it last changed, as the server writes it; the same in the list of playlists as in the
@@ -209,6 +230,7 @@ pub struct ScanStatus {
     pub scanning: bool,
     /// The recordings in the library. Its listing can be longer: a recording is in it once
     /// for each album it is on.
+    #[serde(deserialize_with = "numbers::whole")]
     pub count: u64,
 }
 
@@ -218,8 +240,10 @@ pub struct Genre {
     #[serde(rename = "value")]
     pub name: String,
     #[serde(rename = "albumCount")]
+    #[serde(deserialize_with = "numbers::whole")]
     pub album_count: u32,
     #[serde(rename = "songCount")]
+    #[serde(deserialize_with = "numbers::whole")]
     pub song_count: u32,
 }
 
@@ -238,6 +262,7 @@ pub struct Found {
 #[serde(default)]
 pub struct LyricLine {
     /// Milliseconds from the start of the track; absent for unsynced lyrics.
+    #[serde(deserialize_with = "numbers::known_whole")]
     pub start: Option<i64>,
     pub value: String,
 }
