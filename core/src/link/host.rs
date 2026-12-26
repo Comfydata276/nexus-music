@@ -24,7 +24,9 @@
 //! does so only if it has not begun to write it. The line reads a word before the player does.
 //! From then on it does not write such a claim, and says that the start is not sounding, until
 //! the player has come to the word, or another word follows that does not stop the start. So
-//! each report carries what its start gives way to.) Once the claim is out the ordinary rule holds,
+//! each report carries what its start gives way to. On the phone the player can come to the word
+//! before the line has been handed the claim, so the rule is asked again every 250 ms until the
+//! start has stopped or been answered.) Once the claim is out the ordinary rule holds,
 //! since the judge may have given this device the music by then, and a stop would leave both
 //! silent. For the same reason the word must have seen the last claim this device handed to its
 //! line for the start before: one still on its way may yet win. Only that last one is remembered.
@@ -366,6 +368,9 @@ struct Current {
 /// watchdog, and every fresh claim has all of it. A healthy line has written the claim and
 /// been answered well inside it; a line whose writes are stuck stops the device after it.
 pub const OWED_HOLD_MS: u64 = 2_000;
+/// How soon the stopping rule is asked again for a start that gives way, whose claim was handed
+/// over and which the newest word would stop (L28): the line may have been told only since.
+pub const YIELD_AGAIN_MS: u64 = 250;
 /// A line with a report still owed at this age is retired.
 pub(crate) const REPORT_WATCHDOG_MS: u64 = 5_000;
 /// Maximum time a granted report may take to write to its socket.
@@ -458,6 +463,8 @@ pub struct Rule {
     /// The activation of the last claim handed to a line, written or not: the line's record says
     /// under which number, if it was written on the line that is open. Earlier ones are not kept.
     last_claimed: Option<Act>,
+    /// When to ask the stopping rule again, while [`Rule::may_yield`] (L28).
+    yield_again_at: Option<u64>,
     renew_at: Option<u64>,
     /// The latest time this rule was told (a word, a tick, a report, the car): what the owed
     /// claim's hold is measured by.
@@ -483,7 +490,7 @@ impl Rule {
     /// A rule made before the first Ready (review MUST 2): what the player does is kept, and
     /// handed over, until the line says who this device is.
     pub fn unnamed() -> Self {
-        Self { me: None, line: None, dropped: None, play: None, car: Car::default(), retired: VecDeque::new(), owed: false, owed_claim: None, owed_at: None, reported: false, leave: false, stopping: std::cell::Cell::new(None), claimed: false, last_claimed: None, renew_at: None, clock: 0, left: None }
+        Self { me: None, line: None, dropped: None, play: None, car: Car::default(), retired: VecDeque::new(), owed: false, owed_claim: None, owed_at: None, reported: false, leave: false, stopping: std::cell::Cell::new(None), claimed: false, last_claimed: None, yield_again_at: None, renew_at: None, clock: 0, left: None }
     }
 
     pub fn me(&self) -> Option<DeviceId> {
@@ -545,6 +552,7 @@ impl Rule {
                 }
                 current.newest = Some(word);
                 self.dropped = None;
+                self.yield_again();
             }
             Heard::Closed(line) => {
                 if self.current(line).is_some()
@@ -689,6 +697,9 @@ impl Rule {
         if self.renew_at.is_some_and(|at| now_ms >= at) && self.renewing() {
             self.owe();
         }
+        if self.yield_again_at.is_some_and(|at| self.clock >= at) {
+            self.yield_again();
+        }
         if self.dropped.is_some_and(|dropped| now_ms >= dropped.at_ms.saturating_add(HELD_MS)) {
             self.dropped = None;
         }
@@ -709,6 +720,22 @@ impl Rule {
         self.owed_claim = claim;
     }
 
+    /// A start that gives way has been claimed, the newest word names somebody else, and it has
+    /// not been handed a stop. It goes on because the line said that the claim is out, or that it
+    /// knows of none: the phone's report goes there by another thread, and the line may then
+    /// withhold it, with nobody left to tell the player so (L28). An answer to a claim that is
+    /// out ends this, as does a pause, another start or the end of the line.
+    fn may_yield(&self) -> bool {
+        self.stopping.get().is_none()
+            && self.play.and_then(|play| play.gives_way).is_some_and(|way| way.claimed
+                && self.newest().is_some_and(|word| word.device.is_some_and(|host| Some(host) != self.me)
+                    && !word.away && word.n > way.under))
+    }
+
+    fn yield_again(&mut self) {
+        self.yield_again_at = self.may_yield().then(|| self.clock.saturating_add(YIELD_AGAIN_MS));
+    }
+
     fn renewing(&self) -> bool {
         self.car.in_car && self.play.is_some_and(|play| play.sounding)
     }
@@ -725,6 +752,7 @@ impl Rule {
             self.renew_at.filter(|_| self.renewing()),
             self.held_view_deadline(),
             self.hold_until(),
+            self.yield_again_at.filter(|_| self.may_yield()),
         ].into_iter().flatten().min()
     }
 
@@ -787,6 +815,7 @@ impl Rule {
                 way.claimed = true;
             }
         }
+        self.yield_again();
         Some(state)
     }
 

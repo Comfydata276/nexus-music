@@ -841,6 +841,42 @@ fn a_claim_that_reaches_the_line_after_the_turn_for_the_word_brings_another_turn
     assert_eq!(old.turn().map(|stop| stop.act), line::Act::new(2), "it gives way");
 }
 
+/// The turn is asked for again while the line has still not been told, never at a time already
+/// past, and no longer once a word leaves the music here. A press on the device itself, under the
+/// same news, asks for none: it gives way to nothing.
+#[test]
+fn another_turn_is_asked_for_only_while_a_carried_start_may_have_to_stop() {
+    let news = named(4, 2, Some((PHONE, 7)));
+    let mut old = OldPress::carried_out();
+    old.applied(505, news.clone());
+    assert_eq!(old.rule.next_deadline(), None, "not claimed: the turn for the word stops it");
+
+    let mut old = OldPress::carried_out();
+    old.rule.sounding(true);
+    old.rule.report(512).expect("the claim, on its way to the line");
+    assert_eq!(old.rule.next_deadline(), None, "no news yet");
+    old.applied(515, news.clone());
+    for at in [765, 1_015, 1_265] {
+        assert_eq!(old.turn(), None, "the line knows of no claim yet");
+        assert_eq!(old.rule.next_deadline(), Some(at));
+        old.rule.tick(at);
+    }
+    let mut won = old.rule.clone();
+    won.heard(crate::link::host::Heard::Word { line: old.line, word: named(5, 4, Some((PC, 2))) }, 1_300);
+    assert_eq!(won.next_deadline(), None, "the music is here");
+    old.rule.paused();
+    assert_eq!(old.rule.next_deadline(), None, "paused");
+
+    let mut old = OldPress::carried_out();
+    old.rule.activate(line::Act::new(3).unwrap(), 510, false, false);
+    old.rule.sounding(true);
+    old.rule.report(512).expect("a person's own press");
+    old.applied(515, news);
+    assert_eq!(old.rule.next_deadline(), None);
+    old.rule.tick(2_000);
+    assert_eq!((old.turn(), old.rule.act()), (None, line::Act::new(3)), "it goes on");
+}
+
 /// The claim withheld for one word is said after all when another word follows, before the
 /// window has come to the first, and that one stops nothing: nobody has the music, or the other
 /// device has gone away. The PC plays on, and everybody is told.
