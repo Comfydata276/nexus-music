@@ -4391,7 +4391,7 @@ mod tests {
         assert_eq!(form(), Form::Saved { suffix: "flac".into(), bytes: 873_495 });
         let row = ctl.track_row(&pressed);
         assert!(!row.unavailable && !row.downloaded, "it plays, and has no mark of its own");
-        ctl.play_songs(vec![named("elsewhere"), pressed.clone()], 0, "", Asked::Song);
+        ctl.play_songs(vec![named("elsewhere"), pressed.clone()], 1, "", Asked::Song);
         assert_eq!(ctl.playback.borrow().queue.iter().map(|song| song.id.clone()).collect::<Vec<_>>(), [pressed.id.clone()], "queued as what it is");
 
         let (kept, _) = ctl.kept_file(&ctl.playback.borrow(), &pressed);
@@ -4415,6 +4415,74 @@ mod tests {
         ctl.release_test_window();
         drop(ctl);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// OF2: with no server, a song that isn't on this PC was pressed on its album, where others
+    /// are. It says so, no other starts in its place, and what was here stays as it was. (What
+    /// isn't here is still left out behind a pressed song that is.)
+    #[test]
+    fn a_pressed_song_that_is_not_here_starts_no_other() {
+        const SAID: &str = "That isn't downloaded, so it can't play while you're offline";
+        let _event_loop = crate::controller::test_loop::take();
+        for by_choice in [true, false] {
+            let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-pressed-not-here")));
+            let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+            ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:9", "walker", "made-up"));
+            for id in ["one", "four"] {
+                ctl.downloads.borrow_mut().add(crate::downloads::Entry { song: named(id), file: format!("{id}.flac"), bytes: 5, at: 1 });
+            }
+            ctl.open_stats_fixture(0);
+            let album = ["one", "two", "three", "four"].map(named).to_vec();
+            ctl.apply_page(crate::pages::PageData { songs: album, local: true, ..Default::default() }, 0.0);
+            // Offline mode, or a server that is out of reach.
+            if by_choice { ctl.settings.borrow_mut().offline = true } else { ctl.unreachable.set(true) }
+            let toast = ctl.ui.global::<ui::Toast>();
+            let said = || {
+                let said = if toast.get_visible() { toast.get_text().to_string() } else { String::new() };
+                toast.set_visible(false);
+                said
+            };
+            let songs = || ctl.playback.borrow().queue.iter().map(|song| song.id.clone()).collect::<Vec<_>>();
+            let current = || ctl.playback.borrow().current().map(|song| song.id.clone()).unwrap_or_default();
+            let stands = || {
+                let pb = ctl.playback.borrow();
+                let queue: Vec<_> = pb.queue.iter().map(|song| (song.entry, song.queued)).collect();
+                ((queue, pb.origins.clone(), pb.order.clone(), pb.cursor, pb.source.clone(), pb.context.clone()),
+                    (pb.playing, pb.current_token, pb.position, pb.turn, pb.autoplay_loading, ctl.queue_number.get()))
+            };
+
+            // With nothing in the player, nothing comes into it.
+            ctl.play_page_track(1);
+            assert_eq!((said().as_str(), songs()), (SAID, vec![]), "by choice: {by_choice}");
+
+            ctl.play_page_track(0);
+            assert_eq!((said().as_str(), songs(), current()), ("", vec!["one".to_string(), "four".into()], "one".to_string()));
+            for playing in [true, false] {
+                {
+                    let mut pb = ctl.playback.borrow_mut();
+                    (pb.playing, pb.position) = (playing, 42.0);
+                }
+                let before = stands();
+                for row in [1, 2] {
+                    ctl.play_page_track(row);
+                    assert_eq!((said().as_str(), stands()), (SAID, before.clone()), "row {row}, playing: {playing}, by choice: {by_choice}");
+                }
+                // The same from a search, where more like it would follow.
+                ctl.play_radio(named("two"), "");
+                assert_eq!((said().as_str(), stands()), (SAID, before), "from a search, playing: {playing}, by choice: {by_choice}");
+            }
+
+            // One that is here starts, without those between that aren't.
+            ctl.play_page_track(3);
+            assert_eq!((said().as_str(), songs(), current()), ("", vec!["one".to_string(), "four".into()], "four".to_string()));
+            // The list itself was pressed, and no song of it: it begins with the first that is here.
+            ctl.play_songs(["two", "four", "one"].map(named).to_vec(), 0, "", Asked::List);
+            assert_eq!((said().as_str(), songs(), current()), ("", vec!["four".to_string(), "one".into()], "four".to_string()));
+            ctl.release_test_window();
+            drop(toast);
+            drop(ctl);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// Its download is removed with no server: the row is dim only if no copy is kept either.

@@ -595,6 +595,33 @@ fn a_menu_offers_what_can_be_asked_for_and_the_album_opened_shows_the_song() {
     crate::search::set_current(None);
 }
 
+/// "Play" on an album that arrived names no song of it: with no server it begins with the first
+/// that is on this PC. One song that arrived is that song, or none.
+#[test]
+fn an_arrived_album_plays_from_its_first_song_that_is_here() {
+    let _events = test_loop::take();
+    let page = Page::new("nexus-asks-play-offline");
+    let ctl = &page.ctl;
+    ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:9", "walker", "made-up"));
+    let own = format!("album:release-group:{}", scene::mbid(100).as_str());
+    let songs = [1, 2, 3].map(|n| crate::subsonic::Song {
+        id: format!("song:recording:{}", scene::mbid(n).as_str()), title: format!("Song {n}"), album_id: own.clone(), track: n as u32, ..Default::default()
+    });
+    let albums = vec![crate::pages::CardData { kind: Kind::Album, id: own, title: "Cartography of Rain".into(), ..Default::default() }];
+    crate::search::set_current(Some(crate::search::Index::new(crate::search::Library { songs: songs.to_vec(), albums, ..Default::default() })));
+    for song in &songs[1..] {
+        ctl.downloads.borrow_mut().add(crate::downloads::Entry { song: song.clone(), file: format!("{}.flac", song.title), bytes: 5, at: 1 });
+    }
+    ctl.settings.borrow_mut().offline = true;
+    let titles = || ctl.playback.borrow().queue.iter().map(|song| song.title.clone()).collect::<Vec<_>>();
+    let current = || ctl.playback.borrow().current().map(|song| song.title.clone());
+    ctl.play_arrived(&What::Album(scene::album(100, "Cartography of Rain").album));
+    assert_eq!((titles(), current()), (vec!["Song 2".to_owned(), "Song 3".into()], Some("Song 2".into())));
+    ctl.play_arrived(&What::Song(song(1, "Song 1")));
+    assert_eq!((page.note().0.as_str(), current()), ("That isn't downloaded, so it can't play while you're offline", Some("Song 2".into())));
+    crate::search::set_current(None);
+}
+
 /// A server with one album of two songs, which it has or has not, and what it was asked.
 fn album_server() -> (scene::Scene, std::sync::Arc<std::sync::Mutex<(State, bool, Vec<&'static str>)>>) {
     let state = std::sync::Arc::new(std::sync::Mutex::new((State::Coming, false, Vec::new())));
