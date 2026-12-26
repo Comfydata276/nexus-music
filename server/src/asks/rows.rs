@@ -35,12 +35,13 @@ pub(super) struct Kept {
 }
 
 /// Failed, or partly here, and still looked for: Aurral tries again by itself about once a day,
-/// so a song may come days later. One that Aurral never took up, or no longer knows, is not.
+/// so a song may come days later. One that Aurral never took up, or no longer knows, is not. A
+/// song it took and gave no job for has neither number, and is known by its why.
 const STILL: &str = "(open = 0 AND state IN ('failed', 'part') AND why IS NOT 'gone'
-    AND (album IS NOT NULL OR EXISTS (SELECT 1 FROM request_jobs WHERE request_jobs.request = requests.id)))";
+    AND (album IS NOT NULL OR why = 'not_found' OR EXISTS (SELECT 1 FROM request_jobs WHERE request_jobs.request = requests.id)))";
 /// Rows that something in Aurral is still kept for: see [`STILL`].
 const WANTED: &str = "(open = 1 OR (state IN ('failed', 'part') AND why IS NOT 'gone'
-    AND (album IS NOT NULL OR EXISTS (SELECT 1 FROM request_jobs WHERE request_jobs.request = requests.id))))";
+    AND (album IS NOT NULL OR why = 'not_found' OR EXISTS (SELECT 1 FROM request_jobs WHERE request_jobs.request = requests.id))))";
 /// How long until one of them is looked at again: a little under the pace of the seldom looks.
 pub(super) const STILL_EVERY: u64 = 55 * 60_000;
 /// So many of them at one look, the rest at the next.
