@@ -1010,7 +1010,10 @@ mod tests {
         let before = Instant::now();
         let tcp = connect_any([refused_address, accepted_address], &wait, now_ms() + 5_000).unwrap();
         assert_eq!(tcp.peer_addr().unwrap(), accepted_address);
-        assert!(before.elapsed() < Duration::from_secs(2), "refused address consumed an attempt deadline");
+        // Windows tries a refused connection again before it gives up, about 2 s in all, so its
+        // limit is 3 s: still under the 4 s the app allows each address.
+        let limit = Duration::from_secs(if cfg!(windows) { 3 } else { 2 });
+        assert!(before.elapsed() < limit, "refused address consumed an attempt deadline");
     }
 
     #[test]

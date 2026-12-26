@@ -1,3 +1,6 @@
 # The live line's opening is compared byte for byte: line feeds alone, also where git writes
 # Windows line endings.
 core/tests/fixtures/line/*.http text eol=lf
+# Tests read the app's own source and look for whole lines in it.
+*.rs text eol=lf
+*.slint text eol=lf
