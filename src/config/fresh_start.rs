@@ -8,6 +8,7 @@ use std::time::SystemTime;
 
 use super::{INSIDE, OWN, Paths, first_over_an_older, inside};
 use crate::controller::Controller;
+#[cfg(not(windows))]
 use crate::nexus::vault;
 
 /// The folder the test's window is signed in under (`Controller::test_window`): 0.x's things
@@ -105,6 +106,7 @@ fn what_0x_left_is_there_after_1x_has_run_and_none_of_it_is_taken() {
     for start in 1..=2 {
         let paths = Paths::in_dir(&home);
         // Its own secrets, under the names 0.x used too.
+        #[cfg(not(windows))]
         let names = ["nexus-sign-in", "nexus-device"];
         #[cfg(not(windows))]
         {
