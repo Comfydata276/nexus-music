@@ -588,9 +588,8 @@ impl Aurral<'_> {
                     album.have = row.status.as_deref() == Some("available");
                     if !album.have && row.track_file_count > 0 {
                         album.here = Some(row.track_file_count);
-                        // As many as there are files is then no total: how many are missing is not known.
-                        let whole = row.is_whole() || row.track_file_count < row.track_count;
-                        album.of = whole.then_some(row.track_count);
+                        // The songs it knows of are no total where there may be more.
+                        album.of = row.is_whole().then_some(row.track_count);
                     }
                     songs.extend(row.owned_track_mbids.iter().filter_map(|id| Mbid::new(id)));
                 }
@@ -608,13 +607,13 @@ struct Shelved {
     #[serde(default)] owned_track_mbids: Vec<String>,
     #[serde(default)] track_count: u32,
     #[serde(default)] track_file_count: u32,
-    /// False: these are the songs its files are of, and there may be more.
-    #[serde(default)] track_list_complete: Option<bool>,
+    /// Aurral knows all the songs of the album, and says so of every one. False: there may be
+    /// more than it counts.
+    #[serde(default)] track_list_complete: bool,
 }
 
 impl Shelved {
-    /// Whether Aurral knows all the songs of the album. It says so of every one.
-    fn is_whole(&self) -> bool { self.track_list_complete != Some(false) }
+    fn is_whole(&self) -> bool { self.track_list_complete }
 }
 
 /// Keeps the first of each ID, for a list of Aurral's: it leaves in what its catalogue says twice,
