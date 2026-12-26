@@ -3517,6 +3517,33 @@ fn an_old_press_that_sounds_at_once_gives_way_only_while_its_claim_waits() {
     }
 }
 
+/// The second reader's M1 (26 Dec): the line has read the news, the player's turn has not come,
+/// and the line's writer comes in between with the claim. Either the permit was asked for the
+/// quiet start and is collected after the player has sounded, or the quiet start was written and
+/// the player's turn is slower than the line's 100 ms. The phone plays on.
+#[test]
+fn an_old_press_does_not_claim_past_a_word_the_player_has_yet_to_see() {
+    use Action::*;
+    for (name, before) in [
+        ("the permit was asked for the quiet start", &[HandOver(0), WriteWord(0), DeliverWord(0), Sound(0), HandOver(0)][..]),
+        ("the quiet start was written", &[HandOver(0), WriteReport(0), WriteWord(0), DeliverWord(0), Sound(0), HandOver(0)][..]),
+        ("and answered", &[HandOver(0), WriteReport(0), DeliverReport(0), WriteWord(0), DeliverWord(0), Sound(0), HandOver(0)][..]),
+    ] {
+        let mut world = World::new(2);
+        for action in [Press(0), Rest, Pause(0), Rest, Advance(5_000), Rest, FPlay(1), Advance(1_000), Press(1), Sound(1), WriteReport(1), DeliverReport(1),
+            Advance(5_000), DeliverPeer(1, 0), Finish(0)].iter().chain(before)
+        {
+            world.apply(*action).unwrap_or_else(|why| panic!("{name}: {why}"));
+        }
+        assert!(world.devs[0].policy.sounding, "{name}: the claim is handed over");
+        for action in [WriteReport(0), DeliverReport(0), Turn(0), HandOver(0), Rest] {
+            world.apply(action).unwrap_or_else(|why| panic!("{name}: {why}"));
+        }
+        assert_eq!(world.kept.seat().map(|seat| seat.device), Some(world.devs[1].place.device), "{name}");
+        assert_eq!(world.who_sounds().0, [false, true], "{name}");
+    }
+}
+
 fn release_the_car(world: &mut World) {
     use Action::*;
     // Deliver the initial stall report before the five-second disconnect debounce.

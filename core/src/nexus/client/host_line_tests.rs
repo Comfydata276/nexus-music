@@ -717,6 +717,107 @@ fn a_claim_that_is_out_is_not_taken_back() {
     assert_eq!(ask(&client, line, act), Some(4), "and claimed again");
 }
 
+/// L28 with the real rule and the real line: this PC, paused, is the host, and carries out an old
+/// Play for the phone (act 2). It has told the line of the start, not sounding yet: `quiet` is
+/// the permit asked for that. The word naming the phone is still to come.
+struct OldPress {
+    client: Client,
+    scope: AppScope,
+    line: LineId,
+    rule: crate::link::host::Rule,
+    quiet: LinePermit,
+}
+
+const PC: u64 = 3;
+const PHONE: u64 = 4;
+
+fn named(n: u64, seen: u64, host: Option<(u64, u64)>) -> line::Word {
+    line::Word {
+        n, seen, device: host.and_then(|(device, _)| DeviceId::new(device)), act: host.and_then(|(_, act)| line::Act::new(act)),
+        away: false, car: false,
+    }
+}
+
+impl OldPress {
+    fn carried_out() -> Self {
+        let mut rule = crate::link::host::Rule::new(DeviceId::new(PC).unwrap());
+        rule.activate(line::Act::new(1).unwrap(), 0, false, false);
+        rule.sounding(true);
+        let (mut client, scope, open) = start_host(u64::MAX, rule.report(0).expect("the PC plays"));
+        let first = first_report(&mut client, open);
+        assert!(grant(&mut client, first, 3).0.sounding);
+        rule.heard(crate::link::host::Heard::Ready(open.line), 3);
+        let mut old = Self { client, scope, line: open.line, rule, quiet: first };
+        old.read(4, &named(2, 1, Some((PC, 1))));
+        old.applied(4, named(2, 1, Some((PC, 1))));
+        old.rule.paused();
+        let paused = send(&old.hand_over(200));
+        grant(&mut old.client, paused, 200);
+        old.read(210, &named(3, 2, Some((PC, 1))));
+        old.applied(210, named(3, 2, Some((PC, 1))));
+        old.rule.activate_carried(line::Act::new(2).unwrap(), 500, false, false);
+        old.rule.gives_way();
+        old.quiet = send(&old.hand_over(500));
+        old
+    }
+
+    /// The player's state, handed to the line.
+    fn hand_over(&mut self, at: u64) -> LineUpdate {
+        let state = self.rule.report(at).expect("something to tell");
+        report(&mut self.client, self.scope, at, state)
+    }
+
+    /// The socket reads a word: the line knows it, the player does not yet.
+    fn read(&mut self, at: u64, word: &line::Word) -> LineUpdate {
+        text(&mut self.client, self.line, at, ServerFrame::Host(word.clone()).encode().unwrap().bytes())
+    }
+
+    /// The window gets as far as the word.
+    fn applied(&mut self, at: u64, word: line::Word) {
+        self.rule.heard(crate::link::host::Heard::Word { line: self.line, word }, at);
+    }
+
+    fn turn(&mut self) -> Option<crate::link::host::Stop> {
+        let client = &self.client;
+        self.rule.turn(&|line, act, hold| client.line_claim_for_stop(line, act, hold))
+    }
+
+    fn said(&mut self, permit: LinePermit, at: u64) -> (Option<u64>, bool) {
+        let (sound, _) = grant(&mut self.client, permit, at);
+        (sound.act.map(line::Act::get), sound.sounding)
+    }
+}
+
+/// The second reader's M1 (26 Dec): a permit holds no copy of the report it was asked for. The
+/// one asked for the quiet start is collected after the player has sounded, and after the socket
+/// has read that the phone has the music; the window has not come to that word. The PC must not
+/// tell the server that it sounds. Nor where the quiet report went out in time, and the window
+/// is slower than the line's 100 ms.
+#[test]
+fn an_old_press_does_not_claim_past_a_word_the_window_has_yet_to_read() {
+    for quiet_in_time in [false, true] {
+        let mut old = OldPress::carried_out();
+        let quiet = old.quiet;
+        if quiet_in_time {
+            assert_eq!(old.said(quiet, 500), (Some(2), false));
+            host_event(&mut old.client, 501, HostLineEvent::Written { permit: quiet });
+        }
+        let news = named(4, 2, Some((PHONE, 7)));
+        old.read(505, &news);
+        old.rule.sounding(true);
+        assert!(sends(&old.hand_over(512)).is_empty(), "the permit is out, or the line's 100 ms");
+        let (permit, at) = if quiet_in_time { (send(&tick(&mut old.client, old.scope, 600)), 600) } else { (quiet, 513) };
+        assert_eq!(old.said(permit, at), (Some(2), false), "quiet in time: {quiet_in_time}");
+
+        // The window comes to the word: the start gives way, and the next report has no music.
+        old.applied(at + 40, news);
+        assert_eq!(old.turn().map(|stop| stop.act), line::Act::new(2), "quiet in time: {quiet_in_time}");
+        old.hand_over(at + 41);
+        let after = send(&tick(&mut old.client, old.scope, at + 100));
+        assert_eq!(old.said(after, at + 100), (None, false));
+    }
+}
+
 /// C32 (the C31 round 2 review's LATER 3 a): the owed claim's hold is two seconds from when
 /// the claim became owed; a word, and a second word, during it do not restart it.
 #[test]
