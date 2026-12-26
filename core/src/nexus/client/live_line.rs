@@ -1479,7 +1479,7 @@ impl Client {
             let host = conn.host.as_ref()?;
             let report = self.line.policy.as_ref()?.report?;
             let way = report.gives_way.filter(|way| way.line == conn.id)?;
-            let (n, seen) = host.elsewhere.filter(|(n, _)| *n > way.under)?;
+            let (_, seen) = host.elsewhere.filter(|(n, _)| *n > way.under)?;
             let unclaimed = host.claim_out(report.held_claim()?).is_none();
             Some(unclaimed && way.before.and_then(|act| self.line_claim_for_stop(conn.id, act, ClaimHold::UntilWritten))
                 .is_none_or(|claim| seen >= claim))
