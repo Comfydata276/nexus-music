@@ -141,7 +141,7 @@ impl CardData {
         ui::Card {
             kind: self.kind.to_ui(),
             offered: ui::Offered::Free,
-            part: false,
+            plus: format!("Request “{}”", self.title).into(),
             id: self.id.as_str().into(),
             title: self.title.as_str().into(),
             subtitle: self.subtitle.as_str().into(),

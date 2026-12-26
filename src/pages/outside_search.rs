@@ -36,7 +36,7 @@ impl PageData {
         let mut shown = card.to_ui();
         if card.kind == Kind::Request && let Some(found) = &self.beyond {
             shown.offered = beyond::button(found.mark(&card.id));
-            shown.part = found.album(&card.id).is_some_and(|album| album.in_part().is_some());
+            if let Some(album) = found.album(&card.id) { shown.plus = album.plus().into(); }
         }
         shown
     }

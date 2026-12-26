@@ -1465,7 +1465,7 @@ export component MediaCard inherits Rectangle {
                 size: 44px;
                 opacity: touch.has-hover ? 1 : 0;
                 adds: true;
-                label: root.card.part ? "Request the rest of “" + root.card.title + "”" : "Request “" + root.card.title + "”";
+                label: root.card.plus;
                 animate y, opacity { duration: 160ms; easing: ease-out; }
                 clicked => { root.play(true); }
             }

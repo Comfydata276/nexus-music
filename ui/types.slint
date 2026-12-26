@@ -71,9 +71,10 @@ export struct HeldFile {
 }
 
 export struct Card {
-    // Of an album that isn't in the library: how it stands, and whether a part of it is here.
+    // Of an album that isn't in the library, or not all of it: how it stands, and what the button
+    // that asks for it is called.
     offered: Offered,
-    part: bool,
+    plus: string,
     kind: CardKind,
     id: string,
     title: string,

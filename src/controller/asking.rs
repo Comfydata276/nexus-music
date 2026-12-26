@@ -556,25 +556,25 @@ impl Controller {
     /// a playlist, has none.)
     pub(super) fn open_offer_menu(self: &Rc<Self>, offer: pages::OfferData, x: f32, y: f32) {
         let Some(what) = offer.what.clone() else { return };
-        self.outside_menu(what, offer.mark, self.page_of(&offer).map(|(route, _)| route), false, x, y);
+        self.outside_menu(what, offer.mark, self.page_of(&offer).map(|(route, _)| route), "Request song", x, y);
     }
 
     pub(crate) fn open_outside_card_menu(self: &Rc<Self>, id: &str, x: f32, y: f32) {
-        let (what, mark, part) = {
+        let (what, mark, ask) = {
             let page = self.page.borrow();
             let Some((beyond, album)) = page.beyond.as_ref().and_then(|found| Some((found, found.album(id)?))) else { return };
-            (What::Album(album.album.clone()), beyond.mark(id), album.in_part().is_some())
+            (What::Album(album.album.clone()), beyond.mark(id), album.entry())
         };
         let page = self.own_album_of(id).map_or_else(|| Route::OutsideAlbum(id.into()), Route::Album);
-        self.outside_menu(what, mark, Some(page), part, x, y);
+        self.outside_menu(what, mark, Some(page), ask, x, y);
     }
 
-    fn outside_menu(self: &Rc<Self>, what: What, mark: Mark, page: Option<Route>, part: bool, x: f32, y: f32) {
+    /// `ask`: the entry that asks for it, where it is free to be asked for.
+    fn outside_menu(self: &Rc<Self>, what: What, mark: Mark, page: Option<Route>, ask: &str, x: f32, y: f32) {
         let icons = self.ui.global::<ui::Icons>();
         let mut entries = Vec::new();
-        let song = matches!(what, What::Song(_));
         match mark {
-            Mark::Free => entries.push(self.entry("ask", if song { "Request song" } else if part { "Request the rest" } else { "Request album" }, icons.get_plus())),
+            Mark::Free => entries.push(self.entry("ask", ask, icons.get_plus())),
             Mark::TryAgain(_) => entries.push(self.entry("ask", "Try again", icons.get_refresh_cw())),
             Mark::Requested(_) => entries.push(self.entry("requests", "Go to Requests", icons.get_circle_arrow_down())),
             Mark::Asking | Mark::Here => {}

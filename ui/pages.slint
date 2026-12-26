@@ -915,7 +915,7 @@ component OutsideColumn inherits Rectangle {
                 label: parent.item.offered == Offered.here ? "“" + parent.item.title + "” is in your library"
                     : parent.item.offered == Offered.requested ? "“" + parent.item.title + "” is requested"
                     : parent.item.offered == Offered.again ? "Try “" + parent.item.title + "” again"
-                    : parent.item.part ? "Request the rest of “" + parent.item.title + "”" : "Request “" + parent.item.title + "”";
+                    : parent.item.plus;
                 clicked => { View.card-play(parent.item, true); }
             }
         }

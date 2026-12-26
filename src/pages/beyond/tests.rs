@@ -203,6 +203,7 @@ fn an_album_with_some_songs_here_and_no_total_is_not_called_missing() {
     let mut page = searched(&PageData::default(), ON, found(Vec::new(), vec![some], Vec::new()), None);
     mark(&mut page, &known(Vec::new()), None);
     assert_eq!(cards(&page), [("Albums", vec![("Cartography of Rain", "Brindle Hollow • 2 songs here")])]);
+    assert_eq!(page.card_ui(&page.tail[0].cards[0]).plus, "Request any missing songs of “Cartography of Rain”");
 }
 
 /// The rows and the words are core's; here is where each goes in the window's list.
