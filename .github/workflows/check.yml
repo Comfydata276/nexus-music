@@ -108,4 +108,4 @@ jobs:
 
       - name: Test
         shell: bash
-        run: cargo test --locked --workspace
+        run: cargo test --locked --workspace --no-fail-fast

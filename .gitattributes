@@ -1,0 +1,3 @@
+# The live line's opening is compared byte for byte: line feeds alone, also where git writes
+# Windows line endings.
+core/tests/fixtures/line/*.http text eol=lf
