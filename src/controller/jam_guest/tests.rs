@@ -4,6 +4,7 @@
 use super::*;
 use std::time::Instant;
 
+use nexus_core::nexus::asks::What;
 use nexus_core::nexus::jam::Upto;
 use nexus_core::nexus::jam::app::Repeat;
 use nexus_core::nexus::jam::guest::{Entry, FromGuest, Now, Over, Person, State, ToGuest, View, Welcome};
@@ -403,6 +404,39 @@ fn a_whole_list_asks_to_leave_and_plays_here_only_if_told_so() {
         server.tells(ToGuest::Over(Over { why: nexus_core::nexus::jam::guest::Closing::Ended }));
         assert!(prompt.get_open());
         ctl.dismiss_prompt();
+    });
+}
+
+/// "Play" on the Requests page: on an album it is a list's, which asks; on a song it is that song's.
+#[test]
+fn an_album_that_arrived_asks_to_leave_and_a_song_goes_to_the_jam() {
+    use crate::asks::scene;
+    with_window(|ctl| {
+        let mut server = Server::joined(ctl, true);
+        SOUNDS.set(Some(false));
+        let before = own(ctl);
+        let album = scene::album(100, "Cartography of Rain").album;
+        let home = format!("album:release-group:{}", album.album_id.as_str());
+        let songs = [1, 2].map(|n| Song {
+            id: format!("song:recording:{}", scene::mbid(n).as_str()), title: format!("Rain {n}"), artist: "Brindle Hollow".into(), album_id: home.clone(), track: n as u32, duration: 200, ..Song::default()
+        });
+        let ids = songs.each_ref().map(|song| song.id.clone()).join(" ");
+        let albums = vec![crate::pages::CardData { kind: crate::pages::Kind::Album, id: home, title: "Cartography of Rain".into(), ..Default::default() }];
+        crate::search::set_current(Some(crate::search::Index::new(crate::search::Library { songs: songs.to_vec(), albums, ..Default::default() })));
+
+        ctl.play_arrived(&What::Album(album.clone()));
+        assert_eq!((server.presses(), asked(ctl)), (Vec::<String>::new(), true));
+        ctl.dismiss_prompt();
+        assert_eq!((server.presses(), own(ctl), ctl.in_a_jam()), (vec![], before.clone(), true));
+
+        ctl.play_arrived(&What::Song(scene::song(1, "Rain 1")));
+        assert_eq!((server.presses(), asked(ctl), own(ctl)), (vec!["search Rain 1 Brindle Hollow".to_owned()], false, before));
+
+        ctl.play_arrived(&What::Album(album));
+        ctl.prompt_confirmed("");
+        assert!(!ctl.in_a_jam() && server.is_let_go());
+        assert_eq!(own(ctl), (ids, true));
+        crate::search::set_current(None);
     });
 }
 
