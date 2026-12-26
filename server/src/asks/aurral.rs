@@ -228,7 +228,10 @@ impl Aurral<'_> {
         Ok(Told::Under { jobs: answer.job_id.into_iter().filter(|id| number(id)).collect(), album: None, group: None })
     }
 
-    /// Asks for an album, as the person. One that is all there is `complete` at once.
+    /// Asks for an album, as the person. One that is all there is `complete` at once. So is one
+    /// Aurral has some songs of while its catalogue does not answer: it goes by those, and says
+    /// nothing of the rest. That is no answer yet, and is asked again as any album is whose
+    /// details could not be had.
     pub(super) async fn album(&self, who: Who<'_>, album: &Album) -> Result<Told, Trouble> {
         #[derive(Deserialize)]
         struct Answer { album: Made }
@@ -245,7 +248,11 @@ impl Aurral<'_> {
         })).map_err(|_| Trouble::Strange)?;
         let (_, reply) = self.ask(who, Method::POST, "/api/library/albums/request", &body, PAGE_BYTES, ASK_WITHIN).await?;
         let Answer { album: made } = serde_json::from_slice(&reply).map_err(|_| Trouble::Strange)?;
-        if made.album_status.is_some_and(|status| status.status == "complete") { return Ok(Told::Here(None)); }
+        if made.album_status.is_some_and(|status| status.status == "complete") {
+            let listed = self.lookup(who, &[album.album_id.as_str()]).await?;
+            let whole = listed.get(album.album_id.as_str()).is_none_or(Shelved::is_whole);
+            return if whole { Ok(Told::Here(None)) } else { Err(Trouble::NoCatalogue) };
+        }
         Ok(Told::Under {
             jobs: made.job_ids.into_iter().filter(|id| number(id)).collect(),
             album: Some(made.id.text().filter(|id| number(id)).ok_or(Trouble::Strange)?),
@@ -563,31 +570,26 @@ impl Aurral<'_> {
         Ok((album, songs))
     }
 
+    /// What the library has of these albums, by their IDs: no more than [`LOOKUP_AT_ONCE`].
+    async fn lookup(&self, who: Who<'_>, ids: &[&str]) -> Result<HashMap<String, Shelved>, Trouble> {
+        let body = serde_json::to_vec(&serde_json::json!({ "mbids": ids })).map_err(|_| Trouble::Strange)?;
+        let (_, reply) = self.ask(who, Method::POST, "/api/library/albums/lookup/batch", &body, PAGE_BYTES, LOOK_WITHIN).await?;
+        serde_json::from_slice(&reply).map_err(|_| Trouble::Strange)
+    }
+
     /// Says of each album whether the library has it, and gives the recordings it has of them.
     async fn mark(&self, who: Who<'_>, albums: &mut [FoundAlbum]) -> Result<HashSet<Mbid>, Trouble> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Row {
-            #[serde(default)] status: Option<String>,
-            #[serde(default)] owned_track_mbids: Vec<String>,
-            #[serde(default)] track_count: u32,
-            #[serde(default)] track_file_count: u32,
-            /// False: these are the songs its files are of, and there may be more.
-            #[serde(default)] track_list_complete: Option<bool>,
-        }
         let mut songs = HashSet::new();
         for some in albums.chunks_mut(LOOKUP_AT_ONCE) {
             let ids: Vec<&str> = some.iter().map(|album| album.album.album_id.as_str()).collect();
-            let body = serde_json::to_vec(&serde_json::json!({ "mbids": ids })).map_err(|_| Trouble::Strange)?;
-            let (_, reply) = self.ask(who, Method::POST, "/api/library/albums/lookup/batch", &body, PAGE_BYTES, LOOK_WITHIN).await?;
-            let mut found: HashMap<String, Row> = serde_json::from_slice(&reply).map_err(|_| Trouble::Strange)?;
+            let mut found = self.lookup(who, &ids).await?;
             for album in some {
                 if let Some(row) = found.remove(album.album.album_id.as_str()) {
                     album.have = row.status.as_deref() == Some("available");
                     if !album.have && row.track_file_count > 0 {
                         album.here = Some(row.track_file_count);
                         // As many as there are files is then no total: how many are missing is not known.
-                        let whole = row.track_list_complete != Some(false) || row.track_file_count < row.track_count;
+                        let whole = row.is_whole() || row.track_file_count < row.track_count;
                         album.of = whole.then_some(row.track_count);
                     }
                     songs.extend(row.owned_track_mbids.iter().filter_map(|id| Mbid::new(id)));
@@ -596,6 +598,23 @@ impl Aurral<'_> {
         }
         Ok(songs)
     }
+}
+
+/// An album as the library has it.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Shelved {
+    #[serde(default)] status: Option<String>,
+    #[serde(default)] owned_track_mbids: Vec<String>,
+    #[serde(default)] track_count: u32,
+    #[serde(default)] track_file_count: u32,
+    /// False: these are the songs its files are of, and there may be more.
+    #[serde(default)] track_list_complete: Option<bool>,
+}
+
+impl Shelved {
+    /// Whether Aurral knows all the songs of the album. It says so of every one.
+    fn is_whole(&self) -> bool { self.track_list_complete != Some(false) }
 }
 
 /// Keeps the first of each ID, for a list of Aurral's: it leaves in what its catalogue says twice,
