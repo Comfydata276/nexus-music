@@ -8,7 +8,7 @@ impl Row {
     /// not allowed, or cannot be told apart, would only end the same way.)
     ///
     /// A song with a file held for it waits for a check, whatever was known of it before: one
-    /// that had failed is looked for again every day, and the file is seen before its state is.
+    /// that had failed may be looked for again, and the file is seen before its state is.
     pub fn with_buttons(mut self) -> Self {
         let goes_on = !matches!(self.state, State::Here | State::TakenBack);
         if goes_on && matches!(self.what, What::Song(_)) && !self.held.is_empty() {
@@ -57,14 +57,17 @@ impl Row {
             }
             (State::NotOut, _) => "Not released yet. It's looked for once it's out".into(),
             (State::Part, Some(Why::SourceFailed)) => format!("{}. The server has nowhere to download the rest from. Tell its admin", songs()),
-            (State::Part, _) => format!("{}. The rest is looked for again every day", songs()),
+            (State::Part, _) => format!("{}. The rest may be looked for again later", songs()),
             (State::Failed, Some(Why::SourceFailed)) => "The server has nowhere to download from. Tell its admin".into(),
             (State::Failed, Some(Why::NotAllowed)) => "You can't ask for this".into(),
             (State::Failed, Some(Why::Unclear)) if is_album => "This album can't be told apart from another. Ask for its songs one by one".into(),
             (State::Failed, Some(Why::Unclear)) => "This song can't be told apart from another".into(),
             (State::Failed, Some(Why::NotTaken)) => "The service that gets music couldn't take this just now. Nobody is looking for it until you try again".into(),
             (State::Failed, Some(Why::Gone)) => "The server lost track of it".into(),
-            (State::Failed, _) => "Nobody had it. It's looked for again every day".into(),
+            // Not that nobody had it: Aurral says the same of a refused transfer, a file that was
+            // wrong and one it could not put away. And not that it surely looks again: its daily
+            // search passes over what is not watched, or was cancelled there.
+            (State::Failed, _) => "Couldn't get it. It may be looked for again later".into(),
             // (Not on which album: a song that was there already may be on another than was asked for.)
             (State::Here, _) => "In your library".into(),
             (State::TakenBack, _) => "Taken off the list".into(),

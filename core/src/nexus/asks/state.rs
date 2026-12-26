@@ -29,7 +29,8 @@ pub enum State {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Why {
-    /// Nobody offers it.
+    /// It did not come. **Not that nobody offers it**: Aurral says the same of a transfer that was
+    /// refused, a file that was wrong and one it could not put away.
     NotFound,
     /// Aurral has nowhere to download from (`download_source_missing`): for its admin to put
     /// right. A download that broke off is [`Why::NotFound`], as Aurral looks again by itself.
@@ -61,8 +62,9 @@ impl State {
         matches!(self, Self::Asked | Self::Waiting | Self::Coming | Self::Check | Self::NotOut)
     }
 
-    /// Nothing came, or not all of it. **Not the end of it**: Aurral looks again once a day,
-    /// by itself, until it is here or taken back. It does not count towards the most that may
+    /// Nothing came, or not all of it. **Not the end of it**: Aurral looks again about once a day,
+    /// by itself, for most of them, until it is here or taken back (not for what is not watched or
+    /// was cancelled there, so nobody is promised it). It does not count towards the most that may
     /// be open, and is kept without a limit of days ([`super::MISSING_PER_PERSON`]).
     pub fn missing(self) -> bool {
         matches!(self, Self::Failed | Self::Part)
