@@ -52,6 +52,11 @@ fn part(n: u64, title: &str) -> FoundAlbum {
     FoundAlbum { here: Some(4), of: Some(12), ..album(n, title) }
 }
 
+/// Some of it is here, and how many songs it has is not known.
+fn some_of(n: u64, title: &str) -> FoundAlbum {
+    FoundAlbum { here: Some(4), ..album(n, title) }
+}
+
 fn artist(n: u64) -> FoundArtist {
     FoundArtist { artist_id: mbid(n), name: text("Saffron Pylon"), about: Some(text("the folk trio")), picture: None }
 }
@@ -133,6 +138,43 @@ fn an_album_says_how_it_stands_last() {
     for (here, of) in [(0, 12), (12, 12)] {
         assert_eq!(FoundAlbum { here: Some(here), of: Some(of), ..album(1, "Tides") }.in_part(), None);
     }
+}
+
+/// Aurral has files of an album, and no whole list of its songs: all of it may be here, or not. It
+/// is never called missing, and never offered as if nothing of it were here.
+#[test]
+fn an_album_with_some_songs_here_and_no_total_says_so() {
+    let some = some_of(100, "Tides");
+    for (mark, line, button) in [
+        (Mark::Free, "Brindle Hollow • 4 songs here", Some("Request any missing songs")),
+        (Mark::Asking, "Brindle Hollow • Asking…", Some("Asking…")),
+        (Mark::Requested(row()), "Brindle Hollow • Requested", Some("Requested")),
+        (Mark::TryAgain(row()), "Brindle Hollow • 4 songs here", Some("Request any missing songs")),
+        (Mark::Here, "Brindle Hollow • In your library", None),
+    ] {
+        assert_eq!((some.line(mark, false).as_str(), some.button(mark).as_deref()), (line, button), "{mark:?}");
+    }
+    assert_eq!((some.line(Mark::Free, true), some.page_line()), ("1998 • 4 songs here".into(), "1998 • 4 songs here".into()));
+    assert_eq!(some.plus(), "Request any missing songs of “Tides”");
+    assert_eq!(FoundAlbum { here: Some(1), ..some.clone() }.page_line(), "1998 • 1 song here");
+    // A server that came before says as many here as it knows of, and not that it has all of it.
+    assert_eq!(FoundAlbum { of: Some(4), ..some }.page_line(), "1998 • 4 songs here");
+    assert_eq!(FoundAlbum { here: Some(0), ..album(1, "Tides") }.page_line(), "1998 • Not in your library");
+}
+
+/// Under "Not in your library" stands nothing the page shows as the library's own already, unless
+/// songs of it are known to be missing.
+#[test]
+fn an_album_with_no_total_is_not_offered_under_itself() {
+    let found = || Found { looked: true, albums: vec![some_of(101, "Lanterns"), part(100, "Cartography of Rain")], ..Found::default() };
+    let laid = |above: &[String]| {
+        let under = under(Ok(found()), &Copy, |id| above.iter().any(|shown| shown == id));
+        under.albums.iter().map(|album| album.found.album.title.as_str().to_owned()).collect::<Vec<_>>()
+    };
+    assert_eq!(laid(&[release_group(101), release_group(100)]), ["Cartography of Rain"]);
+    assert_eq!(laid(&[]), ["Lanterns", "Cartography of Rain"], "not shown above: it is there, and says what is here of it");
+    let left = not_shown(vec![some_of(1, "Marsh Bell"), some_of(2, "Tides")], |title| title == "Marsh Bell");
+    assert_eq!(left, [some_of(2, "Tides")]);
 }
 
 #[test]

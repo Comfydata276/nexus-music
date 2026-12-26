@@ -193,6 +193,18 @@ fn an_album_says_how_much_of_it_is_here_and_each_song_has_its_own_button() {
     assert_eq!(album(ON, part, &[second], None).offers[0].number, "2-3");
 }
 
+/// Some songs are here, and nobody knows of how many: not "Not in your library".
+#[test]
+fn an_album_with_some_songs_here_and_no_total_is_not_called_missing() {
+    let some = FoundAlbum { here: Some(2), ..album_of(100, "Cartography of Rain") };
+    let mut page = album(ON, some.clone(), &[song(1, "Isobar"), song(8, "Slow Rain")], Some(&index()));
+    mark(&mut page, &known(Vec::new()), None);
+    assert_eq!((page.meta.as_str(), page.action.as_str()), ("1998 • 2 songs here", "Request any missing songs"));
+    let mut page = searched(&PageData::default(), ON, found(Vec::new(), vec![some], Vec::new()), None);
+    mark(&mut page, &known(Vec::new()), None);
+    assert_eq!(cards(&page), [("Albums", vec![("Cartography of Rain", "Brindle Hollow • 2 songs here")])]);
+}
+
 /// The rows and the words are core's; here is where each goes in the window's list.
 #[test]
 fn the_requests_page_has_its_parts_each_with_a_heading_and_what_its_buttons_do() {

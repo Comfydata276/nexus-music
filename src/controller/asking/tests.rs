@@ -520,7 +520,10 @@ fn a_menu_offers_what_can_be_asked_for_and_the_album_opened_shows_the_song() {
         ctl.open_offer_menu(offer, 0.0, 0.0);
         menu()
     };
-    let found = asks::Found { looked: true, songs: vec![song(1), song(2), song(3)], albums: vec![scene::album(9, "Rain")], ..Default::default() };
+    // Songs of it are here: of how many is not known, or it is.
+    let some = asks::FoundAlbum { here: Some(2), ..scene::album(10, "Fog") };
+    let part = asks::FoundAlbum { here: Some(2), of: Some(9), ..scene::album(11, "Dew") };
+    let found = asks::Found { looked: true, songs: vec![song(1), song(2), song(3)], albums: vec![scene::album(9, "Rain"), some, part], ..Default::default() };
     go(Route::Search("Song".into()), beyond::searched(&PageData::default(), ON, Ok(found), None));
     let rest = ["Request the whole album", "Open album", "Go to artist"];
     for (row, first) in ["Go to Requests", "Try again", "Request song"].into_iter().enumerate() {
@@ -528,6 +531,10 @@ fn a_menu_offers_what_can_be_asked_for_and_the_album_opened_shows_the_song() {
     }
     ctl.open_outside_card_menu(scene::mbid(9).as_str(), 0.0, 0.0);
     assert_eq!(menu(), ["Request album", "Open album", "Go to artist"]);
+    for (n, first) in [(10, "Request any missing songs"), (11, "Request the rest")] {
+        ctl.open_outside_card_menu(scene::mbid(n).as_str(), 0.0, 0.0);
+        assert_eq!(menu(), [first, "Open album", "Go to artist"]);
+    }
     let whole = |state: State| {
         {
             let mut known = ctl.asking.known.borrow_mut();
