@@ -1237,6 +1237,10 @@ fn artist_with_downloads(client: &Client, id: &str, downloads: &[Song]) -> ApiRe
         Err(crate::subsonic::ApiError::Network(_)) => {
             return Ok(artist_offline(crate::search::current().as_deref(), downloads, id));
         }
+        Err(crate::subsonic::ApiError::Server { code: 70, message }) => {
+            return artist_of_songs(crate::search::current().as_deref(), id)
+                .ok_or(crate::subsonic::ApiError::Server { code: 70, message });
+        }
         Err(other) => return Err(other),
     };
     let mut albums: Vec<&Album> = artist.albums.iter().collect();
@@ -1272,6 +1276,39 @@ fn artist_with_downloads(client: &Client, id: &str, downloads: &[Song]) -> ApiRe
         shelves,
         context: artist.name.clone(),
         play: PlaySource::Albums(albums.iter().map(|a| a.id.clone()).collect()),
+        ..Default::default()
+    })
+}
+
+/// The page of an artist the server says it can't find, though songs of the library credit them:
+/// it keeps one only for the owner of an album, so a performer on a compilation has none. Made
+/// of those songs. (Not `local`: that says the server is out of reach, and it has answered.)
+fn artist_of_songs(index: Option<&crate::search::Index>, id: &str) -> Option<PageData> {
+    let (mut songs, name, cover, _) = local_artist_parts(index, &[], id);
+    if songs.is_empty() {
+        return None;
+    }
+    for song in &mut songs {
+        // Whether it's liked may have changed since the copy of the library was made.
+        song.starred = crate::search::is_liked(song).then(|| song.starred.clone().unwrap_or_default());
+    }
+    let name = if name.is_empty() { "Artist".into() } else { name };
+    Some(PageData {
+        label: "Artist".into(),
+        title: name.clone(),
+        meta: count(songs.len() as u32, "song"),
+        cover,
+        cover_round: true,
+        can_play: true,
+        tracks_title: "Songs".into(),
+        tracks_route: format!("artist-songs:{id}"),
+        tracks_action: "All songs".into(),
+        show_album: true,
+        show_cover: true,
+        show_number: true,
+        context: name,
+        play: PlaySource::Songs,
+        songs,
         ..Default::default()
     })
 }
@@ -1403,16 +1440,19 @@ fn artist_extras_with(
         return None;
     }
     let name = page.title.clone();
+    // A page made of the artist's songs (`artist_of_songs`) keeps them: they are what it plays.
+    let of_songs = page.play == PlaySource::Songs && !page.songs.is_empty();
+    let theirs = of_songs.then(|| page.songs.clone());
     let (info, top) = std::thread::scope(|scope| {
         let info = scope.spawn(|| client.artist_info(id).unwrap_or_default());
-        let top = scope.spawn(|| client.top_songs(&name, 5).unwrap_or_default());
+        let top = scope.spawn(|| theirs.unwrap_or_else(|| client.top_songs(&name, 5).unwrap_or_default()));
         (info.join().unwrap_or_default(), top.join().unwrap_or_default())
     });
     let about = plain_text(&info.biography);
-    let tracks_title = if top.is_empty() { "Songs" } else { "Popular" };
+    let tracks_title = if top.is_empty() || of_songs { "Songs" } else { "Popular" };
     let tracks_route = format!("artist-songs:{id}");
-    if top.is_empty() && about.is_empty() && !asking
-        && page.songs.is_empty() && page.about.is_empty()
+    if (of_songs || top.is_empty() && page.songs.is_empty())
+        && about.is_empty() && !asking && page.about.is_empty()
         && page.tracks_title == tracks_title
         && page.tracks_route == tracks_route
         && page.tracks_action == "All songs"
