@@ -1274,8 +1274,14 @@ impl Controller {
         let Some(index) = crate::search::current().filter(|_| !ids.is_empty()) else { return };
         let mut songs: Vec<crate::subsonic::Song> = ids.iter().filter_map(|id| index.song(id).cloned()).collect();
         songs.sort_by_key(|song| (song.disc_number, song.track));
-        // An album was pressed, and no song of it: a list, as on its own page. In a Jam it asks to
-        // leave, shuffled it may begin with any, and offline it begins with the first that is here.
+        // An album was pressed, and no song of it: that album's list, as its card's Play is. It goes
+        // by the album's own Shuffle, in a Jam it asks to leave, and offline it begins with the
+        // first that is here.
+        if let (What::Album(_), Some(song)) = (what, songs.first()) {
+            let key = format!("album:{}", song.album_id);
+            let list = songs.iter().map(|song| song.id.clone()).collect();
+            self.play_from.replace(Some(crate::playback::PlayFrom { key, rows: (0..songs.len()).collect(), list }));
+        }
         let (first, asked) = match what {
             What::Song(_) => (0, super::Asked::Song),
             What::Album(_) => (songs.iter().position(|song| !self.cant_play_offline(song)).unwrap_or(0), super::Asked::List),
