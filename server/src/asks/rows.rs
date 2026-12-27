@@ -91,6 +91,11 @@ impl Kept {
     /// Aurral has been told of it, and has not ended with it.
     pub(super) fn under_way(&self) -> bool { self.state.open() && self.state != State::Asked }
 
+    /// What it is once nobody tries it any more: what came of an album stays.
+    pub(super) fn left(&self) -> State {
+        if self.album.is_some() && self.here > 0 { State::Part } else { State::Failed }
+    }
+
     /// Whether a file may be held for it.
     pub(super) fn may_wait(&self) -> bool { self.under_way() || self.state.missing() }
 
@@ -320,6 +325,14 @@ pub(super) fn doing(tx: &Transaction<'_>, row: &Kept, now_doing: &Doing, now: u6
              changed_ms = CASE WHEN state = ?3 THEN changed_ms ELSE ?8 END, next_ms = ?9
          WHERE id = ?1 AND state = ?2",
         params![sql(row.row.0.get())?, word(row.state), word(state), state.open(), why.map(word), here, of, sql(now)?, sql(next_look(state, now))?],
+    ).map(|changed| changed == 1)
+}
+
+/// The download broke off: Aurral is told of it again at `next_ms`, of the same job or album.
+pub(super) fn broke_off(tx: &Transaction<'_>, row: &Kept, how: &Doing, next_ms: u64, now: u64) -> Result<bool> {
+    tx.execute(
+        "UPDATE requests SET state = ?3, open = 1, why = ?4, here = ?5, total = ?6, tries = 0, next_ms = ?7, changed_ms = ?8 WHERE id = ?1 AND state = ?2",
+        params![sql(row.row.0.get())?, word(row.state), word(State::Asked), word(Why::Interrupted), how.here, how.of, sql(next_ms)?, sql(now)?],
     ).map(|changed| changed == 1)
 }
 

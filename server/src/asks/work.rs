@@ -29,6 +29,10 @@ const LOOK_SELDOM: Duration = Duration::from_secs(60 * 60);
 const WATCHED_FOR: Duration = Duration::from_secs(15);
 /// After an answer that may be better next time; then it is given up.
 const AGAIN_AFTER: [u64; 3] = [MINUTE, 5 * MINUTE, 30 * MINUTE];
+/// After a download that broke off, or was refused: whatever went away has a while to come back.
+/// Aurral itself tries such a thing again after a day at the soonest. Then it is the person's to
+/// say, with "Try now".
+const BROKE_OFF_AGAIN: [u64; 3] = [2 * MINUTE, 10 * MINUTE, HOUR];
 /// While Aurral does not answer at all: nothing is given up for that.
 const AWAY: [u64; 4] = [5, 15, 30, 60];
 /// A song Aurral gave no job for is asked about this often.
@@ -76,6 +80,8 @@ struct Seen {
     missing: HashMap<RowId, u32>,
     /// Since when all that was fetched for it has ended, and is not in the library.
     done: HashMap<RowId, u64>,
+    /// How often running its download has broken off, and was tried again by itself.
+    broke: HashMap<RowId, usize>,
 }
 
 impl Default for Shared {
@@ -97,6 +103,26 @@ impl Shared {
 
     pub(super) fn turn_away(&self, account: u64, login: u64, now: u64) {
         self.away.lock().unwrap().insert(account, (login, now + TURNED_AWAY_FOR));
+    }
+
+    /// When a row that a look found so is to be tried again by itself, if it is. Only one that was
+    /// on its way: what is over, and is looked at again now and then, is its owner's to ask for.
+    ///
+    /// A try that finds nobody right after a download broke off says only that whoever had it is
+    /// still away: `how` goes on saying that it broke off.
+    fn again_at(&self, row: &Kept, how: &mut Doing, now: u64) -> Option<u64> {
+        if how.state.open() { return None; }
+        let mut seen = self.seen.lock().unwrap();
+        let broke = &mut seen.broke;
+        let times = broke.remove(&row.row);
+        if !how.state.missing() { return None; }
+        let known = if row.state.open() { times.is_some() } else { row.why == Some(Why::Interrupted) };
+        if known && how.why == Some(Why::NotFound) { how.why = Some(Why::Interrupted); }
+        if !row.state.open() || how.why != Some(Why::Interrupted) { return None; }
+        let times = times.unwrap_or(0);
+        let wait = BROKE_OFF_AGAIN.get(times)?;
+        broke.insert(row.row, times + 1);
+        Some(now + wait)
     }
 
     pub(super) fn turned_away(&self, account: u64, login: u64, now: u64) -> bool {
@@ -279,8 +305,8 @@ impl Asks {
                 Err(trouble) => match after_trouble(*trouble, row.tries) {
                     // What Aurral took up once it goes on looking for by itself.
                     After::Failed(Why::NotTaken) if row.album.is_some() || !rows::jobs(tx, row.row)?.is_empty() =>
-                        rows::step(tx, row.row, State::Asked, State::Failed, Some(Why::NotFound), now)?,
-                    After::Failed(why) => rows::step(tx, row.row, State::Asked, State::Failed, Some(why), now)?,
+                        rows::step(tx, row.row, State::Asked, row.left(), Some(Why::NotFound), now)?,
+                    After::Failed(why) => rows::step(tx, row.row, State::Asked, row.left(), Some(why), now)?,
                     After::Again(wait) => rows::later(tx, row.row, None, row.tries + 1, now + wait)?,
                 },
             };
@@ -437,6 +463,7 @@ impl Asks {
             Ok(Some((row, cancel)))
         }).await?.ok_or(Refusal::NoSuchRow)?;
         if !row.state.may_take_back() { return Err(Refusal::NotNow); }
+        self.shared.seen.lock().unwrap().broke.remove(&id);
         let stopped = self.cancel(&cancel, by).await;
         // It is no news that nothing was being fetched for a row that had failed.
         if !stopped.map_err(refused)? && row.under_way() {
@@ -477,13 +504,22 @@ impl Asks {
         let looked = self.look_as(&login, followed, &mut found).await;
         if looked == Err(Trouble::Login) { self.accounts.aurral_admin_ended(&login).await; }
         let Looked { changes, arrived, still } = found;
+        let now = (self.accounts.clock)();
+        let changes: Vec<_> = changes.into_iter().map(|(row, mut how)| (self.shared.again_at(&row, &mut how, now), row, how)).collect();
+        let again = changes.iter().any(|(again, _, _)| again.is_some());
         let _ = self.write(move |tx, now| {
             let mut any = false;
             for (row, recording) in arrived { rows::learned(tx, &row, recording)?; }
-            for (row, how) in &changes { any |= rows::doing(tx, row, how, now)?; }
+            for (again, row, how) in &changes {
+                any |= match again {
+                    Some(at) => rows::broke_off(tx, row, how, *at, now)?,
+                    None => rows::doing(tx, row, how, now)?,
+                };
+            }
             rows::looked_at(tx, &still, now)?;
             Ok(((), any || !still.is_empty()))
         }).await;
+        if again { self.shared.wake(); }
         looked
     }
 
@@ -505,6 +541,8 @@ impl Asks {
         let ids: Vec<String> = albums.iter().filter_map(|row| row.album.clone()).collect::<HashSet<_>>().into_iter().collect();
         if !ids.is_empty() {
             let doing = aurral.albums(admin, &ids).await?;
+            // An album's status does not tell a song nobody has from one that broke off.
+            let mut failed = None;
             for row in albums {
                 if !row.state.open() { found.still.push(row.row); }
                 let known = row.album.as_ref().and_then(|album| doing.get(album)).copied();
@@ -516,7 +554,14 @@ impl Asks {
                     }
                     None => self.gone(&row),
                 };
-                if let Some(how) = how { found.changes.push((row, how)); }
+                let Some(mut how) = how else { continue; };
+                if how.state.missing() && how.why == Some(Why::NotFound) {
+                    if failed.is_none() { failed = Some(aurral.jobs(admin, "failed").await?); }
+                    let What::Album(album) = &row.what else { continue; };
+                    let broke_off = failed.iter().flatten().any(|(_, job)| job.album.as_ref() == Some(&album.album_id) && job.doing.why == Some(Why::Interrupted));
+                    if broke_off { how.why = Some(Why::Interrupted); }
+                }
+                found.changes.push((row, how));
             }
         }
 
@@ -528,8 +573,8 @@ impl Asks {
         }
         for status in ["pending", "downloading", "saved", "cancel_requested", "failed", "cancelled"] {
             if left.is_empty() { break; }
-            for (job, how) in aurral.jobs(admin, status).await? {
-                if left.remove(job.as_str()) { doing.insert(job, how); }
+            for (job, fetch) in aurral.jobs(admin, status).await? {
+                if left.remove(job.as_str()) { doing.insert(job, fetch.doing); }
             }
         }
         // In none of them: it is there, or about to be, or Aurral has forgotten it.
@@ -632,7 +677,7 @@ fn next(keeper: &mut Keeper, shared: &Shared, after: u64, internal: &str, now: u
         // A login may be on its way back (a new password): that is worth waiting for.
         let done = match after_trouble(Trouble::Login, row.tries) {
             After::Again(wait) if allowed && !refused => rows::later(tx, row.row, None, row.tries + 1, now + wait)?,
-            _ => rows::step(tx, row.row, State::Asked, State::Failed, Some(Why::NotAllowed), now)?,
+            _ => rows::step(tx, row.row, State::Asked, row.left(), Some(Why::NotAllowed), now)?,
         };
         Ok(((), done))
     }).map_err(drop)?;

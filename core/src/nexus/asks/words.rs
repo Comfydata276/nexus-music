@@ -44,8 +44,16 @@ impl Row {
     fn line_without(&self) -> String {
         let songs = || format!("{} of {} here", self.here, self.of);
         let is_album = matches!(self.what, What::Album(_));
+        // True also where Aurral could not get as far as a download, and of an album whose other
+        // songs nobody had.
+        let broke_off = || match is_album {
+            false => "The download didn't come through".to_owned(),
+            true if self.here > 0 => format!("{}. Not every download came through", songs()),
+            true => "Not every download came through".to_owned(),
+        };
         match (self.state, self.why) {
             (State::Asked, Some(Why::Unreachable)) => "Waiting for the server to pass it on".into(),
+            (State::Asked, Some(Why::Interrupted)) => format!("{}. It's tried again by itself", broke_off()),
             (State::Asked, _) => "Asked for".into(),
             (State::Waiting, _) => "Looking for it".into(),
             (State::Coming, _) if is_album && self.of > 0 => format!("Downloading, {}", songs()),
@@ -57,6 +65,7 @@ impl Row {
             }
             (State::NotOut, _) => "Not released yet. It's looked for once it's out".into(),
             (State::Part, Some(Why::SourceFailed)) => format!("{}. The server has nowhere to download the rest from. Tell its admin", songs()),
+            (State::Part | State::Failed, Some(Why::Interrupted)) => format!("{}. Try now, or it may be looked for again later", broke_off()),
             (State::Part, _) => format!("{}. The rest may be looked for again later", songs()),
             (State::Failed, Some(Why::SourceFailed)) => "The server has nowhere to download from. Tell its admin".into(),
             (State::Failed, Some(Why::NotAllowed)) => "You can't ask for this".into(),
@@ -64,9 +73,9 @@ impl Row {
             (State::Failed, Some(Why::Unclear)) => "This song can't be told apart from another".into(),
             (State::Failed, Some(Why::NotTaken)) => "The service that gets music couldn't take this just now. Nobody is looking for it until you try again".into(),
             (State::Failed, Some(Why::Gone)) => "The server lost track of it".into(),
-            // Not that nobody had it: Aurral says the same of a refused transfer, a file that was
-            // wrong and one it could not put away. And not that it surely looks again: its daily
-            // search passes over what is not watched, or was cancelled there.
+            // Not that nobody had it: a file that was wrong, or could not be put away, ends the
+            // same. And not that it surely looks again: Aurral's daily search passes over what is
+            // not watched, or was cancelled there.
             (State::Failed, _) => "Couldn't get it. It may be looked for again later".into(),
             // (Not on which album: a song that was there already may be on another than was asked for.)
             (State::Here, _) => "In your library".into(),

@@ -22,7 +22,7 @@ use nexus_core::nexus::asks::{self, Album, AlbumJobs, Beside, ClipAddress, Doubt
 use nexus_core::nexus::admin::asks::Sources;
 use nexus_core::nexus::music::OwnLogin;
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use zeroize::Zeroizing;
 
 use super::held::Blocked;
@@ -92,6 +92,10 @@ pub(super) struct Doing {
     pub here: u32,
     pub of: u32,
 }
+
+/// A job of Aurral's: how it is doing, and the album its song is of.
+#[derive(Debug, Clone)]
+pub(super) struct Fetch { pub doing: Doing, pub album: Option<Mbid> }
 
 /// The same of an album, and what Aurral's word for it does not say.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,14 +264,26 @@ impl Aurral<'_> {
         })
     }
 
-    /// How the jobs in `status` are doing (one of Aurral's own words), as the admin: by number.
-    pub(super) async fn jobs(&self, admin: Who<'_>, status: &str) -> Result<HashMap<String, Doing>, Trouble> {
+    /// The jobs in `status` (one of Aurral's own words), as the admin: by number.
+    pub(super) async fn jobs(&self, admin: Who<'_>, status: &str) -> Result<HashMap<String, Fetch>, Trouble> {
         #[derive(Deserialize)]
-        struct Job { id: String, status: String, #[serde(default)] error: Option<String> }
+        #[serde(rename_all = "camelCase")]
+        struct Job {
+            id: String,
+            status: String,
+            #[serde(default)] error: Option<String>,
+            #[serde(default)] download_client_id: Option<IgnoredAny>,
+            #[serde(default)] remote_filename: Option<IgnoredAny>,
+            #[serde(default)] album_mbid: Option<String>,
+        }
         let mut query = Query::new("/api/playlists/jobs");
         query.add("status", status);
         let jobs: Vec<Job> = self.get(admin, &query.path(), JOBS_BYTES, LOOK_WITHIN).await?;
-        Ok(jobs.into_iter().map(|job| (job.id, job_doing(&job.status, job.error.as_deref()))).collect())
+        Ok(jobs.into_iter().map(|job| {
+            let begun = job.download_client_id.is_some() || job.remote_filename.is_some();
+            let doing = job_doing(&job.status, job.error.as_deref(), begun);
+            (job.id, Fetch { doing, album: job.album_mbid.as_deref().and_then(Mbid::new) })
+        }).collect())
     }
 
     /// The downloads that wait for a check, the longest held first, and how each is doing.
@@ -284,7 +300,7 @@ impl Aurral<'_> {
             #[serde(default)] playlist_type: Option<String>,
         }
         let jobs: Vec<Job> = self.get(admin, "/api/playlists/jobs?status=blocked", JOBS_BYTES, LOOK_WITHIN).await?;
-        let doing = jobs.iter().map(|job| (job.id.clone(), job_doing("blocked", None))).collect();
+        let doing = jobs.iter().map(|job| (job.id.clone(), job_doing("blocked", None, false))).collect();
         let mut blocked: Vec<Blocked> = jobs.into_iter().filter_map(|job| Some(Blocked {
             held: Held {
                 held: HeldId::new(&job.id)?, found_ms: job.completed_at?, title: Text::new(&job.track_name)?,
@@ -641,12 +657,28 @@ fn not_theirs(body: &[u8]) -> bool {
 /// compared, never shown; in other words it would be a song nobody had.
 const NO_SOURCE: [&str; 2] = ["No download source is configured.", "Only requested albums go to "];
 
+/// Whether a download broke off, by what Aurral 3.5.2 says of a job that failed: what went wrong
+/// with each of its sources, as "Soulseek: slskd transfer failed; YouTube: No suitable results".
+///
+/// Its last words may be of the search that followed, which found nobody else. That is told from
+/// a song nobody has by the job's still naming a file, as it does until the next attempt. (A file
+/// that came and was not the song leaves the name too, where Aurral then found no other.)
+fn broke_off(error: &str, begun: bool) -> bool {
+    error.split("; ").any(|one| {
+        let said = one.split_once(": ").map_or(one, |(_, said)| said);
+        let is = |start: &str| one.starts_with(start) || said.starts_with(start);
+        is("slskd ") && !is("slskd not configured") || is("Downloaded file missing") || begun && is("No ")
+    })
+}
+
 /// A job's word, as ours. One that is not known is still looked for, and said in the log.
-fn job_doing(status: &str, error: Option<&str>) -> Doing {
+/// `begun`: it names a file it was to download.
+fn job_doing(status: &str, error: Option<&str>, begun: bool) -> Doing {
     let state = asks::song_state(status, false).unwrap_or_else(|| unknown("a download", status));
     let why = match state {
         State::Check => Some(Why::NeedsReview),
         State::Failed if error.is_some_and(|error| NO_SOURCE.iter().any(|start| error.starts_with(start))) => Some(Why::SourceFailed),
+        State::Failed if error.is_some_and(|error| broke_off(error, begun)) => Some(Why::Interrupted),
         State::Failed => Some(Why::NotFound),
         _ => None,
     };
