@@ -5954,7 +5954,14 @@ impl Controller {
     }
 
     fn open_card(self: &Rc<Self>, card: &ui::Card) {
-        let Some(route) = self.own_album(card).or_else(|| card_route(card)) else { return };
+        let Some(route) = self.own_album(card).or_else(|| card_route(card)) else {
+            // An artist of "Your stats" that isn't in the library: said as for a song there.
+            if card.kind == ui::CardKind::Artist && self.page.borrow().looked_up {
+                self.toast(crate::ids::NOT_IN_LIBRARY);
+                self.library_wanted();
+            }
+            return;
+        };
         // The card already says enough to draw the page's header before the server answers.
         let subtitle = match self.page.borrow().label.as_str() {
             // On an artist's page the cards are captioned with years, not the artist.

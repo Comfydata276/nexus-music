@@ -1425,16 +1425,20 @@ export component MediaCard inherits Rectangle {
     background: self.is-genre ? transparent : touch.has-hover ? Theme.hover : transparent;
     animate background { duration: 140ms; }
 
+    // An artist without a page (on "Your stats", one that isn't in the library) can be pressed too:
+    // the app says why no page opens (`open_card`). It has no menu.
+    property <bool> answers: self.card.id != "" || self.card.kind == CardKind.artist;
+
     accessible-role: button;
     accessible-label: self.card.title;
-    accessible-action-default => { if (root.card.id != "") { root.activated(); } }
+    accessible-action-default => { if (root.answers) { root.activated(); } }
 
     touch := TouchArea {
-        enabled: root.card.id != "";
+        enabled: root.answers;
         mouse-cursor: pointer;
         clicked => { root.activated(); }
         pointer-event(event) => {
-            if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
+            if root.card.id != "" && event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
                 root.menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
             }
         }

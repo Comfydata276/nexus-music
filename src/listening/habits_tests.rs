@@ -357,6 +357,85 @@ fn a_song_heard_that_isnt_in_the_library_says_so() {
     let _ = std::fs::remove_dir_all(folder);
 }
 
+/// An artist that was heard and isn't in the library (only a flow has them) has no page to open: a
+/// press on them among the top artists says so, as on such a song, and there is no menu. Not before
+/// there is a copy of the library to go by. An artist with a page opens it.
+#[test]
+fn an_artist_heard_that_isnt_in_the_library_says_so() {
+    use crate::config::{Paths, temp_for};
+    use crate::pages::{CardData, Kind, ShelfData};
+    use slint::{LogicalPosition, platform::{PointerEventButton, WindowEvent}};
+    use slint::private_unstable_api::re_exports::{AccessibleStringProperty, ItemRc, WindowInner};
+
+    /// The middle of the card with that name.
+    fn card_of(item: &ItemRc, name: &str) -> Option<(f32, f32)> {
+        if item.is_accessible() && item.accessible_string_property(AccessibleStringProperty::Label).is_some_and(|spoken| spoken == name) {
+            let own = item.geometry();
+            let at = item.map_to_window(own.origin);
+            return Some((at.x + own.size.width / 2., at.y + own.size.height / 2.));
+        }
+        let mut child = item.first_child();
+        while let Some(at) = child {
+            if let Some(found) = card_of(&at, name) {
+                return Some(found);
+            }
+            child = at.next_sibling();
+        }
+        None
+    }
+
+    let _event_loop = crate::controller::test_loop::take();
+    let folder = std::env::temp_dir().join(temp_for(std::path::Path::new("named-artist")));
+    let ctl = Controller::test_window(Paths::in_dir(&folder));
+    ctl.wire();
+    let window = ctl.ui.window();
+    window.set_size(slint::LogicalSize::new(1143., 746.));
+    ctl.ui.show().unwrap();
+    ctl.open_stats_fixture(0);
+    let artist = |id: &str, title: &str| CardData { kind: Kind::Artist, id: id.into(), title: title.into(), ..Default::default() };
+    let page = |looked_up: bool| PageData {
+        lead: vec![ShelfData { title: "Top artists".into(), cards: vec![artist("art-pine", "Pine"), artist("", "Cedar")], ..Default::default() }],
+        local: true, looked_up, ..Default::default()
+    };
+    let (toast, menu) = (ctl.ui.global::<ui::Toast>(), ctl.ui.global::<ui::Menu>());
+    let settle = || for _ in 0..3 {
+        slint::platform::update_timers_and_animations();
+        window.take_snapshot().unwrap();
+    };
+    // What the app says of it.
+    let press = |name: &str, button: PointerEventButton| {
+        settle();
+        let (x, y) = card_of(&WindowInner::from_pub(window).window_item_rc().unwrap(), name).unwrap_or_else(|| panic!("no card of {name}"));
+        assert!((0. ..746.).contains(&y), "{name} is out of sight, at {y}");
+        let position = LogicalPosition::new(x, y);
+        toast.set_text("".into());
+        window.dispatch_event(WindowEvent::PointerMoved { position });
+        settle();
+        window.dispatch_event(WindowEvent::PointerPressed { position, button });
+        window.dispatch_event(WindowEvent::PointerReleased { position, button });
+        // (Away, so that two presses are never one double click.)
+        window.dispatch_event(WindowEvent::PointerMoved { position: LogicalPosition::new(1., 1.) });
+        settle();
+        toast.get_text().to_string()
+    };
+
+    ctl.apply_page(page(false), 0.);
+    assert_eq!(press("Cedar", PointerEventButton::Left), "", "with no copy of the library yet, nobody can say it isn't there");
+    ctl.apply_page(page(true), 0.);
+    assert_eq!(press("Cedar", PointerEventButton::Left), crate::ids::NOT_IN_LIBRARY);
+    assert_eq!(ctl.current_route(), Some(Route::Stats(0)), "the page stays");
+    press("Cedar", PointerEventButton::Right);
+    assert!(!menu.get_open(), "a menu for an artist the library doesn't have");
+
+    press("Pine", PointerEventButton::Right);
+    assert!(menu.get_open());
+    menu.set_open(false);
+    assert_eq!(press("Pine", PointerEventButton::Left), "");
+    assert_eq!(ctl.current_route(), Some(Route::Artist("art-pine".into())));
+    ctl.release_test_window();
+    let _ = std::fs::remove_dir_all(folder);
+}
+
 #[test]
 fn midnight_retires_only_the_read_that_crossed_the_boundary() {
     use chrono::{FixedOffset, TimeZone};
