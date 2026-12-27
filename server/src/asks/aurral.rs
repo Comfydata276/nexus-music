@@ -660,6 +660,9 @@ const NO_SOURCE: [&str; 2] = ["No download source is configured.", "Only request
 /// Whether a download broke off, by what Aurral 3.5.2 says of a job that failed: what went wrong
 /// with each of its sources, as "Soulseek: slskd transfer failed; YouTube: No suitable results".
 ///
+/// Where its downloader does not answer at all there is only the bare text of the call that failed:
+/// "fetch failed", or "Request to receiver:5030 timed out".
+///
 /// Its last words may be of the search that followed, which found nobody else. That is told from
 /// a song nobody has by the job's still naming a file, as it does until the next attempt. (A file
 /// that came and was not the song leaves the name too, where Aurral then found no other.)
@@ -667,7 +670,7 @@ fn broke_off(error: &str, begun: bool) -> bool {
     error.split("; ").any(|one| {
         let said = one.split_once(": ").map_or(one, |(_, said)| said);
         let is = |start: &str| one.starts_with(start) || said.starts_with(start);
-        is("slskd ") && !is("slskd not configured") || is("Downloaded file missing") || begun && is("No ")
+        is("slskd ") && !is("slskd not configured") || is("Downloaded file missing") || is("fetch failed") || is("Request to ") || begun && is("No ")
     })
 }
 

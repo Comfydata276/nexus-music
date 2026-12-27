@@ -829,6 +829,9 @@ fn only_what_was_begun_or_broke_off_is_said_to_have_been_found() {
         ("Soulseek: slskd enqueue busy after retries", false, broke),
         ("Soulseek: slskd is not logged in to Soulseek after waiting 45 minutes", false, broke),
         ("Soulseek: Downloaded file missing: /downloads/secret-path", true, broke),
+        // Its downloader is away, for longer than Aurral goes on trying.
+        ("Soulseek: fetch failed", true, broke), ("Soulseek: fetch failed", false, broke),
+        ("Soulseek: Request to receiver:5030 timed out", true, broke),
         // Both of its sources: one had it.
         ("Soulseek: slskd transfer failed; YouTube: No suitable results", true, broke),
         // It came, and was not the song: the same again would be no better.
