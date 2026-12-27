@@ -885,6 +885,13 @@ test("what has been asked for shows who, how it stands and goes on from the last
   assert.equal(details.open, false);
 });
 
+test("a download that broke off says so, and that the server tries it again only while it does", async () => {
+  const { list } = await requestsPage(() => doneAsks({ list: { rows: [
+    songAsked(5, "asked", { why: "interrupted", may_take_back: true }), songAsked(4, "failed", { why: "interrupted", may_try_again: true })], more: false } }));
+  assert.match(textOf(list.children[0]), /Asked for\. The download didn’t come through\. This server tries it again by itself\./);
+  assert.match(textOf(list.children[1]), /Couldn’t get it\. The download didn’t come through\.(?! This server)/);
+});
+
 test("a request is cancelled or tried again where it stands", async () => {
   const { page, calls, list } = await requestsPage((count, call) => call.list ?
     doneAsks({ list: { rows: count === 1 ? [albumAsked] : [], more: false } }) :

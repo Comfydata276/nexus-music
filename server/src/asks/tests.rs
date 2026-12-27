@@ -34,7 +34,17 @@ const HOLLOW: &str = "35a1b8b2-8392-4f26-a8bc-f292658865a4";
 const ISOBAR: &str = "bc26c623-4555-44ca-ac53-ea8d9851c0d9";
 const SALT_LEDGER: &str = "84bd2cef-049f-43a8-ae25-2df8a6ea8a77";
 
-struct Job { id: String, status: &'static str, title: String, artist: String, by: String, alone: bool, found: Option<u64> }
+struct Job {
+    id: String, status: &'static str, title: String, artist: String, by: String, alone: bool, found: Option<u64>,
+    /// What it says of this one when it failed, if not what it says of any.
+    error: Option<&'static str>,
+    /// A file was found for it and its download begun, in this attempt: Aurral goes on naming it.
+    begun: bool,
+}
+
+/// What Aurral 3.5.2 says when a download has broken off, and when it has nobody (else) to ask.
+const BROKE_OFF: &str = "Soulseek: slskd transfer failed: Completed, Errored";
+const NOBODY: &str = "Soulseek: No suitable slskd search results";
 
 struct Record { number: u64, songs: Vec<String>, unreleased: bool, watched: bool }
 
@@ -43,7 +53,7 @@ struct World {
     /// In the library: (title, artist).
     library: HashSet<(String, String)>,
     jobs: Vec<Job>,
-    /// What it says of a job that failed, if not that a download broke off.
+    /// What it says of any job that failed, if not something that means nothing here.
     failing: Option<&'static str>,
     /// What the catalogue knows, by ID: albums that can be asked for.
     albums: BTreeMap<String, Record>,
@@ -77,20 +87,32 @@ struct World {
     made: u64,
 }
 
+impl Job {
+    /// A new attempt knows nothing of the one before.
+    fn anew(&mut self) { (self.status, self.error, self.begun) = ("pending", None, false); }
+}
+
 impl World {
     fn job(&mut self, title: &str, artist: &str, by: &str, alone: bool) -> String {
         if let Some(job) = self.jobs.iter_mut().find(|job| job.title == title && job.artist == artist) {
-            if matches!(job.status, "failed" | "cancelled") { job.status = "pending"; }
+            if matches!(job.status, "failed" | "cancelled") { job.anew(); }
             return job.id.clone();
         }
         self.made += 1;
         let id = format!("0000{:04}-job", self.made);
-        self.jobs.push(Job { id: id.clone(), status: "pending", title: title.into(), artist: artist.into(), by: by.into(), alone, found: None });
+        self.jobs.push(Job { id: id.clone(), status: "pending", title: title.into(), artist: artist.into(), by: by.into(), alone, found: None, error: None, begun: false });
         id
     }
 
     fn set(&mut self, title: &str, status: &'static str) {
         self.jobs.iter_mut().find(|job| job.title == title).expect("a job of that name").status = status;
+    }
+
+    /// It has given up on it, with these words, after a download was `begun` or without.
+    fn fail(&mut self, title: &str, error: &'static str, begun: bool) {
+        self.set(title, "failed");
+        let job = self.jobs.iter_mut().find(|job| job.title == title).unwrap();
+        (job.error, job.begun) = (Some(error), begun);
     }
 
     /// A file was found that may not be the song.
@@ -258,8 +280,8 @@ fn answer(world: &Mutex<World>, method: Method, uri: Uri, headers: HeaderMap, by
         }
         ("GET", ["api", "playlists", "jobs"]) => {
             say(200, world.jobs.iter().filter(|job| asked.get("status").is_none_or(|status| job.status == status))
-                .map(|job| json!({"id": job.id, "status": job.status, "trackName": job.title, "artistName": job.artist, "completedAt": job.found, "playlistType": "library",
-                    "albumMbid": world.albums.iter().find(|(_, album)| album.songs.contains(&job.title)).map(|(id, _)| id), "error": world.failing.unwrap_or("Soulseek: /downloads/secret-path")})).collect())
+                .map(|job| json!({"downloadClientId": job.begun.then_some("secret-path"), "remoteFilename": job.begun.then_some("secret-path"), "id": job.id, "status": job.status, "trackName": job.title, "artistName": job.artist, "completedAt": job.found, "playlistType": "library",
+                    "albumMbid": world.albums.iter().find(|(_, album)| album.songs.contains(&job.title)).map(|(id, _)| id), "error": job.error.or(world.failing).unwrap_or("Soulseek: /downloads/secret-path")})).collect())
         }
         ("GET", ["api", "playlists", "staging-stream", id]) => {
             let Some(job) = world.jobs.iter().find(|job| job.id == *id && job.status == "blocked" && (who == "admin" || job.by == who)) else {
@@ -299,12 +321,12 @@ fn answer(world: &Mutex<World>, method: Method, uri: Uri, headers: HeaderMap, by
             if who != "admin" && job.by != who { return say(403, json!({"error": "Forbidden"})); }
             if *what == "deny" {
                 if job.status != "blocked" { return say(404, json!({"error": "Blocked job not found"})); }
-                job.status = "pending";
+                job.anew();
                 return say(200, json!({"success": true}));
             }
             let ended = matches!(job.status, "done" | "cancelled" | "blocked") || (job.status == "failed" && !job.alone);
             if *what == "cancel" && ended || job.status == "done" { return say(409, json!({"error": "Track download is already finished", "status": job.status})); }
-            job.status = if *what == "cancel" { "cancelled" } else { "pending" };
+            if *what == "cancel" { job.status = "cancelled"; } else { job.anew(); }
             say(200, json!({"jobId": id, "status": job.status}))
         }
         ("GET", ["api", "search", "unified"]) => {
@@ -759,6 +781,247 @@ fn a_song_aurral_has_nowhere_to_download_from_says_so() {
         let row = rig.mine(1).remove(0);
         assert_eq!((row.state, row.why, row.may_try_again), (State::Failed, Some(Why::SourceFailed), true));
     }
+}
+
+const AGAIN_BY_ITSELF: (State, Option<Why>) = (State::Asked, Some(Why::Interrupted));
+
+/// The service that downloads was restarted, or who was sending it went away: somebody has it, and
+/// it is fetched again without a word from the person.
+#[test]
+fn a_download_that_broke_off_is_said_to_have_and_is_tried_again_by_itself() {
+    let mut rig = Rig::new("broke-off");
+    rig.ask(1, song("Isobar"));
+    rig.told();
+    rig.world().fail("Isobar", BROKE_OFF, true);
+    rig.look();
+    let row = rig.mine(1).remove(0);
+    assert_eq!((row.state, row.why, row.may_take_back, row.may_try_again), (State::Asked, Some(Why::Interrupted), true, false));
+    // Not at once: whatever went away needs a while to be back.
+    rig.world().calls.clear();
+    assert!(rig.told() <= std::time::Duration::from_secs(120));
+    assert!(rig.world().calls.is_empty());
+    assert_eq!(rig.state(1), AGAIN_BY_ITSELF);
+    rig.bench.advance(2 * MINUTE);
+    rig.told();
+    assert_eq!(rig.state(1), (State::Waiting, None));
+    let calls: Vec<_> = rig.world().calls.iter().map(|(who, method, path)| format!("{who} {method} {path}")).collect();
+    assert_eq!(calls, ["ana GET /api/library/downloads/track", "ana POST /api/playlists/jobs/00000001-job/retry"], "the same job goes on, as the person");
+    rig.world().arrive("Isobar");
+    rig.look();
+    assert_eq!(rig.state(1), (State::Here, None));
+}
+
+/// Aurral ends with the words of its last search, whatever it found before: that a download was
+/// begun is all that tells one that was refused from a song nobody has.
+#[test]
+fn only_what_was_begun_or_broke_off_is_said_to_have_been_found() {
+    let broke = AGAIN_BY_ITSELF;
+    let not = (State::Failed, Some(Why::NotFound));
+    let mut rig = Rig::new("found");
+    rig.ask(1, song("Isobar"));
+    rig.told();
+    for (says, begun, expected) in [
+        (NOBODY, true, broke), (NOBODY, false, not),
+        ("Soulseek: No suitable slskd search results (closest length 9.4s apart)", false, not),
+        ("Soulseek: No selectable Soulseek album folder", true, broke), ("Soulseek: No selectable Soulseek album folder", false, not),
+        ("Soulseek: slskd transfer stalled", true, broke),
+        ("Soulseek: slskd enqueue failed: user is offline", false, broke),
+        ("Soulseek: slskd enqueue busy after retries", false, broke),
+        ("Soulseek: slskd is not logged in to Soulseek after waiting 45 minutes", false, broke),
+        ("Soulseek: Downloaded file missing: /downloads/secret-path", true, broke),
+        // Both of its sources: one had it.
+        ("Soulseek: slskd transfer failed; YouTube: No suitable results", true, broke),
+        // It came, and was not the song: the same again would be no better.
+        ("Soulseek: downloaded file is 20.0s longer than the requested track", true, not),
+        ("Soulseek: downloaded file is not readable audio", true, not),
+        ("No download source is configured. Configure slskd in Settings \u{2192} Downloads.", true, (State::Failed, Some(Why::SourceFailed))),
+    ] {
+        rig.world().fail("Isobar", says, begun);
+        rig.look();
+        assert_eq!(rig.state(1), expected, "{says} {begun}");
+        // From the start: taken off, and asked for again.
+        let row = rig.mine(1)[0].row;
+        rig.call(1, Call::TakeBack { row });
+        rig.call(1, Call::Again { row });
+        rig.told();
+        assert_eq!(rig.state(1), (State::Waiting, None));
+    }
+}
+
+#[test]
+fn after_three_more_tries_it_is_left_to_the_person_and_try_now_gives_it_three_again() {
+    let mut rig = Rig::new("broke-thrice");
+    let row = rig.ask(1, song("Isobar"));
+    rig.told();
+    for round in 0..2 {
+        for wait in [2 * MINUTE, 10 * MINUTE, 60 * MINUTE] {
+            rig.world().fail("Isobar", BROKE_OFF, true);
+            rig.look();
+            assert_eq!(rig.state(1), AGAIN_BY_ITSELF, "{round} {wait}");
+            rig.bench.advance(wait - MINUTE);
+            rig.told();
+            assert_eq!(rig.state(1), AGAIN_BY_ITSELF, "{round} {wait}: not before its time");
+            rig.bench.advance(MINUTE);
+            rig.told();
+            assert_eq!(rig.state(1), (State::Waiting, None), "{round} {wait}");
+        }
+        rig.world().fail("Isobar", BROKE_OFF, true);
+        assert_eq!(rig.look(), Pace::Seldom);
+        let failed = rig.mine(1).remove(0);
+        assert_eq!((failed.state, failed.why, failed.may_try_again), (State::Failed, Some(Why::Interrupted), true));
+        // And stays so: the hourly look asks nobody for it again.
+        rig.bench.advance(DAY);
+        rig.look();
+        rig.told();
+        assert_eq!(rig.state(1), (State::Failed, Some(Why::Interrupted)));
+        assert_eq!(rig.world().jobs[0].status, "failed");
+        rig.call(1, Call::Again { row: row.row });
+        rig.told();
+    }
+    // One that came starts from nothing when it is asked for another time.
+    rig.world().arrive("Isobar");
+    rig.look();
+    assert_eq!(rig.state(1).0, State::Here);
+}
+
+/// Who had it is still away at the next try, so that it finds nobody, and names no file.
+#[test]
+fn finding_nobody_right_after_a_broken_download_does_not_say_that_nobody_has_it() {
+    let mut rig = Rig::new("broke-and-away");
+    let row = rig.ask(1, song("Isobar"));
+    rig.told();
+    rig.world().fail("Isobar", BROKE_OFF, true);
+    for wait in [2 * MINUTE, 10 * MINUTE, 60 * MINUTE] {
+        rig.look();
+        assert_eq!(rig.state(1), AGAIN_BY_ITSELF, "{wait}");
+        rig.bench.advance(wait);
+        rig.told();
+        assert_eq!(rig.state(1), (State::Waiting, None), "{wait}");
+        rig.world().fail("Isobar", NOBODY, false);
+    }
+    rig.look();
+    assert_eq!(rig.state(1), (State::Failed, Some(Why::Interrupted)));
+    rig.bench.advance(DAY);
+    rig.look();
+    assert_eq!(rig.state(1), (State::Failed, Some(Why::Interrupted)), "an hourly look learns no better");
+    // Asked for anew, it goes by what is found then.
+    rig.call(1, Call::Again { row: row.row });
+    rig.told();
+    rig.world().fail("Isobar", NOBODY, false);
+    rig.look();
+    assert_eq!(rig.state(1), (State::Failed, Some(Why::NotFound)));
+}
+
+#[test]
+fn an_album_of_which_a_song_broke_off_is_asked_for_again_and_keeps_what_came() {
+    let mut rig = Rig::new("broke-album");
+    known(&mut rig.world(), 1, &["One", "Two", "Three"]);
+    known(&mut rig.world(), 2, &["Four"]);
+    let some = rig.ask(1, album("Small Hours", 1));
+    let none = rig.ask(1, album("Late Hours", 2));
+    rig.told();
+    let look = |rig: &Rig| {
+        rig.look();
+        let rows = rig.mine(1);
+        [&some, &none].map(|asked| rows.iter().find(|row| row.row == asked.row).map(|row| (row.state, row.why, row.here, row.of)).unwrap())
+    };
+    rig.world().arrive("One");
+    rig.world().fail("Two", BROKE_OFF, true);
+    rig.world().fail("Four", NOBODY, false);
+    // Not while the rest of it still comes, and not for another album's song.
+    assert_eq!(look(&rig), [(State::Coming, None, 1, 3), (State::Failed, Some(Why::NotFound), 0, 1)]);
+    rig.world().fail("Three", NOBODY, false);
+    assert_eq!(look(&rig)[0], (State::Asked, Some(Why::Interrupted), 1, 3));
+    rig.world().calls.clear();
+    rig.bench.advance(2 * MINUTE);
+    rig.told();
+    assert_eq!(rig.world().calls, [("ana".to_owned(), Method::POST, "/api/library/albums/request".to_owned())]);
+    assert_eq!(look(&rig)[0].0, State::Coming);
+    for wait in [10 * MINUTE, 60 * MINUTE] {
+        for title in ["Two", "Three"] { rig.world().fail(title, BROKE_OFF, true); }
+        assert_eq!(look(&rig)[0], (State::Asked, Some(Why::Interrupted), 1, 3));
+        rig.bench.advance(wait);
+        rig.told();
+    }
+    for title in ["Two", "Three"] { rig.world().fail(title, BROKE_OFF, true); }
+    let left = (State::Part, Some(Why::Interrupted), 1, 3);
+    assert_eq!(look(&rig)[0], left);
+    rig.bench.advance(DAY / 24);
+    assert_eq!(look(&rig)[0], left, "and an hourly look says the same of it");
+    for title in ["Two", "Three"] { rig.world().arrive(title); }
+    rig.bench.advance(DAY / 24);
+    assert_eq!(look(&rig)[0], (State::Here, None, 3, 3));
+}
+
+#[test]
+fn what_waits_to_be_tried_again_is_not_fetched_when_it_is_taken_off_or_has_come() {
+    let mut rig = Rig::new("broke-off-and-off");
+    for title in ["Isobar", "Marsh Bell"] { rig.ask(1, song(title)); }
+    rig.told();
+    for title in ["Isobar", "Marsh Bell"] { rig.world().fail(title, BROKE_OFF, true); }
+    rig.look();
+    let rows = rig.mine(1);
+    assert!(rows.iter().all(|row| (row.state, row.why) == AGAIN_BY_ITSELF), "{rows:?}");
+    // Newest first: Isobar is taken off, and Marsh Bell has come another way.
+    rig.call(1, Call::TakeBack { row: rows[1].row });
+    rig.world().library.insert(("Marsh Bell".into(), "Brindle Hollow".into()));
+    rig.bench.advance(2 * MINUTE);
+    rig.told();
+    assert_eq!(rig.mine(1).iter().map(|row| row.state).collect::<Vec<_>>(), [State::Here, State::TakenBack]);
+    assert_eq!(rig.world().jobs.iter().filter(|job| job.status == "pending").count(), 0);
+}
+
+#[test]
+fn what_waits_to_be_tried_again_is_not_fetched_for_a_person_who_may_no_longer_ask() {
+    let mut rig = Rig::new("broke-off-switch");
+    known(&mut rig.world(), 1, &["One", "Two"]);
+    for what in [song("Isobar"), album("Small Hours", 1)] { rig.ask(1, what); }
+    rig.told();
+    rig.world().arrive("One");
+    for title in ["Isobar", "Two"] { rig.world().fail(title, BROKE_OFF, true); }
+    rig.look();
+    rig.world().calls.clear();
+    rig.switch(1, false);
+    rig.bench.advance(2 * MINUTE);
+    rig.told();
+    assert!(rig.world().calls.is_empty(), "Aurral is not told");
+    let states: Vec<_> = rig.mine(1).iter().map(|row| (row.state, row.why, row.here)).collect();
+    // What came of the album stays.
+    assert_eq!(states, [(State::Part, Some(Why::NotAllowed), 1), (State::Failed, Some(Why::NotAllowed), 0)]);
+}
+
+#[test]
+fn a_download_two_people_wait_for_is_tried_again_for_both() {
+    let mut rig = Rig::new("broke-shared");
+    rig.ask(1, song("Isobar"));
+    rig.ask(2, song("Isobar"));
+    rig.told();
+    rig.world().fail("Isobar", BROKE_OFF, true);
+    rig.look();
+    assert_eq!([rig.state(1), rig.state(2)], [AGAIN_BY_ITSELF; 2]);
+    // The one who asked first lets it go: the other's is tried all the same.
+    let row = rig.mine(1)[0].row;
+    rig.call(1, Call::TakeBack { row });
+    rig.bench.advance(2 * MINUTE);
+    rig.told();
+    assert_eq!([rig.state(1).0, rig.state(2).0], [State::TakenBack, State::Waiting]);
+    assert_eq!(rig.world().jobs.iter().map(|job| job.status).collect::<Vec<_>>(), ["pending"]);
+}
+
+#[test]
+fn what_broke_off_waits_for_an_aurral_that_is_away() {
+    let mut rig = Rig::new("broke-away");
+    rig.ask(1, song("Isobar"));
+    rig.told();
+    rig.world().fail("Isobar", BROKE_OFF, true);
+    rig.look();
+    rig.bench.advance(2 * MINUTE);
+    rig.world().away = true;
+    rig.told();
+    assert_eq!(rig.state(1), (State::Asked, Some(Why::Unreachable)));
+    rig.world().away = false;
+    rig.told();
+    assert_eq!(rig.state(1), (State::Waiting, None));
 }
 
 #[test]

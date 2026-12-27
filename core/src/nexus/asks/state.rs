@@ -29,11 +29,16 @@ pub enum State {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Why {
-    /// It did not come, and the cause is not known: Aurral says the same of a song that isn't
-    /// offered, a transfer that was refused, a file that was wrong and one it could not put away.
+    /// It did not come, and the cause is not known: a song that isn't offered, a file that was
+    /// wrong, one that Aurral could not put away. Not that nobody has it.
     NotFound,
+    /// The download broke off or was refused, or Aurral's own downloader was away: not that
+    /// nobody has it.
+    /// With [`State::Asked`] it is asked for again by the server, by itself. An app that came
+    /// before this word reads it as nothing to say.
+    Interrupted,
     /// Aurral has nowhere to download from (`download_source_missing`): for its admin to put
-    /// right. A download that broke off is [`Why::NotFound`], as Aurral may look again by itself.
+    /// right. A download that broke off is [`Why::Interrupted`].
     SourceFailed,
     NeedsReview,
     /// Aurral does not let this person ask for it.

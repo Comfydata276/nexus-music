@@ -357,6 +357,12 @@ fn the_sentence_under_a_request() {
     let whole = |state, why| line(What::Album(album()), state, why, 4, 12);
     assert_eq!(one(State::Asked, None), "Asked for");
     assert_eq!(one(State::Asked, Some(Why::Unreachable)), "Waiting for the server to pass it on");
+    let broke = Some(Why::Interrupted);
+    assert_eq!(one(State::Asked, broke), "The download didn't come through. It's tried again by itself");
+    assert_eq!(line(What::Album(album()), State::Asked, broke, 0, 12), "Not every download came through. It's tried again by itself");
+    assert_eq!(whole(State::Asked, broke), "4 of 12 here. Not every download came through. It's tried again by itself");
+    assert_eq!(one(State::Failed, broke), "The download didn't come through. Try now, or it may be looked for again later");
+    assert_eq!(whole(State::Part, broke), "4 of 12 here. Not every download came through. Try now, or it may be looked for again later");
     assert_eq!([one(State::Waiting, None), whole(State::Waiting, None)], ["Looking for it"; 2]);
     assert_eq!(one(State::Coming, None), "Downloading");
     assert_eq!(whole(State::Coming, None), "Downloading, 4 of 12 here");
@@ -378,8 +384,8 @@ fn the_sentence_under_a_request() {
     assert_eq!(whole(State::Here, None), "In your library");
 }
 
-/// Aurral says the same of a transfer that was refused, of a file that was wrong or too long, of
-/// one it could not put away, and of a song nobody has; and its daily search passes some by.
+/// Of a file that was wrong or too long, of one Aurral could not put away and of a song nobody
+/// has, no more is said than that it did not come; and Aurral's daily search passes some by.
 #[test]
 fn what_did_not_come_says_neither_why_nor_that_it_is_surely_looked_for_again() {
     let song = |why| Row { why, ..row(7, State::Failed) }.line();
@@ -400,12 +406,14 @@ fn what_would_only_fail_again_is_not_offered_again() {
         let row = Row { why, ..row(7, state) }.with_buttons();
         (row.may_take_back, row.may_try_again)
     };
-    for why in [None, Some(Why::NotFound), Some(Why::SourceFailed), Some(Why::NotTaken), Some(Why::Gone)] {
+    for why in [None, Some(Why::NotFound), Some(Why::Interrupted), Some(Why::SourceFailed), Some(Why::NotTaken), Some(Why::Gone)] {
         assert_eq!(buttons(State::Failed, why), (true, true), "{why:?}");
     }
     for why in [Why::NotAllowed, Why::Unclear] {
         assert_eq!(buttons(State::Failed, Some(why)), (true, false), "{why:?}");
     }
+    assert_eq!(buttons(State::Asked, Some(Why::Interrupted)), (true, false), "the server tries it, and it can be taken back");
+    assert_eq!(serde_json::to_value(Why::Interrupted).unwrap(), "interrupted");
     assert_eq!(buttons(State::Here, None), (false, false));
     assert_eq!(OPEN_PER_PERSON, 500, "it is in the sentence of TooManyOpen");
 }
