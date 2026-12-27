@@ -1283,7 +1283,7 @@ fn artist_with_downloads(client: &Client, id: &str, downloads: &[Song]) -> ApiRe
 /// The page of an artist the server says it can't find, though songs of the library credit them:
 /// it keeps one only for the owner of an album, so a performer on a compilation has none. Made
 /// of those songs. (Not `local`: that says the server is out of reach, and it has answered.)
-fn artist_of_songs(index: Option<&crate::search::Index>, id: &str) -> Option<PageData> {
+pub(crate) fn artist_of_songs(index: Option<&crate::search::Index>, id: &str) -> Option<PageData> {
     let (mut songs, name, cover, _) = local_artist_parts(index, &[], id);
     if songs.is_empty() {
         return None;

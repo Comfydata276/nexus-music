@@ -758,7 +758,15 @@ impl Controller {
             ),
             Target::Artist { id, .. } => self.request(
                 move |client| {
-                    let artist = client.artist(&id)?;
+                    let artist = match client.artist(&id) {
+                        // A guest, or a performer on a compilation: the songs their page is made of.
+                        Err(crate::subsonic::ApiError::Server { code: 70, message }) => {
+                            return crate::pages::artist_of_songs(crate::search::current().as_deref(), &id)
+                                .map(|page| page.songs)
+                                .ok_or(crate::subsonic::ApiError::Server { code: 70, message });
+                        }
+                        answer => answer?,
+                    };
                     let mut songs = Vec::new();
                     for album in artist.albums.iter().take(40) {
                         songs.extend(client.album(&album.id)?.songs);
@@ -2335,6 +2343,55 @@ mod flow_tests {
             assert!(matches!(&*ctl.prompt.borrow(), Some(PromptAction::CreatePlaylist(songs)) if songs.len() == kept));
             ctl.dismiss_prompt();
         }
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// WS2b: the menu of an artist the server can't find, though songs of the library credit them
+    /// (a guest): Play, Play next and Add to queue take the songs their page shows. With nobody
+    /// credited by that ID, what the server said, and the queue is left as it was.
+    #[test]
+    fn the_menu_of_a_guest_plays_and_queues_the_songs_that_credit_them() {
+        let events = crate::controller::test_loop::take();
+        let folder = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-guest-menu")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&folder));
+        let address = crate::subsonic::fake::server(|target, _, stream| match target.split('?').next() {
+            Some("/rest/getArtist") => crate::subsonic::fake::failed(stream, 70),
+            _ => crate::subsonic::fake::ok(stream, ""),
+        });
+        ctl.set_test_client(crate::subsonic::Client::new(&address, "walker", "made-up"));
+        let song = |id: &str, title: &str, guest: &str| Song {
+            id: id.into(), title: title.into(), size: 700, duration: 240, artist_id: "art-pine".into(),
+            artists: vec![crate::subsonic::Credit { id: guest.into(), ..Default::default() }], ..Default::default()
+        };
+        crate::search::set_current(Some(crate::search::Index::new(crate::search::Library {
+            songs: vec![song("s-2", "Shade", "art-cedar"), song("s-1", "Leaves", "art-cedar"), song("s-3", "Roots", "art-pine")],
+            ..Default::default()
+        })));
+        let said = || ctl.ui.global::<ui::Toast>().get_text().to_string();
+        let queue = || ctl.playback.borrow().queue.iter().map(|song| song.id.clone()).collect::<Vec<_>>();
+        let press = |artist: &str, entry: &str, done: &dyn Fn() -> bool| {
+            ctl.toast("");
+            ctl.open_card_menu(&ui::Card { kind: ui::CardKind::Artist, id: artist.into(), title: "Cedar".into(), ..Default::default() }, 0., 0.);
+            ctl.menu_activated(entry);
+            while !done() {
+                events.jobs.recv_timeout(std::time::Duration::from_secs(20)).expect("an answer")();
+            }
+        };
+        let missing = "The server couldn't find that item.";
+        press("art-cedar", "play", &|| !queue().is_empty() || said() == missing);
+        assert_eq!(queue(), ["s-1", "s-2"], "{}", said());
+        for (entry, words, songs) in [("play-next", "Playing next", 4), ("add-queue", "Added to queue", 6)] {
+            press("art-cedar", entry, &|| said() == words || said() == missing);
+            assert_eq!((said().as_str(), queue().len()), (words, songs));
+        }
+        assert!(!queue().iter().any(|id| id == "s-3"));
+        for entry in ["play", "play-next", "add-queue"] {
+            press("art-juniper", entry, &|| said() == missing);
+            assert_eq!(queue().len(), 6);
+        }
+        crate::search::set_current(None);
         ctl.release_test_window();
         drop(ctl);
         let _ = std::fs::remove_dir_all(&folder);
