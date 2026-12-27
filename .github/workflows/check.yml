@@ -70,11 +70,11 @@ jobs:
       - name: Test
         run: cargo test --locked --workspace
 
-      - name: Test the jam relay
-        run: cargo test --locked --manifest-path relay/Cargo.toml
-
       - name: Test the Nexus server
         run: cargo test --locked --manifest-path server/Cargo.toml
+
+      - name: Test the jam relay
+        run: cargo test --locked --manifest-path relay/Cargo.toml
 
   windows:
     name: Test on Windows
