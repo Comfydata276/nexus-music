@@ -115,6 +115,15 @@ impl World {
         (job.error, job.begun) = (Some(error), begun);
     }
 
+    /// Its download has begun: from now on it names the file.
+    fn begin(&mut self, title: &str) {
+        self.set(title, "downloading");
+        self.jobs.iter_mut().find(|job| job.title == title).unwrap().begun = true;
+    }
+
+    /// The album's folder ended without it. It is looked for singly, and names no file any more.
+    fn let_go(&mut self, title: &str) { self.jobs.iter_mut().find(|job| job.title == title).expect("a job of that name").anew(); }
+
     /// A file was found that may not be the song.
     fn block(&mut self, title: &str, found: u64) {
         self.set(title, "blocked");
@@ -964,6 +973,123 @@ fn an_album_of_which_a_song_broke_off_is_asked_for_again_and_keeps_what_came() {
     for title in ["Two", "Three"] { rig.world().arrive(title); }
     rig.bench.advance(DAY / 24);
     assert_eq!(look(&rig)[0], (State::Here, None, 3, 3));
+}
+
+/// One here, one on its way, one never begun, and the only one who sends goes away: Aurral lets
+/// both songs go from the album's folder, and then nothing in its lists names a file any more.
+#[test]
+fn an_album_broken_off_after_its_first_song_is_tried_again_though_no_job_names_its_file_any_more() {
+    let mut rig = Rig::new("broke-let-go");
+    known(&mut rig.world(), 1, &["One", "Two", "Three"]);
+    known(&mut rig.world(), 2, &["Four", "Five"]);
+    let some = rig.ask(1, album("Small Hours", 1));
+    let none = rig.ask(1, album("Late Hours", 2));
+    rig.told();
+    let look = |rig: &Rig| {
+        rig.look();
+        let rows = rig.mine(1);
+        [&some, &none].map(|asked| rows.iter().find(|row| row.row == asked.row).map(|row| (row.state, row.why, row.here, row.of)).unwrap())
+    };
+    for title in ["One", "Two", "Four"] { rig.world().begin(title); }
+    assert_eq!(look(&rig), [(State::Coming, None, 0, 3), (State::Coming, None, 0, 2)]);
+    for title in ["One", "Four"] { rig.world().arrive(title); }
+    for title in ["Two", "Three", "Five"] { rig.world().let_go(title); }
+    assert_eq!(look(&rig), [(State::Coming, None, 1, 3), (State::Coming, None, 1, 2)]);
+    for title in ["Two", "Three", "Five"] { rig.world().fail(title, NOBODY, false); }
+    // Of the other album a song was begun as well, and came: the one that failed never was.
+    let nobody = (State::Part, Some(Why::NotFound), 1, 2);
+    assert_eq!(look(&rig), [(State::Asked, Some(Why::Interrupted), 1, 3), nobody]);
+    rig.world().calls.clear();
+    rig.bench.advance(2 * MINUTE);
+    rig.told();
+    assert_eq!(rig.world().calls, [("ana".to_owned(), Method::POST, "/api/library/albums/request".to_owned())], "as the person, and not for the other album");
+    // Two is begun again and let go again; then who sends it stays away.
+    rig.world().begin("Two");
+    assert_eq!(look(&rig)[0], (State::Coming, None, 1, 3));
+    for wait in [10 * MINUTE, 60 * MINUTE] {
+        for title in ["Two", "Three"] { rig.world().fail(title, NOBODY, false); }
+        assert_eq!(look(&rig)[0], (State::Asked, Some(Why::Interrupted), 1, 3), "{wait}");
+        rig.bench.advance(wait);
+        rig.told();
+        assert_eq!(look(&rig)[0].0, State::Coming, "{wait}");
+    }
+    for title in ["Two", "Three"] { rig.world().fail(title, NOBODY, false); }
+    assert_eq!(look(&rig), [(State::Part, Some(Why::Interrupted), 1, 3), nobody]);
+}
+
+/// Which jobs were begun is asked of Aurral once a look, with or without a song's row to ask for.
+#[test]
+fn a_look_at_an_album_asks_once_for_what_is_being_downloaded() {
+    let mut rig = Rig::new("broke-one-call");
+    known(&mut rig.world(), 1, &["One", "Two"]);
+    rig.ask(1, album("Small Hours", 1));
+    rig.told();
+    let lists = |rig: &Rig| {
+        rig.world().calls.clear();
+        rig.look();
+        rig.world().calls.iter().filter(|(_, _, path)| path == "/api/playlists/jobs").count()
+    };
+    rig.world().begin("Two");
+    assert_eq!(lists(&rig), 2, "what is held, and what is being downloaded");
+    let isobar = rig.ask(1, song("Isobar"));
+    rig.told();
+    rig.world().begin("Isobar");
+    assert_eq!(lists(&rig), 3, "and what waits, for the song: one list serves both");
+    rig.call(1, Call::TakeBack { row: isobar.row });
+    rig.world().arrive("One");
+    rig.world().fail("Two", NOBODY, false);
+    assert_eq!(lists(&rig), 2, "what is held, and what failed: nothing of it goes on");
+    assert_eq!(rig.mine(1).last().map(|row| (row.state, row.why)), Some(AGAIN_BY_ITSELF));
+}
+
+/// What was begun counts for that request and no longer.
+#[test]
+fn what_was_begun_is_forgotten_when_the_album_ends_is_taken_off_or_is_asked_for_again() {
+    for (case, taken_off, pressed) in [("ends", false, false), ("again", false, true), ("off", true, true)] {
+        let mut rig = Rig::new(&format!("begun-{case}"));
+        known(&mut rig.world(), 1, &["One", "Two"]);
+        let row = rig.ask(1, album("Small Hours", 1)).row;
+        rig.told();
+        rig.world().begin("Two");
+        rig.look();
+        rig.world().arrive("One");
+        if taken_off {
+            rig.call(1, Call::TakeBack { row });
+        } else {
+            // It came and was not the song: that is no download that broke off.
+            rig.world().fail("Two", "Soulseek: downloaded file is not readable audio", false);
+            rig.look();
+            assert_eq!(rig.state(1), (State::Part, Some(Why::NotFound)), "{case}");
+        }
+        if pressed { rig.call(1, Call::Again { row }); } else { assert_eq!(rig.ask(1, album("Small Hours", 1)).row, row); }
+        rig.told();
+        rig.look();
+        assert_eq!(rig.state(1).0, State::Coming, "{case}");
+        // This time nobody has it, and nothing of it was begun.
+        rig.world().fail("Two", NOBODY, false);
+        rig.look();
+        assert_eq!(rig.state(1), (State::Part, Some(Why::NotFound)), "{case}");
+    }
+}
+
+/// It came, and somebody was asked about it: that nobody has another is not a broken download.
+#[test]
+fn an_albums_song_that_was_held_for_a_check_did_not_break_off() {
+    let mut rig = Rig::new("begun-held");
+    known(&mut rig.world(), 1, &["One", "Two"]);
+    rig.ask(1, album("Small Hours", 1));
+    rig.told();
+    rig.world().begin("Two");
+    rig.look();
+    rig.world().arrive("One");
+    rig.world().block("Two", 77);
+    rig.look();
+    let row = rig.mine(1).remove(0);
+    assert_eq!((row.state, row.held.len()), (State::Check, 1));
+    let Answer::Row { .. } = rig.call(1, Call::Another { this: row.held[0].this(row.row) }) else { panic!() };
+    rig.world().fail("Two", NOBODY, false);
+    rig.look();
+    assert_eq!(rig.state(1), (State::Part, Some(Why::NotFound)));
 }
 
 #[test]
