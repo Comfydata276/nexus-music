@@ -657,11 +657,19 @@ fn not_theirs(body: &[u8]) -> bool {
 /// compared, never shown; in other words it would be a song nobody had.
 const NO_SOURCE: [&str; 2] = ["No download source is configured.", "Only requested albums go to "];
 
+/// How Aurral 3.5.2 begins what it says where its downloader gave no answer (`lib/http.ts`). The
+/// first is what it says as it comes. The others are Node's own words, where its environment sends
+/// its calls by way of a proxy; an error without words is called by its kind.
+const NO_ANSWER: [&str; 10] = [
+    "fetch failed", "getaddrinfo ", "connect E", "read E", "write E", "socket hang up", "aborted",
+    "Request closed without a response", "Connection closed prematurely", "HttpError",
+];
+
 /// Whether a download broke off, by what Aurral 3.5.2 says of a job that failed: what went wrong
 /// with each of its sources, as "Soulseek: slskd transfer failed; YouTube: No suitable results".
 ///
 /// Where its downloader does not answer at all there is only the bare text of the call that failed:
-/// "fetch failed", or "Request to receiver:5030 timed out".
+/// "Request to receiver:5030 timed out", or one of `NO_ANSWER`.
 ///
 /// Its last words may be of the search that followed, which found nobody else. That is told from
 /// a song nobody has by the job's still naming a file, as it does until the next attempt. (A file
@@ -670,7 +678,7 @@ fn broke_off(error: &str, begun: bool) -> bool {
     error.split("; ").any(|one| {
         let said = one.split_once(": ").map_or(one, |(_, said)| said);
         let is = |start: &str| one.starts_with(start) || said.starts_with(start);
-        is("slskd ") && !is("slskd not configured") || is("Downloaded file missing") || is("fetch failed") || is("Request to ") || begun && is("No ")
+        is("slskd ") && !is("slskd not configured") || is("Downloaded file missing") || is("Request to ") || NO_ANSWER.iter().any(|start| is(start)) || begun && is("No ")
     })
 }
 

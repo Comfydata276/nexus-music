@@ -832,11 +832,21 @@ fn only_what_was_begun_or_broke_off_is_said_to_have_been_found() {
         // Its downloader is away, for longer than Aurral goes on trying.
         ("Soulseek: fetch failed", true, broke), ("Soulseek: fetch failed", false, broke),
         ("Soulseek: Request to receiver:5030 timed out", true, broke),
+        // The same through a proxy: the bare words of the connection, as Node gives them.
+        ("Soulseek: getaddrinfo EAI_AGAIN receiver", true, broke), ("Soulseek: getaddrinfo ENOTFOUND receiver", false, broke),
+        ("Soulseek: connect ECONNREFUSED 192.0.2.7:5030", true, broke), ("Soulseek: HttpError", true, broke),
+        ("Soulseek: read ECONNRESET", true, broke), ("Soulseek: write EPIPE", true, broke),
+        ("Soulseek: socket hang up", true, broke), ("Soulseek: aborted", true, broke),
+        ("Soulseek: Request closed without a response", true, broke), ("Soulseek: Connection closed prematurely", true, broke),
+        ("Soulseek: No suitable slskd search results; YouTube: getaddrinfo EAI_AGAIN youtube.example", false, broke),
         // Both of its sources: one had it.
         ("Soulseek: slskd transfer failed; YouTube: No suitable results", true, broke),
         // It came, and was not the song: the same again would be no better.
         ("Soulseek: downloaded file is 20.0s longer than the requested track", true, not),
         ("Soulseek: downloaded file is not readable audio", true, not),
+        // What such an error begins with, in the words of a song nobody has.
+        ("Soulseek: No Soulseek album files available", false, not),
+        ("Soulseek: No suitable slskd search results; YouTube: No suitable results (connect E, socket hang up)", false, not),
         ("No download source is configured. Configure slskd in Settings \u{2192} Downloads.", true, (State::Failed, Some(Why::SourceFailed))),
     ] {
         rig.world().fail("Isobar", says, begun);
