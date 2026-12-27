@@ -88,13 +88,11 @@ pub(in crate::pages) fn project(
             StatsSectionKind::Artists => {
                 let cards = section.rows.into_iter().map(|row| {
                     let cover = sources.artist_cover(row.open_id.as_deref()).unwrap_or_default().to_owned();
-                    CardData {
-                        kind: Kind::Artist,
-                        title: row.title,
-                        subtitle: row.subtitle,
-                        id: row.open_id.unwrap_or_default(),
-                        cover,
-                    }
+                    // The library's list of artists has only the owners of albums. A guest, or a
+                    // performer on a compilation, has a page too, made of the songs that credit them.
+                    let credited = || library.is_some_and(|library| library.songs.iter().any(|song| song.credited_to(&row.key)));
+                    let id = row.open_id.or_else(|| credited().then(|| row.key.clone())).unwrap_or_default();
+                    CardData { kind: Kind::Artist, title: row.title, subtitle: row.subtitle, id, cover }
                 }).collect();
                 lead.push(ShelfData { title: section.title, cards, ..Default::default() });
             }
@@ -350,6 +348,36 @@ mod tests {
         );
         assert_eq!(page.stats.len(), 6);
         assert!(page.stats_note.is_empty());
+    }
+
+    /// WS2b: a guest on somebody's album is in no list of the library's artists, but a song of it
+    /// credits them: the card opens their page. An artist only a flow has gets none, and neither
+    /// does one of whom no ID was recorded.
+    #[test]
+    fn a_top_artist_who_is_only_credited_on_a_song_of_the_library_has_a_page() {
+        use crate::subsonic::{Credit, Song};
+        let credit = |id: &str, name: &str| Credit { id: id.into(), name: name.into(), ..Default::default() };
+        let library = Library {
+            songs: vec![Song {
+                id: "s-1".into(), artist_id: "art-pine".into(),
+                artists: vec![credit("art-pine", "Pine"), credit("art-guest", "Cedar")],
+                album_artists: vec![credit("art-pine", "Pine")], ..Default::default()
+            }],
+            artists: vec![CardData { kind: Kind::Artist, id: "art-pine".into(), title: "Pine".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let artist = |key: &str, name: &str| Rank { key: key.into(), name: name.into(), detail: String::new(), album: String::new(), starts: 2 };
+        let overview = Overview {
+            starts: 2, artists: vec![artist("art-pine", "Pine"), artist("art-guest", "Cedar"), artist("art-flow", "Juniper"), artist("", "Rowan")],
+            ..Default::default()
+        };
+        let cards = |library: Option<&Library>| {
+            let page = project(0, &StatsData::Overview(overview.clone()), library, &[], None);
+            page.lead[0].cards.iter().map(|card| (card.title.clone(), card.id.clone())).collect::<Vec<_>>()
+        };
+        let named = |ids: [&str; 4]| ["Pine", "Cedar", "Juniper", "Rowan"].into_iter().zip(ids).map(|(name, id)| (name.to_string(), id.to_string())).collect::<Vec<_>>();
+        assert_eq!(cards(Some(&library)), named(["art-pine", "art-guest", "", ""]));
+        assert_eq!(cards(None), named(["", "", "", ""]), "no copy of the library to go by yet");
     }
 
     /// STATS-G: a top genre opens that genre's page, as the Genres page's card for it does (a
