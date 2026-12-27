@@ -95,7 +95,14 @@ pub(super) struct Doing {
 
 /// A job of Aurral's: how it is doing, and the album its song is of.
 #[derive(Debug, Clone)]
-pub(super) struct Fetch { pub doing: Doing, pub album: Option<Mbid> }
+pub(super) struct Fetch {
+    pub doing: Doing,
+    /// It names the file it is downloading, or was to.
+    pub begun: bool,
+    /// What `doing.why` would be if it did.
+    pub why_if_begun: Option<Why>,
+    pub album: Option<Mbid>,
+}
 
 /// The same of an album, and what Aurral's word for it does not say.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -281,8 +288,9 @@ impl Aurral<'_> {
         let jobs: Vec<Job> = self.get(admin, &query.path(), JOBS_BYTES, LOOK_WITHIN).await?;
         Ok(jobs.into_iter().map(|job| {
             let begun = job.download_client_id.is_some() || job.remote_filename.is_some();
-            let doing = job_doing(&job.status, job.error.as_deref(), begun);
-            (job.id, Fetch { doing, album: job.album_mbid.as_deref().and_then(Mbid::new) })
+            let doing = |begun| job_doing(&job.status, job.error.as_deref(), begun);
+            let fetch = Fetch { doing: doing(begun), begun, why_if_begun: doing(true).why, album: job.album_mbid.as_deref().and_then(Mbid::new) };
+            (job.id, fetch)
         }).collect())
     }
 
@@ -673,7 +681,8 @@ const NO_ANSWER: [&str; 10] = [
 ///
 /// Its last words may be of the search that followed, which found nobody else. That is told from
 /// a song nobody has by the job's still naming a file, as it does until the next attempt. (A file
-/// that came and was not the song leaves the name too, where Aurral then found no other.)
+/// that came and was not the song leaves the name too, where Aurral then found no other.) A song
+/// let go from its album's folder has lost the name: `Shared::saw_begun` of `work.rs` knows.
 fn broke_off(error: &str, begun: bool) -> bool {
     error.split("; ").any(|one| {
         let said = one.split_once(": ").map_or(one, |(_, said)| said);

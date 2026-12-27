@@ -185,6 +185,7 @@ impl Asks {
     /// Asks for it again: the same row, told to Aurral once more.
     async fn again(&self, row: Kept) -> Result<Kept, Refusal> {
         if !row.shown().may_try_again { return Err(Refusal::NotNow); }
+        self.shared.start_anew(row.row);
         let again = self.write(move |tx, now| {
             let (own, all) = rows::open_count(tx, row.account)?;
             if own >= OPEN_PER_PERSON { return Ok((Err(Refusal::TooManyOpen), false)); }

@@ -11,7 +11,7 @@ use nexus_core::nexus::music::{OwnLogin, SealingKey, own_login};
 use tokio::sync::Notify;
 
 use super::Asks;
-use super::aurral::{Aurral, Doing, Told, Trouble, Who};
+use super::aurral::{Aurral, Doing, Fetch, Told, Trouble, Who};
 use super::held;
 use super::rows::{self, Cancel, Job, Kept, Pace};
 use crate::accounts::rows as account_rows;
@@ -82,6 +82,8 @@ struct Seen {
     done: HashMap<RowId, u64>,
     /// How often running its download has broken off, and was tried again by itself.
     broke: HashMap<RowId, usize>,
+    /// The jobs of an album on its way that named the file they were downloading, by number.
+    begun: HashMap<RowId, HashSet<String>>,
 }
 
 impl Default for Shared {
@@ -105,6 +107,31 @@ impl Shared {
         self.away.lock().unwrap().insert(account, (login, now + TURNED_AWAY_FOR));
     }
 
+    /// Notes which jobs of these albums are being downloaded. When an album's folder ends early,
+    /// Aurral lets the rest of its songs go, to be looked for singly, and wipes the file's name from
+    /// each: once such a song has failed, only this tells it from one that nobody had.
+    ///
+    /// Not one whose file is `held` for a check: that download did not break off.
+    fn note_begun(&self, albums: &[(RowId, Mbid)], running: &HashMap<String, Fetch>, held: &HashMap<String, Doing>) {
+        let mut seen = self.seen.lock().unwrap();
+        for (row, album) in albums {
+            let begun = seen.begun.entry(*row).or_default();
+            begun.retain(|job| !held.contains_key(job));
+            begun.extend(running.iter().filter(|(_, job)| job.begun && job.album.as_ref() == Some(album)).map(|(id, _)| id.clone()));
+        }
+    }
+
+    fn saw_begun(&self, row: RowId, job: &str) -> bool {
+        self.seen.lock().unwrap().begun.get(&row).is_some_and(|begun| begun.contains(job))
+    }
+
+    /// Taken off, or asked for again by the person: what broke off before no longer counts.
+    pub(super) fn start_anew(&self, row: RowId) {
+        let mut seen = self.seen.lock().unwrap();
+        seen.broke.remove(&row);
+        seen.begun.remove(&row);
+    }
+
     /// When a row that a look found so is to be tried again by itself, if it is. Only one that was
     /// on its way: what is over, and is looked at again now and then, is its owner's to ask for.
     ///
@@ -113,6 +140,7 @@ impl Shared {
     fn again_at(&self, row: &Kept, how: &mut Doing, now: u64) -> Option<u64> {
         if how.state.open() { return None; }
         let mut seen = self.seen.lock().unwrap();
+        seen.begun.remove(&row.row);
         let broke = &mut seen.broke;
         let times = broke.remove(&row.row);
         if !how.state.missing() { return None; }
@@ -463,7 +491,7 @@ impl Asks {
             Ok(Some((row, cancel)))
         }).await?.ok_or(Refusal::NoSuchRow)?;
         if !row.state.may_take_back() { return Err(Refusal::NotNow); }
-        self.shared.seen.lock().unwrap().broke.remove(&id);
+        self.shared.start_anew(id);
         let stopped = self.cancel(&cancel, by).await;
         // It is no news that nothing was being fetched for a row that had failed.
         if !stopped.map_err(refused)? && row.under_way() {
@@ -538,6 +566,8 @@ impl Asks {
             }
         }
 
+        // The albums that are still on their way.
+        let mut going = Vec::new();
         let ids: Vec<String> = albums.iter().filter_map(|row| row.album.clone()).collect::<HashSet<_>>().into_iter().collect();
         if !ids.is_empty() {
             let doing = aurral.albums(admin, &ids).await?;
@@ -558,9 +588,13 @@ impl Asks {
                 if how.state.missing() && how.why == Some(Why::NotFound) {
                     if failed.is_none() { failed = Some(aurral.jobs(admin, "failed").await?); }
                     let What::Album(album) = &row.what else { continue; };
-                    let broke_off = failed.iter().flatten().any(|(_, job)| job.album.as_ref() == Some(&album.album_id) && job.doing.why == Some(Why::Interrupted));
+                    let broke_off = failed.iter().flatten().any(|(id, job)| {
+                        let why = if self.shared.saw_begun(row.row, id) { job.why_if_begun } else { job.doing.why };
+                        job.album.as_ref() == Some(&album.album_id) && why == Some(Why::Interrupted)
+                    });
                     if broke_off { how.why = Some(Why::Interrupted); }
                 }
+                if let What::Album(album) = &row.what && how.state.open() { going.push((row.row, album.album_id.clone())); }
                 found.changes.push((row, how));
             }
         }
@@ -568,14 +602,21 @@ impl Asks {
         // One of Aurral's states at a time, and no more of them than it takes to find all.
         let mut left: HashSet<&str> = songs.iter().filter_map(|(_, job)| job.as_deref()).collect();
         let mut doing = HashMap::new();
-        for (job, how) in waiting {
-            if left.remove(job.as_str()) { doing.insert(job, how); }
+        for (job, how) in &waiting {
+            if left.remove(job.as_str()) { doing.insert(job.clone(), *how); }
         }
+        let mut running = None;
         for status in ["pending", "downloading", "saved", "cancel_requested", "failed", "cancelled"] {
             if left.is_empty() { break; }
-            for (job, fetch) in aurral.jobs(admin, status).await? {
-                if left.remove(job.as_str()) { doing.insert(job, fetch.doing); }
+            let jobs = aurral.jobs(admin, status).await?;
+            for (job, fetch) in &jobs {
+                if left.remove(job.as_str()) { doing.insert(job.clone(), fetch.doing); }
             }
+            if status == "downloading" { running = Some(jobs); }
+        }
+        if !going.is_empty() {
+            let running = match running { Some(running) => running, None => aurral.jobs(admin, "downloading").await? };
+            self.shared.note_begun(&going, &running, &waiting);
         }
         // In none of them: it is there, or about to be, or Aurral has forgotten it.
         let mut finished = None;
