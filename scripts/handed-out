@@ -5,3 +5,4 @@
 # its own before the build is handed over, on the branch that is published from: on another branch
 # the scripts don't see it.
 1.0.0
+1.0.1
