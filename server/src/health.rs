@@ -39,6 +39,9 @@ pub fn check(settings: &Settings) -> Result<(), String> {
         .map_err(|why| format!("The answer couldn't be read ({}).", why.kind()))?
         .ok_or("The connection was closed without an answer.")?;
     let body = probe::body(&head, from).map_err(|why| format!("The answer couldn't be read ({}).", why.kind()))?;
+    if head.status == 503 {
+        return Err("The backend is unavailable (HTTP 503): saving may have stopped; check the server log.".into());
+    }
     match proto::classify(head.status, body) {
         Found::Backend(hello) if hello.id == kept => stores(settings, &kept),
         Found::Backend(_) => Err("The backend answered with an id other than the one kept.".into()),
