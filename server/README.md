@@ -390,8 +390,8 @@ These are what the backend relies on; none of them can it check for itself.
 - **The rule sets `X-Nexus-Scheme` from `$scheme`, as below, and never to a fixed
   value.** The rule's line replaces whatever a caller sent under that name; without it, a
   caller's own header would reach the backend. `$scheme` is how the caller reached the
-  proxy; behind a content network it is how the network reached it, which is still to be
-  proven (the design's experiment E2b).
+  proxy; if you place a CDN or tunnel in front of the proxy, configure it to forward only
+  HTTPS traffic to the proxy (or refuse plain HTTP at the proxy).
 
 ## The proxy's host (Nginx Proxy Manager)
 
@@ -486,12 +486,12 @@ its own in place of the backend's. The last three before `proxy_pass` pass a Web
 the proxy takes a body whole before the backend sees it, and with a body allowed to be larger
 than its memory for one it wrote a body carrying a password to a file of its own (measured).
 With these, a body either fits in the proxy's memory or is refused; it is never put on its
-disk. (Measured at 4 KiB on 2.17.1; to be checked again on the owner's 2.16.0 before anything
-of his is changed, E2b. If it does not hold there, the calls that carry a password get a
-`location` of their own at 4 KiB.) **The backend itself takes no more than 4 KiB on any call
-that carries a password**, refused from its `Content-Length` before a byte of the body is
-read. Where the TLS is ended (the proxy, or a content network in front of it) everything can
-be read, passwords included: have that edge refuse plain HTTP outright.
+disk. If you run an older Nginx Proxy Manager version, verify that request bodies within
+`client_body_buffer_size` stay in memory rather than spilling to temporary files. **The
+backend itself takes no more than 4 KiB on any call that carries a password**, refused from
+its `Content-Length` before a byte of the body is read. Where the TLS is ended (the proxy, or
+a content network in front of it) everything can be read, passwords included: have that edge
+refuse plain HTTP outright.
 
 **`error_log /dev/null crit;` is required.** A backend that is down, restarting or too slow
 otherwise has the proxy write, for every request, a line to its error log holding the
