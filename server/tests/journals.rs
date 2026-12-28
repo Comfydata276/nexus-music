@@ -43,6 +43,10 @@ const BROWSER: &str = "Origin: https://nexus.example.org\r\nX-Nexus-Admin: 1\r\n
 // A parallel fixture's child can inherit the open lock files until exec,
 // even after this fixture has closed its keeper. Let those launches finish
 // before reopening the same store. New children cannot inherit closed files.
+//
+// `spawn` may return a moment before the child has closed what it inherited:
+// so the locks themselves are waited for too, while nothing is launched that
+// could inherit them from here.
 static LAUNCHES: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 fn launch<T>(start: impl FnOnce() -> T) -> T {
@@ -50,8 +54,21 @@ fn launch<T>(start: impl FnOnce() -> T) -> T {
     start()
 }
 
-fn before_reopen() {
-    drop(LAUNCHES.write().unwrap());
+fn before_reopen(root: &std::path::Path) {
+    let none_launched = LAUNCHES.write().unwrap();
+    let held = ["state", "data"].into_iter().find(|folder| {
+        let Ok(file) = std::fs::File::options().read(true).write(true).open(root.join(folder).join("lock")) else { return false };
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let got = file.lock().is_ok();
+            drop(file);
+            let _ = tell.send(got);
+        });
+        told.recv_timeout(Duration::from_secs(10)) != Ok(true)
+    });
+    // Before it is said, or every other test would stop with this one.
+    drop(none_launched);
+    assert_eq!(held, None, "a server still holds this folder");
 }
 
 struct Fixture {
@@ -118,7 +135,7 @@ impl Fixture {
     }
 
     fn start(&mut self) {
-        before_reopen();
+        before_reopen(&self.root);
         self.address = self.child_listen;
         self.child = Some(launch(|| self.program().stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()).unwrap());
         self.wait_until_ready();
@@ -133,7 +150,7 @@ impl Fixture {
     }
 
     fn start_clock_on(&mut self, on: SocketAddr) -> Arc<AtomicU64> {
-        before_reopen();
+        before_reopen(&self.root);
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
         // Start past the store's restart allowance so exact gap assertions
         // measure the injected clock from the first receipt.
@@ -1355,7 +1372,7 @@ mod listening {
     }
 
     fn open_store(fixture: &Fixture, now: u64) -> Keeper {
-        before_reopen();
+        before_reopen(&fixture.root);
         Keeper::open(&fixture.root.join("state"), &fixture.root.join("data"), now)
             .unwrap_or_else(|why| panic!("{why}")).0
     }
