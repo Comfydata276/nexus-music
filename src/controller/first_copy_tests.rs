@@ -966,3 +966,121 @@ fn right_click_play_on_a_performer_falls_back_to_downloads_when_server_is_away()
     assert_eq!(queue(), ["s15"], "{}", said());
     assert!(rig.ctl.unreachable.get(), "network failure noted the server is unreachable");
 }
+
+struct KeptArtistRig {
+    ctl: Rc<Controller>,
+    folder: PathBuf,
+    events: test_loop::Loop,
+    asked: Arc<std::sync::atomic::AtomicUsize>,
+    _scene: crate::asks::scene::Scene,
+}
+
+impl Drop for KeptArtistRig {
+    fn drop(&mut self) {
+        self.ctl.release_test_window();
+        let _ = std::fs::remove_dir_all(&self.folder);
+    }
+}
+
+impl KeptArtistRig {
+    fn open(name: &str) -> Self {
+        use crate::asks::scene::{self, Answer, Call};
+        use nexus_core::nexus::asks::State;
+        let events = test_loop::take();
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = asked.clone();
+        let scene = scene::server(move |call| match call {
+            Call::Artist { .. } => Answer::Artist {
+                artist: scene::artist(1, "Acacia"),
+                albums: vec![scene::album(9, "Still away")],
+                beside: Default::default(),
+            },
+            Call::Mine { .. } => Answer::Mine { rows: Vec::new(), more: false },
+            Call::Ask { what, .. } => {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Answer::Row { row: scene::row(1, what, State::Asked) }
+            }
+            other => panic!("{other:?}"),
+        });
+        let server = fake::server(|target, _, stream| {
+            let reply = match target.split('?').next().unwrap() {
+                "/rest/getArtist" => r#""artist":{"id":"acacia","name":"Acacia","album":[{"id":"harbour","name":"Harbour","artist":"Acacia","artistId":"acacia"}]}"#,
+                "/rest/getArtistInfo2" => r#""artistInfo2":{"biography":"From the coast.","musicBrainzId":"a5000000-0000-4000-a000-000000000001"}"#,
+                "/rest/getTopSongs" => r#""topSongs":{"song":[{"id":"s1","title":"Leaves","artistId":"acacia","artist":"Acacia"}]}"#,
+                "/rest/getAlbumList2" => r#""albumList2":{"album":[]}"#,
+                _ => "",
+            };
+            fake::ok(stream, reply);
+        });
+        let folder = std::env::temp_dir().join(config::temp_for(Path::new(name)));
+        let ctl = Controller::test_window(Paths::in_dir(&folder));
+        ctl.set_test_client(Client::new(&server, "fixture", "fixture"));
+        ctl.asking_changed();
+        ctl.navigate(Route::Artist("acacia".into()));
+        let rig = Self { ctl, folder, events, asked, _scene: scene };
+        rig.drain();
+        assert_eq!((rig.view().get_about().as_str(), rig.rows()), ("From the coast.", 1));
+        assert!(rig.ctl.page.borrow().shelves.iter().any(|shelf| shelf.title == crate::pages::NOT_HERE));
+        rig
+    }
+
+    fn drain(&self) {
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            assert!(Instant::now() < end, "never came to rest");
+            let idle = self.ctl.requests_pool.idle() && self.ctl.api_pool.idle();
+            match self.events.jobs.try_recv() {
+                Ok(job) => job(),
+                Err(_) if idle => return,
+                Err(_) => if let Ok(job) = self.events.jobs.recv_timeout(Duration::from_millis(10)) { job() },
+            }
+        }
+    }
+
+    fn view(&self) -> ui::View<'_> {
+        self.ctl.ui.global::<ui::View>()
+    }
+
+    fn rows(&self) -> usize {
+        self.ctl.tracks_model.row_count()
+    }
+}
+
+/// OL2. A kept artist page (with biography, popular songs, and outside shelf) stays kept when
+/// going offline, and opening it offline still shows its biography and popular songs while
+/// refusing to send requests.
+#[test]
+fn a_kept_artist_page_stays_kept_when_going_offline_and_opening_it_offline() {
+    let rig = KeptArtistRig::open("kept-artist-offline");
+    rig.ctl.navigate(Route::Home);
+    rig.drain();
+    // Go offline (without wiping artist pages).
+    crate::asks::scene::end(true);
+    rig.ctl.set_offline_mode(true);
+    rig.ctl.asking_changed();
+    rig.ctl.navigate(Route::Artist("acacia".into()));
+    rig.drain();
+    assert_eq!((rig.view().get_about().as_str(), rig.rows()), ("From the coast.", 1));
+    // Request button must not send anything while offline.
+    rig.ctl.ask_for_album_card(crate::asks::scene::mbid(9).as_str());
+    rig.drain();
+    assert_eq!(rig.asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// OL2. A kept artist page's request buttons must not be pressable under an old connection number.
+#[test]
+fn a_kept_artist_page_refuses_requests_under_an_old_connection_number() {
+    let rig = KeptArtistRig::open("kept-artist-old-conn");
+    {
+        let mut page = rig.ctl.page.borrow_mut();
+        page.request_connection = 5;
+        if let Some(beyond) = page.beyond.as_mut() {
+            beyond.connection = 5;
+        }
+    }
+    rig.ctl.ask_for_album_card(crate::asks::scene::mbid(9).as_str());
+    let what = nexus_core::nexus::asks::What::Album(crate::asks::scene::album(9, "Still away").album);
+    rig.ctl.outside_menu_chosen("ask", 5, &what, None);
+    rig.drain();
+    assert_eq!(rig.asked.load(std::sync::atomic::Ordering::SeqCst), 0, "stale connection number must not send requests");
+}

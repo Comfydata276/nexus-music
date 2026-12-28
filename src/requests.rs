@@ -402,4 +402,37 @@ mod tests {
             assert_eq!(Route::of(Err(trouble)), Route::Unavailable);
         }
     }
+
+    /// OL2: going offline (no verified online session) is not a settled Requests change and must
+    /// not wipe kept artist pages from disk.
+    #[test]
+    fn going_offline_does_not_wipe_kept_artist_pages_from_disk() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                calls::TEST_LYRICS.set(None);
+                if let Ok(mut state) = SELECTED.lock() {
+                    state.0 = None;
+                }
+            }
+        }
+        let _reset = Reset;
+        let events = crate::controller::test_loop::take();
+        let folder = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("kept-artist-offline-disk")));
+        let ctl = crate::controller::Controller::test_window(crate::config::Paths::in_dir(&folder));
+        ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:9", "fixture", "fixture"));
+        let dir = ctl.pages_dir().unwrap();
+        let file = dir.join("artist_acacia_test.json");
+        let kept = crate::pages::PageData { label: "Artist".into(), title: "Acacia".into(), about: "From the coast.".into(), ..Default::default() };
+        assert!(crate::controller::store_page_within(&file, &kept, None) && file.exists());
+        let acc = session(true);
+        SELECTED.lock().unwrap().0 = Some(Selection { session: acc, route: Some(Route::On), unreachable: false, number: 1 });
+        calls::TEST_LYRICS.set(Some((Context { offline: true, ..acc }, false)));
+        refresh();
+        while let Ok(job) = events.jobs.try_recv() { job(); }
+        assert!(file.exists(), "going offline must not delete kept artist pages from disk");
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 }
