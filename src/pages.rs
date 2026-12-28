@@ -1544,9 +1544,60 @@ pub(crate) fn a_find_has_gone(page: &PageData, library: &crate::search::Index) -
 }
 
 /// A search with what the library has for its words now, as `now` gives it, and what was found
-/// beyond the library left as it is.
+/// beyond the library left as it is — except anything the rows above now show is taken out below,
+/// by the same rule as `asks::under` (BA13).
 pub(crate) fn with_library_finds(page: &PageData, now: PageData) -> PageData {
+    use nexus_core::nexus::asks::Own;
+
+    let had_beyond = !page.offers.is_empty() || !page.tail.is_empty();
     let mut shown = PageData { songs: now.songs, lead: now.lead, shelves: now.shelves, ..page.clone() };
+    if had_beyond {
+        let above: Vec<&str> = shown.songs.iter().map(|song| song.id.as_str())
+            .chain(shown.lead.iter().chain(&shown.shelves).flat_map(|shelf| &shelf.cards).map(|card| card.id.as_str()))
+            .collect();
+        if !above.is_empty() {
+            let index = crate::search::current();
+            let own = crate::asks::Here::of(index.as_deref());
+            let has_above = |id: &str| above.iter().any(|shown| crate::ids::same(shown, id));
+            shown.offers.retain(|offer| {
+                let recorded = offer.own.as_deref().filter(|id| !id.is_empty());
+                if recorded.is_some_and(&has_above) {
+                    return false;
+                }
+                !offer.what.as_ref().and_then(|what| what.own(&own)).is_some_and(|id| has_above(&id))
+            });
+            let beyond = shown.beyond.as_ref();
+            for shelf in &mut shown.tail {
+                shelf.cards.retain(|card| match card.kind {
+                    Kind::Album => !has_above(&card.id),
+                    Kind::OutsideArtist => !has_above(&format!("artist:mbid:{}", card.id)),
+                    Kind::Request => {
+                        let lib_id = format!("album:release-group:{}", card.id);
+                        if !has_above(&lib_id) {
+                            return true;
+                        }
+                        beyond.and_then(|beyond| beyond.album(&card.id)).is_some_and(|album| {
+                            !album.have
+                                && album.of.is_some_and(|of| of > 0 && own.album_songs(&lib_id).map_or(album.in_part().is_some(), |n| n < of))
+                        })
+                    }
+                    _ => true,
+                });
+            }
+            shown.tail.retain(|shelf| !shelf.cards.is_empty());
+            if let Some(beyond) = &mut shown.beyond {
+                beyond.albums.retain(|album| {
+                    let mbid = album.album.album_id.as_str();
+                    let lib_id = format!("album:release-group:{mbid}");
+                    shown.tail.iter().flat_map(|shelf| &shelf.cards).any(|card| card.id == mbid || crate::ids::same(&card.id, &lib_id))
+                });
+            }
+            if shown.offers.is_empty() && shown.tail.is_empty() && !shown.offers_retry && shown.in_vain.is_none() {
+                shown.offers_title.clear();
+                shown.offers_note.clear();
+            }
+        }
+    }
     let nothing = shown.songs.is_empty() && shown.lead.is_empty() && shown.shelves.is_empty() && shown.offers.is_empty() && shown.tail.is_empty();
     if !nothing {
         shown.empty.clear();
