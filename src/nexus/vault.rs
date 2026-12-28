@@ -20,14 +20,24 @@
 //!
 //! **What could not be read is never taken for what is not there** ([`Trouble`]): a store
 //! that could not be asked is [`Trouble::Unreachable`]; bytes that are there and do not read
-//! are [`Trouble::Garbled`]. Absent is `Ok(None)` alone.
+//! are [`Trouble::Garbled`]. Absent is `Ok(None)` alone. And what the store says is not there
+//! while it lists it, or lists the parts of another write of it, is [`Trouble::Unsure`]: one
+//! wrong answer is not a reason to make a new device secret or to forget a sign-in. The start
+//! asks again, a few times; then it goes by what it is told ([`read_as_it_stands`]), so that a
+//! store that never agrees with itself does not keep the person out.
 //!
 //! **What was just written is not asked for to decide what to delete** (VAULT-RED). While
 //! other threads keep Credential Manager busy, a read or a listing can be behind this
-//! thread's own writes and deletes for some milliseconds: "not there" of what is there, and
-//! the other way round. So a write deletes only the parts of the record it replaced, which it
-//! read before it began. A start asks for what an earlier run wrote; it deletes parts with no
-//! head only if the store's listing has no head either.
+//! thread's own writes and deletes for some milliseconds: "not there" of what is there, the
+//! other way round, or the head that was there before. So a write deletes only the parts of
+//! the record it replaced, which it read before it began. A start asks for what an earlier
+//! run wrote, and is safe first of all because nothing was written in the moments before it
+//! (unless the app was opened again at once). It deletes parts that no head names only if the
+//! store does not list a head it says is not there, and only if a second look,
+//! [`SECOND_LOOK`] later, finds the same: an older head is not taken at its word. And a
+//! delete told "no such entry" of what the store lists is not done ([`forget`]).
+
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -45,6 +55,13 @@ const WHOLE: &[u8] = b"W\n";
 const PARTS: &[u8] = b"P\n";
 /// What separates a record's name from its parts' numbers (never in a record's own name).
 const PART: char = '~';
+/// Between a start's two looks for parts that no head names. (The store was seen behind by
+/// milliseconds, and right again within a second every time.)
+const SECOND_LOOK: Duration = Duration::from_secs(1);
+/// How often, and how far apart, a delete is tried that is told "no such entry" of what is
+/// listed: a second in all.
+const DELETE_TRIES: usize = 11;
+const DELETE_AGAIN: Duration = Duration::from_millis(100);
 
 /// Why a record could not be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,11 +70,29 @@ pub enum Trouble {
     Unreachable,
     /// Bytes are kept under the name and do not read as a record of this module's.
     Garbled,
+    /// The store says that it, or a part of it, is not there, and its own listing says
+    /// otherwise: to be asked again.
+    Unsure,
 }
 
+/// What a read gives: the text, `None` if it is not there, or why it could not be read.
+pub type Read = Result<Option<Zeroizing<String>>, Trouble>;
+
 /// What is kept under `name`: there (its text), not there, or why it could not be read.
-pub fn read(paths: &Paths, name: &str) -> Result<Option<Zeroizing<String>>, Trouble> {
-    let Some(head) = ask(paths, name).map_err(|()| Trouble::Unreachable)? else { return Ok(None) };
+pub fn read(paths: &Paths, name: &str) -> Read {
+    read_by(paths, name, false)
+}
+
+/// The same, going by what the store answers even where its listing says otherwise (never
+/// [`Trouble::Unsure`]): for a start that has asked often enough.
+pub fn read_as_it_stands(paths: &Paths, name: &str) -> Read {
+    read_by(paths, name, true)
+}
+
+fn read_by(paths: &Paths, name: &str, as_it_stands: bool) -> Read {
+    let Some(head) = ask(paths, name).map_err(|()| Trouble::Unreachable)? else {
+        return if as_it_stands || lists_none(paths, |other| other == name) { Ok(None) } else { Err(Trouble::Unsure) };
+    };
     let head = Zeroizing::new(head);
     // Every length the store hands back is checked before it is used (W7c item 13).
     if head.len() > BLOB_MAX {
@@ -76,7 +111,14 @@ pub fn read(paths: &Paths, name: &str) -> Result<Option<Zeroizing<String>>, Trou
                 drop(Zeroizing::new(part));
                 return Err(Trouble::Garbled);
             }
-            Ok(None) => return Err(Trouble::Garbled),
+            Ok(None) => {
+                // The part itself is listed, or another write's are: then this head may be the
+                // one from before that write.
+                let (part, own) = (part_name(name, &parts.generation, index), format!("{name}{PART}{}{PART}", parts.generation));
+                let prefix = format!("{name}{PART}");
+                let lost = lists_none(paths, |other| other == part || (other.starts_with(&prefix) && !other.starts_with(&own)));
+                return Err(if as_it_stands || lost { Trouble::Garbled } else { Trouble::Unsure });
+            }
             Err(()) => return Err(Trouble::Unreachable),
         }
         if bytes.len() > parts.len {
@@ -135,8 +177,13 @@ pub fn write(paths: &Paths, name: &str, value: &str) -> bool {
     true
 }
 
+/// Whether the store's listing could be read and has no name that is `such`.
+fn lists_none(paths: &Paths, such: impl Fn(&str) -> bool) -> bool {
+    raw::names(paths).is_ok_and(|all| !all.iter().any(|name| such(name)))
+}
+
 /// Forgets what is kept under `name` (forgetting what is not there is done). Says whether
-/// it was done.
+/// it was done: if not, what was there is there still.
 pub fn forget(paths: &Paths, name: &str) -> bool {
     let before = parts_of(paths, name);
     if !delete(paths, name) {
@@ -156,38 +203,42 @@ pub fn forget(paths: &Paths, name: &str) -> bool {
 }
 
 /// At a start: the parts that no head names (a write cut short, a delete that failed) are
-/// removed, for each of `names`. A head that could not be read, or that the store lists and
-/// then says is not there, keeps every part of its name.
+/// removed, for each of `names`, if two looks [`SECOND_LOOK`] apart both find them so (with
+/// none to remove, as at nearly every start, there is one look and no wait). A head that
+/// could not be read, or that the store lists and then says is not there, keeps every part
+/// of its name.
 pub fn sweep(paths: &Paths, names: &[&str]) {
-    for name in names {
-        sweep_name(paths, name);
+    let look = || names.iter().flat_map(|name| strays(paths, name)).collect::<Vec<String>>();
+    let first = look();
+    if first.is_empty() {
+        return;
+    }
+    std::thread::sleep(SECOND_LOOK);
+    for part in look().iter().filter(|part| first.contains(part)) {
+        let _ = raw::delete(paths, part);
     }
 }
 
-fn sweep_name(paths: &Paths, name: &str) {
-    let Ok(all) = raw::names(paths) else { return };
+/// The parts listed under `name` that its head, as the store gives it now, does not name.
+fn strays(paths: &Paths, name: &str) -> Vec<String> {
+    let Ok(all) = raw::names(paths) else { return Vec::new() };
     let current = match ask(paths, name) {
-        Ok(None) if all.iter().any(|other| other == name) => return,
+        Ok(None) if all.iter().any(|other| other == name) => return Vec::new(),
         Ok(None) => None,
         Ok(Some(head)) => {
             let head = Zeroizing::new(head);
-            let Some(rest) = head.strip_prefix(MARK) else { return };
+            let Some(rest) = head.strip_prefix(MARK) else { return Vec::new() };
             match rest.strip_prefix(PARTS).map(Parts::read) {
                 Some(Ok(parts)) => Some(parts.generation),
                 None if rest.starts_with(WHOLE) => None,
-                _ => return,
+                _ => return Vec::new(),
             }
         }
-        Err(()) => return,
+        Err(()) => return Vec::new(),
     };
     let prefix = format!("{name}{PART}");
-    for other in all {
-        let Some(rest) = other.strip_prefix(&prefix) else { continue };
-        let generation = rest.split(PART).next().unwrap_or_default();
-        if current.as_deref() != Some(generation) {
-            let _ = raw::delete(paths, &other);
-        }
-    }
+    let stray = |other: &String| other.strip_prefix(&prefix).is_some_and(|rest| current.as_deref() != rest.split(PART).next());
+    all.into_iter().filter(stray).collect()
 }
 
 /// The parts the record under `name` is in, if it is in parts and its head could be read.
@@ -204,9 +255,23 @@ fn ask(paths: &Paths, name: &str) -> Result<Option<Vec<u8>>, ()> {
     }
 }
 
-/// Deletes the one credential `name` (a test may have the store say "no such entry" of it).
+/// Deletes the one credential `name`. "No such entry" is done only if the store does not list
+/// it either: else it is tried again for a second, and then not done. (A test may have the
+/// store say "no such entry".)
 fn delete(paths: &Paths, name: &str) -> bool {
-    tests_no_entry(name) || raw::delete(paths, name)
+    for again in 0..DELETE_TRIES {
+        if again > 0 {
+            std::thread::sleep(DELETE_AGAIN);
+        }
+        let told = if tests_no_entry(name) { Ok(false) } else { raw::remove(paths, name) };
+        match told {
+            Ok(true) => return true,
+            Ok(false) if !raw::names(paths).is_ok_and(|all| all.iter().any(|other| other == name)) => return true,
+            Ok(false) => {}
+            Err(()) => return false,
+        }
+    }
+    false
 }
 
 fn remove_parts(paths: &Paths, name: &str, generation: &str, count: usize) {
@@ -299,8 +364,20 @@ mod raw {
         bytes.len() <= super::BLOB_MAX && !bytes.is_empty() && !super::test_fails(name) && entry(name).is_ok_and(|entry| entry.set_secret(bytes).is_ok())
     }
 
-    pub fn delete(_paths: &Paths, name: &str) -> bool {
-        !super::test_fails(name) && entry(name).is_ok_and(|entry| matches!(entry.delete_credential(), Ok(()) | Err(keyring::Error::NoEntry)))
+    /// Deleted (`true`), or no such entry (`false`).
+    pub fn remove(_paths: &Paths, name: &str) -> Result<bool, ()> {
+        if super::test_fails(name) {
+            return Err(());
+        }
+        match entry(name)?.delete_credential() {
+            Ok(()) => Ok(true),
+            Err(keyring::Error::NoEntry) => Ok(false),
+            Err(_) => Err(()),
+        }
+    }
+
+    pub fn delete(paths: &Paths, name: &str) -> bool {
+        remove(paths, name).is_ok()
     }
 
     /// The names of every generic credential under the app's service, by the store's own
@@ -408,14 +485,20 @@ mod raw {
         written
     }
 
-    pub fn delete(paths: &Paths, name: &str) -> bool {
+    /// Deleted (`true`), or no such entry (`false`).
+    pub fn remove(paths: &Paths, name: &str) -> Result<bool, ()> {
         if super::test_fails(name) {
-            return false;
+            return Err(());
         }
         match fs::remove_file(file(paths, name)) {
-            Ok(()) => true,
-            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(_) => Err(()),
         }
+    }
+
+    pub fn delete(paths: &Paths, name: &str) -> bool {
+        remove(paths, name).is_ok()
     }
 
     pub fn names(paths: &Paths) -> Result<Vec<String>, ()> {
@@ -515,6 +598,12 @@ pub fn miss_once(name: Option<(&str, usize)>) {
     SAY.with(|say| *say.borrow_mut() = name.map(|(name, nth)| Say { name: name.to_string(), after: nth - 1, times: 1, answer: None }));
 }
 
+/// On this thread, the store says "not there" of exactly `name` every time from now.
+#[cfg(test)]
+pub fn miss_always(name: &str) {
+    SAY.with(|say| *say.borrow_mut() = Some(Say { name: name.to_string(), after: 0, times: usize::MAX, answer: None }));
+}
+
 /// On this thread, the next time the store is asked for exactly `name`, it says `bytes`, once.
 #[cfg(test)]
 fn older_once(name: &str, bytes: &[u8]) {
@@ -543,7 +632,7 @@ fn no_entry(name: Option<(&str, usize)>) {
 #[track_caller]
 pub fn shown(so: impl Fn() -> bool) -> bool {
     use std::io::Write;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
     if so() {
         return true;
     }
@@ -865,6 +954,10 @@ mod tests {
         assert!(write(&paths, "t10-sign-in", &kept));
         assert!(shown(|| alone(&paths, "t10-sign-in", &kept)));
         for name in listed(&paths, "t10-sign-in") {
+            // A start that has asked often enough goes by the answer.
+            miss_once(Some((name.as_str(), 1)));
+            let told = read_as_it_stands(&paths, "t10-sign-in");
+            assert_eq!(told, if name == "t10-sign-in" { Ok(None) } else { Err(Trouble::Garbled) }, "{name}");
             miss_once(Some((name.as_str(), 1)));
             let told = read(&paths, "t10-sign-in");
             miss_once(None);
