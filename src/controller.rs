@@ -7766,5 +7766,71 @@ mod artist_revisit {
         drop(ctl);
         let _ = std::fs::remove_dir_all(&folder);
     }
+
+    /// BA10: on an artist's "All songs" page (`artist-songs:<id>`) sorted by Date added,
+    /// `order_for` uses the same creation dates as the page so a queue started there stays in the
+    /// shown order when the list changes.
+    #[test]
+    fn artist_all_songs_order_for_matches_shown_rows_when_sorted_by_date_added() {
+        let _loop = test_loop::take();
+        let folder = std::env::temp_dir().join(config::temp_for(std::path::Path::new("artist-songs-order-for")));
+        let _ = std::fs::create_dir_all(&folder);
+        let ctl = Controller::test_window(Paths::in_dir(&folder));
+        let make = |id: &str, title: &str, created: &str| Song {
+            id: id.into(),
+            title: title.into(),
+            artist: "Alder".into(),
+            artist_id: "art-1".into(),
+            album: "Notes".into(),
+            album_id: "al-1".into(),
+            created: created.into(),
+            ..Default::default()
+        };
+        let library = crate::search::Library {
+            artists: vec![crate::pages::CardData {
+                kind: crate::pages::Kind::Artist,
+                id: "art-1".into(),
+                title: "Alder".into(),
+                ..Default::default()
+            }],
+            songs: vec![
+                make("acorn", "Acorn", "2026-12-10T12:05:00Z"),
+                make("birch", "Birch", "2026-12-21T12:05:00Z"),
+                make("cedar", "Cedar", "2026-12-15T12:05:00Z"),
+            ],
+            ..Default::default()
+        };
+        let client = Client::new("http://127.0.0.1:9", "walker", "made-up");
+        client.set_offline(true);
+        let route = Route::ArtistSongs("art-1".into());
+        crate::search::set_current(Some(crate::search::Index::new(library)));
+        let page = crate::pages::load(&client, &route).unwrap();
+        crate::search::set_current(None);
+        ctl.nav.borrow_mut().history.push(HistoryEntry { route, scroll: 0. });
+        ctl.apply_page(page, 0.);
+
+        let shown = || ctl.visible_songs().into_iter().map(|song| song.id).collect::<Vec<_>>();
+        let via_order = || {
+            let page = ctl.page.borrow();
+            ctl.order_for("artist-songs:art-1", &page.songs)
+                .into_iter()
+                .map(|i| page.songs[i].id.clone())
+                .collect::<Vec<_>>()
+        };
+
+        // Date added (newest first): Birch (21 Dec), Cedar (15 Dec), Acorn (10 Dec).
+        ctl.set_track_sort(SORT_ADDED);
+        assert_eq!(shown(), ["birch", "cedar", "acorn"]);
+        assert_eq!(via_order(), shown());
+
+        // Flip to Date added (oldest first): Acorn (10 Dec), Cedar (15 Dec), Birch (21 Dec).
+        ctl.set_track_sort(SORT_ADDED);
+        assert_eq!(shown(), ["acorn", "cedar", "birch"]);
+        assert_eq!(via_order(), shown());
+
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 }
 
