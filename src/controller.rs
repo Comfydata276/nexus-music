@@ -5017,7 +5017,7 @@ impl Controller {
         let (sort, descending) = self.list_sort(key);
         let added: Vec<i64> = if key == "liked" {
             songs.iter().map(|song| song.starred.as_deref().map(crate::added::parse_time).unwrap_or(0)).collect()
-        } else if key == "songs" {
+        } else if key == "songs" || key.starts_with("artist-songs:") {
             songs.iter().map(|song| crate::added::day_start(crate::added::parse_time(&song.created))).collect()
         } else {
             Vec::new()
