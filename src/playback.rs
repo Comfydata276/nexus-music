@@ -731,6 +731,7 @@ pub(crate) struct LyricsAhead {
     pub(crate) turn: u64,
     pub(crate) in_flight: Option<String>,
     pub(crate) done: Vec<String>,
+    pub(crate) rest_until: Option<Instant>,
 }
 
 impl Controller {
@@ -3449,28 +3450,36 @@ impl Controller {
             ahead.latest = ahead.latest.wrapping_add(1);
             ahead.turn = self.turn.get();
             ahead.done.clear();
+            ahead.rest_until = None;
         }
         self.lyrics_asked.borrow_mut().clear();
     }
 
     /// Fetches the lyrics of the song playing and the next few in the queue, so they're
-    /// on hand before anyone opens them. Each song is asked about once a session; opening
-    /// its lyrics asks again. A newer queue or going offline stops an earlier job before
-    /// its next song, leaving unasked songs free to be asked later.
+    /// on hand before anyone opens them (called on queue changes and every 4 s by `keep_ahead`,
+    /// also while paused). Each song is asked about once a session; opening its lyrics asks again.
+    /// A server error for one song (`Server` or `NotSubsonic`) counts as asked and moves on; any
+    /// other failure (no answer, proxy error, or rate limit) stops, leaves the song unasked, and
+    /// rests for 60 s (or `busy_for()` if longer), cleared on sign-in. A newer queue or going
+    /// offline stops an earlier job before its next song, leaving unasked songs free for later.
     pub fn fetch_lyrics_ahead(self: &Rc<Self>) {
         const AHEAD: usize = 5;
-        const FRESH: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+        const FRESH: Duration = Duration::from_secs(24 * 3600);
+        const REST_AFTER_FAIL: Duration = Duration::from_secs(60);
         let turn = self.turn.get();
-        let (job, in_flight) = {
+        let (job, in_flight, rest_until) = {
             let mut ahead = self.lyrics_ahead.lock().unwrap();
             ahead.latest = ahead.latest.wrapping_add(1);
             self.lyrics_asked.borrow_mut().extend(ahead.done.drain(..));
-            (ahead.latest, ahead.in_flight.clone())
+            (ahead.latest, ahead.in_flight.clone(), ahead.rest_until)
         };
-        if self.is_offline() {
+        if self.is_offline() || rest_until.is_some_and(|until| Instant::now() < until) {
             return;
         }
         let (Some(client), Some(dir)) = (self.client(), self.lyrics_dir()) else { return };
+        if client.busy_for().is_some() {
+            return;
+        }
         let wanted: Vec<String> = {
             let pb = self.playback.borrow();
             let asked = self.lyrics_asked.borrow();
@@ -3513,14 +3522,25 @@ impl Controller {
                     state.in_flight = Some(id.clone());
                 }
                 let asked = crate::lyrics::ask(&client, Some(&dir), &id);
+                let count_asked = match &asked {
+                    Ok(_) | Err(ApiError::NotSubsonic(_)) => true,
+                    Err(err @ ApiError::Server { .. }) => !err.sign_in_refused(),
+                    Err(_) => false,
+                };
                 {
                     let mut state = ahead.lock().unwrap();
                     state.in_flight = None;
-                    if asked.is_ok() && state.turn == turn {
-                        state.done.push(id);
+                    if state.turn == turn {
+                        if count_asked {
+                            state.done.push(id);
+                        } else {
+                            let wait = client.busy_for().map_or(REST_AFTER_FAIL, |left| left.max(REST_AFTER_FAIL));
+                            let until = Instant::now() + wait;
+                            state.rest_until = Some(state.rest_until.map_or(until, |had| had.max(until)));
+                        }
                     }
                 }
-                if asked.is_err() {
+                if !count_asked {
                     break;
                 }
             }
