@@ -64,6 +64,8 @@ struct World {
     away: bool,
     /// So many more calls to that place are answered, and then no more of any kind.
     fail_after: Option<(&'static str, usize)>,
+    /// It stops what it is told to, and cannot make sure that the downloader did.
+    uncleared: bool,
     /// Ana's name and password are not taken while this is so.
     refuse_ana: bool,
     /// The catalogue has all it says of albums and artists in its lists twice.
@@ -255,27 +257,31 @@ fn answer(world: &Mutex<World>, method: Method, uri: Uri, headers: HeaderMap, by
         }
         ("POST", ["api", "library", "albums", number, "cancel"]) => {
             let titles = world.albums.values().find(|album| album.number.to_string() == *number).unwrap().songs.clone();
-            let mut stopped = Vec::new();
+            let (mut stopped, uncleared) = (Vec::new(), world.uncleared);
             for job in &mut world.jobs {
                 // A person's stops their own, and the admin's everybody's.
                 if titles.contains(&job.title) && !matches!(job.status, "done" | "failed" | "cancelled") && (who == "admin" || who == job.by) {
-                    job.status = "cancelled";
+                    job.status = if uncleared { "cancel_requested" } else { "cancelled" };
                     stopped.push(job.id.clone());
                 }
             }
             if stopped.is_empty() && who != "admin" { return say(403, json!({"error": "You can only cancel your own downloads"})); }
-            say(200, json!({"libraryId": number, "cancelledJobIds": stopped, "cleanupFailed": false}))
+            say(200, json!({"libraryId": number, "cancelledJobIds": stopped, "cleanupFailed": uncleared && !stopped.is_empty()}))
         }
         ("PUT", ["api", "library", "albums", number]) => {
             assert_eq!((who.as_str(), &body), ("admin", &json!({"monitored": false})));
+            let (mut stopped, uncleared) = (Vec::new(), world.uncleared);
             let album = world.albums.values_mut().find(|album| album.number.to_string() == *number).unwrap();
             album.watched = false;
             let titles = album.songs.clone();
             // And all that is being fetched of it stops, whoever asked.
             for job in &mut world.jobs {
-                if titles.contains(&job.title) && !matches!(job.status, "done" | "failed" | "cancelled") { job.status = "cancelled"; }
+                if titles.contains(&job.title) && !matches!(job.status, "done" | "failed" | "cancelled") {
+                    job.status = if uncleared { "cancel_requested" } else { "cancelled" };
+                    stopped.push(job.id.clone());
+                }
             }
-            say(200, json!({"id": number, "monitored": false}))
+            say(200, json!({"id": number, "monitored": false, "cancelledJobIds": stopped, "cleanupFailed": uncleared && !stopped.is_empty()}))
         }
         ("GET", ["api", "search", "link"]) => match recorded()["links"].get(&asked["url"]) {
             Some(link) if link.get("code").is_some() => say(link["status"].as_u64().unwrap() as u16, json!({"error": "Failed to resolve link", "code": link["code"]})),
@@ -326,6 +332,7 @@ fn answer(world: &Mutex<World>, method: Method, uri: Uri, headers: HeaderMap, by
             say(200, json!({"success": true, "path": "/data/downloads/secret-path"}))
         }
         ("POST", ["api", "playlists", "jobs", id, what]) => {
+            let uncleared = world.uncleared;
             let Some(job) = world.jobs.iter_mut().find(|job| job.id == *id) else { return say(404, json!({"error": "Track not found"})); };
             if who != "admin" && job.by != who { return say(403, json!({"error": "Forbidden"})); }
             if *what == "deny" {
@@ -335,7 +342,13 @@ fn answer(world: &Mutex<World>, method: Method, uri: Uri, headers: HeaderMap, by
             }
             let ended = matches!(job.status, "done" | "cancelled" | "blocked") || (job.status == "failed" && !job.alone);
             if *what == "cancel" && ended || job.status == "done" { return say(409, json!({"error": "Track download is already finished", "status": job.status})); }
-            if *what == "cancel" { job.status = "cancelled"; } else { job.anew(); }
+            if *what == "cancel" {
+                // One that had failed has nothing to clear away.
+                let uncleared = uncleared && job.status != "failed";
+                job.status = if uncleared { "cancel_requested" } else { "cancelled" };
+                return say(200, json!({"jobId": id, "status": job.status, "cleanupFailed": uncleared}));
+            }
+            job.anew();
             say(200, json!({"jobId": id, "status": job.status}))
         }
         ("GET", ["api", "search", "unified"]) => {
@@ -465,6 +478,11 @@ impl Rig {
     }
 
     fn look(&self) -> Pace { self.bench.runtime.block_on(self.asks.look(false)) }
+
+    /// A look, and how long the loop rests after it with nobody's list open.
+    fn look_then_rest(&self) -> u64 {
+        self.bench.runtime.block_on(async { let pace = self.asks.look(false).await; self.asks.rest(pace).await }).as_millis() as u64
+    }
 
     fn mine(&self, who: usize) -> Vec<Row> {
         match self.call(who, Call::Mine { before: None, which: Which::All }) { Answer::Mine { rows, .. } => rows, other => panic!("{other:?}") }
@@ -1092,6 +1110,90 @@ fn an_albums_song_that_was_held_for_a_check_did_not_break_off() {
     assert_eq!(rig.state(1), (State::Part, Some(Why::NotFound)));
 }
 
+/// Only what was taken off starts from nothing: it is still tried where it could not be.
+#[test]
+fn a_failed_taking_off_does_not_forget_that_the_download_broke_off() {
+    let mut rig = Rig::new("broke-not-off");
+    let row = rig.ask(1, song("Isobar"));
+    rig.told();
+    rig.world().fail("Isobar", BROKE_OFF, true);
+    rig.look();
+    rig.world().away = true;
+    assert_eq!(rig.call(1, Call::TakeBack { row: row.row }), Answer::Refused { reason: Refusal::Unreachable });
+    rig.world().away = false;
+    rig.bench.advance(2 * MINUTE);
+    rig.told();
+    assert_eq!(rig.state(1), (State::Waiting, None));
+    rig.world().fail("Isobar", NOBODY, false);
+    rig.look();
+    assert_eq!(rig.state(1), AGAIN_BY_ITSELF, "who had it is still away");
+    // Taken off and asked for again, it goes by what is found then.
+    rig.call(1, Call::TakeBack { row: row.row });
+    rig.call(1, Call::Again { row: row.row });
+    rig.told();
+    rig.world().fail("Isobar", NOBODY, false);
+    rig.look();
+    assert_eq!(rig.state(1), (State::Failed, Some(Why::NotFound)));
+}
+
+/// Aurral says so in its answer and in no other place: once the row is taken off nobody asks it.
+#[test]
+fn what_was_taken_off_and_may_still_be_downloading_says_so() {
+    let unsure = (State::TakenBack, Some(Why::NotCleared));
+    let mut rig = Rig::new("not-cleared");
+    known(&mut rig.world(), 1, &["One", "Two"]);
+    known(&mut rig.world(), 2, &["Three"]);
+    rig.world().uncleared = true;
+    let page = rig.page();
+
+    // A song, by its owner; then by the admin, who is shown it.
+    let row = rig.ask(1, song("Isobar"));
+    rig.told();
+    let Answer::Row { row: off } = rig.call(1, Call::TakeBack { row: row.row }) else { panic!() };
+    assert_eq!((off.state, off.why, off.may_try_again), (unsure.0, unsure.1, true));
+    rig.look();
+    assert_eq!(rig.state(1), unsure, "it stays said");
+    let Answer::Row { row } = rig.call(1, Call::Again { row: row.row }) else { panic!() };
+    assert_eq!((row.state, row.why), (State::Asked, None));
+    rig.told();
+    let listed::Answer::Row(off) = rig.listed(&page, listed::Call::TakeBack(row.row)) else { panic!() };
+    assert_eq!((off.row.state, off.row.why), unsure);
+
+    // An album on its way, and one that is only no longer to be watched.
+    let row = rig.ask(1, album("Small Hours", 1));
+    rig.told();
+    rig.call(1, Call::TakeBack { row: row.row });
+    assert_eq!(rig.state(1), unsure);
+    let row = rig.ask(1, album("Late Hours", 2));
+    rig.told();
+    rig.world().set("Three", "failed");
+    rig.look();
+    assert_eq!(rig.state(1).0, State::Failed);
+    // By itself, and no look has seen it yet.
+    rig.world().begin("Three");
+    rig.call(1, Call::TakeBack { row: row.row });
+    assert_eq!(rig.state(1), unsure);
+
+    // One of two jobs is enough: the other's clean end does not hide it.
+    let ben = rig.ask(2, song("Four"));
+    rig.told();
+    known(&mut rig.world(), 3, &["Four", "Five"]);
+    let row = rig.ask(1, album("Even Hours", 3));
+    rig.told();
+    rig.call(2, Call::TakeBack { row: ben.row });
+    assert_eq!(rig.state(2), (State::TakenBack, None), "Ana's album wants it: nothing was stopped");
+    rig.world().refuse.push(("/api/playlists/jobs/", 409, "{\"error\":\"Track download is already finished\"}"));
+    rig.call(1, Call::TakeBack { row: row.row });
+    assert_eq!(rig.state(1), unsure);
+
+    // And where Aurral is sure, nothing is said.
+    rig.world().uncleared = false;
+    let row = rig.ask(1, song("Marsh Bell"));
+    rig.told();
+    rig.call(1, Call::TakeBack { row: row.row });
+    assert_eq!(rig.state(1), (State::TakenBack, None));
+}
+
 #[test]
 fn what_waits_to_be_tried_again_is_not_fetched_when_it_is_taken_off_or_has_come() {
     let mut rig = Rig::new("broke-off-and-off");
@@ -1189,6 +1291,48 @@ fn a_failed_song_is_still_waited_for_and_comes_days_later() {
     rig.bench.advance(31 * DAY);
     rig.bench.runtime.block_on(rig.asks.look(true));
     assert!(rig.mine(1).is_empty(), "what is here is finished, and goes");
+}
+
+/// What was fetched for it by hand is found by the look after its 55 minutes: another look
+/// shortly before that must not put it off by another hour.
+#[test]
+fn a_look_shortly_before_a_failed_ones_time_does_not_put_it_off_by_an_hour() {
+    let mut rig = Rig::new("due");
+    rig.ask(1, song("Isobar"));
+    rig.told();
+    rig.world().set("Isobar", "failed");
+    assert_eq!(rig.look_then_rest(), 55 * MINUTE);
+    rig.world().library.insert(("Isobar".into(), "Brindle Hollow".into()));
+    // Something else ended meanwhile, or somebody opened the list.
+    rig.bench.advance(50 * MINUTE);
+    assert_eq!(rig.look_then_rest(), 5 * MINUTE);
+    assert_eq!(rig.state(1).0, State::Failed);
+    // Never sooner than a minute, so that some that failed one after another are looked at together.
+    rig.bench.advance(5 * MINUTE - 1);
+    assert_eq!(rig.look_then_rest(), MINUTE);
+    rig.bench.advance(MINUTE);
+    rig.look();
+    assert_eq!(rig.state(1), (State::Here, None));
+    // With none that failed, as before.
+    assert_eq!(rig.look_then_rest(), 60 * MINUTE);
+}
+
+/// The earliest of several counts, and one that was looked at has its time from then.
+#[test]
+fn the_look_after_that_is_for_the_next_failed_one() {
+    let mut rig = Rig::new("due-next");
+    for title in ["Isobar", "Marsh Bell"] {
+        rig.ask(1, song(title));
+        rig.told();
+        rig.world().set(title, "failed");
+        rig.look();
+        rig.bench.advance(20 * MINUTE);
+    }
+    assert_eq!(rig.look_then_rest(), 15 * MINUTE);
+    rig.bench.advance(15 * MINUTE);
+    assert_eq!(rig.look_then_rest(), 20 * MINUTE);
+    rig.bench.advance(20 * MINUTE);
+    assert_eq!(rig.look_then_rest(), 35 * MINUTE);
 }
 
 /// Aurral took it and gave no number, so that nothing there can be asked how it is doing.
