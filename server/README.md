@@ -241,7 +241,7 @@ serves: one program has the folders at a time), with the same settings, for exam
 
 | Command | |
 |---|---|
-| `nexus-music-server health` | The container's own check: `hello` answers with the id kept, and the store kept apart and the data each open and are this backend's. |
+| `nexus-music-server health` | The container's own check: `hello` answers with the id kept, the writing thread is still running, and the store kept apart and the data each open and are this backend's. If the container becomes unhealthy while still running, check the server log: saving may have stopped after a fault, in which case a restart is needed. |
 | `nexus-music-server set-up <email> [<name>]` | Sets the backend up and makes its first admin, **without printing anything to the log**: a one-time code is said on this command's own terminal, once. Sign in with it from the app, choosing a password there. Refused once set up. |
 | `nexus-music-server recover <email>` | A one-time code for the account with that email, the owner's own included, with no sign-in: every session of it ends, its password stops working until the code is used, and it is an admin's and switched on. With no account by that email (the data was emptied, the last admin deleted) an admin's is made. |
 | `nexus-music-server put-back [<copy>]` | Puts a copy of the data back (with nothing after it, lists the nightly copies). Every session ends; what the store says was taken away since is taken away again. A copy of an older form is brought forward to this server's. If it says that listening data is held, see "Updating, and going back". |

@@ -30,7 +30,7 @@
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
-use std::sync::atomic::{AtomicI8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI8, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -81,7 +81,7 @@ pub enum Lane {
     Kept,
 }
 
-type Work = Box<dyn FnOnce(&mut Keeper) + Send>;
+type Work = Box<dyn FnOnce(&mut Keeper) -> bool + Send>;
 
 struct Line {
     kept: VecDeque<Work>,
@@ -92,6 +92,32 @@ struct Line {
 struct Shared {
     line: Mutex<Line>,
     ready: Condvar,
+    alive: Arc<AtomicBool>,
+    fault_logged: AtomicBool,
+}
+
+fn writer_faulted(shared: &Shared) {
+    shared.alive.store(false, Ordering::Release);
+    if !shared.fault_logged.swap(true, Ordering::AcqRel) {
+        eprintln!("Saving has stopped after a fault in the writing thread; restart the Nexus server.");
+    }
+    if let Ok(mut line) = shared.line.lock() {
+        line.open = false;
+        line.kept.clear();
+        line.stranger.clear();
+    }
+}
+
+struct AliveGuard(Arc<Shared>);
+
+impl Drop for AliveGuard {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            writer_faulted(&self.0);
+        } else {
+            self.0.alive.store(false, Ordering::Release);
+        }
+    }
 }
 
 /// The line, and the thread at its end.
@@ -126,12 +152,18 @@ impl Desk {
     /// Hands `keeper` to a thread of its own, which does each piece of work in turn: the kept
     /// lane's first, then the strangers'; and the store's idle work by `clock`.
     pub fn open(mut keeper: Keeper, clock: Clock) -> std::io::Result<Desk> {
-        let shared = Arc::new(Shared { line: Mutex::new(Line { kept: VecDeque::new(), stranger: VecDeque::new(), open: true }), ready: Condvar::new() });
+        let shared = Arc::new(Shared {
+            line: Mutex::new(Line { kept: VecDeque::new(), stranger: VecDeque::new(), open: true }),
+            ready: Condvar::new(),
+            alive: Arc::new(AtomicBool::new(true)),
+            fault_logged: AtomicBool::new(false),
+        });
         let diagnostics = super::rows::diagnostics_default(keeper.data().connection())
             .ok().flatten().map_or(-1, i8::from);
         let diagnostics = Arc::new(DiagnosticsSetting(AtomicI8::new(diagnostics)));
         let taken = shared.clone();
         let thread = thread::Builder::new().name("nexus-writer".into()).spawn(move || {
+            let _guard = AliveGuard(taken.clone());
             loop {
                 let now = clock();
                 let wait = keeper.mark_due().map_or(IDLE_EVERY, |due| Duration::from_millis(due.saturating_sub(now)).clamp(Duration::from_millis(10), IDLE_EVERY));
@@ -151,19 +183,27 @@ impl Desk {
                 }
                 // A fault part-way through a step may leave the two stores between halves of a
                 // change; the start's comparison finishes it. Until then nothing more is written.
-                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step(&mut keeper))).is_err() {
-                    eprintln!("A fault in a step of the thread that writes: nothing more is written until the backend is started again.");
-                    if let Ok(mut line) = taken.line.lock() {
-                        line.open = false;
-                        line.kept.clear();
-                        line.stranger.clear();
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step(&mut keeper))) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(_) => {
+                        writer_faulted(&taken);
+                        break;
                     }
-                    break;
                 }
             }
             keeper
         })?;
         Ok(Desk { shared, thread: Some(thread), diagnostics })
+    }
+
+    /// Whether the writing thread is still running. Lock-free and never waits on the writer.
+    pub fn writer_alive(&self) -> bool {
+        self.shared.alive.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn alive_flag(&self) -> Arc<AtomicBool> {
+        self.shared.alive.clone()
     }
 
     /// Does `step` on the thread that writes, in the kept lane, and gives back what it gave.
@@ -179,13 +219,25 @@ impl Desk {
         // included, which look a session up on the thread that writes).
         let lane = if lane == Lane::Kept && ADMITTED.try_with(|admitted| *admitted == Admitted::Unresolved).unwrap_or(false) { Lane::Stranger } else { lane };
         let (answer, answered) = oneshot::channel();
+        let shared = self.shared.clone();
         let work: Work = Box::new(move |keeper| {
             // Not begun, and nobody waits for it: nothing of it is done.
             if answer.is_closed() {
-                return;
+                return true;
             }
             // Begun: done whether or not anyone is still waiting for the answer.
-            let _ = answer.send(step(keeper));
+            // Record any panic before `answer` drops so callers see `writer_alive() == false`
+            // as soon as `ask` returns `Err(Busy)`.
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step(keeper))) {
+                Ok(value) => {
+                    let _ = answer.send(value);
+                    true
+                }
+                Err(_) => {
+                    writer_faulted(&shared);
+                    false
+                }
+            }
         });
         {
             let mut line = self.shared.line.lock().map_err(|_| Busy)?;
@@ -362,6 +414,40 @@ mod tests {
             desk.ask(|_| ()).await.unwrap();
         });
         assert!(!*done.lock().unwrap());
+        drop(desk);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn writer_alive_is_true_while_open_and_busy_and_false_after_a_fault() {
+        let root = std::env::temp_dir().join(format!("nexus-desk-alive-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::create_dir_all(root.join("state")).unwrap();
+        let (keeper, _) = Keeper::open(&root.join("state"), &root.join("data"), 1).unwrap();
+        let desk = Arc::new(Desk::open(keeper, Arc::new(|| 1)).unwrap());
+        assert!(desk.writer_alive());
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        runtime.block_on(async {
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let holding = {
+                let desk = desk.clone();
+                tokio::spawn(async move {
+                    desk.ask(move |_| {
+                        entered_tx.send(()).unwrap();
+                        let _ = release_rx.recv();
+                    }).await
+                })
+            };
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(desk.writer_alive(), "busy writer is still alive");
+            release_tx.send(()).unwrap();
+            holding.await.unwrap().unwrap();
+            assert_eq!(desk.ask(|_| panic!("fault")).await, Err(Busy));
+            assert!(!desk.writer_alive(), "faulted writer is no longer alive");
+            assert_eq!(desk.ask(|_| ()).await, Err(Busy));
+        });
         drop(desk);
         let _ = std::fs::remove_dir_all(&root);
     }
