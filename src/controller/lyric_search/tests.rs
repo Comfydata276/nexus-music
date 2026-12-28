@@ -767,8 +767,9 @@ fn a_superseded_or_offline_lyrics_prefetch_leaves_unasked_songs_to_be_asked_late
     let address = fake::server(move |path, _, stream| {
         if path.contains("getLyricsBySongId") {
             let id = path.split(['?', '&']).find_map(|part| part.strip_prefix("id=")).unwrap_or_default().to_string();
+            let hold = holding.load(Ordering::Acquire);
             let _ = asked.lock().unwrap().send(id);
-            if holding.load(Ordering::Acquire) {
+            if hold {
                 let _ = held.lock().unwrap().recv();
             }
             return fake::ok(stream, r#""lyricsList":{}"#);
@@ -847,8 +848,9 @@ fn moving_on_in_the_same_queue_asks_each_upcoming_song_once() {
     let address = fake::server(move |path, _, stream| {
         if path.contains("getLyricsBySongId") {
             let id = path.split(['?', '&']).find_map(|part| part.strip_prefix("id=")).unwrap_or_default().to_string();
+            let hold = holding.load(Ordering::Acquire);
             let _ = asked.lock().unwrap().send(id);
-            if holding.load(Ordering::Acquire) {
+            if hold {
                 let _ = held.lock().unwrap().recv();
             }
             return fake::ok(stream, r#""lyricsList":{}"#);
