@@ -1353,3 +1353,144 @@ fn non_gateway_errors_do_not_fall_back_to_local_copies() {
     rig.until("refused artist page error", || !rig.view().get_loading() && !rig.view().get_error().is_empty());
     assert!(!rig.ctl.page.borrow().local && rig.rows() == 0, "wrong password artist page must not fall back");
 }
+
+/// OFFLINE-MENU-LATERS (Item 3, O10 BT3). Offline or when the server falls away (on `getArtist` or
+/// `getAlbum`), right-click Play on an album artist queues their own albums in the artist page's
+/// order (newest album first, disc/track/title within each album) and excludes guest songs elsewhere;
+/// a performer with no albums keeps credited songs A to Z.
+#[test]
+fn right_click_play_on_an_album_artist_matches_artist_page_order_offline_and_away() {
+    let credit = |id: &str, name: &str| Credit { id: id.into(), name: name.into(), ..Default::default() };
+    let album_song = |id: &str, title: &str, album_id: &str, album: &str, year: u32, disc: u32, track: u32| Song {
+        id: id.into(),
+        title: title.into(),
+        album: album.into(),
+        album_id: album_id.into(),
+        year,
+        disc_number: disc,
+        track,
+        artist: "Acacia".into(),
+        artist_id: "acacia".into(),
+        artists: vec![credit("acacia", "Acacia")],
+        album_artists: vec![credit("acacia", "Acacia")],
+        duration: 200,
+        size: 1,
+        ..Default::default()
+    };
+    let guest_song = Song {
+        id: "s-guest".into(),
+        title: "Aardvark".into(),
+        album: "Guest Album".into(),
+        album_id: "alb-other".into(),
+        year: 2025,
+        disc_number: 1,
+        track: 1,
+        artist: "Other, Acacia".into(),
+        artist_id: "other".into(),
+        artists: vec![credit("other", "Other"), credit("acacia", "Acacia")],
+        album_artists: vec![credit("other", "Other")],
+        duration: 200,
+        size: 1,
+        ..Default::default()
+    };
+    let comp_song = |id: &str, title: &str, track: u32| Song {
+        id: id.into(),
+        title: title.into(),
+        album: "Comp".into(),
+        album_id: "comp".into(),
+        year: 2023,
+        disc_number: 1,
+        track,
+        artist: "Birch".into(),
+        artist_id: "various".into(),
+        artists: vec![credit("birch", "Birch")],
+        album_artists: vec![credit("various", "Various Artists")],
+        duration: 200,
+        size: 1,
+        ..Default::default()
+    };
+    let all_songs = || vec![
+        // Newer album (2024): titles reverse track order so A-Z disagrees with disc/track order.
+        album_song("s-new-1", "Zeta", "alb-new", "Zebra", 2024, 1, 1),
+        album_song("s-new-2", "Beta", "alb-new", "Zebra", 2024, 1, 2),
+        album_song("s-new-3", "Alpha", "alb-new", "Zebra", 2024, 2, 1),
+        // Older album (2020).
+        album_song("s-old-1", "Delta", "alb-old", "Harbour", 2020, 1, 1),
+        album_song("s-old-2", "Gamma", "alb-old", "Harbour", 2020, 1, 2),
+        // Guest appearance on another artist's newer album (title "Aardvark" would sort first A-Z).
+        guest_song.clone(),
+        // Performer without an album: credited songs stay A to Z (Alder before Willow).
+        comp_song("s-birch-1", "Willow", 1),
+        comp_song("s-birch-2", "Alder", 2),
+    ];
+    let seed = |rig: &Rig| {
+        let songs = all_songs();
+        for (i, s) in songs.iter().enumerate() {
+            rig.ctl.downloads.borrow_mut().add(crate::downloads::Entry {
+                song: s.clone(),
+                file: format!("bt3-{i}.flac").into(),
+                bytes: 5,
+                at: 1,
+            });
+        }
+        crate::search::set_current(Some(crate::search::Index::new(crate::search::Library {
+            songs,
+            ..Default::default()
+        })));
+    };
+    let expected = ["s-new-1", "s-new-2", "s-new-3", "s-old-1", "s-old-2"];
+
+    // 1. Offline mode: artist page Play and right-click menu Play produce the exact same queue;
+    //    guest song excluded; performer without an album keeps credited A-Z order.
+    let rig = Rig::held("bt3-offline", 0);
+    seed(&rig);
+    rig.ctl.set_offline_mode(true);
+    let queue = || rig.ctl.playback.borrow().queue.iter().map(|song| song.id.clone()).collect::<Vec<_>>();
+
+    rig.ctl.navigate(Route::Artist("acacia".into()));
+    rig.events.rest(&rig.ctl);
+    assert!(rig.ctl.page.borrow().local);
+    rig.ctl.play_page(true);
+    rig.until("artist page played offline", || !queue().is_empty());
+    let page_queue = queue();
+    assert_eq!(page_queue, expected, "artist page plays newest album first in disc/track order without guest song");
+
+    rig.ctl.playback.borrow_mut().queue.clear();
+    rig.ctl.open_card_menu(&ui::Card { kind: ui::CardKind::Artist, id: "acacia".into(), title: "Acacia".into(), ..Default::default() }, 0., 0.);
+    rig.ctl.menu_activated("play");
+    rig.until("artist menu played offline", || !queue().is_empty());
+    assert_eq!(queue(), page_queue, "right-click Play on album artist must match artist page queue");
+
+    // Control: performer without an album keeps N5's credited A-Z order (Alder, Willow).
+    rig.ctl.playback.borrow_mut().queue.clear();
+    rig.ctl.open_card_menu(&ui::Card { kind: ui::CardKind::Artist, id: "birch".into(), title: "Birch".into(), ..Default::default() }, 0., 0.);
+    rig.ctl.menu_activated("play");
+    rig.until("performer menu played offline", || !queue().is_empty());
+    assert_eq!(queue(), ["s-birch-2", "s-birch-1"], "performer without an album keeps credited A-Z order");
+    drop(rig);
+
+    // 2. Server fell away on getArtist (drops): same page-order album list without guest song.
+    let rig = Rig::held("bt3-away-artist", 0);
+    rig.ctl.client().unwrap().ping().unwrap();
+    seed(&rig);
+    rig.shelf.lock().unwrap().drops = true;
+    let queue = || rig.ctl.playback.borrow().queue.iter().map(|song| song.id.clone()).collect::<Vec<_>>();
+    rig.ctl.open_card_menu(&ui::Card { kind: ui::CardKind::Artist, id: "acacia".into(), title: "Acacia".into(), ..Default::default() }, 0., 0.);
+    rig.ctl.menu_activated("play");
+    rig.until("artist away getArtist played", || !queue().is_empty());
+    assert_eq!(queue(), expected, "getArtist failure falls back to artist page album order");
+    assert!(rig.ctl.unreachable.get());
+    drop(rig);
+
+    // 3. Server fell away on getAlbum (getArtist succeeds, getAlbum 502): same album list.
+    let rig = Rig::held("bt3-away-album", 0);
+    rig.ctl.client().unwrap().ping().unwrap();
+    seed(&rig);
+    rig.shelf.lock().unwrap().album_http_status = Some(502);
+    let queue = || rig.ctl.playback.borrow().queue.iter().map(|song| song.id.clone()).collect::<Vec<_>>();
+    rig.ctl.open_card_menu(&ui::Card { kind: ui::CardKind::Artist, id: "acacia".into(), title: "Acacia".into(), ..Default::default() }, 0., 0.);
+    rig.ctl.menu_activated("play");
+    rig.until("artist away getAlbum played", || !queue().is_empty());
+    assert_eq!(queue(), expected, "getAlbum failure falls back to artist page album order");
+    assert!(rig.ctl.unreachable.get());
+}
