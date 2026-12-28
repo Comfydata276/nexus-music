@@ -6336,6 +6336,9 @@ pub(crate) fn requests_kept_for(now: Option<crate::app_nexus_calls::Context>, pr
 mod update_offer_tests;
 
 #[cfg(test)]
+mod first_copy_tests;
+
+#[cfg(test)]
 mod requests_kept_tests {
     use super::*;
     use crate::app_nexus_calls::{AccountId, BackendId, SessionId};
