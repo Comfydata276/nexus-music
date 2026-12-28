@@ -1455,8 +1455,26 @@ fn an_album_played_since_is_not_a_while_ago() {
     assert_eq!(shelves(), ["Most played", "It's been a while"]);
     // This PC's own play, which the server's list needn't have yet.
     ctl.history.replace(vec![played("Long Hours")]);
+    // Staying on Home over a library look must not take an album or the row out under the pointer.
+    let refresh = ctl.asking.known.borrow_mut().library_started();
+    ctl.library_looked_after(refresh, true);
+    assert_eq!(shelves(), ["Most played", "It's been a while"]);
+    // Nor when Home already has "Made for you" and the copy has played songs for mixes.
+    let mut with_mixes = titles.map(song).to_vec();
+    with_mixes.extend((1..=10).map(|n| crate::subsonic::Song {
+        id: format!("song:recording:played-{n}"), title: format!("Played {n}"), play_count: 5, ..Default::default()
+    }));
+    crate::search::set_current(Some(crate::search::Index::new(crate::search::Library { songs: with_mixes, ..Default::default() })));
+    ctl.history.replace(Vec::new());
+    ctl.apply_page(home.clone(), 0.0);
+    assert_eq!(shelves(), ["Made for you", "Most played", "It's been a while"]);
+    ctl.history.replace(vec![played("Long Hours")]);
+    let refresh = ctl.asking.known.borrow_mut().library_started();
+    ctl.library_looked_after(refresh, true);
+    assert_eq!(shelves(), ["Made for you", "Most played", "It's been a while"]);
+    // Opening Home anew reflects this PC's own play.
     ctl.apply_page(home, 0.0);
-    assert_eq!(shelves(), ["Most played"]);
+    assert_eq!(shelves(), ["Made for you", "Most played"]);
 
     ctl.discard_shared_recent();
     ctl.history.replace(Vec::new());
@@ -2214,11 +2232,15 @@ fn home_read_before_library_copy_gets_made_for_you_first_once() {
         })
         .collect();
     crate::search::set_current(Some(crate::search::Index::new(crate::search::Library { songs, ..Default::default() })));
-    ctl.library_looked();
+    // The app calls `library_looked_after(library_gen, current)` even with Requests off and
+    // even when `current` is false (copy not known to be whole).
+    let refresh = ctl.asking.known.borrow_mut().library_started();
+    ctl.library_looked_after(refresh, false);
     assert_eq!(shelves(), ["Made for you", "Recently added", "Recently played"], "Made for you appears first once the library copy arrives");
     // Drawing again does not duplicate it.
     ctl.redraw_suggested();
-    ctl.library_looked();
+    let refresh = ctl.asking.known.borrow_mut().library_started();
+    ctl.library_looked_after(refresh, true);
     assert_eq!(shelves(), ["Made for you", "Recently added", "Recently played"], "Made for you appears only once");
 
     // Reopening a cached Home that was saved before the copy arrived also gets "Made for you" first.
