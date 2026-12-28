@@ -738,8 +738,15 @@ fn album_doing(album: &AlbumStatus) -> AlbumDoing {
     }
 }
 
+fn unknown_line(of: &str, status: &str) -> Option<String> {
+    let word: String = status.chars().take(40).collect();
+    Some(format!("Aurral gave a word for {of} that this server does not know: {word:?}."))
+}
+
 fn unknown(of: &str, status: &str) -> State {
-    eprintln!("Aurral gave a word for {of} that this server does not know: {:?}.", status.chars().take(40).collect::<String>());
+    if let Some(line) = unknown_line(of, status) {
+        eprintln!("{line}");
+    }
     State::Waiting
 }
 
@@ -907,5 +914,21 @@ impl Query {
     }
 
     fn path(&self) -> String { self.0.to_string() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unknown_aurral_status_word_is_only_logged_once_per_word() {
+        let first = unknown_line("a download", "invented_status_once_1");
+        assert!(first.as_deref().is_some_and(|line| line.contains("invented_status_once_1")));
+        assert_eq!(unknown_line("a download", "invented_status_once_1"), None, "same word is not logged again");
+        assert!(unknown_line("an album", "invented_status_once_1").is_some(), "same word in a different place logs once");
+        assert_eq!(unknown_line("an album", "invented_status_once_1"), None);
+        assert!(unknown_line("a download", "invented_status_once_2").is_some(), "another unknown word still logs once");
+        assert_eq!(unknown("a download", "invented_status_once_1"), State::Waiting);
+    }
 }
 
