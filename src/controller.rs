@@ -3269,6 +3269,26 @@ impl Controller {
         );
     }
 
+    /// Keeps the library finds of a newer copy already shown for these search words when a late
+    /// beyond-library answer built on an older copy lands (BA11).
+    pub(super) fn keep_newer_library_finds(&self, arriving: PageData) -> PageData {
+        let live = self.search_whole.borrow();
+        let Some(live) = live.as_ref().filter(|live| live.context == arriving.context) else {
+            return arriving;
+        };
+        let newer = match (live.search_copy.number(), arriving.search_copy.number()) {
+            (Some(live_n), Some(arriving_n)) => live_n > arriving_n,
+            (Some(_), None) => true,
+            _ => false,
+        };
+        if !newer {
+            return arriving;
+        }
+        let mut kept = pages::with_library_finds(&arriving, live.clone());
+        kept.search_copy = live.search_copy;
+        kept
+    }
+
     /// Looks up what's being typed in the search box and offers the best few matches.
     fn search_preview(self: &Rc<Self>, text: &str) {
         let query = text.trim().to_string();
@@ -4176,6 +4196,11 @@ impl Controller {
                     return;
                 }
                 let current = whole.search_session_current();
+                let whole = if search && current && !unfinished {
+                    ctl.keep_newer_library_finds(whole)
+                } else {
+                    whole
+                };
                 note_search_results(search_ticket, &whole);
                 if search && (unfinished || !current) {
                     ctl.end_unanswered_search(&key, generation);

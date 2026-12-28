@@ -281,6 +281,7 @@ impl Controller {
     fn looked_beyond_again(self: &Rc<Self>, route: &Route, generation: u64, found: PageData) {
         let Some(again) = self.asking.again.get().filter(|again| again.generation == generation) else { return };
         if self.nav.borrow().generation != generation { return; }
+        let found = if matches!(route, Route::Search(_)) { self.keep_newer_library_finds(found) } else { found };
         // (No page of it at all: requests went off meanwhile, and that says so itself.)
         let why = found.in_vain.or_else(|| found.beyond.is_none().then_some(InVain(None)));
         if let Some(why) = why {
