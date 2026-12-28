@@ -1104,4 +1104,110 @@ mod tests {
         }).unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    /// AT9 check (not reproduced on e3433692; already cured by 8f53c7db): when this PC signs in
+    /// again under a new device number (same restore, or a server put-back advancing restore),
+    /// the controller opens the kept profile cleanly without entering `Phase::Blocked`, shows no
+    /// error toast, and saves subsequent theme and pin choices under the new device number.
+    #[test]
+    fn choices_and_pins_still_save_through_controller_after_a_new_device_number() {
+        use nexus_core::step::Change;
+        let events = crate::controller::test_loop::take();
+        let drain = |ctl: &Rc<Controller>| {
+            for _ in 0..4 {
+                assert!(ctl.saver.flush());
+                while let Ok(job) = events.jobs.try_recv() {
+                    job();
+                }
+            }
+        };
+
+        for (label, next_scope) in [
+            ("same-restore", numbered(2)),
+            ("after-put-back", Scope { restore: 2, ..numbered(2) }),
+        ] {
+            let root = std::env::temp_dir().join(format!("nexus-at9-{label}-{}-{}", std::process::id(), fastrand::u64(..)));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            let paths = config::Paths::in_dir(&root);
+
+            // Previous sign-in under device 1 kept a shared profile with theme "Green" and pin "fern".
+            let old_scope = numbered(1);
+            let path = profile::path(&paths.settings, old_scope);
+            let mut initial = Profile::new(old_scope, Default::default(), Default::default(), true);
+            initial.choose(Change::Theme("Green".into()), 10).unwrap();
+            initial.choose(Change::Pin("fern".into()), 10).unwrap();
+            initial.plan(10).unwrap();
+            Store::initialize(&path, initial).unwrap();
+            Store::forget();
+
+            // Next sign-in arrives with device 2 (same restore or newer restore after put-back).
+            let ctl = Controller::test_window(paths.clone());
+            let entry = Entry::inspect(&ctl.paths.settings, next_scope, 2);
+            assert!(entry.kept);
+            let opened = entry.open();
+            assert!(opened.is_ok(), "{label}: entry.open failed: {:?}", opened.as_ref().err());
+            ctl.install_shared_profile(Some((entry, opened)));
+            assert!(ctl.sharing.phase.get() == Phase::Kept, "{label}: must not enter Phase::Blocked");
+            assert_eq!(ctl.settings.borrow().theme, "Green", "{label}");
+            assert_eq!(ctl.settings.borrow().pinned_playlists, ["fern"], "{label}");
+
+            // Changing a choice and a pin saves without any failure toast.
+            let toast = ctl.ui.global::<crate::ui::Toast>();
+            toast.set_visible(false);
+            toast.set_text("".into());
+            assert!(ctl.choose_shared(&Change::Theme("Ember".into())));
+            assert!(ctl.choose_shared(&Change::Pin("moss".into())));
+            drain(&ctl);
+
+            assert!(!toast.get_visible(), "{label}: unexpected toast {:?}", toast.get_text());
+            assert!(ctl.sharing.phase.get() == Phase::Kept, "{label}");
+            assert_eq!(ctl.settings.borrow().theme, "Ember", "{label}");
+            assert_eq!(ctl.settings.borrow().pinned_playlists, ["fern", "moss"], "{label}");
+
+            ctl.release_test_window();
+            drop(ctl);
+            Store::forget();
+
+            // Persisted on disk under the new device number, ready to send from write number 1.
+            Store::with(&path, |store| {
+                assert_eq!(store.profile.writer.stream.scope(), next_scope, "{label}");
+                let shown = store.profile.shown();
+                assert_eq!(shown.theme, "Ember", "{label}");
+                assert_eq!(shown.pins, ["fern", "moss"], "{label}");
+                let write = store.reserve_record()?.expect("pending write under new device number");
+                assert_eq!(write.scope, next_scope, "{label}");
+                assert_eq!(write.number.get(), 1, "{label}");
+                Ok(())
+            }).unwrap();
+            Store::forget();
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    /// AT9 check for a kept-off profile (`enabled: false`): renumbering on open lets
+    /// `enable_kept` succeed under the new device number without entering `Phase::Blocked`.
+    #[test]
+    fn a_kept_off_profile_still_enables_and_saves_after_a_new_device_number() {
+        use nexus_core::step::Change;
+        let root = std::env::temp_dir().join(format!("nexus-at9-off-{}-{}", std::process::id(), fastrand::u64(..)));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("owner.json");
+        let mut initial = Profile::new(numbered(1), Default::default(), Default::default(), false);
+        initial.choose(Change::Pin("fern".into()), 10).unwrap();
+        Store::initialize(&path, initial).unwrap();
+        Store::forget();
+
+        let entry = Entry { scope: numbered(2), life: 2, path: path.clone(), kept: true };
+        let opened = entry.open().unwrap();
+        assert_eq!(opened.scope, numbered(2));
+        assert!(!opened.enabled);
+        let Cutover::Kept(enabled) = entry.enable_kept(20).unwrap() else { panic!("seed refused") };
+        assert!(enabled.enabled);
+        assert_eq!(enabled.scope, numbered(2));
+        assert_eq!(enabled.choices.pins, ["fern"]);
+        Store::forget();
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
