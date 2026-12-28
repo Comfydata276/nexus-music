@@ -2459,3 +2459,28 @@ fn a_passed_or_unreachable_next_try_time_is_not_shown_on_the_admin_page() {
     rig.told();
     assert_eq!(retry_of(&rig), None);
 }
+
+#[test]
+fn a_waiting_retrys_future_next_time_stays_shown_while_aurral_is_away_for_a_moment() {
+    let mut rig = Rig::new("admin-retry-away-future");
+    let page = rig.page();
+    rig.ask(1, song("Isobar"));
+    rig.told();
+    rig.world().fail("Isobar", BROKE_OFF, true);
+    rig.look();
+    rig.bench.advance(2 * MINUTE);
+    rig.told();
+    // Second break-off schedules try 2 for 10 minutes from now.
+    rig.world().fail("Isobar", BROKE_OFF, true);
+    let at = (rig.asks.accounts.clock)();
+    rig.look();
+    // Another row is sent while Aurral is away for a moment: rows::unreachable marks waiting rows
+    // unreachable, but Isobar's next try is still 10 minutes in the future and stays shown.
+    rig.ask(1, song("Marsh Bell"));
+    rig.world().away = true;
+    rig.told();
+    let rows = rig.listed_json(&page, listed::Call::List { before: None, which: Which::All })["done"]["list"]["rows"]
+        .as_array().unwrap().clone();
+    let isobar = rows.iter().find(|r| r["row"]["what"]["song"]["title"] == "Isobar").unwrap();
+    assert_eq!(isobar.get("retry").cloned(), Some(json!({"next_ms": at + 10 * MINUTE})));
+}
