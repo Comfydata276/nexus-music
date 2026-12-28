@@ -3,6 +3,10 @@
 
 #[path = "fixtures/loopback.rs"]
 mod loopback;
+#[path = "fixtures/store_lock.rs"]
+mod store_lock;
+
+use store_lock::{before_reopen, launch};
 
 use std::io::{BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -39,37 +43,6 @@ const OTHER: &str = "other@example.org";
 const PASSWORD: &str = "a good password for journal tests";
 const TITLE: &str = "Private song title from a test";
 const BROWSER: &str = "Origin: https://nexus.example.org\r\nX-Nexus-Admin: 1\r\n";
-
-// A parallel fixture's child can inherit the open lock files until exec,
-// even after this fixture has closed its keeper. Let those launches finish
-// before reopening the same store. New children cannot inherit closed files.
-//
-// `spawn` may return a moment before the child has closed what it inherited:
-// so the locks themselves are waited for too, while nothing is launched that
-// could inherit them from here.
-static LAUNCHES: std::sync::RwLock<()> = std::sync::RwLock::new(());
-
-fn launch<T>(start: impl FnOnce() -> T) -> T {
-    let _launch = LAUNCHES.read().unwrap();
-    start()
-}
-
-fn before_reopen(root: &std::path::Path) {
-    let none_launched = LAUNCHES.write().unwrap();
-    let held = ["state", "data"].into_iter().find(|folder| {
-        let Ok(file) = std::fs::File::options().read(true).write(true).open(root.join(folder).join("lock")) else { return false };
-        let (tell, told) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let got = file.lock().is_ok();
-            drop(file);
-            let _ = tell.send(got);
-        });
-        told.recv_timeout(Duration::from_secs(10)) != Ok(true)
-    });
-    // Before it is said, or every other test would stop with this one.
-    drop(none_launched);
-    assert_eq!(held, None, "a server still holds this folder");
-}
 
 struct Fixture {
     root: PathBuf,
