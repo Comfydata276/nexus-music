@@ -44,6 +44,8 @@ struct Shelf {
     away: bool,
     /// Closes every connection without replying, producing a network error.
     drops: bool,
+    /// Songs returned by `/rest/getPlaylist`.
+    playlist: Vec<Song>,
     /// How often it was asked how its library is.
     looks: usize,
     /// How often it was asked a live `search3` (no `songOffset`).
@@ -95,66 +97,78 @@ impl Rig {
         crate::search::set_current(None);
         let shelf = Arc::new(Mutex::new(Shelf { songs: (1..=songs).map(song).collect(), held: true, ..Default::default() }));
         let served = shelf.clone();
-        let (address, server) = fake::stoppable_server(move |target, _, stream| match target.split('?').next().unwrap() {
-            _ if served.lock().unwrap().drops => return,
-            _ if served.lock().unwrap().away => fake::failed(stream, 0),
-            "/rest/getScanStatus" => {
-                let mut shelf = served.lock().unwrap();
-                shelf.looks += 1;
-                fake::ok(stream, &format!(r#""scanStatus":{{"scanning":{},"count":{}}}"#, shelf.scanning, shelf.songs.len()));
+        let (address, server) = fake::stoppable_server(move |target, _, stream| {
+            {
+                let shelf = served.lock().unwrap();
+                if shelf.drops { return; }
+                if shelf.away {
+                    fake::failed(stream, 0);
+                    return;
+                }
             }
-            "/rest/getIndexes" => fake::ok(stream, r#""indexes":{"lastModified":1}"#),
-            "/rest/search3" => {
-                if !target.contains("&songOffset=") {
+            match target.split('?').next().unwrap() {
+                "/rest/getScanStatus" => {
                     let mut shelf = served.lock().unwrap();
-                    shelf.searches += 1;
-                    let query = target.split("query=").nth(1).unwrap_or("").split('&').next().unwrap_or("");
-                    let needle = query.replace('+', " ").replace("%20", " ").to_lowercase();
-                    let songs: Vec<Song> = if needle.is_empty() {
-                        Vec::new()
-                    } else {
-                        shelf.songs.iter().filter(|song| {
-                            song.title.to_lowercase().contains(&needle)
-                                || song.artist.to_lowercase().contains(&needle)
-                                || song.album.to_lowercase().contains(&needle)
-                        }).cloned().collect()
-                    };
-                    return fake::ok(stream, &format!(r#""searchResult3":{{"song":{}}}"#, serde_json::to_string(&songs).unwrap()));
+                    shelf.looks += 1;
+                    fake::ok(stream, &format!(r#""scanStatus":{{"scanning":{},"count":{}}}"#, shelf.scanning, shelf.songs.len()));
                 }
-                let first = target.contains("&songOffset=0");
-                let holds = || {
-                    let shelf = served.lock().unwrap();
-                    if first { shelf.held } else { shelf.held_last }
-                };
-                if holds() {
-                    served.lock().unwrap().in_search = true;
-                    while holds() { std::thread::sleep(Duration::from_millis(5)); }
-                }
-                if served.lock().unwrap().broken { return fake::failed(stream, 0); }
-                let songs = if first { served.lock().unwrap().songs.clone() } else { Vec::new() };
-                fake::ok(stream, &format!(r#""searchResult3":{{"song":{}}}"#, serde_json::to_string(&songs).unwrap()));
-            }
-            "/rest/getArtist" if !target.contains("id=acacia") => fake::failed(stream, 70),
-            "/rest/getArtistInfo2" => fake::ok(stream, r#""artistInfo2":{"biography":"From the coast."}"#),
-            "/rest/getArtist" => fake::ok(stream, r#""artist":{"id":"acacia","name":"Acacia"}"#),
-            "/rest/getAlbumList2" => {
-                if served.lock().unwrap().held_home {
-                    if target.contains("type=recent") {
-                        served.lock().unwrap().in_home = true;
+                "/rest/getIndexes" => fake::ok(stream, r#""indexes":{"lastModified":1}"#),
+                "/rest/search3" => {
+                    if !target.contains("&songOffset=") {
+                        let mut shelf = served.lock().unwrap();
+                        shelf.searches += 1;
+                        let query = target.split("query=").nth(1).unwrap_or("").split('&').next().unwrap_or("");
+                        let needle = query.replace('+', " ").replace("%20", " ").to_lowercase();
+                        let songs: Vec<Song> = if needle.is_empty() {
+                            Vec::new()
+                        } else {
+                            shelf.songs.iter().filter(|song| {
+                                song.title.to_lowercase().contains(&needle)
+                                    || song.artist.to_lowercase().contains(&needle)
+                                    || song.album.to_lowercase().contains(&needle)
+                            }).cloned().collect()
+                        };
+                        return fake::ok(stream, &format!(r#""searchResult3":{{"song":{}}}"#, serde_json::to_string(&songs).unwrap()));
                     }
-                    while served.lock().unwrap().held_home { std::thread::sleep(Duration::from_millis(5)); }
+                    let first = target.contains("&songOffset=0");
+                    let holds = || {
+                        let shelf = served.lock().unwrap();
+                        if first { shelf.held } else { shelf.held_last }
+                    };
+                    if holds() {
+                        served.lock().unwrap().in_search = true;
+                        while holds() { std::thread::sleep(Duration::from_millis(5)); }
+                    }
+                    if served.lock().unwrap().broken { return fake::failed(stream, 0); }
+                    let songs = if first { served.lock().unwrap().songs.clone() } else { Vec::new() };
+                    fake::ok(stream, &format!(r#""searchResult3":{{"song":{}}}"#, serde_json::to_string(&songs).unwrap()));
                 }
-                if served.lock().unwrap().home_drops { return; }
-                let album = served.lock().unwrap().home_album.clone();
-                match album {
-                    Some(name) if target.contains("type=recent") => fake::ok(
-                        stream,
-                        &format!(r#""albumList2":{{"album":[{{"id":"alb-old","name":"{name}","artist":"Acacia"}}]}}"#),
-                    ),
-                    _ => fake::ok(stream, r#""albumList2":{"album":[]}"#),
+                "/rest/getArtist" if !target.contains("id=acacia") => fake::failed(stream, 70),
+                "/rest/getArtistInfo2" => fake::ok(stream, r#""artistInfo2":{"biography":"From the coast."}"#),
+                "/rest/getArtist" => fake::ok(stream, r#""artist":{"id":"acacia","name":"Acacia"}"#),
+                "/rest/getPlaylist" => {
+                    let songs = served.lock().unwrap().playlist.clone();
+                    fake::ok(stream, &format!(r#""playlist":{{"id":"p1","name":"Road","entry":{}}}"#, serde_json::to_string(&songs).unwrap()));
                 }
+                "/rest/getAlbumList2" => {
+                    if served.lock().unwrap().held_home {
+                        if target.contains("type=recent") {
+                            served.lock().unwrap().in_home = true;
+                        }
+                        while served.lock().unwrap().held_home { std::thread::sleep(Duration::from_millis(5)); }
+                    }
+                    if served.lock().unwrap().home_drops { return; }
+                    let album = served.lock().unwrap().home_album.clone();
+                    match album {
+                        Some(name) if target.contains("type=recent") => fake::ok(
+                            stream,
+                            &format!(r#""albumList2":{{"album":[{{"id":"alb-old","name":"{name}","artist":"Acacia"}}]}}"#),
+                        ),
+                        _ => fake::ok(stream, r#""albumList2":{"album":[]}"#),
+                    }
+                }
+                _ => fake::ok(stream, ""),
             }
-            _ => fake::ok(stream, ""),
         });
         let folder = std::env::temp_dir().join(config::temp_for(Path::new(name)));
         let ctl = Controller::test_window(Paths::in_dir(&folder));
@@ -1426,4 +1440,97 @@ fn stale_request_all_toasts_and_refreshes_the_page() {
     // Pressing Request all again after the refresh opens the prompt.
     rig.ctl.prompt_request_all();
     assert!(rig.ctl.prompt.borrow().is_some(), "pressing Request all after refresh opens the prompt");
+}
+
+/// OFFLINE-MENU-LATERS (Item 1, O10 LATER 4). Right-click Play on a kept playlist card while
+/// offline (in memory or on disk only) plays its downloaded songs via `own_lists`'s kept copy;
+/// online uses the server, and a never-kept playlist still reports offline.
+#[test]
+fn right_click_play_on_a_playlist_plays_kept_copy_while_offline() {
+    let rig = Rig::held("playlist-offline-menu", 0);
+    let (s1, s2, s3) = (song(1), song(2), song(3));
+    rig.shelf.lock().unwrap().playlist = vec![s3];
+    rig.ctl.downloads.borrow_mut().add(crate::downloads::Entry {
+        song: s2.clone(),
+        file: "tide02.flac".into(),
+        bytes: 5,
+        at: 1,
+    });
+    let kept = PageData { title: "Road".into(), songs: vec![s1, s2], ..Default::default() };
+    let key = "playlist:p1";
+    let dir = rig.ctl.pages_dir().unwrap();
+    super::store_page(&dir.join(super::file_name(key)), &kept);
+    rig.ctl.remember(key, Instant::now(), kept);
+
+    let said = || rig.ctl.ui.global::<ui::Toast>().get_text().to_string();
+    let queue = || rig.ctl.playback.borrow().queue.iter().map(|song| song.id.clone()).collect::<Vec<_>>();
+    let press = |id: &str, name: &str| {
+        rig.ctl.toast("");
+        rig.ctl.open_card_menu(&ui::Card { kind: ui::CardKind::Playlist, id: id.into(), title: name.into(), ..Default::default() }, 0., 0.);
+        rig.ctl.menu_activated("play");
+    };
+    let offline = "Can't reach the server. Offline mode is on.";
+
+    // Guard: online uses the server's live playlist, not the stale kept copy.
+    press("p1", "Road");
+    rig.until("online playlist played", || queue() == ["s3"] || said() == offline);
+    assert_eq!(queue(), ["s3"], "online must play the server's list");
+
+    // Offline with kept playlist in memory: plays the one downloaded song.
+    rig.ctl.set_offline_mode(true);
+    press("p1", "Road");
+    rig.until("offline memory playlist played", || queue() == ["s2"] || said() == offline);
+    assert_eq!(queue(), ["s2"], "{}", said());
+
+    // Offline with kept playlist on disk only (memory cache cleared): reads via own_lists disk pool.
+    rig.ctl.cache.borrow_mut().clear();
+    rig.ctl.playback.borrow_mut().queue.clear();
+    press("p1", "Road");
+    rig.until("offline disk playlist played", || queue() == ["s2"] || said() == offline);
+    assert_eq!(queue(), ["s2"], "{}", said());
+
+    // Guard: playlist never kept still reports offline and leaves the queue alone.
+    press("p-never", "Never");
+    rig.until("never-kept playlist offline", || said() == offline);
+    assert_eq!((said().as_str(), queue()), (offline, vec!["s2".to_string()]));
+}
+
+/// OFFLINE-MENU-LATERS (Item 1, O10 LATER 4). With the server away (not manual Offline mode),
+/// right-click Play on a kept playlist card (even on disk only) falls back to `own_lists`'s kept
+/// copy, notes the server is unreachable, and plays what is downloaded.
+#[test]
+fn right_click_play_on_a_playlist_falls_back_to_kept_copy_when_server_is_away() {
+    let rig = Rig::held("playlist-away-menu", 0);
+    let (s1, s2) = (song(1), song(2));
+    rig.ctl.downloads.borrow_mut().add(crate::downloads::Entry {
+        song: s2.clone(),
+        file: "tide02.flac".into(),
+        bytes: 5,
+        at: 1,
+    });
+    let kept = PageData { title: "Road".into(), songs: vec![s1, s2], ..Default::default() };
+    let key = "playlist:p1";
+    let dir = rig.ctl.pages_dir().unwrap();
+    super::store_page(&dir.join(super::file_name(key)), &kept);
+    rig.shelf.lock().unwrap().drops = true;
+
+    let said = || rig.ctl.ui.global::<ui::Toast>().get_text().to_string();
+    let queue = || rig.ctl.playback.borrow().queue.iter().map(|song| song.id.clone()).collect::<Vec<_>>();
+    let press = |id: &str, name: &str| {
+        rig.ctl.toast("");
+        rig.ctl.open_card_menu(&ui::Card { kind: ui::CardKind::Playlist, id: id.into(), title: name.into(), ..Default::default() }, 0., 0.);
+        rig.ctl.menu_activated("play");
+    };
+
+    // Guard: never-kept playlist still reports network error and does not mark unreachable.
+    press("p-never", "Never");
+    rig.until("never-kept playlist away", || said().starts_with("Can't reach the server."));
+    assert!(queue().is_empty(), "never-kept playlist must not queue anything");
+    assert!(!rig.ctl.unreachable.get(), "no local fallback ran");
+
+    // Kept playlist (on disk only): falls back through own_lists, plays s2, marks unreachable.
+    press("p1", "Road");
+    rig.until("away playlist played", || queue() == ["s2"] || said().starts_with("Can't reach the server."));
+    assert_eq!(queue(), ["s2"], "{}", said());
+    assert!(rig.ctl.unreachable.get(), "network failure noted the server is unreachable");
 }
