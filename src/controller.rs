@@ -7641,5 +7641,86 @@ mod artist_revisit {
         let ordered: Vec<&str> = view.map.iter().map(|&i| songs[i].id.as_str()).collect();
         assert_eq!(ordered, ["a_d1t1005", "a_d2t1", "d1t1", "d1t2", "d5m", "dmax"]);
     }
+
+    /// BT1 (O11 MUST): on the Songs page, sorting by "Date added" (newest first) keeps the page's
+    /// own album-day block order rather than reversing same-day ties; a find text narrows it;
+    /// the sort button still reports Date added descending; and oldest first is unchanged.
+    #[test]
+    fn songs_page_sorted_by_date_added_newest_first_keeps_album_order() {
+        let _loop = test_loop::take();
+        let folder = std::env::temp_dir().join(config::temp_for(std::path::Path::new("songs-date-added")));
+        let _ = std::fs::create_dir_all(&folder);
+        let ctl = Controller::test_window(Paths::in_dir(&folder));
+        let make = |id: &str, album_id: &str, album: &str, disc: u32, track: u32, created: &str| Song {
+            id: id.into(),
+            title: id.into(),
+            album_id: album_id.into(),
+            album: album.into(),
+            disc_number: disc,
+            track,
+            created: created.into(),
+            ..Default::default()
+        };
+        let songs = vec![
+            make("c11", "al-c", "Copper Rooms", 1, 1, "2026-12-21T12:05:00.001Z"),
+            make("c12", "al-c", "Copper Rooms", 1, 2, "2026-12-21T12:05:00.002Z"),
+            make("c21", "al-c", "Copper Rooms", 2, 1, "2026-12-21T12:05:00.003Z"),
+            make("c22", "al-c", "Copper Rooms", 2, 2, "2026-12-21T12:05:00.004Z"),
+            make("g1", "al-g", "Glass Harbour", 1, 1, "2026-12-21T12:05:00.005Z"),
+            make("g2", "al-g", "Glass Harbour", 1, 2, "2026-12-21T12:05:00.006Z"),
+            make("g3", "al-g", "Glass Harbour", 1, 3, "2026-12-21T12:05:00.007Z"),
+        ];
+        let client = Client::new("http://127.0.0.1:9", "walker", "made-up");
+        crate::search::set_current(Some(crate::search::Index::new(crate::search::Library { songs, ..Default::default() })));
+        let page = crate::pages::load(&client, &Route::Songs).unwrap();
+        crate::search::set_current(None);
+        ctl.nav.borrow_mut().history.push(HistoryEntry { route: Route::Songs, scroll: 0. });
+        ctl.apply_page(page, 0.);
+
+        let shown = || ctl.visible_songs().into_iter().map(|song| song.id).collect::<Vec<_>>();
+        assert_eq!(shown(), ["g1", "g2", "g3", "c11", "c12", "c21", "c22"]);
+
+        // Date added (starts descending = newest first): keeps the page's own order,
+        // and the sort button still reports Date added descending.
+        ctl.set_track_sort(SORT_ADDED);
+        let view = ctl.ui.global::<ui::View>();
+        assert_eq!((view.get_track_sort_index(), view.get_track_sort_descending()), (SORT_ADDED as i32, true));
+        assert_eq!(shown(), ["g1", "g2", "g3", "c11", "c12", "c21", "c22"]);
+        let via_order = {
+            let page = ctl.page.borrow();
+            ctl.order_for("songs", &page.songs).into_iter().map(|i| page.songs[i].id.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(via_order, ["g1", "g2", "g3", "c11", "c12", "c21", "c22"]);
+
+        // Once more with a find text: narrowed to Copper Rooms, still in album order.
+        ctl.set_track_filter("copper");
+        assert_eq!(shown(), ["c11", "c12", "c21", "c22"]);
+        ctl.set_track_filter("");
+
+        // Guard: oldest first puts an older day before a newer day, keeping same-day ties
+        // in the page's own order (unchanged).
+        let dated = vec![
+            make("old1", "al-old", "Earlier", 1, 1, "2026-12-10T12:05:00.001Z"),
+            make("old2", "al-old", "Earlier", 1, 2, "2026-12-10T12:05:00.002Z"),
+            make("new1", "al-new", "Later", 1, 1, "2026-12-21T12:05:00.001Z"),
+            make("new2", "al-new", "Later", 1, 2, "2026-12-21T12:05:00.002Z"),
+        ];
+        crate::search::set_current(Some(crate::search::Index::new(crate::search::Library { songs: dated, ..Default::default() })));
+        let page2 = crate::pages::load(&client, &Route::Songs).unwrap();
+        crate::search::set_current(None);
+        ctl.apply_page(page2, 0.);
+        ctl.set_track_sort(SORT_ADDED);
+        assert_eq!((view.get_track_sort_index(), view.get_track_sort_descending()), (SORT_ADDED as i32, false));
+        assert_eq!(shown(), ["old1", "old2", "new1", "new2"]);
+        let via_order_old = {
+            let page = ctl.page.borrow();
+            ctl.order_for("songs", &page.songs).into_iter().map(|i| page.songs[i].id.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(via_order_old, ["old1", "old2", "new1", "new2"]);
+
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 }
 
