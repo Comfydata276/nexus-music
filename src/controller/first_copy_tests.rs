@@ -69,7 +69,7 @@ impl Rig {
     fn held(name: &str, songs: usize) -> Rig {
         let events = test_loop::take();
         crate::search::set_current(None);
-        let shelf = Arc::new(Mutex::new(Shelf { songs: (1..=songs).map(song).collect(), held: true }));
+        let shelf = Arc::new(Mutex::new(Shelf { songs: (1..=songs).map(song).collect(), held: true, ..Default::default() }));
         let served = shelf.clone();
         let address = fake::server(move |target, _, stream| match target.split('?').next().unwrap() {
             "/rest/getScanStatus" => {
