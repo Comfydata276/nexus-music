@@ -1029,6 +1029,40 @@ test("a failed Cancel still reports its error if Refresh was pressed before the 
   assert.equal(list.children.length, 1);
 });
 
+test("a stale Cancel answered not_now or no_such_row after Refresh reads the list again", async () => {
+  for (const [refusal, words] of [["not_now", /has moved on/], ["no_such_row", /no longer kept here/]]) {
+    const cancel = deferred();
+    let lists = 0;
+    let rows = [songAsked(10, "waiting", { may_take_back: true })];
+    const { page, list } = await requestsPage(async (count, call) => {
+      if (call.list) {
+        lists++;
+        return doneAsks({ list: { rows, more: false } });
+      }
+      if (call.take_back) {
+        await cancel.promise;
+        rows = [];
+        return doneAsks({ not: refusal });
+      }
+      return doneAsks({ row: songAsked(10, "waiting") });
+    });
+
+    assert.equal(lists, 1);
+    page.press("request-history-list", "Cancel it");
+    page.click("request-history-refresh");
+    await settle();
+    assert.equal(lists, 2, refusal + ": Refresh read the list before Cancel answered");
+    assert.equal(list.children.length, 1);
+
+    cancel.release();
+    await settle();
+    await settle();
+    assert.match(page.from("request-history-error").textContent, words, refusal);
+    assert.equal(lists, 3, refusal + ": the list is read again");
+    assert.equal(list.children.length, 0, refusal + ": the moved-on row is gone");
+  }
+});
+
 test("a file Aurral isn’t sure of is kept or let go, and nothing else is pressed meanwhile", async () => {
   const held = [{ held: "job-1", found_ms: 77, title: "Night <b>Walk</b>", doubts: ["longer", "title"] }, { held: "job-2", found_ms: 78, title: "Lamp", doubts: ["cannot_tell"] }];
   const row = { ...albumAsked, row: { ...albumAsked.row, state: "check", why: "needs_review", held } };
