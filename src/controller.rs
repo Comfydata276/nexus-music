@@ -2539,9 +2539,16 @@ impl Controller {
         if wipe && let Some(route @ (Route::Home | Route::Artist(_) | Route::OutsideAlbum(_) | Route::OutsideArtist(_) | Route::Search(_) | Route::Import)) = self.current_route() {
             let scroll = self.ui.global::<ui::View>().get_scroll_y();
             self.show(route, scroll, true, None);
-        } else if asking && let Some(route @ (Route::Home | Route::OutsideAlbum(_) | Route::OutsideArtist(_) | Route::Search(_) | Route::Import)) = self.current_route() {
-            let scroll = self.ui.global::<ui::View>().get_scroll_y();
-            self.show(route, scroll, true, None);
+        } else if asking {
+            let reload = match self.current_route() {
+                Some(route @ (Route::Home | Route::OutsideAlbum(_) | Route::OutsideArtist(_) | Route::Search(_) | Route::Import)) => Some(route),
+                Some(route @ Route::Artist(_)) if connection.is_some() && self.page.borrow().beyond.is_none() => Some(route),
+                _ => None,
+            };
+            if let Some(route) = reload {
+                let scroll = self.ui.global::<ui::View>().get_scroll_y();
+                self.show(route, scroll, true, None);
+            }
         }
         if self.current_route() == Some(Route::Requests) {
             if connection.is_some() {
@@ -2556,7 +2563,9 @@ impl Controller {
 
     /// After an offline or unverified spell for the same account whose Requests stayed on, kept
     /// artist pages keep their shelf and biography, so their request connection moves to the new
-    /// active number. Never called when the settled decision or account changed (those wipe).
+    /// active number. Artist pages cached in memory without a Requests shelf (`beyond: None`) are
+    /// dropped from memory only (not disk) so they are looked at again. Never called when the
+    /// settled decision or account changed (those wipe).
     fn rebind_kept_artists(&self, connection: u64) {
         let rebind = |page: &mut PageData| {
             if let Some(found) = page.beyond.as_mut() {
@@ -2564,11 +2573,16 @@ impl Controller {
                 page.request_connection = connection;
             }
         };
-        for (key, (_, page)) in self.cache.borrow_mut().iter_mut() {
-            if key.starts_with("artist:") {
-                rebind(page);
+        self.cache.borrow_mut().retain(|key, (_, page)| {
+            if !key.starts_with("artist:") {
+                return true;
             }
-        }
+            if page.beyond.is_none() {
+                return false;
+            }
+            rebind(page);
+            true
+        });
         if matches!(self.current_route(), Some(Route::Artist(_))) {
             rebind(&mut self.page.borrow_mut());
         }
