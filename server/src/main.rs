@@ -135,13 +135,33 @@ fn command(settings: &Settings, run: impl FnOnce(&Path, &Path) -> Result<Vec<Str
     }
 }
 
+/// Formats milliseconds since 1970-01-01 00:00:00 UTC as `YYYY-MM-DD HH:MM:SS UTC`.
+fn utc_date(ms: u64) -> String {
+    let secs = ms / 1000;
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (hour, min, sec) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    // Howard Hinnant's civil_from_days: exact for all non-negative Unix timestamps.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02} {hour:02}:{min:02}:{sec:02} UTC")
+}
+
 fn list(data: &Path) -> Vec<String> {
     let found = copies::list(data);
     if found.is_empty() {
         return vec![format!("There are no nightly copies in {} yet. Name a copy to put back: put-back <copy>.", copies::folder(data).display())];
     }
     let mut said = vec!["The nightly copies, newest last. To put one back: put-back <copy>.".to_string()];
-    said.extend(found.iter().map(|copy| format!("  {} (made at {} ms)", copy.path.display(), copy.made_at)));
+    said.extend(found.iter().map(|copy| format!("  {} (made {})", copy.path.display(), utc_date(copy.made_at))));
     said
 }
 
@@ -301,5 +321,14 @@ mod tests {
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines[1].contains("2025-12-28 09:30:00 UTC"), "{}", lines[1]);
         assert!(!lines[1].contains("1766914200000 ms"), "{}", lines[1]);
+    }
+
+    #[test]
+    fn utc_date_formats_epoch_leap_days_and_ordinary_dates() {
+        assert_eq!(utc_date(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(utc_date(951_782_400_000), "2000-02-29 00:00:00 UTC");
+        assert_eq!(utc_date(1_709_164_800_000), "2024-02-29 00:00:00 UTC");
+        assert_eq!(utc_date(1_798_450_200_000), "2026-12-28 09:30:00 UTC");
+        assert_eq!(utc_date(4_107_542_400_000), "2100-03-01 00:00:00 UTC");
     }
 }
