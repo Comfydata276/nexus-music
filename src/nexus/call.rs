@@ -39,9 +39,8 @@
 //! ask's process, which ends with it.
 
 use std::io::{BufRead, Read, Write};
-use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::{Command, Stdio};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use nexus_core::nexus::client::How;
@@ -49,7 +48,8 @@ use nexus_core::nexus::{account, events::{held, recap}, line, proto};
 use nexus_core::origin::Address;
 use zeroize::Zeroizing;
 
-use super::{end, note, own_program, test_var};
+use super::helpers::{self, Helpers, StartError};
+use super::{note, own_program, test_var};
 
 /// How the program is told it is an ask.
 pub const CALL_ARG: &str = "--nexus-call";
@@ -66,10 +66,6 @@ const FAILED_CUT: i32 = 24;
 const UNSENT: i32 = 25;
 /// The most of a request the ask's process reads: the largest body, and its first lines.
 const REQUEST_MAX: usize = account::BODY_MAX_BYTES + 4096;
-
-/// The asks running, by number: the supervisors', and `shutdown`'s at the app's end.
-static RUNNING: Mutex<Vec<(u64, Child)>> = Mutex::new(Vec::new());
-static NUMBER: AtomicU64 = AtomicU64::new(0);
 
 /// Why an ask came back with no answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,6 +134,13 @@ pub fn send(
     request: &Request<'_>, deadline: Duration, grant: &dyn Fn(&mut dyn FnMut()) -> bool,
     active: &dyn Fn() -> bool, identified: &dyn Fn(proto::BackendId),
 ) -> Answer {
+    send_with(&helpers::HELPERS, request, deadline, grant, active, identified)
+}
+
+fn send_with(
+    helpers: &Helpers, request: &Request<'_>, deadline: Duration, grant: &dyn Fn(&mut dyn FnMut()) -> bool,
+    active: &dyn Fn() -> bool, identified: &dyn Fn(proto::BackendId),
+) -> Answer {
     let began = Instant::now();
     let failed = |how| Err(Unsent::Failed(how));
     if !allowed(request.get, request.url, request.authorization) || request.max_body > account::BODY_MAX_BYTES {
@@ -166,15 +169,17 @@ pub fn send(
         // No console window for it.
         command.creation_flags(0x0800_0000);
     }
-    let Ok(mut child) = command.spawn() else { return failed(How::Connect) };
-    let number = NUMBER.fetch_add(1, Ordering::SeqCst);
-    let path = request.url.split_once("/nexus/").map(|(_, path)| path).unwrap_or_default();
-    note(format_args!("ask {number} {path} spawned {}", child.id()));
-    let (Some(mut stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
-        end(&mut child);
-        return failed(How::Connect);
+    let (number, pid, (mut stdin, mut stdout)) = match helpers.start(
+        active,
+        || command.spawn(),
+        |child| Some((child.stdin.take()?, child.stdout.take()?)),
+    ) {
+        Ok(started) => started,
+        Err(StartError::Stopped) => return Err(Unsent::Refused),
+        Err(StartError::Spawn(_)) => return failed(How::Connect),
     };
-    RUNNING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push((number, child));
+    let path = request.url.split_once("/nexus/").map(|(_, path)| path).unwrap_or_default();
+    note(format_args!("ask {number} {path} spawned {pid}"));
     // The request is written, the grant answered, and the answer read, by threads of their
     // own, so that none can hold the supervisor past the deadline. Each ends when the
     // process does.
@@ -218,21 +223,21 @@ pub fn send(
         let _ = sent.send((read.is_ok() && bytes.len() <= REQUEST_MAX).then_some(bytes));
     });
     if writer.is_err() || reader.is_err() {
-        kill(number);
+        helpers.kill(number);
         return failed(How::Connect);
     }
     let mut decided = Some(decided);
     let mut granted = None;
     let status = loop {
         if !active() {
-            kill(number);
+            helpers.kill(number);
             return Err(Unsent::Refused);
         }
         if asking.try_recv().is_ok()
             && let Some(decided) = decided.take()
         {
             if began.elapsed() >= deadline {
-                kill(number);
+                helpers.kill(number);
                 return failed(How::Timeout);
             }
             // The callback keeps the account lock throughout the first write.
@@ -244,7 +249,7 @@ pub fn send(
                 }
                 if !complete {
                     // Terminate and wait with a bound before the grant lock is released.
-                    kill(number);
+                    helpers.kill(number);
                 }
             });
             granted = Some(go);
@@ -255,24 +260,17 @@ pub fn send(
                 return failed(How::Timeout);
             }
         }
-        let mut running = RUNNING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Ended by `shutdown`: the app is quitting.
-        let Some(at) = running.iter().position(|(n, _)| *n == number) else { return Err(Unsent::Failed(How::Timeout)) };
-        match running[at].1.try_wait() {
-            Ok(Some(status)) if began.elapsed() <= deadline => {
-                running.remove(at);
-                break status;
-            }
-            Ok(None) if began.elapsed() <= deadline => {}
-            _ => {
-                let (_, mut child) = running.remove(at);
-                drop(running);
-                end(&mut child);
+        match helpers.try_wait(number) {
+            // Ended by `shutdown`: the app is quitting.
+            None => return Err(Unsent::Failed(How::Timeout)),
+            Some(Ok(Some(status))) if began.elapsed() <= deadline => break status,
+            Some(Ok(None)) if began.elapsed() <= deadline => {}
+            Some(_) => {
+                helpers.kill(number);
                 note(format_args!("ask {number} killed"));
                 return Err(Unsent::Failed(How::Timeout));
             }
         }
-        drop(running);
         // Waiting on the header wakes the supervisor immediately when it arrives.
         let poll = Duration::from_millis(10);
         match head.recv_timeout(poll) {
@@ -316,24 +314,6 @@ pub fn send(
         note(format_args!("ask {number} answer of {} bytes not an answer", bytes.len()));
     }
     read.ok_or(Unsent::Failed(How::Cut))
-}
-
-fn kill(number: u64) {
-    let mut running = RUNNING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(at) = running.iter().position(|(n, _)| *n == number) {
-        let (_, mut child) = running.remove(at);
-        drop(running);
-        end(&mut child);
-    }
-}
-
-/// At the app's end: every ask still running is killed, and reaped without blocking.
-pub fn shutdown() {
-    let children: Vec<(u64, Child)> = std::mem::take(&mut *RUNNING.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
-    for (number, mut child) in children {
-        end(&mut child);
-        note(format_args!("ask {number} shutdown"));
-    }
 }
 
 /// The child writes a time line (empty if unavailable), followed by the status and body.
@@ -789,6 +769,18 @@ mod tests {
         assert!(!allowed(false, &url, None));
         assert!(!allowed(true, &url, Some(&session)));
         assert!(!allowed(false, &format!("{url}?other=1"), Some(&session)));
+    }
+
+    #[test]
+    fn send_refuses_without_spawning_once_helpers_are_closed() {
+        super::super::OWN.get_or_init(super::super::own_file);
+        let helpers = Helpers::new();
+        helpers.close();
+        let url = format!("https://nexus.example.org{}", proto::HELLO);
+        let request = Request { get: true, url: &url, authorization: None, body: None, max_body: 4096 };
+        let answer = send_with(&helpers, &request, Duration::from_secs(5), &|_| true, &|| true, &|_| {});
+        assert!(matches!(answer, Err(Unsent::Refused)));
+        assert_eq!(helpers.running_count(), 0);
     }
 
 }
