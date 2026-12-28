@@ -3025,8 +3025,9 @@ impl Controller {
         );
     }
 
-    /// The library has changed again, too soon after it was read. (Nothing is told of what arrived
-    /// until it was read: this PC's copy doesn't have it yet.)
+    /// The library has changed again, too soon after it was read. (Song-only arrivals stay
+    /// pending until the deferred read lands so they are announced once with Play; album arrivals
+    /// bypass this wait.)
     fn library_put_off(self: &Rc<Self>) {
         match self.library_reads.get().wait(asking::clock()) {
             Some(left) => self.library_later.start(slint::TimerMode::SingleShot, Duration::from_millis(left), || {
