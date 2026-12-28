@@ -3605,8 +3605,10 @@ dialog .choice { border-color: #ffffff24; }
     for (const button of buttons) button.disabled = true;
     try {
       const result = await readAdmin(current, "/nexus/api/admin/asks", { call }, 256 * 1024);
-      if (session !== current || generation !== requestHistoryPage.generation) return;
+      if (session !== current) return;
+      const stale = generation !== requestHistoryPage.generation;
       if (result.row) {
+        if (stale) return;
         const next = checkedRequest(result.row);
         if (byId("request-history-open").checked && !isOpenRequest(next.state)) {
           item.remove();
@@ -3617,15 +3619,21 @@ dialog .choice { border-color: #ffffff24; }
         }
         return drawRequest(item, next);
       }
-      writeText(error, Object.hasOwn(requestRefusals, result.not ?? "") ? requestRefusals[result.not] : "That didn’t work. Reload the list to see how it stands.");
+      if (requestHistory.open) {
+        writeText(error, Object.hasOwn(requestRefusals, result.not ?? "") ? requestRefusals[result.not] : "That didn’t work. Reload the list to see how it stands.");
+      }
+      if (stale) return;
       if (result.not === "not_now" || result.not === "no_such_row") {
         resetPage(requestHistoryPage);
         await loadRequestHistory();
         return;
       }
     } catch (failed) {
-      if (session !== current || generation !== requestHistoryPage.generation) return;
-      writeText(error, failed.reason === "busy" ? failed.message : "Couldn’t confirm that. Reload the list to see how it stands.");
+      if (session !== current) return;
+      if (requestHistory.open) {
+        writeText(error, failed.reason === "busy" ? failed.message : "Couldn’t confirm that. Reload the list to see how it stands.");
+      }
+      if (generation !== requestHistoryPage.generation) return;
     }
     drawRequest(item, row);
   }
@@ -3657,7 +3665,7 @@ dialog .choice { border-color: #ffffff24; }
       pager.after = last;
       pager.more.hidden = !result.list.more;
       writeText(pager.more, "Older requests");
-      if (before === null) writeText(byId("request-history-read"), "Snapshot read " + requestDate.format(Date.now()) + ".");
+      if (before === null) writeText(byId("request-history-read"), "Read at " + requestDate.format(Date.now()) + ".");
       writeText(pager.status, pager.list.children.length ? "" : open ? "Nothing is being looked for now." : "No music requests yet.");
     } catch (error) {
       if (!active()) return;
