@@ -230,6 +230,27 @@ fn an_album_with_all_listed_songs_here_has_no_request_button() {
     mark(&mut page, &known(Vec::new()), None);
     assert_eq!(page.action, "", "no button when all listed songs carry have = true");
 
+    // SHOULD 1: an open request for the album keeps its "Requested" button even with all songs ticked.
+    let mut requested = album(ON, some.clone(), &all_in_copy, Some(&index()));
+    mark(&mut requested, &known(vec![row(1, What::Album(some.album.clone()), State::Waiting)]), Some(&index()));
+    assert_eq!(requested.offers.iter().map(|offer| offer.mark).collect::<Vec<_>>(), [Mark::Here, Mark::Here]);
+    assert_eq!(requested.action, "Requested");
+
+    // MUST 1: a single/album whose songs are here on other albums (here: None, of: None) keeps "Request album".
+    let single = FoundAlbum { single: true, ..album_of(103, "Isobar") };
+    let mut single_page = album(ON, single, &[song(1, "Isobar")], Some(&index()));
+    mark(&mut single_page, &known(Vec::new()), Some(&index()));
+    assert_eq!(single_page.offers.iter().map(|offer| offer.mark).collect::<Vec<_>>(), [Mark::Here]);
+    assert_eq!((single_page.meta.as_str(), single_page.action.as_str()), ("1998 • Not in your library", "Request album"));
+
+    // MUST 1: a partial album with a known total ("4 of 12 here") keeps "Request the rest (8)" even if
+    // every listed song is ticked elsewhere in the library.
+    let partial = FoundAlbum { here: Some(4), of: Some(12), ..album_of(102, "Tides") };
+    let mut partial_page = album(ON, partial, &all_in_copy, Some(&index()));
+    mark(&mut partial_page, &known(Vec::new()), Some(&index()));
+    assert_eq!(partial_page.offers.iter().map(|offer| offer.mark).collect::<Vec<_>>(), [Mark::Here, Mark::Here]);
+    assert_eq!((partial_page.meta.as_str(), partial_page.action.as_str()), ("1998 • 4 of 12 here", "Request the rest (8)"));
+
     // Guard: one song missing still offers the button.
     let mut one_missing = album(ON, some, &[song(1, "Isobar"), song(8, "Slow Rain")], Some(&index()));
     mark(&mut one_missing, &known(Vec::new()), Some(&index()));
