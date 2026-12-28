@@ -1281,16 +1281,30 @@ impl Controller {
         let read = self.keep(|kept, known| {
             let due = kept.due(known, &own);
             let arrived = kept.library_read_after(refresh, &own, chrono::Utc::now().timestamp(), now);
-            (due, arrived, kept.telling_album())
+            let next_arrived = if arrived.as_ref().is_some_and(|rows| !rows.is_empty()) {
+                kept.list_read_after(known, refresh, now)
+            } else {
+                Vec::new()
+            };
+            (due, arrived, next_arrived, kept.telling_album())
         });
-        let Some((due, arrived, telling_album)) = read else {
+        let Some((due, arrived, next_arrived, telling_album)) = read else {
             if wants_more { self.library_wanted_after_arrival(); }
             return;
         };
+        let next_album = next_arrived.iter().any(|row| matches!(row.what, What::Album(_)));
+        let short_albums: Vec<Row> = next_arrived
+            .iter()
+            .filter(|row| matches!(row.what, What::Album(_)) && !row.ready_in(&own))
+            .cloned()
+            .collect();
+        if !short_albums.is_empty() {
+            self.asking.known.borrow_mut().wait_for_albums(&short_albums, now);
+        }
         // A look that began before they came says nothing of them, or an album is still short: one more.
-        if wants_more || (arrived.is_none() && telling_album) {
+        if wants_more || next_album || (arrived.is_none() && telling_album) {
             self.library_wanted_after_arrival();
-        } else if arrived.is_none() {
+        } else if arrived.is_none() || !next_arrived.is_empty() {
             self.load_library();
         }
         if due.is_empty() {
