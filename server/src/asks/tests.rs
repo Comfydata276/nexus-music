@@ -2438,3 +2438,24 @@ fn the_admins_list_shows_the_next_time_when_aurral_refuses_or_holds_a_request() 
     rig.told();
     assert_eq!(retry_of(&rig), Some(json!({"next_ms": at + 7_000})));
 }
+
+#[test]
+fn a_passed_or_unreachable_next_try_time_is_not_shown_on_the_admin_page() {
+    let mut rig = Rig::new("admin-retry-past");
+    let page = rig.page();
+    let retry_of = |rig: &Rig| {
+        rig.listed_json(&page, listed::Call::List { before: None, which: Which::All })["done"]["list"]["rows"][0]
+            .get("retry").cloned()
+    };
+    rig.ask(1, song("Isobar"));
+    rig.told();
+    rig.world().fail("Isobar", BROKE_OFF, true);
+    rig.look();
+    // Once the wait is over, do not show the passed timestamp while waiting to send.
+    rig.bench.advance(2 * MINUTE);
+    assert_eq!(retry_of(&rig), Some(json!({"number": 1, "of": 3})));
+    // When Aurral is away, rows::unreachable leaves next_ms in place: hide it until Aurral answers.
+    rig.world().away = true;
+    rig.told();
+    assert_eq!(retry_of(&rig), None);
+}
