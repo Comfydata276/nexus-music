@@ -6,7 +6,7 @@ use serde::Serialize;
 /// How many of what has arrived are listed before "Show all".
 pub const ARRIVED_LISTED: usize = 4;
 
-const NOTHING_ASKED: &str = "You haven't asked for any music yet. Search for something that isn't in your library.";
+const NOTHING_ASKED: &str = "No requests to show. Search for something that isn't in your library.";
 const RETRYING: &str = "Requests can't be reached right now. Nexus Music will retry.";
 /// Shown on an arrived album row while waiting for the post-arrival library refresh.
 pub const UPDATING_LIBRARY: &str = "Updating your library";
