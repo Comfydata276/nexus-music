@@ -975,4 +975,49 @@ mod tests {
         assert_eq!(*asked.lock().unwrap(), ["getCoverArt c0"]);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    /// AT4 MUST 1: if the music server answers `ping`, one failing cover (e.g. an outside host
+    /// or single 500) must not stop the remaining covers from being fetched, and `ping` is only
+    /// sent once per playlist picture load.
+    #[test]
+    fn a_single_failing_cover_while_the_server_is_up_still_fetches_the_other_covers() {
+        use std::io::Write;
+        use crate::subsonic::fake;
+        let asked = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let address = fake::server(move |target, _, stream| {
+            let endpoint = target.split(['/', '?']).nth(2).unwrap_or_default();
+            let id = target.split(['?', '&']).find_map(|part| part.strip_prefix("id=")).unwrap_or_default();
+            seen.lock().unwrap().push(if id.is_empty() { endpoint.to_string() } else { format!("{endpoint} {id}") });
+            if endpoint == "ping" {
+                return fake::ok(stream, "");
+            }
+            match colour(id) {
+                Some(rgb) => fake::picture(stream, rgb),
+                None => {
+                    let _ = write!(stream, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("nexus-covers-one-fail-{}-{}", std::process::id(), fastrand::u64(..)));
+        fs::create_dir_all(&dir).unwrap();
+        let client = Client::new(&address, "someone", "secret");
+        let playlists = listed("mine", 6);
+        playlists.none("mine");
+        let covers = ["bad0", "bad1", "red", "green", "blue", "grey"];
+        let songs: Vec<_> = covers
+            .iter()
+            .enumerate()
+            .map(|(n, cover)| crate::subsonic::Song { id: format!("s{n}"), cover_art: (*cover).into(), ..Default::default() })
+            .collect();
+        playlists.songs(&mine("mine", 6, "first"), &songs, true);
+
+        let (_, drawn) = load_any(&client, &dir, "mine", CoverSize::new(64, 48), &playlists);
+        let drawn = drawn.unwrap();
+        assert!(drawn.made && drawn.upgrade_pending && drawn.edge == 0);
+        assert_eq!(corners(&drawn), ["red", "green", "blue", "grey"].map(|name| colour(name).unwrap()));
+        let calls = asked.lock().unwrap().clone();
+        assert_eq!(calls.iter().filter(|call| *call == "ping").count(), 1, "ping once per playlist load: {calls:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
