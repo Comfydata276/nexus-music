@@ -55,6 +55,7 @@ struct Rig {
     shelf: Arc<Mutex<Shelf>>,
     folder: PathBuf,
     events: test_loop::Loop,
+    _server: fake::StopServer,
 }
 
 impl Drop for Rig {
@@ -92,7 +93,7 @@ impl Rig {
         crate::search::set_current(None);
         let shelf = Arc::new(Mutex::new(Shelf { songs: (1..=songs).map(song).collect(), held: true, ..Default::default() }));
         let served = shelf.clone();
-        let address = fake::server(move |target, _, stream| match target.split('?').next().unwrap() {
+        let (address, server) = fake::stoppable_server(move |target, _, stream| match target.split('?').next().unwrap() {
             _ if served.lock().unwrap().drops => return,
             _ if served.lock().unwrap().away => fake::failed(stream, 0),
             "/rest/getScanStatus" => {
@@ -140,7 +141,7 @@ impl Rig {
         let folder = std::env::temp_dir().join(config::temp_for(Path::new(name)));
         let ctl = Controller::test_window(Paths::in_dir(&folder));
         ctl.set_test_client(Client::new(&address, "fixture", "fixture"));
-        Rig { ctl, shelf, folder, events }
+        Rig { ctl, shelf, folder, events, _server: server }
     }
 
     /// Runs what comes to the window until `so`.

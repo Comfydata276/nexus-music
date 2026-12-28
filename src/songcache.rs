@@ -258,6 +258,8 @@ struct Plan {
     wanted: VecDeque<Wanted>,
     /// The one being fetched now.
     busy: Option<PathBuf>,
+    #[cfg(test)]
+    closed: bool,
 }
 
 /// Fetches songs ahead of time, one at a time, in the background.
@@ -269,7 +271,12 @@ pub struct Ahead {
 
 impl Ahead {
     pub fn new() -> Ahead {
-        let plan = Arc::new((Mutex::new(Plan { wanted: VecDeque::new(), busy: None }), Condvar::new()));
+        let plan = Arc::new((Mutex::new(Plan {
+            wanted: VecDeque::new(),
+            busy: None,
+            #[cfg(test)]
+            closed: false,
+        }), Condvar::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let (shared, halt) = (plan.clone(), stop.clone());
         let _ = std::thread::Builder::new().name("fetch-ahead".into()).spawn(move || {
@@ -284,6 +291,10 @@ impl Ahead {
                         if let Some(next) = plan.wanted.pop_front() {
                             plan.busy = Some(next.path.clone());
                             break next;
+                        }
+                        #[cfg(test)]
+                        if plan.closed {
+                            return;
                         }
                         plan = wake.wait(plan).unwrap_or_else(|stuck| stuck.into_inner());
                     }
@@ -313,6 +324,16 @@ impl Ahead {
         let busy = plan.busy.clone();
         plan.wanted = wanted.into_iter().filter(|want| Some(&want.path) != busy.as_ref() && !ready(&want.path)).collect();
         wake.notify_one();
+    }
+}
+
+#[cfg(test)]
+impl Drop for Ahead {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let (lock, wake) = &*self.plan;
+        lock.lock().unwrap_or_else(|stuck| stuck.into_inner()).closed = true;
+        wake.notify_all();
     }
 }
 
