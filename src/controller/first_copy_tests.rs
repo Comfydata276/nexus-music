@@ -25,6 +25,9 @@ const OFFLINE: &str = "Your library hasn't been fetched to this PC yet. It will 
 struct Shelf {
     songs: Vec<Song>,
     held: bool,
+    /// Holds the final empty `search3` page (`songOffset > 0`), so a read retired mid-flight can
+    /// still finish with its songs once released.
+    held_last: bool,
     /// It is going through its files.
     scanning: bool,
     /// It fails to hand its library out.
@@ -47,7 +50,10 @@ struct Rig {
 impl Drop for Rig {
     fn drop(&mut self) {
         // (A test that failed leaves no answer held, nor its copy to the next.)
-        if let Ok(mut shelf) = self.shelf.lock() { shelf.held = false; }
+        if let Ok(mut shelf) = self.shelf.lock() {
+            shelf.held = false;
+            shelf.held_last = false;
+        }
         crate::search::set_current(None);
         self.ctl.release_test_window();
         let _ = std::fs::remove_dir_all(&self.folder);
@@ -84,10 +90,17 @@ impl Rig {
             }
             "/rest/getIndexes" => fake::ok(stream, r#""indexes":{"lastModified":1}"#),
             "/rest/search3" => {
-                served.lock().unwrap().in_search = true;
-                while served.lock().unwrap().held { std::thread::sleep(Duration::from_millis(5)); }
+                let first = target.contains("&songOffset=0");
+                let holds = || {
+                    let shelf = served.lock().unwrap();
+                    if first { shelf.held } else { shelf.held_last }
+                };
+                if holds() {
+                    served.lock().unwrap().in_search = true;
+                    while holds() { std::thread::sleep(Duration::from_millis(5)); }
+                }
                 if served.lock().unwrap().broken { return fake::failed(stream, 0); }
-                let songs = if target.contains("&songOffset=0") { served.lock().unwrap().songs.clone() } else { Vec::new() };
+                let songs = if first { served.lock().unwrap().songs.clone() } else { Vec::new() };
                 fake::ok(stream, &format!(r#""searchResult3":{{"song":{}}}"#, serde_json::to_string(&songs).unwrap()));
             }
             "/rest/getArtist" if !target.contains("id=acacia") => fake::failed(stream, 70),
@@ -478,6 +491,12 @@ fn looks_while_offline_or_away_do_not_use_up_the_retry_pace() {
 
 fn relogin_during_first_read(name: &str, old_fails: bool) {
     let rig = Rig::held(name, 13);
+    if !old_fails {
+        // Hold the final empty page so the retired old client still finishes with its 13 songs.
+        let mut shelf = rig.shelf.lock().unwrap();
+        shelf.held = false;
+        shelf.held_last = true;
+    }
     let second_songs: Vec<Song> = (1..=5).map(song).collect();
     let second_address = fake::server(move |target, _, stream| match target.split('?').next().unwrap() {
         "/rest/getScanStatus" => fake::ok(stream, r#""scanStatus":{"scanning":false,"count":5}"#),
@@ -495,10 +514,14 @@ fn relogin_during_first_read(name: &str, old_fails: bool) {
     rig.ctl.leave("");
     rig.ctl.enter(Client::new(&second_address, "second", "fixture"), None, true);
     rig.opens_waiting(Route::Songs, "Songs");
-    if old_fails {
-        rig.shelf.lock().unwrap().broken = true;
+    {
+        let mut shelf = rig.shelf.lock().unwrap();
+        if old_fails {
+            shelf.broken = true;
+        }
+        shelf.held = false;
+        shelf.held_last = false;
     }
-    rig.shelf.lock().unwrap().held = false;
     rig.events.rest(&rig.ctl);
     assert_eq!(crate::search::current().as_ref().map(|index| index.library.songs.len()), Some(5), "old_fails={old_fails}");
     assert_eq!((rig.rows(), rig.view().get_meta().as_str()), (5, "5 songs, newest first"), "old_fails={old_fails}");
@@ -518,15 +541,20 @@ fn signing_out_and_in_again_during_a_failed_first_read_still_fetches_the_new_lib
     relogin_during_first_read("first-copy-relogin-fail", true);
 }
 
-/// L2. Signing out while the first read is in flight: when that read ends, it does not put the
-/// signed-out account's library in place.
+/// L2. Signing out while the first read is in flight: when that read ends with its library, it
+/// does not put the signed-out account's library in place.
 #[test]
 fn signing_out_during_the_first_read_does_not_keep_the_old_accounts_library() {
     let rig = Rig::held("first-copy-signout", 13);
+    {
+        let mut shelf = rig.shelf.lock().unwrap();
+        shelf.held = false;
+        shelf.held_last = true;
+    }
     rig.ctl.load_library();
     rig.wait_in_search();
     rig.ctl.leave("");
-    rig.shelf.lock().unwrap().held = false;
+    rig.shelf.lock().unwrap().held_last = false;
     rig.events.rest(&rig.ctl);
     assert!(crate::search::current().is_none());
     assert!(!rig.ctl.library_busy.get());
