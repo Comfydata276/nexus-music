@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::pages::CardData;
 use crate::subsonic::{ApiResult, Client, Song};
-use nexus_core::library::{Look, Stamp};
+use nexus_core::library::{Look, Missing, Stamp};
 
 /// How many of each kind to ask the server for at a time.
 const PAGE: u32 = 500;
@@ -138,6 +138,8 @@ impl Library {
 pub enum Looked {
     /// The copy in use stays; whether it is as the server has it isn't known.
     Unsure,
+    /// The same, as the server is going through its files.
+    Scanning,
     /// The copy in use is as the server has it.
     Same,
     /// A new copy, and whether it is known to be as the server has it.
@@ -201,7 +203,8 @@ pub fn renew(client: &Client, current: Option<&Library>, anew: bool, later: bool
         Look::Fetch => Library::fetch(client, stamp).map_or(Looked::Unsure, |(library, whole)| Looked::New(library, whole)),
         // (A change can wait for its hour, and the copy is in use until then.)
         Look::Same if current.is_some_and(|library| library.stamp == stamp) => Looked::Same,
-        _ => Looked::Unsure,
+        Look::Wait => Looked::Scanning,
+        Look::Same => Looked::Unsure,
     }
 }
 
@@ -364,7 +367,21 @@ pub fn numbered() -> Option<(u64, Arc<Index>)> {
     Some((NUMBER.load(Ordering::Relaxed), current.clone()?))
 }
 
+/// Why there is no copy, as the last look found it. Of no meaning while there is one.
+static MISSING: RwLock<Missing> = RwLock::new(Missing::Coming);
+
+pub fn missing() -> Missing {
+    MISSING.read().map(|why| *why).unwrap_or_default()
+}
+
+pub fn set_missing(why: Missing) {
+    if let Ok(mut missing) = MISSING.write() {
+        *missing = why;
+    }
+}
+
 pub fn set_current(index: Option<Index>) {
+    set_missing(Missing::Coming);
     if let Ok(mut current) = CURRENT.write() {
         if index.is_none() {
             if let Ok(mut liked) = LIKED.write() {

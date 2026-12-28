@@ -13,7 +13,7 @@ use crate::diagnostics::{self, FaultPlace, FaultShape};
 use crate::audio::engine::Engine;
 use crate::audio::dsp::{EQ_BANDS, EQ_RANGE};
 use crate::config::{self, EQ_PRESETS, Paths, QUALITIES, Settings, VOLUME_LEVELS};
-use nexus_core::library::Waits;
+use nexus_core::library::{Missing, Waits};
 use nexus_core::update::{Answered, CheckDecision, Downloaded};
 use crate::covers::Covers;
 use crate::jam_guest::aims::Asked;
@@ -789,6 +789,8 @@ pub struct Controller {
     /// For the look that reads what had to wait: so the last of what arrives is seen too, whatever
     /// else looks meanwhile.
     pub(crate) library_later: slint::Timer,
+    /// How many looks in a row ended with no copy of the library here.
+    library_misses: Cell<u32>,
     /// Sharing with the person's other devices (see `sync`), and what is said in Account when
     /// this PC isn't sharing as it should.
     pub(crate) sharing: crate::sync::shared::Sharing,
@@ -994,6 +996,7 @@ impl Controller {
             lost_meanwhile: RefCell::new(None),
             library_reads: Cell::default(),
             library_later: slint::Timer::default(),
+            library_misses: Cell::new(0),
             sharing: Default::default(),
             sync_note: RefCell::default(),
             queue_owner: Default::default(),
@@ -2824,6 +2827,7 @@ impl Controller {
         let wrong = reads.wrong || !left.is_empty();
         let later = reads.wait(now).is_some();
         let waited = [waited, left].concat();
+        let turn = self.turn.get();
         self.api_pool.spawn(move || {
             let _ = std::fs::create_dir_all(&dir);
             let file = config::library_file(&dir);
@@ -2846,16 +2850,17 @@ impl Controller {
             let put_off = matches!(looked, crate::search::Looked::Later);
             // What was found out of it, if anything: whether it was read.
             let read = match &looked {
-                crate::search::Looked::Unsure | crate::search::Looked::Later => None,
+                crate::search::Looked::Unsure | crate::search::Looked::Scanning | crate::search::Looked::Later => None,
                 crate::search::Looked::Same => Some(false),
                 crate::search::Looked::New(..) => Some(true),
             };
             // Whole, and as the server has it now.
             let current = match &looked {
-                crate::search::Looked::Unsure | crate::search::Looked::Later => false,
+                crate::search::Looked::Unsure | crate::search::Looked::Scanning | crate::search::Looked::Later => false,
                 crate::search::Looked::Same => true,
                 crate::search::Looked::New(_, whole) => *whole,
             };
+            let why = if matches!(looked, crate::search::Looked::Scanning) { Missing::Scanning } else { Missing::Failed };
             if let crate::search::Looked::New(library, _) = looked {
                 library.save(&file);
                 crate::search::set_current(Some(crate::search::Index::new(library)));
@@ -2878,6 +2883,7 @@ impl Controller {
                     reads.looked(now, read);
                     ctl.library_reads.set(reads);
                 }
+                if ctl.turn.get() == turn { ctl.library_missing(why); }
                 if renewed { ctl.new_songs_may_be_there(); }
                 ctl.downloads_after_library(current, &waited);
                 ctl.look_for_arrived_albums();
@@ -2892,6 +2898,32 @@ impl Controller {
         });
     }
 
+    /// A look is over. If there is still no copy of the library, the page that waits for one says
+    /// why, and it is looked at again by itself (core's `Missing`).
+    fn library_missing(self: &Rc<Self>, why: Missing) {
+        if crate::search::current().is_some() {
+            if self.library_misses.replace(0) > 0 { self.library_later.stop(); }
+            return;
+        }
+        let why = if self.settings.borrow().offline { Missing::Offline } else { why };
+        crate::search::set_missing(why);
+        self.fill_from_library();
+        let before = self.library_misses.get();
+        self.library_misses.set(before.saturating_add(1));
+        match why.again_ms(before) {
+            Some(after) => self.library_later.start(slint::TimerMode::SingleShot, Duration::from_millis(after), || {
+                with(|ctl| ctl.load_library());
+            }),
+            None => self.library_later.stop(),
+        }
+    }
+
+    /// The server can be asked again, or no longer: if the last look left no copy of the library
+    /// here, it is looked at now.
+    pub(crate) fn look_if_missing(self: &Rc<Self>) {
+        if self.library_misses.get() > 0 { self.load_library(); }
+    }
+
     /// The page on screen was made from this PC's copy of the library before there was one, or had
     /// nothing from it: it is made again once another copy is here, once for each (core's `Waits`).
     /// A page with songs on it is left as it is. (Not `refresh_page`: that empties the search box,
@@ -2901,17 +2933,42 @@ impl Controller {
         // (While the page just opened is still coming, what is drawn is the one before it.)
         if self.asking.drawn.borrow().as_ref() != Some(&route) { return; }
         let copy = crate::search::numbered().map(|(number, _)| number);
-        if !self.page.borrow().waits.is_some_and(|waits| waits.over(copy)) { return; }
+        let waits = self.page.borrow().waits;
+        if !waits.is_some_and(|waits| waits.over(copy)) {
+            // Still none: why may have changed since the page was made.
+            if copy.is_none() && waits.is_some_and(Waits::without_a_copy) && self.page.borrow().songs.is_empty() {
+                let page = PageData { empty: crate::search::missing().words().into(), ..self.page.borrow().clone() };
+                self.apply_if_changed(page);
+            }
+            return;
+        }
         let downloads = matches!(route, Route::ArtistSongs(_)).then(|| self.downloads.borrow().songs()).unwrap_or_default();
         let key = route.cache_key();
         let generation = self.nav.borrow().generation;
+        let performer = matches!(route, Route::Artist(_)).then(|| route.clone());
         self.request(
-            move |client| pages::load_with_downloads(client, &route, &downloads),
+            move |client| pages::load_waited(client, &route, &downloads),
             move |ctl, page| {
                 if ctl.nav.borrow().generation != generation { return; }
-                let Ok(page) = page else { return };
+                let page = match page {
+                    Ok(page) => page,
+                    // (The copy is here, and the performer isn't in it.)
+                    Err(error) => return ctl.page_failed(&error),
+                };
+                ctl.ui.global::<ui::View>().set_error("".into());
                 ctl.remember(&key, Instant::now(), page.clone());
-                ctl.apply_if_changed(page);
+                ctl.apply_if_changed(page.clone());
+                // What the server says of a performer goes with their songs, as when the page is opened.
+                let Some(route) = performer else { return };
+                ctl.request(
+                    move |client| Ok(pages::enrich(client, &route, &page, &mut |_| {}, &crate::requests::always_wanted())),
+                    move |ctl, whole| {
+                        let Ok(Some(whole)) = whole else { return };
+                        if ctl.nav.borrow().generation != generation { return; }
+                        ctl.remember(&key, Instant::now(), whole.clone());
+                        ctl.apply_if_changed(whole);
+                    },
+                );
             },
         );
     }
@@ -3213,6 +3270,7 @@ impl Controller {
         self.stop_sync();
         self.library_timer.stop();
         self.library_later.stop();
+        self.library_misses.set(0);
         self.close_preview();
         crate::search::set_current(None);
         self.replace_client(None);
@@ -3805,6 +3863,11 @@ impl Controller {
                         ctl.apply_page(page, scroll);
                     }
                 });
+                return;
+            }
+            // With no copy of the library yet, a performer's page kept from before stays, as when the
+            // server doesn't answer.
+            if shown && matches!(route, Route::Artist(_)) && page.waits.is_some_and(Waits::without_a_copy) {
                 return;
             }
             if !shown && !refreshing_artist {
