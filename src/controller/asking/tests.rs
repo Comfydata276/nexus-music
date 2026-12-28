@@ -1899,23 +1899,63 @@ fn song_only_arrivals_preserve_library_spacing_and_idle_ticks_do_not_reserialize
         "idle look_when_due tick must not reserialize kept"
     );
 
-    // Once ALBUM_WAIT_MS elapses, look_when_due expires telling and writes kept.
+    // Past ALBUM_WAIT_MS while the five-minute deferral is still running, a song-only arrival
+    // must NOT expire early with a play-less "is in your library" toast.
     ctl.asking.clock_advance.set(asks::ALBUM_WAIT_MS + 1);
     ctl.look_when_due();
+    assert_eq!(
+        page.note(),
+        (String::new(), String::new()),
+        "song-only arrival must stay silent during five-minute deferral past 60 s"
+    );
+    assert_eq!(
+        ctl.asking.kept.borrow().as_ref().unwrap().written.as_slice(),
+        b"sentinel",
+        "song-only deferral past 60 s must not consume kept telling"
+    );
+
+    // Once the deferred library read finally completes with Song 1 indexed locally, the song is
+    // announced once with its Play button.
+    let arrived_song = crate::subsonic::Song {
+        id: format!("song:recording:{}", scene::mbid(1).as_str()),
+        title: "Song 1".into(),
+        artist: "Saffron Pylon".into(),
+        ..Default::default()
+    };
+    crate::search::set_current(Some(crate::search::Index::new(crate::search::Library {
+        songs: vec![arrived_song],
+        ..Default::default()
+    })));
+    ctl.library_looked();
+    assert_eq!(
+        page.note(),
+        ("“Song 1” is in your library.".into(), "Play".into()),
+        "song is announced once with Play when the deferred library copy lands"
+    );
     assert_ne!(
         ctl.asking.kept.borrow().as_ref().unwrap().written.as_slice(),
         b"sentinel",
-        "expired telling updates kept"
+        "deferred song announcement updates kept"
     );
     ctl.asking.clock_advance.set(0);
+    crate::search::set_current(None);
 
-    // An album arrival DOES clear the five-minute spacing so the post-arrival check runs now.
+    // An album arrival DOES clear the five-minute spacing, and its stalled wait STILL expires at
+    // ALBUM_WAIT_MS (album path unchanged).
     let album = What::Album(scene::album(100, "Cartography of Rain").album);
     page.read(vec![Row { here: 4, of: 12, ..scene::row(2, album.clone(), State::Coming) }]);
     ctl.look_for_arrivals(false);
     page.read(vec![Row { here: 12, of: 12, ..scene::row(2, album, State::Here) }]);
     ctl.look_for_arrivals(false);
     assert!(ctl.library_reads.get().wait(2_000).is_none(), "album arrival clears spacing");
+    ctl.asking.kept.borrow_mut().as_mut().unwrap().written = b"album-sentinel".to_vec();
+    ctl.asking.clock_advance.set(asks::ALBUM_WAIT_MS + 1);
+    ctl.look_when_due();
+    assert_ne!(
+        ctl.asking.kept.borrow().as_ref().unwrap().written.as_slice(),
+        b"album-sentinel",
+        "album wait still expires at ALBUM_WAIT_MS"
+    );
 }
 
 /// A quiet second device (zero open rows, zero prior presses) refreshes stale marks when
