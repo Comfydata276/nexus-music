@@ -42,7 +42,7 @@ const STILL: &str = "(open = 0 AND state IN ('failed', 'part') AND why IS NOT 'g
 /// Rows that something in Aurral is still kept for: see [`STILL`].
 const WANTED: &str = "(open = 1 OR (state IN ('failed', 'part') AND why IS NOT 'gone'
     AND (album IS NOT NULL OR why = 'not_found' OR EXISTS (SELECT 1 FROM request_jobs WHERE request_jobs.request = requests.id))))";
-/// How long until one of them is looked at again: a little under the pace of the seldom looks.
+/// How long until one of them is looked at again.
 pub(super) const STILL_EVERY: u64 = 55 * 60_000;
 /// So many of them at one look, the rest at the next.
 const STILL_AT_ONCE: usize = 20;
@@ -381,6 +381,13 @@ pub(super) fn pace(db: &Connection, now: u64) -> Result<Pace> {
         else if any(&format!("{STILL} AND next_ms <= ?1"), &[sql(now)?])? { Pace::Steady }
         else if any("open = 1 AND state = 'not_out'", &[])? || any(STILL, &[])? { Pace::Seldom }
         else { Pace::Never })
+}
+
+/// When the first of those that failed is to be looked at again, if there is any.
+pub(super) fn still_at(db: &Connection) -> Result<Option<u64>> {
+    db.query_row(&format!("SELECT min(next_ms) FROM requests WHERE {STILL}"), [], |row| {
+        Ok(row.get::<_, Option<i64>>(0)?.and_then(|at| u64::try_from(at).ok()))
+    })
 }
 
 /// What taking a row back means in Aurral, where others may want the same.
