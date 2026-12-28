@@ -2531,26 +2531,43 @@ impl Controller {
     }
 
     pub(crate) fn requests_source_changed(self: &Rc<Self>, changed: bool) {
+        self.requests_changed(if changed { crate::requests::Change::Wipe } else { crate::requests::Change::None });
+    }
+
+    pub(crate) fn requests_changed(self: &Rc<Self>, change: crate::requests::Change) {
         let connection = crate::requests::current();
+        let wipe = match change {
+            crate::requests::Change::Wipe => true,
+            crate::requests::Change::FirstSettled(settled) => {
+                !settled.matches_remembered(&self.settings.borrow().requests_account)
+            }
+            crate::requests::Change::Redraw | crate::requests::Change::None => false,
+        };
+        let asking = !matches!(change, crate::requests::Change::None);
         self.remember_requests(connection.is_some(), crate::requests::account_status() == crate::requests::APP_DISABLED);
         let kept = self.requests_kept();
         let app = self.ui.global::<ui::App>();
         app.set_requests(connection.is_some() || kept);
         self.ui.global::<ui::Settings>().set_requests_account_note(crate::requests::account_status().into());
-        if changed {
+        if wipe {
             // (Not Home: nothing of Requests is kept with it. "Artists you might like" is put on it
             // as it is drawn. And its kept copy is what a start without the server has to show.)
             for key in ["artist:", "search:", "outside-", "requests"] {
                 self.invalidate(key);
             }
+        } else if let Some(connection) = connection.filter(|_| asking) {
+            self.rebind_kept_artists(connection.number);
         }
-        if changed {
+        if asking {
             self.asking_changed();
         }
         if connection.is_none() && self.current_route() == Some(Route::Requests) && !kept {
             return self.leave_requests();
         }
-        if changed && let Some(route @ (Route::Home | Route::Artist(_) | Route::OutsideAlbum(_) | Route::OutsideArtist(_) | Route::Search(_) | Route::Import)) = self.current_route() {
+        if wipe && let Some(route @ (Route::Home | Route::Artist(_) | Route::OutsideAlbum(_) | Route::OutsideArtist(_) | Route::Search(_) | Route::Import)) = self.current_route() {
+            let scroll = self.ui.global::<ui::View>().get_scroll_y();
+            self.show(route, scroll, true, None);
+        } else if asking && let Some(route @ (Route::Home | Route::OutsideAlbum(_) | Route::OutsideArtist(_) | Route::Search(_) | Route::Import)) = self.current_route() {
             let scroll = self.ui.global::<ui::View>().get_scroll_y();
             self.show(route, scroll, true, None);
         }
@@ -2562,6 +2579,26 @@ impl Controller {
                 let scroll = self.ui.global::<ui::View>().get_scroll_y();
                 self.show(Route::Requests, scroll, true, None);
             }
+        }
+    }
+
+    /// After an offline or unverified spell for the same account whose Requests stayed on, kept
+    /// artist pages keep their shelf and biography, so their request connection moves to the new
+    /// active number. Never called when the settled decision or account changed (those wipe).
+    fn rebind_kept_artists(&self, connection: u64) {
+        let rebind = |page: &mut PageData| {
+            if let Some(found) = page.beyond.as_mut() {
+                found.connection = connection;
+                page.request_connection = connection;
+            }
+        };
+        for (key, (_, page)) in self.cache.borrow_mut().iter_mut() {
+            if key.starts_with("artist:") {
+                rebind(page);
+            }
+        }
+        if matches!(self.current_route(), Some(Route::Artist(_))) {
+            rebind(&mut self.page.borrow_mut());
         }
     }
 
@@ -3845,7 +3882,9 @@ impl Controller {
         // supply different identities in the same slots and stale marks.
         let cached = if force { None } else {
             self.cached_page(&key).filter(|(age, data)| !data.offers_retry
-                && data.beyond.as_ref().is_none_or(|found| found.done && data.search_session_current() && (*age < FRESH_FOR || !found.of_search())))
+                && data.beyond.as_ref().is_none_or(|found| found.done
+                    && (data.search_session_current() || matches!(route, Route::Artist(_)))
+                    && (*age < FRESH_FOR || !found.of_search())))
         };
         // A waiting artist page can keep the name already known from where the person clicked.
         let artist_name = match &route {
