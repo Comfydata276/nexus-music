@@ -330,12 +330,25 @@ impl Controller {
         }
     }
 
+    /// Home is drawn again after a library look only if "Made for you" was missing and can now
+    /// be added, so an already-complete Home (and "It's been a while") never moves under the
+    /// pointer during routine library looks.
+    fn redraw_made_for_you(self: &Rc<Self>) {
+        if self.current_route() != Some(Route::Home) || *self.asking.drawn.borrow() != Some(Route::Home) {
+            return;
+        }
+        let mut page = self.page.borrow().clone();
+        if self.with_made_for_you(&mut page) {
+            self.apply_if_changed(page);
+        }
+    }
+
     /// Home's "Made for you" row, from this PC's copy of the library if Home does not already
-    /// have it (e.g. Home was read before the first library copy arrived).
-    fn with_made_for_you(&self, page: &mut PageData) {
-        if self.current_route() != Some(Route::Home) { return; }
+    /// have it (e.g. Home was read before the first library copy arrived). Returns true if added.
+    fn with_made_for_you(&self, page: &mut PageData) -> bool {
+        if self.current_route() != Some(Route::Home) { return false; }
         let index = crate::search::current();
-        pages::with_made_for_you(page, index.as_deref());
+        pages::with_made_for_you(page, index.as_deref())
     }
 
     /// "It's been a while" on Home, by what the server last said of each song and by every play known
@@ -480,7 +493,7 @@ impl Controller {
     /// Every page is drawn with the marks of the moment, also one that was kept.
     pub(super) fn with_marks(&self, page: &mut PageData) {
         beyond::mark(page, &self.asking.known.borrow(), crate::search::current().as_deref());
-        self.with_made_for_you(page);
+        let _ = self.with_made_for_you(page);
         self.with_neglected(page);
         self.with_suggested(page);
         // And the song that an album's page was opened for, for as long as it is open.
@@ -1285,7 +1298,7 @@ impl Controller {
             false
         };
         self.asked_changed();
-        self.redraw_suggested();
+        self.redraw_made_for_you();
         if self.asking_as().is_none() { return; }
         if !refreshed { return; }
         let read = self.keep(|kept, known| {
