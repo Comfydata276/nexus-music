@@ -627,3 +627,41 @@ fn failed_not_allowed_and_unclear_rows_are_not_retried_or_counted() {
         assert_eq!(known.many_call().unwrap().1, [album(52)], "{why:?}: press_many filters out non-retryable");
     }
 }
+
+#[test]
+fn stale_marks_are_refreshed_on_return_and_reused_open_rows_are_recognized() {
+    let mut fresh = Known::default();
+    fresh.select(ON);
+    assert_eq!(fresh.look_if_stale(STALE_MARKS_MS * 2), None, "initial read is handled by look_in");
+    let first = fresh.look(1_000).unwrap();
+    fresh.took(first, vec![row(10, State::Here)], false, 1_000);
+    assert_eq!(fresh.look_if_stale(1_000 + STALE_MARKS_MS - 1), None, "still fresh");
+    let refresh = fresh.look_if_stale(1_000 + STALE_MARKS_MS).expect("stale after STALE_MARKS_MS");
+    assert_eq!(fresh.look_if_stale(1_000 + STALE_MARKS_MS), None, "one look at a time");
+    fresh.failed(refresh, Trouble::Busy { wait_ms: 30_000 }, 20_000);
+    assert_eq!(fresh.look_if_stale(20_000 + STALE_MARKS_MS), None, "respects server Busy hold");
+    assert!(fresh.look_if_stale(50_000).is_some());
+
+    // Reused open row detection on fresh vs retried presses.
+    let mut known = known(vec![row(10, State::Here)]);
+    // Fresh press answered with a brand-new Asked row (higher id, no why) -> Asked.
+    assert!(known.press(song(20), request(1)).is_some());
+    assert_eq!(known.pressed_row(ON, request(1), row(20, State::Asked), 100), Pressed::Asked);
+    // Fresh press answered with an open row already past Asked -> Reused.
+    assert!(known.press(song(21), request(2)).is_some());
+    assert_eq!(known.pressed_row(ON, request(2), row(21, State::Waiting), 200), Pressed::Reused);
+    // Fresh press answered with Asked + Why::Unreachable -> Reused.
+    assert!(known.press(song(22), request(3)).is_some());
+    assert_eq!(known.pressed_row(ON, request(3), Row { why: Some(Why::Unreachable), ..row(22, State::Asked) }, 300), Pressed::Reused);
+    // Fresh press answered with an open row whose id was already at or below highest seen -> Reused.
+    assert!(known.press(song(15), request(4)).is_some());
+    assert_eq!(known.pressed_row(ON, request(4), row(15, State::Asked), 400), Pressed::Reused);
+    // Retried press (after NoAnswer on our own press) answered with Waiting -> Asked (not somebody else's).
+    assert!(known.press(song(23), request(5)).is_some());
+    known.not_pressed(ON, request(5), Trouble::NoAnswer, 500);
+    assert!(known.press(song(23), request(6)).is_some());
+    assert_eq!(known.pressed_row(ON, request(5), row(23, State::Waiting), 600), Pressed::Asked);
+    // Already in library -> Here.
+    assert!(known.press(song(24), request(7)).is_some());
+    assert_eq!(known.pressed_row(ON, request(7), row(24, State::Here), 700), Pressed::Here);
+}

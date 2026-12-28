@@ -123,9 +123,19 @@ impl Note {
 
     /// A press was answered with this row.
     pub fn asked(row: &Row) -> Self {
+        let reused = row.state.open() && (row.state != State::Asked || row.why.is_some());
+        Self::asked_for(row, reused)
+    }
+
+    /// A press was answered with this row; `reused` is true when it matched an open row already
+    /// on this account, so immediate withdrawal is not offered.
+    pub fn asked_for(row: &Row, reused: bool) -> Self {
         // The press before it got no answer, and what that asked for was taken off elsewhere.
         if row.state == State::TakenBack {
             return Self::plain(format!("Couldn't ask for “{}”. Try again.", row.what.title()));
+        }
+        if reused && row.state.open() {
+            return Self::with("Already requested on this account.".into(), Button::Requests);
         }
         Self::with(format!("Asked for “{}”.", row.what.title()), Button::TakeBack(row.row))
     }
