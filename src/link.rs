@@ -5362,6 +5362,25 @@ mod tests {
         }
     }
 
+    /// AT2: a list with the same song twice, tapped at its second place on another device, starts
+    /// here at its second place (not the first), whether or not an earlier song is missing.
+    #[test]
+    fn offer_starts_at_the_tapped_place_when_a_song_appears_twice() {
+        let events = crate::controller::test_loop::take();
+        let missing = Missing::new(&["a", "b", "c"], &[]);
+        for (songs, index, expected_queue, expected_cursor) in [
+            (&["a", "b", "a"][..], 2usize, &["a", "b", "a"][..], 2usize),
+            (&["gone", "a", "b", "a"][..], 3, &["a", "b", "a"][..], 2),
+            (&["a", "b", "a", "c"][..], 2, &["a", "b", "a", "c"][..], 2),
+        ] {
+            with_lookup_window(&events, &missing, |ctl, settled| {
+                offer_taken(ctl, songs, index, 0, settled);
+                let wanted: Vec<String> = expected_queue.iter().map(|id| (*id).to_owned()).collect();
+                assert_eq!(queue_ids(ctl), (wanted, expected_cursor), "{songs:?} at {index}");
+            });
+        }
+    }
+
     /// CH1: this PC shares its queue, and the phone took the music from it: the queue it holds
     /// is marked as handed on, in memory and on the disk. It is at 41 s of the first of two songs.
     fn handed_to_the_phone(ctl: &Rc<Controller>) {
