@@ -700,6 +700,8 @@ pub struct Controller {
     pub lyrics: RefCell<crate::playback::LyricsState>,
     /// Songs whose lyrics have been fetched ahead in this session.
     pub lyrics_asked: RefCell<std::collections::HashSet<String>>,
+    /// Coordinates the single-threaded lyrics prefetch pool with queue and offline changes.
+    pub(crate) lyrics_ahead: std::sync::Arc<std::sync::Mutex<crate::playback::LyricsAhead>>,
     #[cfg(windows)]
     pub media: RefCell<Option<crate::media::MediaKeys>>,
     client: RefCell<Option<Client>>,
@@ -932,6 +934,7 @@ impl Controller {
             prompt: RefCell::new(None),
             lyrics: RefCell::default(),
             lyrics_asked: RefCell::default(),
+            lyrics_ahead: std::sync::Arc::default(),
             #[cfg(windows)]
             media: RefCell::new(None),
             client: RefCell::new(None),
@@ -2369,6 +2372,7 @@ impl Controller {
         self.replace_client(Some(client));
         // A new account's turn: what was begun for the one before is not taken for this one.
         self.turn.set(self.turn.get().wrapping_add(1));
+        self.reset_lyrics_ahead();
         self.server_checks.replace(Default::default());
         self.gateway_check_after_ms.set(0);
         self.new_list_turn();
@@ -3255,6 +3259,7 @@ impl Controller {
         self.leave_likes();
         self.forget_edits();
         self.turn.set(self.turn.get().wrapping_add(1));
+        self.reset_lyrics_ahead();
         self.new_list_turn();
         {
             let mut downloads = self.downloads.borrow_mut();

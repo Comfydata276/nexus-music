@@ -722,6 +722,17 @@ pub struct LyricsState {
     active: i32,
 }
 
+/// Shared between the window thread and the one-thread lyrics prefetch pool so a newer queue
+/// (or Offline mode) stops an older prefetch before its next song, and an in-flight song is
+/// never asked a second time while unasked songs stay eligible for later.
+#[derive(Default)]
+pub(crate) struct LyricsAhead {
+    pub(crate) latest: u64,
+    pub(crate) turn: u64,
+    pub(crate) in_flight: Option<String>,
+    pub(crate) done: Vec<String>,
+}
+
 impl Controller {
     // ---- starting playback ---------------------------------------------------------------------
 
@@ -3425,42 +3436,100 @@ impl Controller {
         );
     }
 
+    /// Stops any in-flight `fetch_lyrics_ahead` job before its next song.
+    pub(crate) fn stop_lyrics_ahead(&self) {
+        let mut ahead = self.lyrics_ahead.lock().unwrap();
+        ahead.latest = ahead.latest.wrapping_add(1);
+    }
+
+    /// Account entered or left: stop any older prefetch and forget which songs were asked.
+    pub(crate) fn reset_lyrics_ahead(&self) {
+        {
+            let mut ahead = self.lyrics_ahead.lock().unwrap();
+            ahead.latest = ahead.latest.wrapping_add(1);
+            ahead.turn = self.turn.get();
+            ahead.done.clear();
+        }
+        self.lyrics_asked.borrow_mut().clear();
+    }
+
     /// Fetches the lyrics of the song playing and the next few in the queue, so they're
     /// on hand before anyone opens them. Each song is asked about once a session; opening
-    /// its lyrics asks again.
+    /// its lyrics asks again. A newer queue or going offline stops an earlier job before
+    /// its next song, leaving unasked songs free to be asked later.
     pub fn fetch_lyrics_ahead(self: &Rc<Self>) {
         const AHEAD: usize = 5;
         const FRESH: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+        let turn = self.turn.get();
+        let (job, in_flight) = {
+            let mut ahead = self.lyrics_ahead.lock().unwrap();
+            ahead.latest = ahead.latest.wrapping_add(1);
+            self.lyrics_asked.borrow_mut().extend(ahead.done.drain(..));
+            (ahead.latest, ahead.in_flight.clone())
+        };
         if self.is_offline() {
             return;
         }
         let (Some(client), Some(dir)) = (self.client(), self.lyrics_dir()) else { return };
         let wanted: Vec<String> = {
             let pb = self.playback.borrow();
-            let mut asked = self.lyrics_asked.borrow_mut();
+            let asked = self.lyrics_asked.borrow();
+            let mut seen = std::collections::HashSet::new();
             pb.order
                 .iter()
                 .skip(pb.cursor)
                 .take(AHEAD + 1)
                 .filter_map(|&i| pb.queue.get(i))
                 .filter(|song| !song.id.is_empty())
-                .filter(|song| asked.insert(song.id.clone()))
+                .filter(|song| !asked.contains(&song.id) && in_flight.as_deref() != Some(song.id.as_str()))
+                .filter(|song| seen.insert(song.id.clone()))
                 .map(|song| song.id.clone())
                 .collect()
         };
         if wanted.is_empty() {
             return;
         }
+        let ahead = std::sync::Arc::clone(&self.lyrics_ahead);
         // (Not among the pages: for a song without any the server may look elsewhere, for seconds.)
         self.lyrics_pool.spawn(move || {
             for id in wanted {
+                if ahead.lock().unwrap().latest != job || client.is_offline() {
+                    break;
+                }
                 // Asked lately and it had some: no need. One that had none is asked about
                 // again, since lyrics get added to a library after the songs do.
                 if crate::lyrics::kept(&dir, &id).is_some_and(|kept| kept.lyrics.is_some() && kept.age < FRESH) {
+                    let mut state = ahead.lock().unwrap();
+                    if state.turn == turn {
+                        state.done.push(id);
+                    }
                     continue;
                 }
-                let _ = crate::lyrics::ask(&client, Some(&dir), &id);
+                {
+                    let mut state = ahead.lock().unwrap();
+                    if state.latest != job || client.is_offline() {
+                        break;
+                    }
+                    state.in_flight = Some(id.clone());
+                }
+                let asked = crate::lyrics::ask(&client, Some(&dir), &id);
+                {
+                    let mut state = ahead.lock().unwrap();
+                    state.in_flight = None;
+                    if asked.is_ok() && state.turn == turn {
+                        state.done.push(id);
+                    }
+                }
+                if asked.is_err() {
+                    break;
+                }
             }
+            crate::controller::post(move |ctl| {
+                if ctl.turn.get() == turn {
+                    let mut ahead = ctl.lyrics_ahead.lock().unwrap();
+                    ctl.lyrics_asked.borrow_mut().extend(ahead.done.drain(..));
+                }
+            });
         });
     }
 
