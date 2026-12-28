@@ -481,14 +481,17 @@ impl TrackView {
             })
             .collect();
         if self.sort != 0 {
-            let key = |i: &usize| -> (String, i64) {
+            let key = |i: &usize| -> (String, i64, u32) {
                 let song = &songs[*i];
                 match self.sort {
-                    1 => (song.title.to_lowercase(), 0),
-                    2 => (song.artist_label().to_lowercase(), 0),
-                    3 => (song.album.to_lowercase(), (song.disc_number * 1000 + song.track) as i64),
-                    4 => (String::new(), song.duration as i64),
-                    _ => (String::new(), added.get(*i).copied().unwrap_or(0)),
+                    1 => (song.title.to_lowercase(), 0, 0),
+                    2 => (song.artist_label().to_lowercase(), 0, 0),
+                    3 => {
+                        let (disc, track) = song.album_place();
+                        (song.album.to_lowercase(), i64::from(disc), track)
+                    }
+                    4 => (String::new(), i64::from(song.duration), 0),
+                    _ => (String::new(), added.get(*i).copied().unwrap_or(0), 0),
                 }
             };
             // A stable sort, so songs that tie keep the list's own order.
@@ -5023,8 +5026,8 @@ impl Controller {
             Some(note) => note.as_str().into(),
             None => crate::added::date_label(self.page_added.borrow().get(i).copied().unwrap_or(0)).into(),
         };
-        if data.album_numbers && song.track > 0 {
-            row.number = song.track.to_string().into();
+        if data.album_numbers && let Some(track) = song.shown_track() {
+            row.number = track.to_string().into();
         }
         if let Some(asked) = data.asked.get(i) {
             row.standing = std::mem::take(&mut row.added);
