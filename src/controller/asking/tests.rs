@@ -2270,3 +2270,112 @@ fn home_read_before_library_copy_gets_made_for_you_first_once() {
 
     crate::search::set_current(None);
 }
+
+/// BA5: when a press reply is lost and a repeat of the same request ID returns `State::Here`
+/// (with `of: 12`) before `Mine` runs, while this PC's copy still holds only 4 of 12 tracks,
+/// "already in your library" must NOT offer Play for the old 4-song subset.
+#[test]
+fn repeated_press_returning_here_withholds_play_while_local_album_is_short() {
+    use std::sync::{Arc, Mutex};
+
+    let events = test_loop::take();
+    let page = Page::new("nexus-asks-ba5");
+    let ctl = &page.ctl;
+    let album_id = |n: u64| format!("album:release-group:{}", scene::mbid(n).as_str());
+    let set_albums = |items: &[(u64, &str, u32)]| {
+        let mut songs = Vec::new();
+        let mut albums = Vec::new();
+        for &(id_num, title, count) in items {
+            let own = album_id(id_num);
+            albums.push(crate::pages::CardData { kind: Kind::Album, id: own.clone(), title: title.into(), ..Default::default() });
+            for n in 1..=count {
+                songs.push(crate::subsonic::Song {
+                    id: format!("song:recording:{}", scene::mbid(id_num * 100 + n as u64).as_str()),
+                    title: format!("{title} {n}"),
+                    album_id: own.clone(),
+                    track: n,
+                    ..Default::default()
+                });
+            }
+        }
+        crate::search::set_current(Some(crate::search::Index::new(crate::search::Library { songs, albums, ..Default::default() })));
+    };
+
+    let short_album = What::Album(scene::album(100, "Cartography of Rain").album);
+    let full_album = What::Album(scene::album(101, "Marsh Bell").album);
+    set_albums(&[(100, "Cartography of Rain", 4), (101, "Marsh Bell", 12)]);
+
+    let seen_ids: Arc<Mutex<Vec<RequestId>>> = Arc::new(Mutex::new(Vec::new()));
+    let ids = seen_ids.clone();
+    let short_for_server = short_album.clone();
+    let full_for_server = full_album.clone();
+    let _scene = scene::server(move |call| match call {
+        Call::Mine { .. } => Answer::Mine { rows: Vec::new(), more: false },
+        Call::Ask { request_id, what } if what.same(&short_for_server) => {
+            let mut seen = ids.lock().unwrap();
+            seen.push(request_id);
+            if seen.len() == 1 {
+                // First reply is lost while the server still takes the request.
+                scene::end(true);
+                return Answer::Row { row: Row { here: 4, of: 12, ..scene::row(1, short_for_server.clone(), State::Coming) } };
+            }
+            // Repeated press with the same request ID after arrival, before Mine has seen it.
+            Answer::Row { row: Row { here: 12, of: 12, ..scene::row(1, short_for_server.clone(), State::Here) } }
+        }
+        Call::Ask { what, .. } if what.same(&full_for_server) => {
+            Answer::Row { row: Row { here: 12, of: 12, ..scene::row(2, full_for_server.clone(), State::Here) } }
+        }
+        other => panic!("{other:?}"),
+    });
+    ctl.asking_changed();
+    page.read(Vec::new());
+    page.leave();
+
+    let run = |what: &str, until: &dyn Fn() -> bool| {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !until() {
+            events.jobs.recv_timeout(end.saturating_duration_since(Instant::now())).unwrap_or_else(|_| panic!("{what}: {:?}", page.note()))();
+        }
+    };
+
+    // 1. First press loses its reply.
+    ctl.ask_for(short_album.clone());
+    run("first press failed", &|| !page.note().0.is_empty());
+    assert_eq!(page.note().0, "Couldn't ask for “Cartography of Rain”. Try again.");
+
+    // 2. Same connection resumes and the person repeats the press; server returns Here (of: 12)
+    //    while local library still has 4 of 12 songs. Must NOT offer Play.
+    scene::resume(ON);
+    ctl.toast("");
+    ctl.ask_for(short_album.clone());
+    run("repeated press answered Here", &|| !page.note().0.is_empty());
+    {
+        let seen = seen_ids.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0], seen[1], "repeated press reused the same request ID");
+    }
+    assert_eq!(page.note(), ("“Cartography of Rain” is already in your library.".into(), String::new()), "must not offer Play while 4 of 12");
+
+    // Pressing again before Mine (Mark::Here path) also withholds Play while still 4 of 12.
+    ctl.toast("");
+    ctl.ask_for(short_album.clone());
+    assert_eq!(page.note(), ("“Cartography of Rain” is already in your library.".into(), String::new()), "subsequent Mark::Here press must still withhold Play while short");
+    ctl.play_arrived(&short_album);
+    assert!(ctl.playback.borrow().queue.is_empty(), "direct Play must not queue the 4-song subset");
+    assert_eq!(page.note().0, "4 of 12 songs on this PC");
+
+    // 3. Control: an album that already has 12 of 12 locally DOES offer Play.
+    ctl.toast("");
+    ctl.ask_for(full_album.clone());
+    run("full album answered Here", &|| !page.note().0.is_empty());
+    assert_eq!(page.note(), ("“Marsh Bell” is already in your library.".into(), "Play".into()));
+
+    // 4. Once the local copy updates to all 12 songs of the first album, Play is offered.
+    set_albums(&[(100, "Cartography of Rain", 12), (101, "Marsh Bell", 12)]);
+    ctl.toast("");
+    ctl.ask_for(short_album.clone());
+    assert_eq!(page.note(), ("“Cartography of Rain” is already in your library.".into(), "Play".into()));
+
+    events.finish();
+    crate::search::set_current(None);
+}
