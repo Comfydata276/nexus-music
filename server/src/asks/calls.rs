@@ -232,7 +232,7 @@ impl Asks {
                     row.held.truncate(room);
                     room -= row.held.len();
                 }
-                let rows = kept.iter().zip(names).filter_map(|(row, name)| asked(row, name)).collect();
+                let rows = kept.iter().zip(names).filter_map(|(row, name)| asked(row, name, self.shared.retry_of(row))).collect();
                 Ok(listed::Answer::List { rows, more })
             }
             listed::Call::TakeBack(row) => {
@@ -265,12 +265,12 @@ impl Asks {
         let row = self.with_held(vec![row]).await?.pop().ok_or(Refusal::NoSuchRow)?;
         let account = row.account;
         let name = self.read(move |db, _| account_rows::shown(db, account)).await?;
-        asked(&row, name).map(Box::new).map(listed::Answer::Row).ok_or(Refusal::NoSuchRow)
+        asked(&row, name, self.shared.retry_of(&row)).map(Box::new).map(listed::Answer::Row).ok_or(Refusal::NoSuchRow)
     }
 }
 
-fn asked(row: &Kept, name: Option<String>) -> Option<listed::Asked> {
+fn asked(row: &Kept, name: Option<String>, retry: Option<listed::Retry>) -> Option<listed::Asked> {
     let account = NonZeroU64::new(row.account).and_then(|account| AccountId::new(account.get()))?;
     let name = name.as_deref().and_then(Name::new).or_else(|| Name::new("Somebody"))?;
-    Some(listed::Asked { account, name, row: row.shown() })
+    Some(listed::Asked { account, name, row: row.shown(), retry })
 }
