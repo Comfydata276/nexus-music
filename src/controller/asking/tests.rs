@@ -196,7 +196,7 @@ fn a_later_opening_is_drawn_at_once_and_another_account_sees_nothing_of_it() {
     page.open(ON + 1);
     assert_eq!((page.parts(), page.words().as_str()), (vec![], "Checking requests…"));
     page.read(vec![]);
-    assert_eq!((page.parts(), page.words().as_str()), (vec![], "You haven't asked for any music yet. Search for something that isn't in your library."));
+    assert_eq!((page.parts(), page.words().as_str()), (vec![], "No requests to show. Search for something that isn't in your library."));
 }
 
 #[test]
