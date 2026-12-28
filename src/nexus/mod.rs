@@ -900,4 +900,44 @@ mod tests {
         let at: Vec<usize> = order.iter().map(|step| tail.find(step).unwrap_or_else(|| panic!("{step}"))).collect();
         assert!(at.windows(2).all(|pair| pair[0] < pair[1]), "{order:?} at {at:?}");
     }
+
+    /// After `shutdown()`, no helper process may start (verified in an isolated child process so
+    /// closing the global helper gate does not affect sibling tests).
+    #[test]
+    fn no_helper_starts_after_shutdown() {
+        const ROLE: &str = "NEXUS_TEST_QUIT_HELPER_ROLE";
+        const MARKER: &str = "NEXUS_TEST_QUIT_HELPER_MARKER";
+        match std::env::var(ROLE).ok().as_deref() {
+            Some("touch") => {
+                if let Ok(path) = std::env::var(MARKER) {
+                    let _ = std::fs::write(path, b"ran");
+                }
+                std::process::exit(FOUND);
+            }
+            Some("parent") => {
+                let marker = std::env::var(MARKER).unwrap();
+                shutdown();
+                let mut cmd = Command::new(std::env::current_exe().unwrap());
+                cmd.args(["--exact", "nexus::tests::no_helper_starts_after_shutdown"])
+                    .env(ROLE, "touch")
+                    .env(MARKER, &marker);
+                let outcome = run(cmd, 0, Instant::now(), Duration::from_secs(5));
+                assert_eq!(outcome, Outcome::NoAnswer, "must not run a helper after shutdown");
+                assert!(!std::path::Path::new(&marker).exists(), "helper must never have been spawned");
+                return;
+            }
+            _ => {}
+        }
+        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("quit-helper-red")));
+        let _ = std::fs::create_dir_all(&dir);
+        let marker = dir.join("started");
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "nexus::tests::no_helper_starts_after_shutdown"])
+            .env(ROLE, "parent")
+            .env(MARKER, &marker)
+            .status()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(status.success(), "child test failed: {status}");
+    }
 }
