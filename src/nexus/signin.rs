@@ -732,12 +732,13 @@ fn read_device(text: &str) -> Option<DeviceKey> {
 /// What the machine is started with: everything kept, read back, on the worker. A part that
 /// is there and does not read is told to the machine as such (`Kept::unreadable`), and the
 /// machine says to forget it. **A store that could not be asked is not taken for an empty
-/// one**: then nothing is started, and it is tried again (`Err`).
-fn read_kept(paths: &config::Paths) -> Result<(Kept, View), vault::Trouble> {
+/// one**: then nothing is started, and it is tried again (`Err`); the same for one that says
+/// "not there" of what it lists, for so many tries ([`read_in_time`] says by which `read`).
+fn read_kept_by(paths: &config::Paths, read: fn(&config::Paths, &str) -> vault::Read) -> Result<(Kept, View), vault::Trouble> {
     use vault::Trouble;
     vault::sweep(paths, &[DEVICE, SIGNED_IN, &note_slot(0), &note_slot(1), &note_slot(2), &note_slot(3), &note_slot(4)]);
     let mut unreadable = Vec::new();
-    let device_secret = match vault::read(paths, DEVICE) {
+    let device_secret = match read(paths, DEVICE) {
         Ok(Some(text)) => read_device(&text).or_else(|| {
             unreadable.push(Forget::DeviceSecret);
             None
@@ -747,10 +748,10 @@ fn read_kept(paths: &config::Paths) -> Result<(Kept, View), vault::Trouble> {
             unreadable.push(Forget::DeviceSecret);
             None
         }
-        Err(Trouble::Unreachable) => return Err(Trouble::Unreachable),
+        Err(trouble) => return Err(trouble),
     };
     let mut view = View { slots: vec![None; NOTE_SLOTS], ..View::default() };
-    let saved = match vault::read(paths, SIGNED_IN) {
+    let saved = match read(paths, SIGNED_IN) {
         Ok(Some(text)) => match serde_json::from_str::<SignedIn>(&text).ok().and_then(|record| Some((read_saved(record.saved.as_ref()?)?, record))) {
             Some((saved, record)) => {
                 view.record = record;
@@ -766,11 +767,11 @@ fn read_kept(paths: &config::Paths) -> Result<(Kept, View), vault::Trouble> {
             unreadable.push(Forget::Saved);
             None
         }
-        Err(Trouble::Unreachable) => return Err(Trouble::Unreachable),
+        Err(trouble) => return Err(trouble),
     };
     let mut notes = Vec::new();
     for slot in 0..NOTE_SLOTS {
-        match vault::read(paths, &note_slot(slot)) {
+        match read(paths, &note_slot(slot)) {
             Ok(Some(text)) => match serde_json::from_str::<serde_json::Value>(&text).ok().as_ref().and_then(read_note) {
                 Some(kept) => {
                     view.slots[slot] = Some((kept.backend_id.clone(), kept.session()));
@@ -786,7 +787,7 @@ fn read_kept(paths: &config::Paths) -> Result<(Kept, View), vault::Trouble> {
                 view.unreadable.push(slot);
                 unreadable.push(Forget::UnreadableNote { index: slot });
             }
-            Err(Trouble::Unreachable) => return Err(Trouble::Unreachable),
+            Err(trouble) => return Err(trouble),
         }
     }
     let mut notice_seen = read_notices(paths);
@@ -1443,24 +1444,45 @@ fn wait_or_quit(pause: Duration) -> bool {
     QUITTING.load(Ordering::SeqCst)
 }
 
+/// For the tests: what is kept, as a start's first try reads it.
+#[cfg(test)]
+fn read_kept(paths: &config::Paths) -> Result<(Kept, View), vault::Trouble> {
+    read_kept_by(paths, vault::read)
+}
+
+/// How many times a start is told that something is not there which the store lists, and asks
+/// again, before it goes by that: a minute, 10 s apart. One wrong answer costs nothing kept; a
+/// store that never agrees with itself does not keep the person out.
+const UNSURE_TRIES: usize = 6;
+
+/// What is kept, once it could be read; `wait` says so and waits before each further try, and
+/// ends it (`None`) with `true`. A store that cannot be asked at all is asked for as long as
+/// that lasts.
+fn read_in_time(paths: &config::Paths, mut wait: impl FnMut() -> bool) -> Option<(Kept, View)> {
+    let mut unsure = 0;
+    loop {
+        match read_kept_by(paths, if unsure < UNSURE_TRIES { vault::read } else { vault::read_as_it_stands }) {
+            Ok(read) => return Some(read),
+            Err(vault::Trouble::Unsure) => unsure += 1,
+            Err(_) => {}
+        }
+        if wait() {
+            return None;
+        }
+    }
+}
+
 /// The machine's start: what is kept, read on this thread; then `start`. What it says is
 /// done as any list is.
 fn start_machine(paths: &config::Paths) -> Option<Batch> {
     crate::sync::shared::retry_queue_scrubs(&paths.settings);
-    let (mut kept, view) = loop {
-        match read_kept(paths) {
-            Ok(read) => break read,
-            Err(_) => {
-                note(format_args!("kept unreadable for now: start later"));
-                window_now(|| {
-                    crate::controller::with(|ctl| ctl.toast("Windows Credential Manager couldn't be read. Nexus Music will try again shortly."));
-                });
-                if wait_or_quit(Duration::from_secs(10)) {
-                    return None;
-                }
-            }
-        }
-    };
+    let (mut kept, view) = read_in_time(paths, || {
+        note(format_args!("kept unreadable for now: start later"));
+        window_now(|| {
+            crate::controller::with(|ctl| ctl.toast("Windows Credential Manager couldn't be read. Nexus Music will try again shortly."));
+        });
+        wait_or_quit(Duration::from_secs(10))
+    })?;
     *VIEW.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = view;
     let (batch, boot_offline) = {
         let mut machine = machine();
@@ -2801,6 +2823,29 @@ mod tests {
             let (kept, _) = read_kept(&paths).unwrap();
             assert!(kept.device_secret.is_some() && kept.saved.is_some() && kept.unreadable.is_empty(), "{name}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The start itself: one wrong "not there" costs one wait, and all is found. Told so every
+    /// time, it goes by it after [`UNSURE_TRIES`] waits, and starts.
+    #[test]
+    fn a_start_asks_again_and_not_for_ever() {
+        let (_one, dir, paths) = profile("unsure");
+        keep_both(&paths);
+        let mut waits = 0;
+        vault::miss_once(Some((DEVICE, 2)));
+        let (kept, _) = read_in_time(&paths, || { waits += 1; false }).unwrap();
+        vault::miss_once(None);
+        assert_eq!(waits, 1);
+        assert!(kept.device_secret.is_some() && kept.saved.is_some() && kept.unreadable.is_empty());
+        let mut waits = 0;
+        vault::miss_always(DEVICE);
+        let (kept, _) = read_in_time(&paths, || { waits += 1; false }).unwrap();
+        assert_eq!(waits, UNSURE_TRIES);
+        assert!(kept.device_secret.is_none() && kept.saved.is_some());
+        // The app ending ends it.
+        assert!(read_in_time(&paths, || true).is_none());
+        vault::miss_once(None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
