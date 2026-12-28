@@ -1450,23 +1450,32 @@ fn read_kept(paths: &config::Paths) -> Result<(Kept, View), vault::Trouble> {
     read_kept_by(paths, vault::read)
 }
 
-/// How many times a start is told that something is not there which the store lists, and asks
-/// again, before it goes by that: a minute, 10 s apart. One wrong answer costs nothing kept; a
-/// store that never agrees with itself does not keep the person out.
-const UNSURE_TRIES: usize = 6;
+/// Between two tries of a store that could not be asked. (The person is told each time.)
+const ASK_AGAIN: Duration = Duration::from_secs(10);
+/// The waits of a start that is told that something is not there which the store lists, before
+/// it goes by that: 25 s in all. The store was seen behind by milliseconds, and the window is
+/// bare meanwhile: so a second at first, unsaid. One wrong answer costs nothing kept; a store
+/// that never agrees with itself does not keep the person out.
+const UNSURE_WAITS: [Duration; 7] = {
+    let short = Duration::from_secs(1);
+    [short, short, short, short, short, ASK_AGAIN, ASK_AGAIN]
+};
 
-/// What is kept, once it could be read; `wait` waits so long before each further try, says so
-/// if it is to, and ends it (`None`) with `true`. A store that cannot be asked at all is asked for as long as
-/// that lasts.
+/// What is kept, once it could be read. Before each further try `wait` waits so long, and tells
+/// the person if it is to; `true` from it ends this (`None`). A store that cannot be asked at
+/// all is asked for as long as that lasts.
 fn read_in_time(paths: &config::Paths, mut wait: impl FnMut(Duration, bool) -> bool) -> Option<(Kept, View)> {
     let mut unsure = 0;
     loop {
-        match read_kept_by(paths, if unsure < UNSURE_TRIES { vault::read } else { vault::read_as_it_stands }) {
+        let pause = match read_kept_by(paths, if unsure < UNSURE_WAITS.len() { vault::read } else { vault::read_as_it_stands }) {
             Ok(read) => return Some(read),
-            Err(vault::Trouble::Unsure) => unsure += 1,
-            Err(_) => {}
-        }
-        if wait(Duration::from_secs(10), true) {
+            Err(vault::Trouble::Unsure) => {
+                unsure += 1;
+                UNSURE_WAITS.get(unsure - 1).copied().unwrap_or(ASK_AGAIN)
+            }
+            Err(_) => ASK_AGAIN,
+        };
+        if wait(pause, pause >= ASK_AGAIN) {
             return None;
         }
     }
