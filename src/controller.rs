@@ -3918,8 +3918,8 @@ impl Controller {
                 return;
             }
             // With no copy of the library yet, a performer's page kept from before stays, as when the
-            // server doesn't answer.
-            if shown && matches!(route, Route::Artist(_)) && page.waits.is_some_and(Waits::without_a_copy) {
+            // server doesn't answer (also on a forced refresh, e.g. requests_source_changed).
+            if (shown || refreshing_artist) && matches!(route, Route::Artist(_)) && page.waits.is_some_and(Waits::without_a_copy) {
                 return;
             }
             if !shown && !refreshing_artist {
