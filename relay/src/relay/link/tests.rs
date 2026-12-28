@@ -163,7 +163,7 @@ fn a_place_coming_or_going_wakes_the_others() {
     std::thread::sleep(Duration::from_millis(1300));
     assert_eq!(poll(to, ROOM, &pc, 0, 0).0, 404);
     // (The connection just answered may still be being let go of.)
-    assert_eq!(Totals { open: 0, ..relay.link.totals() }, Totals::default());
+    assert_eq!(Totals { open: 0, active: 0, ..relay.link.totals() }, Totals::default());
 }
 
 #[test]
@@ -868,6 +868,14 @@ fn the_route_saturated_costs_a_jam_nothing() {
     });
     let began = Instant::now();
     let (pc, phone) = (enter(to, ROOM, PC), enter(to, ROOM, PHONE));
+    // Wait until both `enter` workers have finished letting go, so neither can count toward
+    // Stage 1 and leave a free queue slot behind once it exits.
+    until(|| {
+        let totals = relay.link.totals();
+        (totals.open, totals.active) == (0, 0)
+    });
+    let totals = relay.link.totals();
+    assert_eq!((totals.open, totals.active), (0, 0), "{totals:?}");
     let key = format!("Bearer {KEY}");
     // Every thread of the route waiting on a body that is not coming; its queue full of
     // more of the same; connections past that turned away; and a device that asked for a
@@ -956,18 +964,25 @@ fn the_route_saturated_costs_a_jam_nothing() {
 /// instead of getting 503, the sweeper removes the idle room, and `poll` receives 404.
 #[test]
 fn a_poll_admitted_into_a_not_quite_full_stalled_queue_gets_404_after_idle_after() {
+    let idle_after = Duration::from_millis(1500);
     let (to, relay) = relay(|config| {
         config.link.threads = 1;
         config.link.queue = 3;
-        config.link.head_wait = Duration::from_millis(300);
-        config.link.body_wait = Duration::from_millis(300);
-        config.idle_after = Duration::from_millis(350);
+        config.link.head_wait = Duration::from_secs(1);
+        config.link.body_wait = Duration::from_secs(1);
+        config.idle_after = idle_after;
     });
     let (pc, phone) = (enter(to, ROOM, PC), enter(to, ROOM, PHONE));
+    until(|| {
+        let totals = relay.link.totals();
+        (totals.open, totals.active) == (0, 0)
+    });
+    let totals = relay.link.totals();
+    assert_eq!((totals.open, totals.active), (0, 0), "{totals:?}");
     let key = format!("Bearer {KEY}");
     let stalled = format!("POST /api/link/{ROOM}/send HTTP/1.1\r\nHost: relay\r\nContent-Length: 290000\r\nAuthorization: {key}\r\nX-Nexus-Link: {pc}\r\n\r\n{{\"to\":");
-    // 1 active worker + 2 queued (leaving 1 of 3 queue slots free, as when a tardy worker
-    // decremented `waiting` after a burst ended).
+    // 1 active worker + 2 queued (leaving 1 of 3 queue slots free, as when a tardy or lingering
+    // worker decremented `waiting` after a burst ended).
     let mut leaning = vec![{
         let mut stream = TcpStream::connect(to).unwrap();
         stream.write_all(stalled.as_bytes()).unwrap();
@@ -975,8 +990,10 @@ fn a_poll_admitted_into_a_not_quite_full_stalled_queue_gets_404_after_idle_after
     }];
     until(|| {
         let totals = relay.link.totals();
-        (totals.active, totals.waiting) == (1, 0)
+        (totals.active, totals.waiting, totals.open) == (1, 0, 1)
     });
+    let totals = relay.link.totals();
+    assert_eq!((totals.active, totals.waiting, totals.open), (1, 0, 1), "{totals:?}");
     leaning.extend((0..2).map(|_| {
         let mut stream = TcpStream::connect(to).unwrap();
         stream.write_all(stalled.as_bytes()).unwrap();
@@ -986,10 +1003,20 @@ fn a_poll_admitted_into_a_not_quite_full_stalled_queue_gets_404_after_idle_after
         let totals = relay.link.totals();
         (totals.active, totals.waiting, totals.open) == (1, 2, 3)
     });
-    // `poll` enters slot 3/3 instead of getting 503; after 3 * 300 ms (> 350 ms idle_after)
-    // `sweep()` has removed the room, so `poll` receives 404 "Enter the room first.".
+    let before_poll = relay.link.totals();
+    assert_eq!(
+        (before_poll.active, before_poll.waiting, before_poll.open, before_poll.places),
+        (1, 2, 3, 2),
+        "route must hold 1 active + 2 queued stalled sends with both places still in the room: {before_poll:?}"
+    );
+    // `poll` enters slot 3/3 instead of getting 503; two 1 s `body_wait` rounds pass `idle_after`
+    // (1.5 s) so `sweep()` removes the room, the third stalled call gets 404 at once, and `poll`
+    // then receives 404 "Enter the room first.".
+    let poll_began = Instant::now();
     let (status, body) = poll(to, ROOM, &phone, 0, 0);
+    let waited = poll_began.elapsed();
     assert_eq!(status, 404, "{body}");
+    assert!(waited >= idle_after, "poll returned 404 in {waited:?} (< {idle_after:?}) without waiting behind the stalled queue");
     drop(leaning);
 }
 
