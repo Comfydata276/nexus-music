@@ -461,7 +461,7 @@ impl Controller {
         if let Some(asked) = self.asked_row(row) {
             let icons = self.ui.global::<ui::Icons>();
             let mut entries = Vec::new();
-            if asked.own.is_some() { entries.push(self.entry("play-asked", "Play", icons.get_play_fill())); }
+            if asked.may_play { entries.push(self.entry("play-asked", "Play", icons.get_play_fill())); }
             if asked.may_try_again { entries.push(self.entry("try-now", "Try now", icons.get_refresh_cw())); }
             if let Some(page) = self.page_asked(&asked) {
                 entries.push(self.entry("open-asked", if matches!(page, crate::controller::Route::Album(_)) { "Go to album" } else { "Open album" }, icons.get_disc_3()));

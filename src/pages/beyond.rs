@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 
-use nexus_core::nexus::asks::{self, Beside, Found, FoundAlbum, FoundArtist, FoundSong, Known, Mark, Page, Picture, RowId, Suggestion, This, Trouble, UnderAlbum, UnderSong, What};
+use nexus_core::nexus::asks::{self, Beside, Found, FoundAlbum, FoundArtist, FoundSong, Known, Mark, Page, Picture, RowId, State, Suggestion, This, Trouble, UnderAlbum, UnderSong, What};
 
 use super::{CardData, Kind, OfferData, PageData, ShelfData};
 use crate::asks::Here;
@@ -319,7 +319,10 @@ pub(crate) struct Asked {
     pub what: What,
     pub may_take_back: bool,
     pub may_try_again: bool,
-    /// Where it is in the library, once this PC's copy has it.
+    /// Ordinary Play button and menu entry are offered (false while updating or short).
+    pub may_play: bool,
+    /// Where it is in the library, once this PC's copy has it (kept even while an arrived album
+    /// is still short so the person can open it and play individual tracks).
     pub own: Option<String>,
     /// The files that need a check, which this person may decide on. (Here themselves and not
     /// where they are on the page: a menu goes on being of what it was opened for.)
@@ -375,9 +378,10 @@ pub(crate) fn requests(asked: &Page<'_>, connection: u64, index: Option<&Index>,
             }).collect();
             let from = page.held.len();
             if !album || listed == Some(shown.row.row) { page.held.extend(to_check.iter().cloned()); }
+            let own_id = (shown.row.state == State::Here).then(|| what.own(&own)).flatten();
             page.asked.push(Asked {
                 row: shown.row.row, what: what.clone(), may_take_back: shown.may_take_back, may_try_again: shown.may_try_again,
-                own: shown.here.then(|| what.own(&own)).flatten(), to_check, held: from..page.held.len(),
+                may_play: shown.here && own_id.is_some(), own: own_id, to_check, held: from..page.held.len(),
             });
             page.asked_sections.push(if at == 0 { section.title.clone() } else { String::new() });
         }

@@ -30,8 +30,8 @@ pub const STALE_MARKS_MS: u64 = LOOK_MS;
 /// Hard time limit for holding Play on a newly arrived album while waiting for the library
 /// refresh (so nothing waits for ever, e.g. while offline or when scanning stalls).
 pub const ALBUM_WAIT_MS: u64 = 60_000;
-/// Maximum completed post-arrival library refreshes before releasing Play on a still-short
-/// album (e.g. when the music server's track count disagrees with Aurral's total).
+/// Maximum completed post-arrival library refreshes before stopping automatic rechecks on a
+/// still-short album (ordinary album Play remains withheld while a known total is short).
 pub const ALBUM_WAIT_LOOKS: u8 = 2;
 
 /// How one thing that is not in the library stands with the person.
@@ -349,6 +349,12 @@ impl Known {
         self.album_waits.keys().any(|id| self.rows.get(id).is_some_and(|held| held.row.what.same(what)))
     }
 
+    /// When the newest row for `what` is an arrived album whose known total is still short in
+    /// `own`, returns the status line (for example `"4 of 12 songs on this PC"`).
+    pub fn album_short_line(&self, what: &What, own: &dyn Own) -> Option<String> {
+        self.rows.values().rev().find(|held| held.row.what.same(what)).and_then(|held| held.row.short_line(own))
+    }
+
     /// Ends any album wait that has hit the [`ALBUM_WAIT_MS`] deadline. True: at least one ended.
     pub fn expire_album_waits(&mut self, at_ms: u64) -> bool {
         let before = self.album_waits.len();
@@ -356,10 +362,10 @@ impl Known {
         self.album_waits.len() != before
     }
 
-    /// A library refresh started at `refresh` has completed. Releases any waited album whose
-    /// post-arrival refresh now shows all expected tracks (or whose wait reached
-    /// [`ALBUM_WAIT_LOOKS`] or [`ALBUM_WAIT_MS`]). True: at least one album is still short after
-    /// a post-arrival refresh and wants another refresh.
+    /// A library refresh started at `refresh` has completed. Stops automatic checking for any
+    /// waited album whose post-arrival refresh now shows all expected tracks (or whose check
+    /// reached [`ALBUM_WAIT_LOOKS`] or [`ALBUM_WAIT_MS`]). True: at least one album is still short
+    /// after a post-arrival refresh and wants another refresh.
     pub fn library_read(&mut self, refresh: u64, own: &dyn Own, at_ms: u64) -> bool {
         let mut wants_more = false;
         let started = self.library_started;

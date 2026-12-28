@@ -275,6 +275,13 @@ fn a_partial_album_waits_for_post_arrival_refresh_and_matches_total_within_bound
     // Second post-arrival refresh (gen 7) complete (12 of 12): announced.
     assert_eq!(titles(&kept.library_read_after(7, &AlbumCopy(12), 0, 3_000).unwrap()), ["Tides"]);
 
+    // First post-arrival refresh (gen 6) already complete (12 of 12): announced at once.
+    let mut quick = Kept::default();
+    quick.asked(&album_row(3, State::Coming, 4, 12));
+    assert_eq!(quick.list_read_after(&known(vec![album_row(3, State::Here, 12, 12)]), 5, 1_000).len(), 1);
+    assert_eq!(quick.library_read_after(5, &AlbumCopy(4), 0, 1_500), None);
+    assert_eq!(titles(&quick.library_read_after(6, &AlbumCopy(12), 0, 2_000).unwrap()), ["Tides"]);
+
     // Stalled refresh expires at ALBUM_WAIT_MS.
     let mut kept = Kept::default();
     kept.asked(&album_row(2, State::Coming, 4, 12));
