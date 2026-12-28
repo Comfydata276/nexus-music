@@ -92,6 +92,8 @@ struct Press {
     out: bool,
     /// Sent again after an unanswered attempt of this device's own press.
     retried: bool,
+    /// Highest row id already known on this connection when this press was first made.
+    seen: Option<RowId>,
 }
 
 /// What a list of songs still asks for, now that it was pressed ([`Known::left_of`]).
@@ -219,10 +221,15 @@ impl Known {
     }
 
     /// Returning to a page that shows request marks (search, artist or album): begins a look if
-    /// the last completed look is at least [`STALE_MARKS_MS`] old. None: fresh, not yet read
-    /// once (handled by [`Known::look_in`]), one is out, or held by the server.
+    /// the last completed look is at least [`STALE_MARKS_MS`] old, respecting exponential backoff
+    /// after repeated failures. None: fresh, not yet read once (handled by [`Known::look_in`]),
+    /// one is out, or held by the server.
     pub fn look_if_stale(&mut self, at_ms: u64) -> Option<Look> {
-        let stale = self.looked.is_some_and(|(ended, _)| at_ms.saturating_sub(ended) >= STALE_MARKS_MS);
+        let wait = match self.failures {
+            0 => STALE_MARKS_MS,
+            failures => LOOK_MS.saturating_mul(1 << (failures - 1).min(10)).min(LOOK_ELSEWHERE_MS).max(STALE_MARKS_MS),
+        };
+        let stale = self.looked.is_some_and(|(ended, _)| at_ms.saturating_sub(ended) >= wait);
         if !stale {
             return None;
         }
@@ -553,7 +560,7 @@ impl Known {
             press.retried = true;
             return Some(Go::Ask(press.id, press.what.clone()));
         }
-        self.presses.push(Press { what: what.clone(), id: new_id, out: true, retried: false });
+        self.presses.push(Press { what: what.clone(), id: new_id, out: true, retried: false, seen: self.highest });
         Some(Go::Ask(new_id, what))
     }
 
@@ -566,7 +573,7 @@ impl Known {
     /// The answer to a press: whether it was ignored, already in the library, reused an open row
     /// already on this account, or created a new request.
     pub fn pressed_row(&mut self, connection: u64, id: RequestId, row: Row, at_ms: u64) -> Pressed {
-        let Some(retried) = self.answered(connection, id, true, at_ms) else {
+        let Some((retried, seen)) = self.answered(connection, id, true, at_ms) else {
             return Pressed::Ignored;
         };
         if row.state == State::Here {
@@ -575,7 +582,7 @@ impl Known {
             return Pressed::Here;
         }
         let reused = !retried && row.state.open()
-            && (row.state != State::Asked || row.why.is_some() || self.highest.is_some_and(|highest| row.row <= highest));
+            && (row.state != State::Asked || row.why.is_some() || seen.is_some_and(|seen| row.row <= seen));
         self.turn += 1;
         self.put(row, self.turn, at_ms);
         if reused { Pressed::Reused } else { Pressed::Asked }
@@ -586,19 +593,19 @@ impl Known {
         self.answered(connection, id, !trouble.may_have_been_taken(), at_ms);
     }
 
-    fn answered(&mut self, connection: u64, id: RequestId, for_good: bool, at_ms: u64) -> Option<bool> {
+    fn answered(&mut self, connection: u64, id: RequestId, for_good: bool, at_ms: u64) -> Option<(bool, Option<RowId>)> {
         if self.connection != connection {
             return None;
         }
         let at = self.presses.iter().position(|press| press.id == id)?;
-        let retried = self.presses[at].retried;
+        let (retried, seen) = (self.presses[at].retried, self.presses[at].seen);
         if for_good {
             self.presses.remove(at);
         } else {
             self.presses[at].out = false;
         }
         self.after = Some(at_ms.saturating_add(LOOK_AFTER_MS));
-        Some(retried)
+        Some((retried, seen))
     }
 
     /// A row is to be taken off or tried again. False: that is being done already.
