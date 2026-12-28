@@ -8044,5 +8044,72 @@ mod artist_revisit {
         drop(ctl);
         let _ = std::fs::remove_dir_all(&folder);
     }
+
+    /// ALL-SONGS-ZA holding test (case 15, Date added): on an artist's "All songs" page sorted by
+    /// Date added newest first, songs added on the same day stay in forward A-to-Z order (not
+    /// reversed Z-to-A) through both `visible_songs()` and `order_for("artist-songs:...")`.
+    #[test]
+    fn artist_all_songs_date_added_newest_first_keeps_same_day_ties_a_to_z() {
+        let _loop = test_loop::take();
+        let folder = std::env::temp_dir().join(config::temp_for(std::path::Path::new("artist-songs-added-ties")));
+        let _ = std::fs::create_dir_all(&folder);
+        let ctl = Controller::test_window(Paths::in_dir(&folder));
+        let make = |id: &str, title: &str, created: &str| Song {
+            id: id.into(),
+            title: title.into(),
+            artist: "Alder".into(),
+            artist_id: "art-1".into(),
+            album: "Notes".into(),
+            album_id: "al-1".into(),
+            created: created.into(),
+            ..Default::default()
+        };
+        let library = crate::search::Library {
+            artists: vec![crate::pages::CardData {
+                kind: crate::pages::Kind::Artist,
+                id: "art-1".into(),
+                title: "Alder".into(),
+                ..Default::default()
+            }],
+            songs: vec![
+                make("acorn", "Acorn", "2026-12-10T12:05:00.001Z"),
+                make("dogwood", "Dogwood", "2026-12-10T12:05:00.002Z"),
+                make("birch", "Birch", "2026-12-21T12:05:00.001Z"),
+                make("cedar", "Cedar", "2026-12-21T12:05:00.002Z"),
+            ],
+            ..Default::default()
+        };
+        let client = Client::new("http://127.0.0.1:9", "walker", "made-up");
+        client.set_offline(true);
+        let route = Route::ArtistSongs("art-1".into());
+        crate::search::set_current(Some(crate::search::Index::new(library)));
+        let page = crate::pages::load(&client, &route).unwrap();
+        crate::search::set_current(None);
+        ctl.nav.borrow_mut().history.push(HistoryEntry { route, scroll: 0. });
+        ctl.apply_page(page, 0.);
+
+        let shown = || ctl.visible_songs().into_iter().map(|song| song.id).collect::<Vec<_>>();
+        let via_order = || {
+            let page = ctl.page.borrow();
+            ctl.order_for("artist-songs:art-1", &page.songs)
+                .into_iter()
+                .map(|i| page.songs[i].id.clone())
+                .collect::<Vec<_>>()
+        };
+
+        // Date added newest first: 21 Dec (Birch, Cedar A-to-Z), then 10 Dec (Acorn, Dogwood A-to-Z).
+        ctl.set_track_sort(SORT_ADDED);
+        assert_eq!(shown(), ["birch", "cedar", "acorn", "dogwood"]);
+        assert_eq!(via_order(), ["birch", "cedar", "acorn", "dogwood"]);
+
+        // Guard: Date added oldest first keeps same-day ties A-to-Z as well.
+        ctl.set_track_sort(SORT_ADDED);
+        assert_eq!(shown(), ["acorn", "dogwood", "birch", "cedar"]);
+        assert_eq!(via_order(), ["acorn", "dogwood", "birch", "cedar"]);
+
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 }
 
