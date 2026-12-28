@@ -213,6 +213,45 @@ fn an_album_with_some_songs_here_and_no_total_is_not_called_missing() {
     assert_eq!(page.card_ui(&page.tail[0].cards[0]).plus, "Request any missing songs of “Cartography of Rain”");
 }
 
+/// AT5: when every song listed on an album's page is already ticked as here, the page hides its
+/// request button; when at least one listed song is missing (or no songs are listed), it keeps it.
+#[test]
+fn an_album_with_all_listed_songs_here_has_no_request_button() {
+    let some = FoundAlbum { here: Some(2), ..album_of(100, "Cartography of Rain") };
+    let all_in_copy = [song(1, "Isobar"), song(2, "Halfway Tram")];
+    let mut page = album(ON, some.clone(), &all_in_copy, Some(&index()));
+    mark(&mut page, &known(Vec::new()), Some(&index()));
+    assert_eq!(page.offers.iter().map(|offer| offer.mark).collect::<Vec<_>>(), [Mark::Here, Mark::Here]);
+    assert_eq!(page.action, "", "no 'Request any missing songs' button when every listed song is here");
+
+    // Also when the server itself marks every listed song as have = true (no local index needed).
+    let all_have = [FoundSong { have: true, ..song(8, "Slow Rain") }, FoundSong { have: true, ..song(9, "Tide") }];
+    let mut page = album(ON, some.clone(), &all_have, None);
+    mark(&mut page, &known(Vec::new()), None);
+    assert_eq!(page.action, "", "no button when all listed songs carry have = true");
+
+    // Guard: one song missing still offers the button.
+    let mut one_missing = album(ON, some, &[song(1, "Isobar"), song(8, "Slow Rain")], Some(&index()));
+    mark(&mut one_missing, &known(Vec::new()), Some(&index()));
+    assert_eq!(one_missing.action, "Request any missing songs");
+
+    // Guard: an album outside the library with nothing here keeps its ordinary button (listed or empty).
+    let mut outside = album(ON, album_of(100, "Cartography of Rain"), &[song(8, "Slow Rain")], Some(&index()));
+    mark(&mut outside, &known(Vec::new()), Some(&index()));
+    assert_eq!(outside.action, "Request album");
+    let mut unreadable = album(ON, album_of(100, "Cartography of Rain"), &[], Some(&index()));
+    mark(&mut unreadable, &known(Vec::new()), Some(&index()));
+    assert_eq!(unreadable.action, "Request album");
+
+    // Guard: Requests off / another connection leaves the page untouched.
+    let mut other = album(ON, album_of(100, "Cartography of Rain"), &[song(8, "Slow Rain")], Some(&index()));
+    let before = other.clone();
+    let mut disconnected = Known::default();
+    disconnected.select(ON + 1);
+    mark(&mut other, &disconnected, Some(&index()));
+    assert_eq!(other, before);
+}
+
 /// The rows and the words are core's; here is where each goes in the window's list.
 #[test]
 fn the_requests_page_has_its_parts_each_with_a_heading_and_what_its_buttons_do() {
