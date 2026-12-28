@@ -231,9 +231,12 @@ impl Controller {
         if expired {
             self.asked_changed();
         }
-        let timed_out = self.keep(|kept, _| kept.telling_expired(now)).flatten();
-        if let Some(arrived) = timed_out {
-            self.tell_arrived(&arrived, &[]);
+        let telling_expired = self.asking.kept.borrow().as_ref().is_some_and(|held| held.kept.has_expired_telling(now));
+        if telling_expired {
+            let timed_out = self.keep(|kept, _| kept.telling_expired(now)).flatten();
+            if let Some(arrived) = timed_out {
+                self.tell_arrived(&arrived, &[]);
+            }
         }
         let in_front = self.current_route() == Some(Route::Requests);
         let waiting = self.asking.kept.borrow().as_ref().is_some_and(|held| held.kept.waiting());
@@ -1246,11 +1249,14 @@ impl Controller {
         let now = self.asking_clock();
         let after_gen = self.asking.known.borrow().library_gen();
         let arrived = self.keep(|kept, known| kept.list_read_after(known, after_gen, now)).unwrap_or_default();
+        let album_arrived = new_album_wait || arrived.iter().any(|row| matches!(row.what, What::Album(_)));
         if !arrived.is_empty() {
             self.asking.known.borrow_mut().wait_for_albums(&arrived, now);
+        }
+        if album_arrived {
             self.library_wanted_after_arrival();
-        } else if new_album_wait {
-            self.library_wanted_after_arrival();
+        } else if !arrived.is_empty() {
+            self.load_library();
         }
     }
 
@@ -1274,15 +1280,18 @@ impl Controller {
         if !refreshed { return; }
         let read = self.keep(|kept, known| {
             let due = kept.due(known, &own);
-            (due, kept.library_read_after(refresh, &own, chrono::Utc::now().timestamp(), now))
+            let arrived = kept.library_read_after(refresh, &own, chrono::Utc::now().timestamp(), now);
+            (due, arrived, kept.telling_album())
         });
-        let Some((due, arrived)) = read else {
+        let Some((due, arrived, telling_album)) = read else {
             if wants_more { self.library_wanted_after_arrival(); }
             return;
         };
         // A look that began before they came says nothing of them, or an album is still short: one more.
-        if arrived.is_none() || wants_more {
+        if wants_more || (arrived.is_none() && telling_album) {
             self.library_wanted_after_arrival();
+        } else if arrived.is_none() {
+            self.load_library();
         }
         if due.is_empty() {
             self.tell_arrived(&arrived.unwrap_or_default(), &[]);
