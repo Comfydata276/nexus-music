@@ -1273,8 +1273,8 @@ impl Client {
             Ok(songs) => (songs, None),
             Err(error) => (Vec::new(), Some(error)),
         };
-        let artist = std::iter::once(&song.artist_id).chain(song.artists.iter().map(|credit| &credit.id)).find(|id| !id.is_empty());
-        if songs.len() < 5 && let Some(artist) = artist {
+        let artist = song.artist_link();
+        if songs.len() < 5 && !artist.is_empty() {
             match ask(artist) {
                 Ok(more) => songs.extend(more),
                 Err(error) => unanswered = Some(error),

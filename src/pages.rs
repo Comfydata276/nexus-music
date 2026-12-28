@@ -1050,7 +1050,7 @@ fn playlist_extras(client: &Client, page: &PageData) -> Option<PageData> {
     let take = |song: &Song, picks: &mut Vec<Song>| {
         let known = listed.contains(&crate::ids::recording(&song.id)) || named.contains(&(plain(&song.title), plain(&song.artist))) || picks.iter().any(|pick| crate::ids::same(&pick.id, &song.id));
         // No more than two by one artist, so one seed's artist doesn't fill the list.
-        let by = picks.iter().filter(|pick| pick.artist_id == song.artist_id).count();
+        let by = picks.iter().filter(|pick| pick.artist_link() == song.artist_link()).count();
         if !known && by < 2 && picks.len() < SUGGESTED {
             picks.push(song.clone());
         }
