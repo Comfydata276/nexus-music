@@ -658,6 +658,42 @@ struct View {
     slots: Vec<Option<(String, u64)>>,
     /// Slots that hold something that does not read: not free until it is forgotten.
     unreadable: Vec<usize>,
+    /// A sign-in forgotten a moment ago, until a second look finds it still gone.
+    signed_out: Option<SignedOut>,
+}
+
+/// SIGN-OUT-HOLDS: Windows' store can bring back, within a second, a record it said was deleted
+/// (`vault::forget_again`). So every sign-in forgotten, by the button or because the server ended
+/// it, is looked at again by the same worker, between two lists, [`LOOK_AGAIN`] later, and once
+/// more after each look that did not find it gone, [`LOOKS`] in all.
+///
+/// The app may close before that; nothing waits for it. So the note of a sign-out that the
+/// server has taken by then is not forgotten until the look: while it is kept, a start finishes
+/// the sign-out and does not open as that person (core's `start`).
+struct SignedOut {
+    who: Whose,
+    /// When the next look is; `None` after the last.
+    due: Option<Instant>,
+    looks: usize,
+    /// Core said to forget this sign-in's note: done after the look.
+    note_too: bool,
+}
+
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
+const LOOKS: usize = 5;
+
+/// Which sign-in a record is: its backend, its account, and its session's number there (`None`
+/// where it holds no session).
+#[derive(Clone, PartialEq, Eq)]
+struct Whose {
+    backend_id: String,
+    account: u64,
+    session: Option<u64>,
+}
+
+fn whose(record: &SignedIn) -> Option<Whose> {
+    let saved = read_saved(record.saved.as_ref()?)?;
+    Some(Whose { account: saved.account.get(), session: saved.sign_out.as_ref().map(|note| note.session.get()), backend_id: saved.backend_id })
 }
 
 static VIEW: LazyLock<Mutex<View>> = LazyLock::new(|| Mutex::new(View { slots: vec![None; NOTE_SLOTS], ..View::default() }));
@@ -1171,10 +1207,25 @@ pub fn music_refused(count: u64, generation: u64) {
 // ---- the worker: doing what the machine says, in order -----------------------------------------
 
 fn worker(paths: config::Paths, jobs: Receiver<Job>) {
-    while let Ok(job) = jobs.recv() {
+    loop {
+        let due = view().signed_out.as_ref().and_then(|out| out.due);
+        let job = match due {
+            None => jobs.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            // (Not put off by a list that is there already.)
+            Some(due) if due <= Instant::now() => Err(RecvTimeoutError::Timeout),
+            Some(due) => jobs.recv_timeout(due.saturating_duration_since(Instant::now())),
+        };
         if QUITTING.load(Ordering::SeqCst) {
             return;
         }
+        let job = match job {
+            Ok(job) => job,
+            Err(RecvTimeoutError::Timeout) => {
+                look_again(&paths);
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
         match job {
             Job::Start => {
                 // The start's own list, before any list given after it.
@@ -1691,7 +1742,13 @@ fn perform(paths: &config::Paths, batch: Batch) -> Done {
                 }
                 let forgotten = vault::forget(paths, SIGNED_IN);
                 if forgotten {
-                    view().record = SignedIn::default();
+                    {
+                        let mut view = view();
+                        if let Some(who) = whose(&view.record) {
+                            view.signed_out = Some(SignedOut { who, due: Some(Instant::now() + LOOK_AGAIN), looks: LOOKS, note_too: false });
+                        }
+                        view.record = SignedIn::default();
+                    }
                     on_window(epoch, move || {
                         *HANDED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
                         crate::journal::publish_account(None, false);
@@ -1702,7 +1759,7 @@ fn perform(paths: &config::Paths, batch: Batch) -> Done {
                 forgotten
             }
             Do::Keep(Keep::Note(kept_note)) => keep_note(paths, &kept_note),
-            Do::Forget(Forget::Note { backend_id, session }) => forget_note(paths, &backend_id, session),
+            Do::Forget(Forget::Note { backend_id, session }) => note_waits(&backend_id, session) || forget_note(paths, &backend_id, session),
             Do::Forget(Forget::UnreadableNote { index }) => {
                 // The view is locked to look and to note, never across Credential Manager's
                 // own work (W7c item 13): this worker alone changes it.
@@ -2099,7 +2156,13 @@ fn keep_saved(paths: &config::Paths, epoch: u64, saved: Saved, cause: &Cause) ->
         return false;
     }
     note(format_args!("kept session={} music={}", saved.session.is_some(), saved.music.is_some()));
-    view().record = record;
+    // Signed in anew: what was signed out before it is replaced, and not looked at again.
+    let before = {
+        let mut view = view();
+        view.record = record;
+        view.signed_out.take()
+    };
+    before.into_iter().for_each(|before| forget_waiting_note(paths, before));
     let recap = crate::journal::kept_recap_switch(paths, Some(&saved));
     on_window(epoch, move || crate::journal::publish_account(Some(&saved), recap));
     true
@@ -2133,6 +2196,42 @@ fn forget_note(paths: &config::Paths, backend_id: &str, session: u64) -> bool {
     view().slots[slot] = None;
     note(format_args!("sign-out note forgotten"));
     true
+}
+
+/// Whether the note of this session is to stay until the second look at its sign-in.
+fn note_waits(backend_id: &str, session: u64) -> bool {
+    let mut view = view();
+    let Some(out) = view.signed_out.as_mut().filter(|out| out.who.backend_id == backend_id && out.who.session == Some(session)) else { return false };
+    out.note_too = true;
+    true
+}
+
+/// The note of a sign-out that now holds, if core has said to forget it. (One that cannot be
+/// forgotten is told once more by the next start, and undoes no later sign-in.)
+fn forget_waiting_note(paths: &config::Paths, out: SignedOut) {
+    if let (true, Some(session)) = (out.note_too, out.who.session)
+        && !forget_note(paths, &out.who.backend_id, session)
+    {
+        note(format_args!("sign-out note could not be forgotten: the next start does"));
+    }
+}
+
+/// The look at a sign-in forgotten a moment ago, on the worker. (The view is locked to look and
+/// to note, never across Credential Manager's own work.)
+fn look_again(paths: &config::Paths) {
+    let Some(who) = view().signed_out.as_ref().map(|out| out.who.clone()) else { return };
+    // What does not read as anyone's is what is left of the one forgotten.
+    let ours = |text: &str| serde_json::from_str::<SignedIn>(text).ok().as_ref().and_then(whose).is_none_or(|there| there == who);
+    if vault::forget_again(paths, SIGNED_IN, ours) {
+        let out = view().signed_out.take();
+        out.into_iter().for_each(|out| forget_waiting_note(paths, out));
+        return;
+    }
+    note(format_args!("a sign-in forgotten was not found gone: forgotten again, and looked at again"));
+    if let Some(out) = view().signed_out.as_mut() {
+        out.looks -= 1;
+        out.due = (out.looks > 0).then(|| Instant::now() + LOOK_AGAIN);
+    }
 }
 
 // ---- asking ------------------------------------------------------------------------------------
