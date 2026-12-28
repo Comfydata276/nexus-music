@@ -2478,4 +2478,30 @@ mod flow_tests {
         drop(ctl);
         let _ = std::fs::remove_dir_all(&folder);
     }
+
+    /// BT2: song details omit implausible track numbers (> 9999, such as a date prefix on an
+    /// untagged file) just like songs with no track number, while keeping ordinary track and disc
+    /// numbers.
+    #[test]
+    fn song_details_omits_implausible_track_numbers_like_a_date_prefix() {
+        let _loop = crate::controller::test_loop::take();
+        let folder = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-details-track")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&folder));
+        let details = |disc: u32, track: u32| {
+            ctl.open_song_menu(Song { id: "s1".into(), title: "Snow".into(), disc_number: disc, track, ..Default::default() }, 0., 0.);
+            ctl.menu_activated("details");
+            let message = ctl.ui.global::<ui::Prompt>().get_message().to_string();
+            ctl.dismiss_prompt();
+            message.lines().find(|line| line.starts_with("Track:")).map(str::to_owned)
+        };
+        assert_eq!(details(1, 0), None);
+        assert_eq!(details(1, 20_241_224), None);
+        assert_eq!(details(2, 10_000), None);
+        assert_eq!(details(1, 7).as_deref(), Some("Track: 7"));
+        assert_eq!(details(2, 7).as_deref(), Some("Track: 7, disc 2"));
+        assert_eq!(details(1, 9999).as_deref(), Some("Track: 9999"));
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 }
