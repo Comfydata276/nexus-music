@@ -381,6 +381,10 @@ pub fn set_missing(why: Missing) {
 }
 
 pub fn set_current(index: Option<Index>) {
+    set_current_index(index.map(Arc::new));
+}
+
+pub fn set_current_index(index: Option<Arc<Index>>) {
     set_missing(Missing::Coming);
     if let Ok(mut current) = CURRENT.write() {
         if index.is_none() {
@@ -388,7 +392,7 @@ pub fn set_current(index: Option<Index>) {
                 *liked = None;
             }
         }
-        *current = index.map(Arc::new);
+        *current = index;
         NUMBER.fetch_add(1, Ordering::Relaxed);
     }
     if crate::nexus::lyrics_enabled() {

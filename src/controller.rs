@@ -13,7 +13,7 @@ use crate::diagnostics::{self, FaultPlace, FaultShape};
 use crate::audio::engine::Engine;
 use crate::audio::dsp::{EQ_BANDS, EQ_RANGE};
 use crate::config::{self, EQ_PRESETS, Paths, QUALITIES, Settings, VOLUME_LEVELS};
-use nexus_core::library::{Missing, Waits};
+use nexus_core::library::{Missing, Pace, Waits};
 use nexus_core::update::{Answered, CheckDecision, Downloaded};
 use crate::covers::Covers;
 use crate::jam_guest::aims::Asked;
@@ -578,6 +578,9 @@ struct Nav {
     index: usize,
     /// Bumped on every page change so late responses for an old page are dropped.
     generation: u64,
+    /// Names learned from clicks while there is no copy of the library yet, so Back and refresh
+    /// on a waiting performer's page keep their name instead of falling back to "Artist".
+    artist_names: HashMap<String, String>,
 }
 
 /// A cached page younger than this is shown as is. Older copies are still shown at once, and
@@ -789,8 +792,8 @@ pub struct Controller {
     /// For the look that reads what had to wait: so the last of what arrives is seen too, whatever
     /// else looks meanwhile.
     pub(crate) library_later: slint::Timer,
-    /// How many looks in a row ended with no copy of the library here.
-    library_misses: Cell<u32>,
+    /// How many looks in a row ended with no copy of the library here, and whether any look has.
+    library_misses: Cell<Pace>,
     /// Sharing with the person's other devices (see `sync`), and what is said in Account when
     /// this PC isn't sharing as it should.
     pub(crate) sharing: crate::sync::shared::Sharing,
@@ -996,7 +999,7 @@ impl Controller {
             lost_meanwhile: RefCell::new(None),
             library_reads: Cell::default(),
             library_later: slint::Timer::default(),
-            library_misses: Cell::new(0),
+            library_misses: Cell::default(),
             sharing: Default::default(),
             sync_note: RefCell::default(),
             queue_owner: Default::default(),
@@ -2403,6 +2406,8 @@ impl Controller {
         self.navigate(Route::Home);
         self.start_sync();
         self.library_reads.set(Default::default());
+        self.library_misses.set(Pace::default());
+        self.library_later.stop();
         self.load_library();
         self.library_timer.start(slint::TimerMode::Repeated, Duration::from_secs(5 * 60), || {
             with(|ctl| ctl.load_library());
@@ -2832,12 +2837,18 @@ impl Controller {
             let _ = std::fs::create_dir_all(&dir);
             let file = config::library_file(&dir);
             let mut renewed = false;
+            let mut disk = None;
             if crate::search::current().is_none() {
                 if let Some(library) = crate::search::Library::load(&file) {
-                    crate::search::set_current(Some(crate::search::Index::new(library)));
+                    let index = std::sync::Arc::new(crate::search::Index::new(library));
+                    let for_ui = index.clone();
+                    disk = Some(index);
                     renewed = true;
                     // S19j: the first copy after a start; the renewal below may take a while.
-                    post(|ctl| {
+                    post(move |ctl| {
+                        if ctl.turn.get() != turn { return; }
+                        ctl.nav.borrow_mut().artist_names.clear();
+                        crate::search::set_current_index(Some(for_ui));
                         ctl.draw_requests();
                         ctl.redraw_suggested();
                         crate::listening::candidates_changed(ctl);
@@ -2845,7 +2856,8 @@ impl Controller {
                     });
                 }
             }
-            let renew = || crate::search::renew(&client, crate::search::current().as_ref().map(|index| &index.library), anew, later, wrong);
+            let existing = disk.or_else(crate::search::current);
+            let renew = || crate::search::renew(&client, existing.as_ref().map(|index| &index.library), anew, later, wrong);
             let looked = if online { renew() } else { crate::search::Looked::Unsure };
             let put_off = matches!(looked, crate::search::Looked::Later);
             // What was found out of it, if anything: whether it was read.
@@ -2863,27 +2875,38 @@ impl Controller {
             let why = if matches!(looked, crate::search::Looked::Scanning) { Missing::Scanning } else { Missing::Failed };
             if let crate::search::Looked::New(library, _) = looked {
                 library.save(&file);
-                crate::search::set_current(Some(crate::search::Index::new(library)));
-                post(|ctl| {
+                let index = std::sync::Arc::new(crate::search::Index::new(library));
+                post(move |ctl| {
+                    if ctl.turn.get() != turn { return; }
+                    ctl.nav.borrow_mut().artist_names.clear();
+                    crate::search::set_current_index(Some(index));
                     crate::listening::candidates_changed(ctl);
                     ctl.fill_from_library();
                 });
                 renewed = true;
             }
-            if renewed && online {
-                // Which songs are liked, as of now.
-                if let Ok(found) = client.starred() {
-                    crate::search::set_liked(found.songs.into_iter().map(|song| song.id).collect());
-                }
-            }
+            let liked: Option<HashSet<String>> = (renewed && online)
+                .then(|| client.starred().ok().map(|found| found.songs.into_iter().map(|song| song.id).collect()))
+                .flatten();
             post(move |ctl| {
                 ctl.library_busy.set(false);
+                if ctl.turn.get() != turn {
+                    // Signed out (and perhaps back in) during this read: the new sign-in's look
+                    // was dropped while `library_busy` was set, so start it now.
+                    if ctl.client().is_some() {
+                        ctl.load_library();
+                    }
+                    return;
+                }
+                if let Some(liked) = liked {
+                    crate::search::set_liked(liked);
+                }
                 if let Some(read) = read {
                     let mut reads = ctl.library_reads.get();
                     reads.looked(now, read);
                     ctl.library_reads.set(reads);
                 }
-                if ctl.turn.get() == turn { ctl.library_missing(why); }
+                ctl.library_missing(why, online);
                 if renewed { ctl.new_songs_may_be_there(); }
                 ctl.downloads_after_library(current, &waited);
                 ctl.look_for_arrived_albums();
@@ -2899,18 +2922,24 @@ impl Controller {
     }
 
     /// A look is over. If there is still no copy of the library, the page that waits for one says
-    /// why, and it is looked at again by itself (core's `Missing`).
-    fn library_missing(self: &Rc<Self>, why: Missing) {
+    /// why, and it is looked at again by itself (core's `Missing` and `Pace`).
+    fn library_missing(self: &Rc<Self>, why: Missing, asked: bool) {
         if crate::search::current().is_some() {
-            if self.library_misses.replace(0) > 0 { self.library_later.stop(); }
+            let mut pace = self.library_misses.get();
+            if pace.missing() {
+                pace.clear();
+                self.library_misses.set(pace);
+                self.library_later.stop();
+            }
             return;
         }
         let why = if self.settings.borrow().offline { Missing::Offline } else { why };
         crate::search::set_missing(why);
         self.fill_from_library();
-        let before = self.library_misses.get();
-        self.library_misses.set(before.saturating_add(1));
-        match why.again_ms(before) {
+        let mut pace = self.library_misses.get();
+        let after = pace.missed(why, asked);
+        self.library_misses.set(pace);
+        match after {
             Some(after) => self.library_later.start(slint::TimerMode::SingleShot, Duration::from_millis(after), || {
                 with(|ctl| ctl.load_library());
             }),
@@ -2921,7 +2950,7 @@ impl Controller {
     /// The server can be asked again, or no longer: if the last look left no copy of the library
     /// here, it is looked at now.
     pub(crate) fn look_if_missing(self: &Rc<Self>) {
-        if self.library_misses.get() > 0 { self.load_library(); }
+        if self.library_misses.get().missing() { self.load_library(); }
     }
 
     /// The page on screen was made from this PC's copy of the library before there was one, or had
@@ -3270,7 +3299,9 @@ impl Controller {
         self.stop_sync();
         self.library_timer.stop();
         self.library_later.stop();
-        self.library_misses.set(0);
+        self.library_misses.set(Pace::default());
+        self.lost_meanwhile.take();
+        self.nav.borrow_mut().artist_names.clear();
         self.close_preview();
         crate::search::set_current(None);
         self.replace_client(None);
@@ -3764,6 +3795,24 @@ impl Controller {
             self.cached_page(&key).filter(|(age, data)| !data.offers_retry
                 && data.beyond.as_ref().is_none_or(|found| found.done && data.search_session_current() && (*age < FRESH_FOR || !found.of_search())))
         };
+        // A waiting artist page can keep the name already known from where the person clicked.
+        let artist_name = match &route {
+            Route::Artist(id) | Route::ArtistSongs(id) => {
+                let from_hint = hint.as_ref().map(|page| page.title.as_str()).filter(|name| !name.is_empty() && *name != "Artist");
+                if let Some(name) = from_hint {
+                    if crate::search::current().is_none() {
+                        let mut nav = self.nav.borrow_mut();
+                        if nav.artist_names.len() < 64 {
+                            nav.artist_names.insert(id.clone(), name.to_string());
+                        }
+                    }
+                    Some(name.to_string())
+                } else {
+                    self.nav.borrow().artist_names.get(id).cloned()
+                }
+            }
+            _ => None,
+        };
         // Something to draw immediately: a stored copy, or failing that the hint.
         let shown = match cached {
             Some((age, data)) => {
@@ -3815,7 +3864,7 @@ impl Controller {
             .then(|| self.downloads.borrow().songs())
             .unwrap_or_default();
         self.api_pool.spawn(move || {
-            let page = match pages::load_with_downloads(&client, &route, &downloads) {
+            let mut page = match pages::load_with_downloads(&client, &route, &downloads) {
                 Ok(page) => page,
                 Err(e) => {
                     let network = matches!(e, crate::subsonic::ApiError::Network(_));
@@ -3853,6 +3902,9 @@ impl Controller {
                     });
                 }
             };
+            if let Some(name) = artist_name {
+                pages::name_waiting_artist(&mut page, &name);
+            }
             if matches!(route, Route::Artist(_)) && page.local {
                 let busy = client.busy_for().is_some();
                 post(move |ctl| {
@@ -5498,6 +5550,10 @@ impl Controller {
                                 ..Default::default()
                             })
                         }
+                        (Route::Artist(id), _) if ctl.page.borrow().subtitle_route == format!("artist:{id}") => {
+                            let name = ctl.page.borrow().subtitle.clone();
+                            pages::hint(Kind::Artist, &name, "", "")
+                        }
                         _ => None,
                     };
                     ctl.navigate_with(route, hint);
@@ -6069,8 +6125,28 @@ impl Controller {
             }
             _ => String::new(),
         };
-        let hint = pages::hint(Kind::from_ui(card.kind), &card.title, &subtitle, &card.cover);
+        let title = if card.kind == ui::CardKind::Artist {
+            self.known_artist_name(&card.id, &card.title)
+        } else {
+            card.title.to_string()
+        };
+        let hint = pages::hint(Kind::from_ui(card.kind), &title, &subtitle, &card.cover);
         self.navigate_with(route, hint);
+    }
+
+    /// The name of artist `id` from a song currently on screen or in the queue, if one credits it,
+    /// else `fallback` (the card's title). On a song with several performers, the row's label
+    /// names all of them while clicking it opens the first (`Song::linked_artist`).
+    fn known_artist_name(&self, id: &str, fallback: &str) -> String {
+        let page = self.page.borrow();
+        let playback = self.playback.borrow();
+        let credit = page.songs.iter().chain(playback.current()).chain(playback.queue.iter())
+            .flat_map(|song| song.artists.iter().chain(&song.album_artists))
+            .find(|credit| credit.id == id && !credit.name.is_empty());
+        match credit {
+            Some(credit) => credit.name.clone(),
+            None => fallback.to_string(),
+        }
     }
 }
 
