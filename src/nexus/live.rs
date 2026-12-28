@@ -1007,12 +1007,21 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn cancellation_kills_and_reaps_an_unfinished_lookup() {
-        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let helpers = Helpers::new();
+        let (number, _pid, mut stdout) = helpers
+            .start(
+                || true,
+                || Command::new("sleep").arg("30").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn(),
+                |child| child.stdout.take(),
+            )
+            .unwrap();
         let cancel = Cancel::new(|| true);
         cancel.stop();
         let started = Instant::now();
-        assert_eq!(finish_lookup(&mut child, &cancel, now_ms() + 5_000).unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
-        assert!(!child.try_wait().unwrap().unwrap().success());
+        assert_eq!(finish_lookup(&helpers, number, &cancel, now_ms() + 5_000).unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+        assert_eq!(helpers.running_count(), 0);
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
         assert!(started.elapsed() < Duration::from_secs(1));
     }
 
