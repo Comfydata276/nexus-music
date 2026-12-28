@@ -46,6 +46,8 @@ struct Shelf {
     drops: bool,
     /// How often it was asked how its library is.
     looks: usize,
+    /// How often it was asked a live `search3` (no `songOffset`).
+    searches: usize,
     /// Whether a `search3` call has arrived and is waiting on `held`.
     in_search: bool,
 }
@@ -102,6 +104,22 @@ impl Rig {
             }
             "/rest/getIndexes" => fake::ok(stream, r#""indexes":{"lastModified":1}"#),
             "/rest/search3" => {
+                if !target.contains("&songOffset=") {
+                    let mut shelf = served.lock().unwrap();
+                    shelf.searches += 1;
+                    let query = target.split("query=").nth(1).unwrap_or("").split('&').next().unwrap_or("");
+                    let needle = query.replace('+', " ").replace("%20", " ").to_lowercase();
+                    let songs: Vec<Song> = if needle.is_empty() {
+                        Vec::new()
+                    } else {
+                        shelf.songs.iter().filter(|song| {
+                            song.title.to_lowercase().contains(&needle)
+                                || song.artist.to_lowercase().contains(&needle)
+                                || song.album.to_lowercase().contains(&needle)
+                        }).cloned().collect()
+                    };
+                    return fake::ok(stream, &format!(r#""searchResult3":{{"song":{}}}"#, serde_json::to_string(&songs).unwrap()));
+                }
                 let first = target.contains("&songOffset=0");
                 let holds = || {
                     let shelf = served.lock().unwrap();
@@ -829,4 +847,143 @@ fn an_offline_performers_page_made_from_downloads_is_replaced_when_the_server_re
     rig.ctl.load_library();
     rig.lets_go();
     assert_eq!((rig.rows(), rig.view().get_title().as_str(), rig.view().get_meta().as_str(), rig.view().get_about().as_str()), (2, "Birch", "2 songs", "From the coast."));
+}
+
+/// OL1 (a). A search page that found nothing in the current copy shows a newly arrived song as
+/// soon as a newer copy of the library is put in place.
+#[test]
+fn a_search_page_with_no_match_shows_a_newly_arrived_song_when_a_new_copy_comes() {
+    let rig = Rig::held("search-newly-come", 2);
+    rig.ctl.load_library();
+    rig.lets_go();
+    rig.ctl.navigate(Route::Search("Lantern".into()));
+    rig.events.rest(&rig.ctl);
+    assert_eq!(rig.rows(), 0);
+    assert!(rig.view().get_empty().contains("Lantern"));
+
+    rig.shelf.lock().unwrap().songs.push(Song { title: "Lantern".into(), ..song(99) });
+    rig.ctl.library_wanted();
+    rig.events.rest(&rig.ctl);
+    assert_eq!(rig.rows(), 1);
+    assert_eq!(rig.ctl.page.borrow().songs[0].title, "Lantern");
+    assert_eq!(rig.view().get_empty().as_str(), "");
+}
+
+/// OL1 (Enter on the same words). Submitting the same search words again looks them up in a newer
+/// copy of the library when one is in place.
+#[test]
+fn pressing_enter_on_the_same_search_words_looks_up_in_a_newer_copy() {
+    let rig = Rig::held("search-enter-same", 2);
+    rig.ctl.wire();
+    rig.ctl.load_library();
+    rig.lets_go();
+    rig.ctl.navigate(Route::Search("Lantern".into()));
+    rig.events.rest(&rig.ctl);
+    assert_eq!(rig.rows(), 0);
+
+    let arrived = Song { title: "Lantern".into(), ..song(99) };
+    crate::search::set_current(Some(crate::search::Index::new(crate::search::Library {
+        songs: vec![song(1), song(2), arrived],
+        ..Default::default()
+    })));
+    rig.ctl.ui.global::<ui::App>().invoke_search("Lantern".into());
+    rig.events.rest(&rig.ctl);
+    assert_eq!(rig.rows(), 1);
+    assert_eq!(rig.ctl.page.borrow().songs[0].title, "Lantern");
+    assert_eq!(rig.view().get_empty().as_str(), "");
+}
+
+/// OL1 (b). Before the first copy of the library arrives, a search asks the server (which forgives
+/// no typing mistakes). Once the copy arrives, the open search page looks its words up in the copy
+/// and shows the misspelt song.
+#[test]
+fn a_misspelt_search_before_the_first_copy_fills_once_the_copy_arrives() {
+    let rig = Rig::held("search-misspelt-first-copy", 2);
+    rig.shelf.lock().unwrap().songs.push(Song { title: "Lantern".into(), ..song(99) });
+    rig.ctl.load_library();
+    rig.wait_in_search();
+
+    rig.ctl.navigate(Route::Search("Lantrn".into()));
+    rig.until("server search finished", || !rig.view().get_loading() && rig.view().get_empty().contains("Lantrn"));
+    assert_eq!(rig.rows(), 0);
+    assert!(crate::search::current().is_none());
+    assert_eq!(rig.shelf.lock().unwrap().searches, 1, "server was asked once while there was no copy");
+
+    rig.lets_go();
+    assert_eq!(rig.rows(), 1);
+    assert_eq!(rig.ctl.page.borrow().songs[0].title, "Lantern");
+    assert_eq!(rig.view().get_empty().as_str(), "");
+    assert_eq!(rig.shelf.lock().unwrap().searches, 1, "filling from the copy does not ask the server again");
+}
+
+/// OL1 (c). Guard: the same copy again asks for nothing, and offers from beyond the library stay
+/// both on the same copy and when a newer copy brings a library match.
+#[test]
+fn the_same_copy_asks_for_nothing_and_offers_from_beyond_the_library_stay() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use crate::asks::scene::{Answer, Call};
+
+    let rig = Rig::held("search-guard-same-copy", 2);
+    rig.ctl.wire();
+    let finds = Arc::new(AtomicUsize::new(0));
+    let finds_for_server = finds.clone();
+    let _scene = crate::asks::scene::server(move |call| match call {
+        Call::Find { .. } => {
+            finds_for_server.fetch_add(1, Ordering::Relaxed);
+            Answer::Found {
+                looked: true,
+                songs: Vec::new(),
+                albums: vec![crate::asks::scene::album(9, "Harbour Moon")],
+                artists: Vec::new(),
+            }
+        }
+        Call::Mine { .. } => Answer::Mine { rows: Vec::new(), more: false },
+        other => panic!("unexpected asks call: {other:?}"),
+    });
+    rig.ctl.asking_changed();
+    rig.ctl.load_library();
+    rig.lets_go();
+
+    rig.ctl.navigate(Route::Search("Lantern".into()));
+    rig.events.rest(&rig.ctl);
+    let has_offer = || {
+        let want = crate::asks::scene::mbid(9);
+        rig.ctl.page.borrow().tail.iter().flat_map(|shelf| &shelf.cards).any(|card| card.id == want.as_str())
+    };
+    assert_eq!((rig.rows(), finds.load(Ordering::Relaxed), rig.shelf.lock().unwrap().searches), (0, 1, 0));
+    assert!(has_offer(), "offer from beyond the library is shown");
+
+    // Same copy again (periodic library check with no change, and Enter on the same words):
+    // asks for nothing and keeps scroll and offers intact.
+    rig.view().set_scroll_y(42.0);
+    rig.ctl.library_wanted();
+    rig.events.rest(&rig.ctl);
+    rig.ctl.ui.global::<ui::App>().invoke_search("Lantern".into());
+    rig.events.rest(&rig.ctl);
+    assert_eq!((rig.rows(), finds.load(Ordering::Relaxed), rig.shelf.lock().unwrap().searches), (0, 1, 0));
+    assert_eq!(rig.view().get_scroll_y(), 42.0);
+    assert!(has_offer());
+
+    // A newer copy with only an unrelated song does not redraw or ask beyond the library.
+    rig.shelf.lock().unwrap().songs.push(Song { title: "Anchor".into(), ..song(98) });
+    rig.ctl.library_wanted();
+    rig.events.rest(&rig.ctl);
+    assert_eq!((rig.rows(), finds.load(Ordering::Relaxed), rig.shelf.lock().unwrap().searches), (0, 1, 0));
+    assert_eq!(rig.view().get_scroll_y(), 42.0);
+    assert!(has_offer());
+
+    // A newer copy with the searched song shows its row while keeping offers from beyond.
+    rig.shelf.lock().unwrap().songs.push(Song { title: "Lantern".into(), ..song(99) });
+    rig.ctl.library_wanted();
+    rig.events.rest(&rig.ctl);
+    assert_eq!((rig.rows(), finds.load(Ordering::Relaxed), rig.shelf.lock().unwrap().searches), (1, 1, 0));
+    assert_eq!(rig.ctl.page.borrow().songs[0].title, "Lantern");
+    assert_eq!(rig.view().get_scroll_y(), 42.0);
+    assert!(has_offer(), "offers from beyond the library must stay when a library song arrives");
+
+    // And the same newer copy again asks for nothing.
+    rig.ctl.library_wanted();
+    rig.events.rest(&rig.ctl);
+    assert_eq!((rig.rows(), finds.load(Ordering::Relaxed), rig.shelf.lock().unwrap().searches), (1, 1, 0));
+    assert!(has_offer());
 }
