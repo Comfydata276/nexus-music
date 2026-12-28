@@ -491,6 +491,14 @@ impl Rig {
         match admin::read_reply::<listed::Answer>(status, &bytes).unwrap() { admin::Reply::Done(answer) => answer, admin::Reply::Refused(why) => panic!("{why:?}") }
     }
 
+    /// What the admin's page is answered, as JSON.
+    fn listed_json(&self, page: &SignedIn, call: listed::Call) -> Value {
+        let body = serde_json::to_vec(&listed::Asks { head: bench::head(page.restore), call }).unwrap();
+        let (status, bytes) = self.send(listed::PATH, 0, page, SessionKind::AdminPage, true, body);
+        assert_eq!(status, 200);
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
     /// The sound a ticket is for: the status, two of the headers, and what came.
     fn hear(&self, ticket: &str, range: Option<&str>) -> (u16, Option<String>, Option<String>, Vec<u8>) {
         let mut request = Request::get(asks::SOUND_PATH).header(asks::SOUND_HEADER, ticket);
@@ -2290,4 +2298,68 @@ fn a_held_file_whose_time_was_up_is_not_decided_any_more() {
     rig.world().away = true;
     assert_eq!(rig.call(1, Call::Keep { this: this.clone() }), Answer::Refused { reason: Refusal::Unreachable });
     assert_eq!(rig.call(1, Call::Listen { this }), Answer::Refused { reason: Refusal::Unreachable });
+}
+
+#[test]
+fn the_admins_list_shows_the_try_number_and_next_time_while_a_broken_download_is_tried_again() {
+    let mut rig = Rig::new("admin-retry");
+    let page = rig.page();
+    let retry_of = |rig: &Rig| {
+        rig.listed_json(&page, listed::Call::List { before: None, which: Which::All })["done"]["list"]["rows"][0]
+            .get("retry").cloned()
+    };
+    rig.ask(1, song("Isobar"));
+    assert_eq!(retry_of(&rig), None, "first ask has no retry");
+    rig.told();
+    assert_eq!(retry_of(&rig), None, "first run has no retry");
+    for (number, wait) in [(1, 2 * MINUTE), (2, 10 * MINUTE), (3, 60 * MINUTE)] {
+        rig.world().fail("Isobar", BROKE_OFF, true);
+        let at = (rig.asks.accounts.clock)();
+        rig.look();
+        assert_eq!(retry_of(&rig), Some(json!({"number": number, "of": 3, "next_ms": at + wait})), "waiting for try {number}");
+        rig.bench.advance(wait);
+        rig.told();
+        assert_eq!(retry_of(&rig), Some(json!({"number": number, "of": 3})), "running try {number}");
+    }
+    rig.world().fail("Isobar", BROKE_OFF, true);
+    rig.look();
+    assert_eq!(retry_of(&rig), None, "after the last try");
+
+    // After a server restart during a wait, next_ms survives in the data without inventing a count.
+    let mut rig = Rig::new("admin-retry-restart");
+    let page = rig.page();
+    rig.ask(1, song("Isobar"));
+    rig.told();
+    rig.world().fail("Isobar", BROKE_OFF, true);
+    let at = (rig.asks.accounts.clock)();
+    rig.look();
+    rig.asks = Asks::new(rig.bench.accounts.clone(), Some(ORIGIN.into()));
+    rig.router = rig.asks.router(Router::new());
+    let retry = rig.listed_json(&page, listed::Call::List { before: None, which: Which::All })["done"]["list"]["rows"][0]
+        .get("retry").cloned();
+    assert_eq!(retry, Some(json!({"next_ms": at + 2 * MINUTE})));
+}
+
+#[test]
+fn the_admins_list_shows_the_next_time_when_aurral_refuses_or_holds_a_request() {
+    let mut rig = Rig::new("admin-retry-refused");
+    let page = rig.page();
+    let retry_of = |rig: &Rig| {
+        rig.listed_json(&page, listed::Call::List { before: None, which: Which::All })["done"]["list"]["rows"][0]
+            .get("retry").cloned()
+    };
+    rig.world().refuse.push(("POST /api/library/downloads/track", 503, "{\"error\":\"busy\"}"));
+    rig.ask(1, song("Isobar"));
+    let at = (rig.asks.accounts.clock)();
+    rig.told();
+    assert_eq!(retry_of(&rig), Some(json!({"number": 1, "of": 3, "next_ms": at + MINUTE})));
+    rig.bench.advance(MINUTE);
+    rig.told();
+    assert_eq!(retry_of(&rig), None);
+
+    rig.world().refuse.push(("POST /api/library/downloads/track", 429, "{\"error\":\"slow down\"}"));
+    rig.ask(1, song("Marsh Bell"));
+    let at = (rig.asks.accounts.clock)();
+    rig.told();
+    assert_eq!(retry_of(&rig), Some(json!({"next_ms": at + 7_000})));
 }
