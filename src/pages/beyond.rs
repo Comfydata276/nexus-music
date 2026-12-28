@@ -280,7 +280,8 @@ pub(crate) fn mark(page: &mut PageData, known: &Known, index: Option<&Index>) {
         }
         if let (On::Album, Some(album)) = (beyond.on, beyond.albums.first()) {
             let mark = known.mark_album(album);
-            page.action = album.button(mark).unwrap_or_default();
+            let songs: Vec<Mark> = page.offers.iter().map(|offer| offer.mark).collect();
+            page.action = album.page_button(mark, &songs).unwrap_or_default();
             // (It came while the page was open: the page is read again for the rest, `came_since`.)
             page.meta = if mark == Mark::Here { FoundAlbum { have: true, ..album.clone() }.page_line() } else { album.page_line() };
         } else if beyond.on == On::Artist {
