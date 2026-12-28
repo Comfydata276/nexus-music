@@ -922,6 +922,182 @@ fn moving_on_in_the_same_queue_asks_each_upcoming_song_once() {
     assert_eq!(after_return, ["t1", "t2", "t3", "t4"]);
 }
 
+/// A server error for one song counts as asked and moves on to the songs behind it, rather than
+/// repeating every 4 s and holding up the rest of the queue.
+#[test]
+fn a_songs_server_error_does_not_repeat_or_hold_up_the_songs_behind_it() {
+    use crate::subsonic::fake;
+    let events = test_loop::take();
+    let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-lyrics-err")));
+    let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+    let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen = Arc::clone(&asked);
+    let address = fake::server(move |path, _, stream| {
+        if path.contains("getLyricsBySongId") {
+            let id = path.split(['?', '&']).find_map(|part| part.strip_prefix("id=")).unwrap_or_default().to_string();
+            seen.lock().unwrap().push(id.clone());
+            if id == "e1" {
+                return fake::failed(stream, 70);
+            }
+            return fake::ok(stream, r#""lyricsList":{}"#);
+        }
+        fake::ok(stream, "");
+    });
+    ctl.set_test_client(crate::subsonic::Client::new(&address, "walker", "made-up"));
+    {
+        let mut pb = ctl.playback.borrow_mut();
+        pb.queue = ["e0", "e1", "e2"].into_iter().map(song).collect();
+        pb.order = vec![0, 1, 2];
+        pb.cursor = 0;
+    }
+    ctl.fetch_lyrics_ahead();
+    events.rest(&ctl);
+    ctl.fetch_lyrics_ahead();
+    events.rest(&ctl);
+    events.finish();
+    ctl.release_test_window();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(*asked.lock().unwrap(), ["e0", "e1", "e2"]);
+}
+
+/// A rate limit (429) or gateway failure stops lyrics prefetch without marking the song as asked
+/// and waits at least 60 s (or the server's wait if longer), rather than repeating on the next
+/// tick; a new sign-in clears the wait.
+#[test]
+fn a_busy_or_gateway_failure_stops_lyrics_prefetch_and_waits() {
+    use crate::subsonic::fake;
+    use std::io::Write;
+    use std::sync::atomic::AtomicU8;
+    let events = test_loop::take();
+    let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-lyrics-wait")));
+    let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+    let mode = Arc::new(AtomicU8::new(0));
+    let mode_ref = Arc::clone(&mode);
+    let asked = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen = Arc::clone(&asked);
+    let address = fake::server(move |path, _, stream| {
+        if path.contains("getLyricsBySongId") {
+            let id = path.split(['?', '&']).find_map(|part| part.strip_prefix("id=")).unwrap_or_default().to_string();
+            seen.lock().unwrap().push(id);
+            match mode_ref.load(Ordering::Acquire) {
+                0 => {
+                    let _ = write!(stream, "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 780\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+                1 => {
+                    let _ = write!(stream, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+                _ => fake::ok(stream, r#""lyricsList":{}"#),
+            }
+            return;
+        }
+        fake::ok(stream, "");
+    });
+    let queue = |ids: &[&str]| {
+        let mut pb = ctl.playback.borrow_mut();
+        pb.queue = ids.iter().map(|id| song(id)).collect();
+        pb.order = (0..ids.len()).collect();
+        pb.cursor = 0;
+    };
+    let take_asked = || std::mem::take(&mut *asked.lock().unwrap());
+
+    // 429: stopped after one question, not asked again on the next call.
+    ctl.set_test_client(crate::subsonic::Client::new(&address, "walker", "made-up"));
+    queue(&["r0", "r1"]);
+    ctl.fetch_lyrics_ahead();
+    events.rest(&ctl);
+    ctl.fetch_lyrics_ahead();
+    events.rest(&ctl);
+    let after_429 = take_asked();
+
+    // 502 (no server Retry-After): still waits 60 s; sign-in reset clears the wait.
+    ctl.set_test_client(crate::subsonic::Client::new(&address, "walker", "made-up"));
+    ctl.reset_lyrics_ahead();
+    mode.store(1, Ordering::Release);
+    queue(&["g0", "g1"]);
+    ctl.fetch_lyrics_ahead();
+    events.rest(&ctl);
+    ctl.fetch_lyrics_ahead();
+    events.rest(&ctl);
+    let after_502 = take_asked();
+
+    mode.store(2, Ordering::Release);
+    ctl.reset_lyrics_ahead();
+    ctl.fetch_lyrics_ahead();
+    events.rest(&ctl);
+    let after_reset = take_asked();
+
+    events.finish();
+    ctl.release_test_window();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(after_429, ["r0"]);
+    assert_eq!(after_502, ["g0"]);
+    assert_eq!(after_reset, ["g0", "g1"]);
+}
+
+/// Losing the server stops an in-flight lyrics prefetch before its next song, and coming back
+/// online asks the remaining unasked songs without repeating the one that finished.
+#[test]
+fn a_lost_server_stops_lyrics_prefetch_and_coming_back_asks_again() {
+    use crate::subsonic::fake;
+    let events = test_loop::take();
+    let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-lyrics-unreach")));
+    let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+    let hold = Arc::new(AtomicBool::new(true));
+    let holding = Arc::clone(&hold);
+    let (let_go, held) = std::sync::mpsc::channel::<()>();
+    let held = std::sync::Mutex::new(held);
+    let (asked, asks) = std::sync::mpsc::channel::<String>();
+    let asked = std::sync::Mutex::new(asked);
+    let address = fake::server(move |path, _, stream| {
+        if path.contains("getLyricsBySongId") {
+            let id = path.split(['?', '&']).find_map(|part| part.strip_prefix("id=")).unwrap_or_default().to_string();
+            let hold = holding.load(Ordering::Acquire);
+            let _ = asked.lock().unwrap().send(id);
+            if hold {
+                let _ = held.lock().unwrap().recv();
+            }
+            return fake::ok(stream, r#""lyricsList":{}"#);
+        }
+        fake::ok(stream, "");
+    });
+    ctl.set_test_client(crate::subsonic::Client::new(&address, "walker", "made-up"));
+    {
+        let mut pb = ctl.playback.borrow_mut();
+        pb.queue = ["u0", "u1", "u2"].into_iter().map(song).collect();
+        pb.order = vec![0, 1, 2];
+        pb.cursor = 0;
+    }
+    let next = || asks.recv_timeout(Duration::from_secs(10)).expect("asked for");
+    let drain = || {
+        let mut got = Vec::new();
+        while let Ok(id) = asks.try_recv() { got.push(id); }
+        got
+    };
+
+    ctl.fetch_lyrics_ahead();
+    assert_eq!(next(), "u0");
+    ctl.set_unreachable(true);
+    hold.store(false, Ordering::Release);
+    let_go.send(()).unwrap();
+    events.rest(&ctl);
+    let while_away = drain();
+
+    ctl.set_unreachable(false);
+    ctl.fetch_lyrics_ahead();
+    events.rest(&ctl);
+    let back_online = drain();
+
+    drop(let_go);
+    events.finish();
+    ctl.release_test_window();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(while_away, Vec::<String>::new());
+    assert_eq!(back_online, ["u1", "u2"]);
+}
+
 /// Aurral says "ok", and none, of a song without lyrics; and just the same of one that has left the
 /// library, and of one it has but couldn't look up just then. The lyrics kept here stay.
 #[test]
