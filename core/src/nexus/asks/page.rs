@@ -1,6 +1,6 @@
 //! The Requests page, as it is known at the moment.
 
-use super::{Known, Refusal, Row, State, Trouble};
+use super::{Known, Own, Refusal, Row, State, Trouble};
 use serde::Serialize;
 
 /// How many of what has arrived are listed before "Show all".
@@ -59,6 +59,16 @@ pub struct Shown<'a> {
 impl Known {
     /// `now_ms`: the time of day. `all`: somebody pressed "Show all" under what has arrived.
     pub fn page(&self, now_ms: u64, all: bool) -> Page<'_> {
+        self.page_with(now_ms, all, None)
+    }
+
+    /// Like [`Known::page`], checking arrived albums with a known total against `own` so a
+    /// locally short album says how many songs are on this PC and keeps `here = false`.
+    pub fn page_in(&self, now_ms: u64, all: bool, own: &dyn Own) -> Page<'_> {
+        self.page_with(now_ms, all, Some(own))
+    }
+
+    fn page_with(&self, now_ms: u64, all: bool, own: Option<&dyn Own>) -> Page<'_> {
         let parts = self.parts(now_ms);
         let listed = if all { parts.arrived.len() } else { ARRIVED_LISTED.min(parts.arrived.len()) };
         let sections = [
@@ -67,7 +77,7 @@ impl Known {
             (Part::CouldNotGet, format!("Couldn't get ({})", parts.missing.len()), &parts.missing[..]),
         ];
         let sections: Vec<Section<'_>> = sections.into_iter().filter(|(_, _, rows)| !rows.is_empty())
-            .map(|(part, title, rows)| Section { part, title, rows: rows.iter().map(|row| self.shown(row)).collect() }).collect();
+            .map(|(part, title, rows)| Section { part, title, rows: rows.iter().map(|row| self.shown(row, own)).collect() }).collect();
         let words = match self.trouble() {
             Some(Trouble::Refused { reason: reason @ (Refusal::SwitchedOff | Refusal::NotSetUp) }) => Some(reason.sentence()),
             Some(_) => Some(RETRYING),
@@ -77,16 +87,24 @@ impl Known {
         Page { opening: words.is_none() && sections.is_empty(), more_arrived: listed < parts.arrived.len(), sections, words }
     }
 
-    fn shown<'a>(&self, row: &'a Row) -> Shown<'a> {
+    fn shown<'a>(&self, row: &'a Row, own: Option<&dyn Own>) -> Shown<'a> {
         let still = !self.changing(row.row);
         let updating = row.state == State::Here && self.album_updating(row.row);
+        let short = (!updating).then(|| own.and_then(|own| row.short_line(own))).flatten();
+        let line = if updating {
+            UPDATING_LIBRARY.to_owned()
+        } else if let Some(short) = &short {
+            short.clone()
+        } else {
+            row.line()
+        };
         Shown {
             row,
-            line: if updating { UPDATING_LIBRARY.to_owned() } else { row.line() },
+            line,
             may_take_back: row.may_take_back && still,
             may_try_again: row.retryable() && still,
             may_decide: row.may_decide && still,
-            here: row.state == State::Here && !updating,
+            here: row.state == State::Here && !updating && short.is_none(),
         }
     }
 }
