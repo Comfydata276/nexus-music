@@ -29,6 +29,8 @@ struct Shelf {
     scanning: bool,
     /// It fails to hand its library out.
     broken: bool,
+    /// It has no good answer to anything.
+    away: bool,
     /// How often it was asked how its library is.
     looks: usize,
 }
@@ -72,6 +74,7 @@ impl Rig {
         let shelf = Arc::new(Mutex::new(Shelf { songs: (1..=songs).map(song).collect(), held: true, ..Default::default() }));
         let served = shelf.clone();
         let address = fake::server(move |target, _, stream| match target.split('?').next().unwrap() {
+            _ if served.lock().unwrap().away => fake::failed(stream, 0),
             "/rest/getScanStatus" => {
                 let mut shelf = served.lock().unwrap();
                 shelf.looks += 1;
@@ -389,4 +392,38 @@ fn in_offline_mode_a_page_without_a_copy_says_what_it_waits_for() {
     rig.ctl.set_offline_mode(false);
     rig.until("the library came", || rig.rows() == 13);
     rig.events.rest(&rig.ctl);
+}
+
+/// Offline mode is off again, and the reading takes its time: the page says that it is on its way, on
+/// a page that isn't made again for it too (a mix).
+#[test]
+fn offline_mode_switched_off_the_page_says_that_the_library_is_being_fetched() {
+    let rig = Rig::held("first-copy-online", 15);
+    rig.ctl.set_offline_mode(true);
+    assert_eq!(rig.looks_in_vain(), None);
+    rig.ctl.navigate(Route::Mix("genre:Shanty".into()));
+    rig.events.rest(&rig.ctl);
+    rig.says(OFFLINE);
+    rig.ctl.set_offline_mode(false);
+    rig.says(WAITING);
+    assert!(rig.ctl.library_busy.get(), "it is being read");
+    rig.lets_go();
+    assert_eq!((rig.rows(), rig.view().get_title().as_str()), (15, "Shanty mix"));
+}
+
+/// FM5b. Offline mode is off again, and the server isn't there: the page says so, and names Offline
+/// mode no longer. It is tried again soon.
+#[test]
+fn offline_mode_switched_off_with_the_server_away_the_page_says_it_could_not_be_fetched() {
+    let rig = Rig::held("first-copy-away", 13);
+    rig.ctl.set_offline_mode(true);
+    assert_eq!(rig.looks_in_vain(), None);
+    rig.ctl.navigate(Route::Songs);
+    rig.events.rest(&rig.ctl);
+    rig.says(OFFLINE);
+    rig.shelf.lock().unwrap().away = true;
+    rig.ctl.set_offline_mode(false);
+    rig.events.rest(&rig.ctl);
+    rig.says(FAILED);
+    assert!(rig.ctl.library_later.running());
 }

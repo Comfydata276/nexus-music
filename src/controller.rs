@@ -2928,7 +2928,7 @@ impl Controller {
     /// nothing from it: it is made again once another copy is here, once for each (core's `Waits`).
     /// A page with songs on it is left as it is. (Not `refresh_page`: that empties the search box,
     /// in which somebody may be typing.)
-    fn fill_from_library(self: &Rc<Self>) {
+    pub(crate) fn fill_from_library(self: &Rc<Self>) {
         let Some(route) = self.current_route() else { return };
         // (While the page just opened is still coming, what is drawn is the one before it.)
         if self.asking.drawn.borrow().as_ref() != Some(&route) { return; }
