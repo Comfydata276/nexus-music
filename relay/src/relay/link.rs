@@ -590,6 +590,8 @@ pub struct Totals {
     pub writing: usize,
     /// Connections waiting for a thread.
     pub waiting: usize,
+    /// Connections currently being served by a worker thread (past `waiting.fetch_sub`).
+    pub active: usize,
     /// Connections to the route, whatever each is doing.
     pub open: usize,
 }
@@ -606,6 +608,8 @@ pub struct Link {
     jobs: Mutex<VecDeque<Job>>,
     wake: Condvar,
     waiting: AtomicUsize,
+    #[cfg(test)]
+    active: AtomicUsize,
     writing: Arc<AtomicUsize>,
     open: Arc<AtomicUsize>,
     /// Every byte of every reply the route has written, for the tests to set beside what
@@ -714,6 +718,7 @@ impl Link {
             held: places().filter(|place| place.poll.is_some()).count(),
             writing: self.writing.load(Ordering::SeqCst),
             waiting: self.waiting.load(Ordering::SeqCst),
+            active: self.active.load(Ordering::SeqCst),
             open: self.open.load(Ordering::SeqCst),
         }
     }
@@ -762,6 +767,19 @@ pub fn listen(relay: Arc<Relay>, address: &str) -> std::io::Result<SocketAddr> {
                     Job::Write(answer) => relay.link.write(answer, limits),
                     Job::Call(conn) => {
                         relay.link.waiting.fetch_sub(1, Ordering::SeqCst);
+                        #[cfg(test)]
+                        struct Active<'a>(&'a AtomicUsize);
+                        #[cfg(test)]
+                        impl Drop for Active<'_> {
+                            fn drop(&mut self) {
+                                self.0.fetch_sub(1, Ordering::SeqCst);
+                            }
+                        }
+                        #[cfg(test)]
+                        let _active = {
+                            relay.link.active.fetch_add(1, Ordering::SeqCst);
+                            Active(&relay.link.active)
+                        };
                         let mut out = Vec::new();
                         call(&relay, conn, &mut out);
                         for answer in out {

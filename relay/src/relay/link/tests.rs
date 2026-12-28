@@ -866,25 +866,52 @@ fn the_route_saturated_costs_a_jam_nothing() {
         config.link.sends = (1000.0, 1000.0);
         config.link.sends_per_address = 10000.0;
     });
+    let began = Instant::now();
     let (pc, phone) = (enter(to, ROOM, PC), enter(to, ROOM, PHONE));
     let key = format!("Bearer {KEY}");
     // Every thread of the route waiting on a body that is not coming; its queue full of
     // more of the same; connections past that turned away; and a device that asked for a
     // great deal and reads none of it.
     let stalled = format!("POST /api/link/{ROOM}/send HTTP/1.1\r\nHost: relay\r\nContent-Length: 290000\r\nAuthorization: {key}\r\nX-Nexus-Link: {pc}\r\n\r\n{{\"to\":");
-    let leaning: Vec<TcpStream> = (0..120).filter_map(|_| {
-        let mut stream = TcpStream::connect(to).ok()?;
-        let _ = stream.write_all(stalled.as_bytes());
-        Some(stream)
+    // Stage 1: fill all 6 worker threads first and wait until every worker has popped its job
+    // (decremented `waiting` to 0 and incremented `active` to 6) before filling the queue.
+    let mut leaning: Vec<TcpStream> = (0..6).map(|_| {
+        let mut stream = TcpStream::connect(to).unwrap();
+        stream.write_all(stalled.as_bytes()).unwrap();
+        stream
     }).collect();
     until(|| {
         let totals = relay.link.totals();
-        (totals.waiting, totals.open) == (64, 70)
+        (totals.active, totals.waiting) == (6, 0)
     });
     let totals = relay.link.totals();
-    // (Six being read, sixty-four waiting, the rest told the relay is busy; one of those
-    // may be on its way out at the moment of counting.)
-    assert!(totals.waiting == 64 && (70..=72).contains(&totals.open), "{totals:?}");
+    assert_eq!((totals.active, totals.waiting, totals.open), (6, 0, 6), "{totals:?}");
+    // Stage 2: fill all 64 queue slots with no excess connections racing in `take()`.
+    leaning.extend((0..64).map(|_| {
+        let mut stream = TcpStream::connect(to).unwrap();
+        stream.write_all(stalled.as_bytes()).unwrap();
+        stream
+    }));
+    until(|| {
+        let totals = relay.link.totals();
+        (totals.active, totals.waiting, totals.open) == (6, 64, 70)
+    });
+    let totals = relay.link.totals();
+    assert_eq!((totals.active, totals.waiting, totals.open), (6, 64, 70), "{totals:?}");
+    // Connections past the full queue are turned away unread with 503, leaving (6, 64, 70) intact.
+    for _ in 0..50 {
+        let mut stream = TcpStream::connect(to).unwrap();
+        let _ = stream.write_all(stalled.as_bytes());
+        let mut answer = Vec::new();
+        let _ = stream.read_to_end(&mut answer);
+        assert!(answer.is_empty() || answer.starts_with(b"HTTP/1.1 503 "), "{}", String::from_utf8_lossy(&answer));
+    }
+    until(|| {
+        let totals = relay.link.totals();
+        (totals.active, totals.waiting, totals.open) == (6, 64, 70)
+    });
+    let totals = relay.link.totals();
+    assert_eq!((totals.active, totals.waiting, totals.open), (6, 64, 70), "{totals:?}");
     // A jam, meanwhile: started, joined, shown, asked of, answered, and watched.
     let timed = |method: &str, path: &str, bearer: &str, body: Value| {
         let began = Instant::now();
@@ -917,7 +944,52 @@ fn the_route_saturated_costs_a_jam_nothing() {
         timed("POST", &format!("/api/host/{jam}/end"), &secret, json!({}));
     }
     // The devices themselves are another matter: the route is full, and says so.
-    assert_eq!(poll(to, ROOM, &phone, 0, 0).0, 503);
+    let before_poll = relay.link.totals();
+    assert_eq!((before_poll.active, before_poll.waiting, before_poll.open), (6, 64, 70), "route must still be saturated after jams ({:?})", began.elapsed());
+    let (status, body) = poll(to, ROOM, &phone, 0, 0);
+    assert_eq!(status, 503, "poll after {:?}, totals={:?}, body={body}", began.elapsed(), relay.link.totals());
+    drop(leaning);
+}
+
+/// Reproduces the RELAY-SATURATED failure mechanism on purpose: if one queue slot is left free
+/// while stalled `send` calls hold the route past `idle_after`, `poll` is admitted behind them
+/// instead of getting 503, the sweeper removes the idle room, and `poll` receives 404.
+#[test]
+fn a_poll_admitted_into_a_not_quite_full_stalled_queue_gets_404_after_idle_after() {
+    let (to, relay) = relay(|config| {
+        config.link.threads = 1;
+        config.link.queue = 3;
+        config.link.head_wait = Duration::from_millis(300);
+        config.link.body_wait = Duration::from_millis(300);
+        config.idle_after = Duration::from_millis(350);
+    });
+    let (pc, phone) = (enter(to, ROOM, PC), enter(to, ROOM, PHONE));
+    let key = format!("Bearer {KEY}");
+    let stalled = format!("POST /api/link/{ROOM}/send HTTP/1.1\r\nHost: relay\r\nContent-Length: 290000\r\nAuthorization: {key}\r\nX-Nexus-Link: {pc}\r\n\r\n{{\"to\":");
+    // 1 active worker + 2 queued (leaving 1 of 3 queue slots free, as when a tardy worker
+    // decremented `waiting` after a burst ended).
+    let mut leaning = vec![{
+        let mut stream = TcpStream::connect(to).unwrap();
+        stream.write_all(stalled.as_bytes()).unwrap();
+        stream
+    }];
+    until(|| {
+        let totals = relay.link.totals();
+        (totals.active, totals.waiting) == (1, 0)
+    });
+    leaning.extend((0..2).map(|_| {
+        let mut stream = TcpStream::connect(to).unwrap();
+        stream.write_all(stalled.as_bytes()).unwrap();
+        stream
+    }));
+    until(|| {
+        let totals = relay.link.totals();
+        (totals.active, totals.waiting, totals.open) == (1, 2, 3)
+    });
+    // `poll` enters slot 3/3 instead of getting 503; after 3 * 300 ms (> 350 ms idle_after)
+    // `sweep()` has removed the room, so `poll` receives 404 "Enter the room first.".
+    let (status, body) = poll(to, ROOM, &phone, 0, 0);
+    assert_eq!(status, 404, "{body}");
     drop(leaning);
 }
 
