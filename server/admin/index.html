@@ -792,6 +792,8 @@ dialog .choice { border-color: #ffffff24; }
         <details id="request-history">
           <summary>Show who asked for what</summary>
           <label class="choice"><input id="request-history-open" type="checkbox" autocomplete="off"><span>Only what isn’t finished</span></label>
+          <div class="actions"><button id="request-history-refresh" type="button">Refresh</button></div>
+          <p id="request-history-read" class="note" role="status"></p>
           <ul id="request-history-list" class="rows"></ul>
           <p id="request-history-status" class="note" role="status"></p>
           <p class="error" id="request-history-error" role="alert"></p>
@@ -3509,7 +3511,7 @@ dialog .choice { border-color: #ffffff24; }
     not_found: "Aurral may look again later.", source_failed: "Aurral has nowhere to download from. Check its download sources.",
     interrupted: "The download didn’t come through.",
     needs_review: "Aurral isn’t sure of the file it found. You can hear it on Aurral’s own page.",
-    not_allowed: "Aurral doesn’t let this person ask for it. Check their account in Aurral.",
+    not_allowed: "Requests weren’t allowed. Check this person’s permission here first, then their Aurral account.",
     unclear: "Aurral couldn’t tell which one is meant.", unreachable: "Aurral hasn’t answered yet. This server asks again.",
     gone: "Aurral no longer knows of it.", not_taken: "Aurral couldn’t take it. Nobody is looking for it until somebody tries again.",
   };
@@ -3538,18 +3540,35 @@ dialog .choice { border-color: #ffffff24; }
     const held = asked.held ?? [];
     if (!Array.isArray(held) || held.length > 50 || held.some(file => typeof file?.held !== "string" || !/^[\w-]{1,128}$/.test(file.held) ||
         !isU64(file.found_ms) || !words(file.title) || !Array.isArray(file.doubts ?? []))) throw new Error();
-    return { name: row.name, album: Boolean(asked.what.album), title: what.title, artist: what.artist, ...asked, held };
+    const retry = row.retry ?? null;
+    if (retry !== null) {
+      if (typeof retry !== "object" || Array.isArray(retry)) throw new Error();
+      const hasNum = retry.number != null;
+      const hasOf = retry.of != null;
+      const hasNext = retry.next_ms != null;
+      if ((!hasNum && !hasNext) || hasNum !== hasOf) throw new Error();
+      if (hasNum && (!isU64(retry.number) || !isU64(retry.of) || retry.number === 0n || retry.number > retry.of)) throw new Error();
+      if (hasNext && (!isU64(retry.next_ms) || retry.next_ms === 0n || retry.next_ms > 8640000000000000n)) throw new Error();
+    }
+    return { name: row.name, album: Boolean(asked.what.album), title: what.title, artist: what.artist, ...asked, held, retry };
   }
+
+  const isOpenRequest = state => !["here", "failed", "part", "taken_back"].includes(state);
 
   function drawRequest(item, row) {
     const [state, look] = Object.hasOwn(requestStates, row.state) ? requestStates[row.state] : requestStates.waiting;
     const songs = row.album && row.of > 0n && row.state !== "here" ? " " + row.here + " of " + row.of + " songs are here." : "";
     const why = Object.hasOwn(requestReasons, row.why ?? "") ? " " + requestReasons[row.why] : "";
     const again = row.state === "asked" && row.why === "interrupted" ? " This server tries it again by itself." : "";
+    const when = row.retry?.next_ms != null ? requestDate.format(Number(row.retry.next_ms)) : null;
+    const retry = !row.retry ? ""
+      : when && row.retry.number != null ? " Next try (" + row.retry.number + " of " + row.retry.of + ") at " + when + "."
+      : when ? " Next try at " + when + "."
+      : row.retry.number != null ? " Trying again (" + row.retry.number + " of " + row.retry.of + ")." : "";
     const said = element("div", "said",
       element("p", "title", outside(row.title), " by ", outside(row.artist)),
       element("p", "", (row.album ? "Album" : "Song") + ", asked for by ", outside(row.name), " on ", outside(requestDate.format(Number(row.asked_ms))), "."),
-      element("p", look === "warn" ? "warn" : "", state + "." + songs + why + again));
+      element("p", look === "warn" ? "warn" : "", state + "." + songs + why + again + retry));
     const buttons = [];
     const act = (label, title, key, call) => {
       const button = keyedButton("request:" + row.row + ":" + key, label, () => void changeRequest(item, row, call, buttons));
@@ -3579,14 +3598,25 @@ dialog .choice { border-color: #ffffff24; }
 
   async function changeRequest(item, row, call, buttons) {
     const current = session;
+    const generation = requestHistoryPage.generation;
     const error = byId("request-history-error");
     if (!current) return;
     writeText(error, "");
     for (const button of buttons) button.disabled = true;
     try {
       const result = await readAdmin(current, "/nexus/api/admin/asks", { call }, 256 * 1024);
-      if (session !== current) return;
-      if (result.row) return drawRequest(item, checkedRequest(result.row));
+      if (session !== current || generation !== requestHistoryPage.generation) return;
+      if (result.row) {
+        const next = checkedRequest(result.row);
+        if (byId("request-history-open").checked && !isOpenRequest(next.state)) {
+          item.remove();
+          if (!requestHistoryPage.list.children.length && requestHistoryPage.more.hidden) {
+            writeText(requestHistoryPage.status, "Nothing is being looked for now.");
+          }
+          return;
+        }
+        return drawRequest(item, next);
+      }
       writeText(error, Object.hasOwn(requestRefusals, result.not ?? "") ? requestRefusals[result.not] : "That didn’t work. Reload the list to see how it stands.");
       if (result.not === "not_now" || result.not === "no_such_row") {
         resetPage(requestHistoryPage);
@@ -3594,7 +3624,7 @@ dialog .choice { border-color: #ffffff24; }
         return;
       }
     } catch (failed) {
-      if (session !== current) return;
+      if (session !== current || generation !== requestHistoryPage.generation) return;
       writeText(error, failed.reason === "busy" ? failed.message : "Couldn’t confirm that. Reload the list to see how it stands.");
     }
     drawRequest(item, row);
@@ -3608,7 +3638,9 @@ dialog .choice { border-color: #ffffff24; }
     const active = () => current === session && generation === pager.generation;
     const before = pager.after;
     const open = byId("request-history-open").checked;
+    const refresh = byId("request-history-refresh");
     pager.more.disabled = true;
+    refresh.disabled = true;
     writeText(pager.status, "Loading…");
     try {
       const result = await readAdmin(current, "/nexus/api/admin/asks", { call: { list: { before, which: open ? "open" : "all" } } }, 1024 * 1024);
@@ -3625,6 +3657,7 @@ dialog .choice { border-color: #ffffff24; }
       pager.after = last;
       pager.more.hidden = !result.list.more;
       writeText(pager.more, "Older requests");
+      if (before === null) writeText(byId("request-history-read"), "Snapshot read " + requestDate.format(Date.now()) + ".");
       writeText(pager.status, pager.list.children.length ? "" : open ? "Nothing is being looked for now." : "No music requests yet.");
     } catch (error) {
       if (!active()) return;
@@ -3632,15 +3665,21 @@ dialog .choice { border-color: #ffffff24; }
       writeText(pager.more, "Try again");
       pager.more.hidden = false;
     } finally {
-      if (active()) pager.more.disabled = false;
+      if (active()) {
+        pager.more.disabled = false;
+        refresh.disabled = false;
+      }
     }
   }
 
-  byId("request-history-open").addEventListener("change", () => {
+  function reloadRequestHistory() {
     resetPage(requestHistoryPage);
     writeText(byId("request-history-error"), "");
     void loadRequestHistory();
-  });
+  }
+
+  byId("request-history-open").addEventListener("change", reloadRequestHistory);
+  byId("request-history-refresh").addEventListener("click", reloadRequestHistory);
   requestHistory.addEventListener("toggle", () => {
     resetPage(requestHistoryPage);
     if (requestHistory.open) void loadRequestHistory();
@@ -3878,6 +3917,10 @@ dialog .choice { border-color: #ffffff24; }
       for (const home of deviceHomes.values()) {
         home.replaceChildren(element("li", "note", "Not signed in on any device."));
       }
+    }
+    if (pager === requestHistoryPage) {
+      writeText(byId("request-history-read"), "");
+      byId("request-history-refresh").disabled = false;
     }
     pager.generation++;
     pager.list?.replaceChildren();
