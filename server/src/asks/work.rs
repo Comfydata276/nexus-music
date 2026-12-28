@@ -20,7 +20,8 @@ use crate::store::keeper::Keeper;
 
 const MINUTE: u64 = 60_000;
 const HOUR: u64 = 60 * MINUTE;
-/// Looks at Aurral: while somebody has Requests open, while anything is on its way, and else.
+/// Looks at Aurral: while somebody has Requests open, while anything is on its way, and else. One
+/// that failed is looked at when its time has come, and not at the last of these.
 const LOOK_WATCHED: Duration = Duration::from_secs(10);
 const LOOK_OFTEN: Duration = Duration::from_secs(60);
 const LOOK_SELDOM: Duration = Duration::from_secs(60 * 60);
@@ -491,19 +492,21 @@ impl Asks {
             Ok(Some((row, cancel)))
         }).await?.ok_or(Refusal::NoSuchRow)?;
         if !row.state.may_take_back() { return Err(Refusal::NotNow); }
-        self.shared.start_anew(id);
         let stopped = self.cancel(&cancel, by).await;
         // It is no news that nothing was being fetched for a row that had failed.
         if !stopped.map_err(refused)? && row.under_way() {
             self.shared.look.notify_one();
             return Err(Refusal::NotNow);
         }
-        self.write(move |tx, now| {
+        let off = self.write(move |tx, now| {
             // A look may have written another state meanwhile: whichever it is, it is taken back.
             let row = rows::one(tx, id)?.unwrap_or(row);
             let done = row.state.may_take_back() && rows::step(tx, id, row.state, State::TakenBack, None, now)?;
             Ok((rows::one(tx, id)?.filter(|_| done), done))
-        }).await?.ok_or(Refusal::NotNow)
+        }).await?.ok_or(Refusal::NotNow)?;
+        // Not before: a row that could not be taken off goes on as it was.
+        self.shared.start_anew(id);
+        Ok(off)
     }
 
     /// One look at how everything is doing, for everybody.
@@ -530,7 +533,10 @@ impl Asks {
     pub(super) async fn rest(&self, pace: Pace) -> Duration {
         match pace {
             Pace::Often | Pace::Steady => LOOK_OFTEN,
-            Pace::Seldom | Pace::Never => LOOK_SELDOM,
+            Pace::Seldom | Pace::Never => {
+                let next = self.read(|db, now| Ok(rows::still_at(db)?.map(|at| at.saturating_sub(now)))).await.ok().flatten();
+                next.map_or(LOOK_SELDOM, |wait| Duration::from_millis(wait).clamp(LOOK_OFTEN, LOOK_SELDOM))
+            }
         }
     }
 
