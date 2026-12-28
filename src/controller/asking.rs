@@ -20,6 +20,9 @@ use crate::pages::{self, Kind, PageData};
 use crate::pages::beyond::{self, InVain};
 use crate::ui;
 
+/// Said when "+" or "Request all" is pressed on a page drawn under an older Requests connection.
+const PAGE_OUT_OF_DATE: &str = "This page was out of date. Try again in a moment.";
+
 /// The clock that core's looks go by: it only goes on.
 pub(super) fn clock() -> u64 {
     static START: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -715,6 +718,8 @@ impl Controller {
                     return self.toast(crate::requests::status_text());
                 }
                 if connection != now {
+                    self.toast(PAGE_OUT_OF_DATE);
+                    self.refresh_page();
                     return;
                 }
                 self.ask_for(what);
@@ -1005,7 +1010,14 @@ impl Controller {
                 .unwrap_or_default();
             (page.request_connection, page.title.clone(), wants, skipped)
         };
-        if connection != self.asking.known.borrow().connection() {
+        let now = self.asking.known.borrow().connection();
+        if connection != now {
+            if now == 0 {
+                self.toast(crate::requests::status_text());
+            } else {
+                self.toast(PAGE_OUT_OF_DATE);
+                self.refresh_page();
+            }
             return;
         }
         if !wants.is_empty() {
