@@ -139,7 +139,7 @@ pub fn write(paths: &Paths, name: &str, value: &str) -> bool {
 /// it was done.
 pub fn forget(paths: &Paths, name: &str) -> bool {
     let before = parts_of(paths, name);
-    if !raw::delete(paths, name) {
+    if !delete(paths, name) {
         return false;
     }
     // Nothing of it is to stay: its parts, listed or not, and any other under the name.
@@ -196,9 +196,17 @@ fn parts_of(paths: &Paths, name: &str) -> Option<Parts> {
     Parts::read(head.strip_prefix(MARK)?.strip_prefix(PARTS)?).ok()
 }
 
-/// What the store says is kept under `name` (a test may have it say "not there" once).
+/// What the store says is kept under `name` (a test may have it say something else).
 fn ask(paths: &Paths, name: &str) -> Result<Option<Vec<u8>>, ()> {
-    if tests_miss(name) { Ok(None) } else { raw::get(paths, name) }
+    match tests_answer(name) {
+        Some(answer) => Ok(answer),
+        None => raw::get(paths, name),
+    }
+}
+
+/// Deletes the one credential `name` (a test may have the store say "no such entry" of it).
+fn delete(paths: &Paths, name: &str) -> bool {
+    tests_no_entry(name) || raw::delete(paths, name)
 }
 
 fn remove_parts(paths: &Paths, name: &str, generation: &str, count: usize) {
@@ -449,27 +457,54 @@ pub fn fail_writes(prefix: Option<&str>) {
     FAIL.with(|fail| *fail.borrow_mut() = prefix.map(str::to_string));
 }
 
+/// What a test has the store say of `name` in place of the truth.
 #[cfg(test)]
-thread_local! {
-    static MISS: std::cell::RefCell<Option<(String, usize)>> = const { std::cell::RefCell::new(None) };
+struct Say {
+    name: String,
+    /// How many asks for exactly `name` are answered truly first.
+    after: usize,
+    /// How many are then answered with `answer`.
+    times: usize,
+    answer: Option<Vec<u8>>,
 }
 
 #[cfg(test)]
-fn tests_miss(name: &str) -> bool {
-    MISS.with(|miss| {
-        let mut miss = miss.borrow_mut();
-        let Some((_, left)) = miss.as_mut().filter(|(missed, _)| missed == name) else { return false };
-        *left -= 1;
-        let now = *left == 0;
-        if now {
-            *miss = None;
+thread_local! {
+    static SAY: std::cell::RefCell<Option<Say>> = const { std::cell::RefCell::new(None) };
+    static NO_ENTRY: std::cell::RefCell<Option<(String, usize)>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn tests_answer(name: &str) -> Option<Option<Vec<u8>>> {
+    SAY.with(|say| {
+        let mut say = say.borrow_mut();
+        let now = say.as_mut().filter(|say| say.name == name && say.times > 0)?;
+        if now.after > 0 {
+            now.after -= 1;
+            return None;
         }
-        now
+        now.times -= 1;
+        Some(now.answer.clone())
     })
 }
 
 #[cfg(not(test))]
-fn tests_miss(_: &str) -> bool {
+fn tests_answer(_: &str) -> Option<Option<Vec<u8>>> {
+    None
+}
+
+#[cfg(test)]
+fn tests_no_entry(name: &str) -> bool {
+    NO_ENTRY.with(|said| {
+        let mut said = said.borrow_mut();
+        let Some((_, left)) = said.as_mut().filter(|(missed, left)| missed == name && *left > 0) else { return false };
+        *left -= 1;
+        true
+    })
+}
+
+#[cfg(not(test))]
+fn tests_no_entry(_: &str) -> bool {
     false
 }
 
@@ -477,7 +512,20 @@ fn tests_miss(_: &str) -> bool {
 /// `name`, it says "not there", once, whatever is there.
 #[cfg(test)]
 pub fn miss_once(name: Option<(&str, usize)>) {
-    MISS.with(|miss| *miss.borrow_mut() = name.map(|(name, nth)| (name.to_string(), nth)));
+    SAY.with(|say| *say.borrow_mut() = name.map(|(name, nth)| Say { name: name.to_string(), after: nth - 1, times: 1, answer: None }));
+}
+
+/// On this thread, the next time the store is asked for exactly `name`, it says `bytes`, once.
+#[cfg(test)]
+fn older_once(name: &str, bytes: &[u8]) {
+    SAY.with(|say| *say.borrow_mut() = Some(Say { name: name.to_string(), after: 0, times: 1, answer: Some(bytes.to_vec()) }));
+}
+
+/// On this thread, the next `times` deletes of exactly `name` are told "no such entry", and
+/// what is there stays.
+#[cfg(test)]
+fn no_entry(name: Option<(&str, usize)>) {
+    NO_ENTRY.with(|said| *said.borrow_mut() = name.map(|(name, times)| (name.to_string(), times)));
 }
 
 /// For the tests: whether the store comes to show `so`, the exact final state after what was
@@ -805,5 +853,72 @@ mod tests {
         assert!(write(&paths, "t7-sign-in", "short"));
         assert!(shown(|| raw::get(&paths, "t7-sign-in").unwrap().is_some_and(|bytes| bytes == b"nexus-kept-1\nW\nshort")));
         assert!(forget(&paths, "t7-sign-in"));
+    }
+
+    /// VAULT-START: at a start, one "not there" of a head or a part that the store lists is
+    /// not taken for "nothing is kept", nor for "it does not read": either would have the app
+    /// make a new device secret over the good one, or forget a good sign-in.
+    #[test]
+    fn a_start_does_not_take_one_wrong_not_there_for_an_answer() {
+        let (_dir, paths) = paths();
+        let kept = "k".repeat(2 * BLOB_MAX);
+        assert!(write(&paths, "t10-sign-in", &kept));
+        assert!(shown(|| alone(&paths, "t10-sign-in", &kept)));
+        for name in listed(&paths, "t10-sign-in") {
+            miss_once(Some((name.as_str(), 1)));
+            let told = read(&paths, "t10-sign-in");
+            miss_once(None);
+            assert!(!matches!(told, Ok(None) | Err(Trouble::Garbled)), "not there once: {name}");
+            assert!(shown(|| alone(&paths, "t10-sign-in", &kept)), "{name}");
+        }
+        assert!(forget(&paths, "t10-sign-in"));
+    }
+
+    /// VAULT-START: a start in the moments after a write may be told the head that was there
+    /// before it. Its parts are gone; that is neither "it does not read", nor a reason to
+    /// delete the parts of the record that is there.
+    #[test]
+    fn a_start_told_the_head_before_keeps_the_record_that_is_there() {
+        let (_dir, paths) = paths();
+        let (before, after) = ("b".repeat(2 * BLOB_MAX), "a".repeat(3 * BLOB_MAX));
+        for before in [before.as_str(), "short"] {
+            assert!(write(&paths, "t11-sign-in", before));
+            assert!(shown(|| alone(&paths, "t11-sign-in", before)));
+            let older = raw::get(&paths, "t11-sign-in").unwrap().unwrap();
+            assert!(write(&paths, "t11-sign-in", &after));
+            assert!(shown(|| alone(&paths, "t11-sign-in", &after)));
+            if before != "short" {
+                older_once("t11-sign-in", &older);
+                let told = read(&paths, "t11-sign-in");
+                assert!(!matches!(told, Ok(None) | Err(Trouble::Garbled)));
+            }
+            older_once("t11-sign-in", &older);
+            sweep(&paths, &["t11-sign-in"]);
+            miss_once(None);
+            assert!(shown(|| alone(&paths, "t11-sign-in", &after)), "over {} bytes", before.len());
+        }
+        assert!(forget(&paths, "t11-sign-in"));
+    }
+
+    /// VAULT-START: "no such entry" of what the store lists is not a delete that was done: a
+    /// sign-out would say so and leave the sign-in for the next start.
+    #[test]
+    fn a_forget_told_no_such_entry_of_what_is_there_does_not_say_done() {
+        let (_dir, paths) = paths();
+        assert!(write(&paths, "t12-sign-in", "kept"));
+        assert!(shown(|| alone(&paths, "t12-sign-in", "kept")));
+        no_entry(Some(("t12-sign-in", 1)));
+        assert!(forget(&paths, "t12-sign-in"), "once: asked again");
+        no_entry(None);
+        assert!(shown(|| gone(&paths, "t12-sign-in")));
+        assert!(forget(&paths, "t12-sign-in"), "what is not there is forgotten");
+        assert!(write(&paths, "t12-sign-in", "kept"));
+        assert!(shown(|| alone(&paths, "t12-sign-in", "kept")));
+        no_entry(Some(("t12-sign-in", usize::MAX)));
+        let said = forget(&paths, "t12-sign-in");
+        no_entry(None);
+        assert!(!said, "told so every time: not done");
+        assert!(shown(|| alone(&paths, "t12-sign-in", "kept")));
+        assert!(forget(&paths, "t12-sign-in"));
     }
 }

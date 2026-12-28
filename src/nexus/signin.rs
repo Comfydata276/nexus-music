@@ -2776,6 +2776,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// What a start finds kept: a device secret, and a sign-in in parts.
+    fn keep_both(paths: &config::Paths) {
+        let device = serde_json::json!({"secret": "2a".repeat(32), "backend_id": null}).to_string();
+        let record = SignedIn { saved: Some(serde_json::to_value(saved()).unwrap()), folder: "nexus-7-ab".into(), handed_at: "https://nexus.example.org/nexus/api/signin".into() };
+        let record = serde_json::to_string(&record).unwrap();
+        assert!(record.len() > vault::BLOB_MAX, "in parts");
+        assert!(vault::write(paths, DEVICE, &device) && vault::write(paths, SIGNED_IN, &record));
+        assert!(vault::shown(|| vault::alone(paths, DEVICE, &device) && vault::alone(paths, SIGNED_IN, &record)));
+    }
+
+    /// VAULT-START: a start told once that the device secret or the sign-in is not there,
+    /// though the store lists it, is not begun with that: it is asked again, and finds both.
+    #[test]
+    fn a_start_told_once_that_a_kept_secret_is_not_there_asks_again() {
+        let (_one, dir, paths) = profile("told-once");
+        keep_both(&paths);
+        for name in [DEVICE, SIGNED_IN] {
+            // The start's sweep asks for it first, then the start reads it.
+            vault::miss_once(Some((name, 2)));
+            let told = read_kept(&paths);
+            vault::miss_once(None);
+            assert!(told.is_err(), "{name}");
+            let (kept, _) = read_kept(&paths).unwrap();
+            assert!(kept.device_secret.is_some() && kept.saved.is_some() && kept.unreadable.is_empty(), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A note that does not read is forgotten by its own slot: the others are untouched,
     /// whichever order they are forgotten in.
     #[test]
