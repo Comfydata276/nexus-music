@@ -232,7 +232,8 @@ impl Asks {
                     row.held.truncate(room);
                     room -= row.held.len();
                 }
-                let rows = kept.iter().zip(names).filter_map(|(row, name)| asked(row, name, self.shared.retry_of(row))).collect();
+                let now = (self.accounts.clock)();
+                let rows = kept.iter().zip(names).filter_map(|(row, name)| asked(row, name, self.shared.retry_of(row, now))).collect();
                 Ok(listed::Answer::List { rows, more })
             }
             listed::Call::TakeBack(row) => {
@@ -265,7 +266,7 @@ impl Asks {
         let row = self.with_held(vec![row]).await?.pop().ok_or(Refusal::NoSuchRow)?;
         let account = row.account;
         let name = self.read(move |db, _| account_rows::shown(db, account)).await?;
-        asked(&row, name, self.shared.retry_of(&row)).map(Box::new).map(listed::Answer::Row).ok_or(Refusal::NoSuchRow)
+        asked(&row, name, self.shared.retry_of(&row, (self.accounts.clock)())).map(Box::new).map(listed::Answer::Row).ok_or(Refusal::NoSuchRow)
     }
 }
 
