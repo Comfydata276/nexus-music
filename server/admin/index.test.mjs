@@ -919,7 +919,7 @@ test("the request history labels when its snapshot was read and refreshes from t
     return doneAsks({ list: { rows: [songAsked(11, "asked", { may_take_back: true })], more: false } });
   });
   const firstRead = page.from("request-history-read").textContent;
-  assert.match(firstRead, /^Snapshot read .+\.$/);
+  assert.match(firstRead, /^Read at .+\.$/);
   page.advance(120_000);
   await page.click("request-history-more");
   await settle();
@@ -988,6 +988,45 @@ test("a request is cancelled or tried again where it stands", async () => {
   await settle();
   assert.match(page.from("request-history-error").textContent, /no longer kept here/);
   assert.equal(list.children.length, 0, "the list is read again");
+});
+
+test("a failed Cancel still reports its error if Refresh was pressed before the answer", async () => {
+  const firstCancel = deferred();
+  const secondCancel = deferred();
+  let cancels = 0;
+  const { page, list } = await requestsPage(async (count, call) => {
+    if (call.list) return doneAsks({ list: { rows: [songAsked(10, "waiting", { may_take_back: true })], more: false } });
+    if (call.take_back) {
+      cancels++;
+      if (cancels === 1) {
+        await firstCancel.promise;
+        return doneAsks({ not: "unreachable" });
+      }
+      await secondCancel.promise;
+      throw new Error("network down");
+    }
+    return doneAsks({ row: songAsked(10, "waiting") });
+  });
+
+  // Server refusal after Refresh.
+  page.press("request-history-list", "Cancel it");
+  page.click("request-history-refresh");
+  await settle();
+  assert.equal(page.from("request-history-error").textContent, "");
+  firstCancel.release();
+  await settle();
+  assert.match(page.from("request-history-error").textContent, /Aurral didn’t answer\. Reload the list/);
+  assert.equal(list.children.length, 1);
+
+  // Network/transport failure after Refresh.
+  page.press("request-history-list", "Cancel it");
+  page.click("request-history-refresh");
+  await settle();
+  assert.equal(page.from("request-history-error").textContent, "");
+  secondCancel.release();
+  await settle();
+  assert.match(page.from("request-history-error").textContent, /Couldn’t confirm that\. Reload the list/);
+  assert.equal(list.children.length, 1);
 });
 
 test("a file Aurral isn’t sure of is kept or let go, and nothing else is pressed meanwhile", async () => {
