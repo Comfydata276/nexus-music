@@ -45,6 +45,8 @@ struct Job {
 /// What Aurral 3.5.2 says when a download has broken off, and when it has nobody (else) to ask.
 const BROKE_OFF: &str = "Soulseek: slskd transfer failed: Completed, Errored";
 const NOBODY: &str = "Soulseek: No suitable slskd search results";
+const WRONG_ALBUM_FILE: &str = "Album file failed verification: duration mismatch";
+const NOT_IN_ALBUM: &str = "Track was not in the album download";
 
 struct Record { number: u64, songs: Vec<String>, unreleased: bool, watched: bool }
 
@@ -123,6 +125,12 @@ impl World {
 
     /// The album's folder ended without it. It is looked for singly, and names no file any more.
     fn let_go(&mut self, title: &str) { self.jobs.iter_mut().find(|job| job.title == title).expect("a job of that name").anew(); }
+
+    /// The album's folder ended without it, and Aurral says why while looking for it singly.
+    fn release(&mut self, title: &str, status: &'static str, error: &'static str) {
+        let job = self.jobs.iter_mut().find(|job| job.title == title).expect("a job of that name");
+        (job.status, job.error, job.begun) = (status, Some(error), false);
+    }
 
     /// A file was found that may not be the song.
     fn block(&mut self, title: &str, found: u64) {
@@ -1090,6 +1098,102 @@ fn an_albums_song_that_was_held_for_a_check_did_not_break_off() {
     rig.world().fail("Two", NOBODY, false);
     rig.look();
     assert_eq!(rig.state(1), (State::Part, Some(Why::NotFound)));
+}
+
+/// A wrong file that came by the album's folder failed verification: looking for it singly and
+/// finding nobody else is not a broken download and is not tried again by itself.
+#[test]
+fn an_album_wrong_file_from_its_folder_is_not_tried_again_when_other_songs_are_here() {
+    let mut rig = Rig::new("wrong-album-file");
+    known(&mut rig.world(), 1, &["One", "Two", "Three"]);
+    rig.ask(1, album("Small Hours", 1));
+    rig.told();
+    for title in ["One", "Two"] { rig.world().begin(title); }
+    rig.look();
+    rig.world().arrive("One");
+    rig.world().release("Two", "downloading", WRONG_ALBUM_FILE);
+    rig.world().let_go("Three");
+    rig.look();
+    assert_eq!(rig.state(1).0, State::Coming);
+    for title in ["Two", "Three"] { rig.world().fail(title, NOBODY, false); }
+    rig.look();
+    assert_eq!(rig.state(1), (State::Part, Some(Why::NotFound)));
+    rig.world().calls.clear();
+    rig.bench.advance(2 * MINUTE);
+    rig.told();
+    assert!(rig.world().calls.is_empty(), "a wrong file is not tried again by itself");
+}
+
+/// Dropping a wrong file from the noted jobs leaves another broken song of the same album noted.
+#[test]
+fn an_album_with_one_wrong_file_and_one_broken_song_still_tries_again() {
+    let mut rig = Rig::new("wrong-and-broken");
+    known(&mut rig.world(), 1, &["One", "Two", "Three"]);
+    rig.ask(1, album("Small Hours", 1));
+    rig.told();
+    for title in ["One", "Two", "Three"] { rig.world().begin(title); }
+    rig.look();
+    rig.world().arrive("One");
+    rig.world().release("Two", "downloading", WRONG_ALBUM_FILE);
+    rig.world().release("Three", "downloading", NOT_IN_ALBUM);
+    rig.look();
+    for title in ["Two", "Three"] { rig.world().fail(title, NOBODY, false); }
+    rig.look();
+    assert_eq!(rig.state(1), (State::Asked, Some(Why::Interrupted)));
+}
+
+/// If the single search after a wrong album file finds another sender and that download breaks off,
+/// the retry is not lost.
+#[test]
+fn an_album_wrong_file_whose_single_search_starts_and_breaks_off_is_still_tried_again() {
+    let mut rig = Rig::new("wrong-then-begun");
+    known(&mut rig.world(), 1, &["One", "Two"]);
+    rig.ask(1, album("Small Hours", 1));
+    rig.told();
+    for title in ["One", "Two"] { rig.world().begin(title); }
+    rig.look();
+    rig.world().arrive("One");
+    rig.world().release("Two", "downloading", WRONG_ALBUM_FILE);
+    rig.look();
+    rig.world().begin("Two");
+    rig.look();
+    rig.world().fail("Two", NOBODY, false);
+    rig.look();
+    assert_eq!(rig.state(1), (State::Asked, Some(Why::Interrupted)));
+}
+
+/// A verification message whose reason begins "No " is not mistaken for a search after a break.
+#[test]
+fn an_album_wrong_file_whose_reason_starts_with_no_is_not_mistaken_for_a_break() {
+    let mut rig = Rig::new("wrong-file-no");
+    known(&mut rig.world(), 1, &["One", "Two"]);
+    rig.ask(1, album("Small Hours", 1));
+    rig.told();
+    for title in ["One", "Two"] { rig.world().begin(title); }
+    rig.look();
+    rig.world().arrive("One");
+    rig.world().fail("Two", "Album file failed verification: No audio stream", true);
+    rig.look();
+    assert_eq!(rig.state(1), (State::Part, Some(Why::NotFound)));
+}
+
+/// Where pending jobs were already read for a song's row, a wrong album file seen there is dropped too.
+#[test]
+fn an_album_wrong_file_seen_while_pending_beside_a_song_is_also_dropped() {
+    let mut rig = Rig::new("wrong-file-pending");
+    known(&mut rig.world(), 1, &["One", "Two"]);
+    rig.ask(1, album("Small Hours", 1));
+    rig.ask(1, song("Isobar"));
+    rig.told();
+    for title in ["One", "Two"] { rig.world().begin(title); }
+    rig.look();
+    rig.world().arrive("One");
+    rig.world().release("Two", "pending", WRONG_ALBUM_FILE);
+    rig.look();
+    rig.world().fail("Two", NOBODY, false);
+    rig.look();
+    let row = rig.mine(1).into_iter().find(|row| matches!(row.what, What::Album(_))).unwrap();
+    assert_eq!((row.state, row.why), (State::Part, Some(Why::NotFound)));
 }
 
 #[test]
