@@ -2603,6 +2603,10 @@ mod recap_choice {
 
     const CHOICE: &str = "/nexus/api/events/recap/choice";
 
+    fn now_ms() -> u64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64
+    }
+
     fn choose(fixture: &Fixture, who: &SignedIn, stamp: &Stamp, choice: Option<&str>) -> (u16, Vec<u8>) {
         let body = serde_json::json!({"head": head(stamp), "choice": choice}).to_string();
         fixture.post(CHOICE, Some(who), body.as_bytes())
@@ -2734,6 +2738,9 @@ mod recap_choice {
         assert_recap_outcomes(recap_upload(&fixture, &who, &stamp, &[play_row(2, off + 5)]), &["taken"]);
         assert_eq!((count(&fixture, "listening_events"), charge(&fixture)), (2, charged), "a retry settles once, uncharged");
 
+        // The rows below are of up to 8 ms after the off, and are to be from while it was off:
+        // it comes on again only once those are past.
+        while now_ms() <= off + 8 { std::thread::sleep(Duration::from_millis(1)); }
         assert_eq!(state(choose(&fixture, &who, &stamp, Some("on"))), ("accepted".into(), 4, 1));
         let on = facts(&fixture).0.unwrap() as u64;
         // Held through the off and sent after it was switched on again: still from while it was off.
@@ -2855,10 +2862,6 @@ mod recap_choice {
             next: u64,
             /// The line's clock, as the apps hand it in (moved on by hand to pass core's pacing).
             line: u64,
-        }
-
-        fn now_ms() -> u64 {
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64
         }
 
         fn given() -> Given {
@@ -3185,6 +3188,11 @@ mod recap_choice {
             device.press(RecapPress::Ok);
             let (waiting, in_recap) = device.record();
             assert!(in_recap);
+            // A play in the very millisecond of the off counts as made while off, on purpose
+            // (`switched_off_before_ever_being_on_then_on_records_from_the_on` holds that edge).
+            // This test is about a play from before it, so the off comes a millisecond later.
+            let made = now_ms();
+            while now_ms() <= made { std::thread::sleep(Duration::from_millis(1)); }
             device.press(RecapPress::SwitchOff);
             assert_eq!(device.recorded(), false);
             device.tell_waiting();
