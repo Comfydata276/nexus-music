@@ -390,8 +390,8 @@ These are what the backend relies on; none of them can it check for itself.
 - **The rule sets `X-Nexus-Scheme` from `$scheme`, as below, and never to a fixed
   value.** The rule's line replaces whatever a caller sent under that name; without it, a
   caller's own header would reach the backend. `$scheme` is how the caller reached the
-  proxy; if you place a CDN or tunnel in front of the proxy, configure it to forward only
-  HTTPS traffic to the proxy (or refuse plain HTTP at the proxy).
+  proxy. Behind a CDN or tunnel it is only how that reached the proxy, so have the CDN or
+  tunnel itself refuse plain HTTP, or send it on to HTTPS.
 
 ## The proxy's host (Nginx Proxy Manager)
 
