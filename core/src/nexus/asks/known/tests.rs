@@ -665,3 +665,50 @@ fn stale_marks_are_refreshed_on_return_and_reused_open_rows_are_recognized() {
     assert!(known.press(song(24), request(7)).is_some());
     assert_eq!(known.pressed_row(ON, request(7), row(24, State::Here), 700), Pressed::Here);
 }
+
+#[test]
+fn reversed_press_replies_and_overtaking_mine_keep_fresh_presses_as_asked() {
+    let mut known = known(vec![row(10, State::Here)]);
+    // Press two fresh songs concurrently; reply 22 arrives before reply 21.
+    assert!(known.press(song(21), request(1)).is_some());
+    assert!(known.press(song(22), request(2)).is_some());
+    assert_eq!(known.pressed_row(ON, request(2), row(22, State::Asked), 100), Pressed::Asked);
+    assert_eq!(
+        known.pressed_row(ON, request(1), row(21, State::Asked), 110),
+        Pressed::Asked,
+        "reversed reply for our own press must not be mistaken for a reused row"
+    );
+
+    // Press a third fresh song; a Mine look with row 24 overtakes its reply.
+    assert!(known.press(song(23), request(3)).is_some());
+    let look = known.look(200).unwrap();
+    known.took(
+        look,
+        vec![row(24, State::Waiting), row(23, State::Asked), row(22, State::Asked), row(21, State::Asked), row(10, State::Here)],
+        false,
+        210,
+    );
+    assert_eq!(
+        known.pressed_row(ON, request(3), row(23, State::Asked), 220),
+        Pressed::Asked,
+        "an overtaking Mine look must not turn our own press into Reused"
+    );
+
+    // A fresh press made AFTER row 24 was already known that gets an older row 15 is still Reused.
+    assert!(known.press(song(15), request(4)).is_some());
+    assert_eq!(known.pressed_row(ON, request(4), row(15, State::Asked), 300), Pressed::Reused);
+}
+
+#[test]
+fn look_if_stale_respects_failure_backoff() {
+    let mut known = known(vec![row(10, State::Here)]);
+    let first = known.look_if_stale(STALE_MARKS_MS).expect("stale after initial look");
+    known.failed(first, Trouble::NoAnswer, STALE_MARKS_MS);
+    assert_eq!(known.look_if_stale(2 * STALE_MARKS_MS - 1), None);
+    let second = known.look_if_stale(2 * STALE_MARKS_MS).expect("1st failure waits 10 s");
+    known.failed(second, Trouble::NoAnswer, 2 * STALE_MARKS_MS);
+    // After 2 consecutive failures, backoff is 20 s (2 * LOOK_MS), not 10 s.
+    assert_eq!(known.look_if_stale(3 * STALE_MARKS_MS), None, "must respect 20 s backoff after 2 failures");
+    assert_eq!(known.look_if_stale(4 * STALE_MARKS_MS - 1), None);
+    assert!(known.look_if_stale(4 * STALE_MARKS_MS).is_some(), "allowed again once backoff expires");
+}
