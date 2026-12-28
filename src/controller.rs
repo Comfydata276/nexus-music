@@ -770,6 +770,8 @@ pub struct Controller {
     /// The search on screen: everything it found, which kind of result it's narrowed to
     /// (see `pages::SEARCH_FILTERS`), and the words that choice belongs to.
     search_whole: RefCell<Option<PageData>>,
+    /// The (query, copy number) currently being looked up in this PC's copy of the library (OL1).
+    search_looking: RefCell<Option<(String, u64)>>,
     lyric_search: lyric_search::State,
     search_filter: Cell<usize>,
     search_filter_query: RefCell<String>,
@@ -981,6 +983,7 @@ impl Controller {
             device_name_typed: RefCell::new(None),
             requests_check_ticks: Cell::new(0),
             search_whole: RefCell::new(None),
+            search_looking: RefCell::new(None),
             lyric_search: lyric_search::State::default(),
             search_filter: Cell::new(0),
             search_filter_query: RefCell::default(),
@@ -2876,6 +2879,7 @@ impl Controller {
                         ctl.draw_requests();
                         ctl.redraw_suggested();
                         crate::listening::candidates_changed(ctl);
+                        ctl.look_for_search_finds();
                         ctl.fill_from_library();
                     });
                 }
@@ -2935,7 +2939,7 @@ impl Controller {
                 ctl.downloads_after_library(current, &waited);
                 ctl.look_for_arrived_albums();
                 ctl.look_for_arrived_songs();
-                ctl.look_for_gone_finds();
+                ctl.look_for_search_finds();
                 let lost = ctl.lost_meanwhile.take();
                 if let Some(id) = lost { ctl.library_lost(&id); }
                 let rerun_for_arrival = ctl.arrival_refresh_needed.replace(false);
@@ -3117,30 +3121,55 @@ impl Controller {
         );
     }
 
-    /// LW4: a song that the search on screen found is no longer in the library under its id: pressed,
-    /// it would be passed over each time, and the same words searched for again change nothing. What
-    /// the library has for them is looked up again, in this PC's copy alone. What was found beyond the
-    /// library stays; and as long as nothing on the page has gone, so does all of it.
-    fn look_for_gone_finds(self: &Rc<Self>) {
+    /// OL1 / LW4: whenever another copy of the library is in place, looks the open search's words
+    /// up again in this PC's copy (whether something came or went), once per copy. What was found
+    /// beyond the library, the scroll and the selection stay when nothing in the library differs.
+    fn look_for_search_finds(self: &Rc<Self>) {
         let Some(Route::Search(query)) = self.current_route() else { return };
-        let Some(index) = crate::search::current() else { return };
-        // (Until the first drawing of new words, what was found is still the last ones'.)
-        let context = format!("“{query}”");
-        if !self.search_whole.borrow().as_ref().is_some_and(|page| page.context == context && pages::a_find_has_gone(page, &index)) {
-            return;
-        }
-        let route = Route::Search(query);
+        if self.client().is_none() { return; }
+        let Some((number, index)) = crate::search::numbered() else { return };
+        let in_flight = self.search_looking.borrow().as_ref()
+            .filter(|(q, _)| q == &query)
+            .map(|(_, n)| *n);
+        let copy = self.search_whole.borrow().as_ref()
+            .and_then(|page| page.search_copy.look_again(&query, &page.context, Some(number), in_flight));
+        let Some(copy) = copy else { return };
+        self.search_looking.replace(Some((query.clone(), copy)));
+        let route = Route::Search(query.clone());
         let key = route.cache_key();
+        let context = format!("“{query}”");
+        let query_done = query.clone();
         let generation = self.nav.borrow().generation;
         self.request(
-            move |client| pages::load(client, &route),
+            move |_| Ok(pages::search_in_copy(&query, copy, &index)),
             move |ctl, now| {
+                {
+                    let mut looking = ctl.search_looking.borrow_mut();
+                    if looking.as_ref().is_some_and(|(q, n)| q == &query_done && *n == copy) {
+                        *looking = None;
+                    }
+                }
                 if ctl.nav.borrow().generation != generation { return; }
                 let Ok(now) = now else { return };
-                let page = ctl.search_whole.borrow().as_ref().filter(|page| page.context == context).map(|page| pages::with_library_finds(page, now));
+                let page = ctl.search_whole.borrow().as_ref()
+                    .filter(|page| page.context == context)
+                    .map(|page| pages::with_library_finds(page, now));
                 let Some(page) = page else { return };
-                ctl.remember(&key, Instant::now(), page.clone());
+                // Compare and draw before bumping `search_copy`, so an unchanged copy does not redraw.
                 ctl.apply_if_changed(page);
+                let stamped = nexus_core::library::SearchCopy::of(Some(copy));
+                let remembered = {
+                    let mut whole = ctl.search_whole.borrow_mut();
+                    if let Some(whole) = whole.as_mut().filter(|p| p.context == context) {
+                        whole.search_copy = stamped;
+                        Some(whole.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(whole) = remembered {
+                    ctl.remember(&key, Instant::now(), whole);
+                }
             },
         );
     }
@@ -3332,6 +3361,7 @@ impl Controller {
         self.library_later.stop();
         self.library_misses.set(Pace::default());
         self.lost_meanwhile.take();
+        self.search_looking.take();
         self.nav.borrow_mut().artist_names.clear();
         self.close_preview();
         crate::search::set_current(None);
@@ -3855,7 +3885,7 @@ impl Controller {
                 if age < FRESH_FOR {
                     self.look_for_arrived_albums();
                     self.look_for_arrived_songs();
-                    self.look_for_gone_finds();
+                    self.look_for_search_finds();
                     self.fill_from_library();
                     self.read_album_again();
                     return;
@@ -4066,7 +4096,7 @@ impl Controller {
                     searches.finished(&key, generation);
                 }
                 // (It was put under what the library had when the search began.)
-                ctl.look_for_gone_finds();
+                ctl.look_for_search_finds();
                 // (The copy may have come while the page was made.)
                 ctl.fill_from_library();
             });
@@ -5671,8 +5701,9 @@ impl Controller {
                         crate::journal::begin_search(&query, crate::requests::current().is_some());
                     }
                     if matches!(ctl.current_route(), Some(Route::Search(ref current)) if *current == query) {
-                        // Navigation to the current route is a no-op.
+                        // Navigation to the current route is a no-op; look in the copy if a newer one is here.
                         ctl.resubmit_lyrics(&query);
+                        ctl.look_for_search_finds();
                         if let Some(data) = ctl.search_whole.borrow().as_ref() {
                             note_search_results(crate::journal::search_ticket(&query), data);
                         }
