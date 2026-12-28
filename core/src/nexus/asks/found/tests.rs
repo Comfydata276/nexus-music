@@ -169,11 +169,19 @@ fn an_album_page_hides_its_button_when_all_listed_songs_are_here() {
     let some = some_of(100, "Tides");
     let partial = part(102, "Tides");
     let plain = album(103, "Tides");
-    for candidate in [&some, &partial, &plain] {
-        for mark in [Mark::Free, Mark::TryAgain(row()), Mark::Requested(row()), Mark::Asking, Mark::CannotAsk(row()), Mark::Here] {
-            assert_eq!(candidate.page_button(mark, &[Mark::Here, Mark::Here]), None, "{mark:?}: all listed songs are here");
-        }
+    // Only where songs of this album are here with no known total (`some_here`), and only for
+    // Free / TryAgain (plus CannotAsk / Here which button() already hides):
+    for mark in [Mark::Free, Mark::TryAgain(row()), Mark::CannotAsk(row()), Mark::Here] {
+        assert_eq!(some.page_button(mark, &[Mark::Here, Mark::Here]), None, "{mark:?}: all listed songs are here");
     }
+    // SHOULD 1: an in-flight request stays visible (and clickable to Requests) even when all listed songs are ticked.
+    assert_eq!(some.page_button(Mark::Asking, &[Mark::Here, Mark::Here]).as_deref(), Some("Asking…"));
+    assert_eq!(some.page_button(Mark::Requested(row()), &[Mark::Here, Mark::Here]).as_deref(), Some("Requested"));
+    // MUST 1: a single/album not here, or a partial album known to be short, keeps its button even
+    // when every listed song is ticked via other albums in the library.
+    assert_eq!(partial.page_button(Mark::Free, &[Mark::Here, Mark::Here]).as_deref(), Some("Request the rest (8)"));
+    assert_eq!(plain.page_button(Mark::Free, &[Mark::Here, Mark::Here]).as_deref(), Some("Request album"));
+    assert_eq!(plain.page_button(Mark::TryAgain(row()), &[Mark::Here, Mark::Here]).as_deref(), Some("Try again"));
     // Guard: one song missing still offers the ordinary button.
     assert_eq!(some.page_button(Mark::Free, &[Mark::Here, Mark::Free]).as_deref(), Some("Request any missing songs"));
     assert_eq!(partial.page_button(Mark::Free, &[Mark::Here, Mark::Free]).as_deref(), Some("Request the rest (8)"));
