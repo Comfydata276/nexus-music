@@ -288,6 +288,16 @@ impl FoundAlbum {
         })
     }
 
+    /// The button of its page, given the marks of its listed songs. None if every listed song is
+    /// already here (`Mark::Here`); an empty song list falls back to [`FoundAlbum::button`] so an
+    /// album whose track list could not be read can still be asked for whole.
+    pub fn page_button(&self, mark: Mark, songs: &[Mark]) -> Option<String> {
+        if !songs.is_empty() && songs.iter().all(|song| *song == Mark::Here) {
+            return None;
+        }
+        self.button(mark)
+    }
+
     /// The entry in its menu that asks for it.
     pub fn entry(&self) -> &'static str {
         match (self.in_part(), self.some_here()) {
