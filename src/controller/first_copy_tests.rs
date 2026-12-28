@@ -624,3 +624,26 @@ fn right_click_play_on_a_performer_before_the_first_copy_says_the_library_waits(
     rig.until("cedar not found", || said() == missing);
     assert_eq!(queue(), ["s14"]);
 }
+
+/// FM6. A kept performer's page on screen, with no copy of the library yet: when Requests settles
+/// after start (`requests_source_changed(true)`), its forced refresh does not replace the kept page
+/// with the waiting words.
+#[test]
+fn a_kept_performers_page_stays_when_requests_refreshes_before_the_copy() {
+    let rig = Rig::held("first-copy-kept-requests", 0);
+    let route = Route::Artist("birch".into());
+    crate::search::set_current(Some(crate::search::Index::new(crate::search::Library { songs: vec![guests(1)], ..Default::default() })));
+    rig.ctl.navigate(route.clone());
+    rig.events.rest(&rig.ctl);
+    let kept = rig.ctl.page.borrow().clone();
+    rig.ctl.navigate(Route::Settings);
+    crate::search::set_current(None);
+    rig.ctl.remember(&route.cache_key(), Instant::now(), kept);
+    rig.ctl.navigate(route);
+    rig.events.rest(&rig.ctl);
+    assert_eq!((rig.rows(), rig.view().get_title().as_str()), (1, "Birch"));
+    // Session verifies and Requests refreshes: invalidates `artist:` and forces a redraw.
+    rig.ctl.requests_source_changed(true);
+    rig.events.rest(&rig.ctl);
+    assert_eq!((rig.rows(), rig.view().get_title().as_str(), rig.view().get_empty().as_str(), rig.view().get_error().as_str()), (1, "Birch", "", ""));
+}
