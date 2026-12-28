@@ -476,39 +476,46 @@ fn looks_while_offline_or_away_do_not_use_up_the_retry_pace() {
     assert!(!rig.ctl.library_later.running());
 }
 
-/// L2. Sign out and in again during the first read: the new sign-in's look was dropped while the
-/// old one held `library_busy`, so when the old one ends (with a library or with a failure) the
-/// new account's library is read at once, and the old account's copy is never installed.
+fn relogin_during_first_read(name: &str, old_fails: bool) {
+    let rig = Rig::held(name, 13);
+    let second_songs: Vec<Song> = (1..=5).map(song).collect();
+    let second_address = fake::server(move |target, _, stream| match target.split('?').next().unwrap() {
+        "/rest/getScanStatus" => fake::ok(stream, r#""scanStatus":{"scanning":false,"count":5}"#),
+        "/rest/getIndexes" => fake::ok(stream, r#""indexes":{"lastModified":1}"#),
+        "/rest/search3" => {
+            let songs = if target.contains("&songOffset=0") { second_songs.clone() } else { Vec::new() };
+            fake::ok(stream, &format!(r#""searchResult3":{{"song":{}}}"#, serde_json::to_string(&songs).unwrap()));
+        }
+        "/rest/getAlbumList2" => fake::ok(stream, r#""albumList2":{"album":[]}"#),
+        _ => fake::ok(stream, ""),
+    });
+    rig.ctl.load_library();
+    rig.wait_in_search();
+    // Sign out and sign in as another account while the first read is still in flight.
+    rig.ctl.leave("");
+    rig.ctl.enter(Client::new(&second_address, "second", "fixture"), None, true);
+    rig.opens_waiting(Route::Songs, "Songs");
+    if old_fails {
+        rig.shelf.lock().unwrap().broken = true;
+    }
+    rig.shelf.lock().unwrap().held = false;
+    rig.events.rest(&rig.ctl);
+    assert_eq!(crate::search::current().as_ref().map(|index| index.library.songs.len()), Some(5), "old_fails={old_fails}");
+    assert_eq!((rig.rows(), rig.view().get_meta().as_str()), (5, "5 songs, newest first"), "old_fails={old_fails}");
+}
+
+/// L2. Sign out and in again during the first read: when the old read ends with a library, the
+/// old copy is not installed and the new account's library is read at once.
 #[test]
 fn signing_out_and_in_again_during_the_first_read_still_fetches_the_new_library() {
-    for old_fails in [false, true] {
-        let name = if old_fails { "first-copy-relogin-fail" } else { "first-copy-relogin-ok" };
-        let rig = Rig::held(name, 13);
-        let second_songs: Vec<Song> = (1..=5).map(song).collect();
-        let second_address = fake::server(move |target, _, stream| match target.split('?').next().unwrap() {
-            "/rest/getScanStatus" => fake::ok(stream, r#""scanStatus":{"scanning":false,"count":5}"#),
-            "/rest/getIndexes" => fake::ok(stream, r#""indexes":{"lastModified":1}"#),
-            "/rest/search3" => {
-                let songs = if target.contains("&songOffset=0") { second_songs.clone() } else { Vec::new() };
-                fake::ok(stream, &format!(r#""searchResult3":{{"song":{}}}"#, serde_json::to_string(&songs).unwrap()));
-            }
-            "/rest/getAlbumList2" => fake::ok(stream, r#""albumList2":{"album":[]}"#),
-            _ => fake::ok(stream, ""),
-        });
-        rig.ctl.load_library();
-        rig.wait_in_search();
-        // Sign out and sign in as another account while the first read is still in flight.
-        rig.ctl.leave("");
-        rig.ctl.enter(Client::new(&second_address, "second", "fixture"), None, true);
-        rig.opens_waiting(Route::Songs, "Songs");
-        if old_fails {
-            rig.shelf.lock().unwrap().broken = true;
-        }
-        rig.shelf.lock().unwrap().held = false;
-        rig.events.rest(&rig.ctl);
-        assert_eq!(crate::search::current().as_ref().map(|index| index.library.songs.len()), Some(5), "old_fails={old_fails}");
-        assert_eq!((rig.rows(), rig.view().get_meta().as_str()), (5, "5 songs, newest first"), "old_fails={old_fails}");
-    }
+    relogin_during_first_read("first-copy-relogin-ok", false);
+}
+
+/// L2. The same when the old read ends in failure: the new sign-in's dropped look starts at once
+/// instead of waiting up to five minutes.
+#[test]
+fn signing_out_and_in_again_during_a_failed_first_read_still_fetches_the_new_library() {
+    relogin_during_first_read("first-copy-relogin-fail", true);
 }
 
 /// L2. Signing out while the first read is in flight: when that read ends, it does not put the
