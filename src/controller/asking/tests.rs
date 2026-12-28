@@ -1739,3 +1739,35 @@ fn artist_batch_skips_non_retryable_albums_and_names_them() {
     let Some(crate::actions::PromptAction::RequestAll { wants, .. }) = ctl.prompt.borrow_mut().take() else { panic!("expected RequestAll prompt") };
     assert_eq!(wants.iter().map(What::title).collect::<Vec<_>>(), ["Marsh Bell", "Tides"]);
 }
+
+/// A partial local album holds Play and shows "Updating your library" as soon as the server
+/// says complete, until the post-arrival library refresh completes.
+#[test]
+fn a_partial_album_holds_play_until_post_arrival_refresh() {
+    let _loop = test_loop::take();
+    let page = Page::new("nexus-asks-s4-hold");
+    let ctl = &page.ctl;
+    let own = format!("album:release-group:{}", scene::mbid(100).as_str());
+    let set_tracks = |count: u32| {
+        let songs: Vec<crate::subsonic::Song> = (1..=count).map(|n| crate::subsonic::Song {
+            id: format!("song:recording:{}", scene::mbid(n as u64).as_str()),
+            title: format!("Song {n}"),
+            album_id: own.clone(),
+            track: n,
+            ..Default::default()
+        }).collect();
+        let albums = vec![crate::pages::CardData { kind: Kind::Album, id: own.clone(), title: "Cartography of Rain".into(), ..Default::default() }];
+        crate::search::set_current(Some(crate::search::Index::new(crate::search::Library { songs, albums, ..Default::default() })));
+    };
+    set_tracks(4);
+    let what = What::Album(scene::album(100, "Cartography of Rain").album);
+    page.read(vec![Row { here: 4, of: 12, ..scene::row(1, what.clone(), State::Coming) }]);
+    page.read(vec![Row { here: 12, of: 12, ..scene::row(1, what.clone(), State::Here) }]);
+
+    let row = ctl.tracks_model.row_data(0).unwrap();
+    assert_eq!(row.standing.as_str(), "Updating your library");
+    assert!(!row.may_play, "must not offer Play for the old 4-song subset");
+    ctl.play_arrived(&what);
+    assert!(ctl.playback.borrow().queue.is_empty(), "must not queue the old subset while updating");
+    crate::search::set_current(None);
+}

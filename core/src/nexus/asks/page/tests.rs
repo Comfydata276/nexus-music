@@ -1,5 +1,5 @@
 use super::*;
-use crate::nexus::asks::{Held, HeldId, Look, RowId, Song, Text, What};
+use crate::nexus::asks::{Album, Held, HeldId, Look, Mbid, RowId, Song, Text, What};
 
 const DAY: u64 = 24 * 60 * 60 * 1000;
 
@@ -84,4 +84,20 @@ fn what_was_known_stays_with_the_words_for_why_it_may_be_old() {
     let page = known.page(0, false);
     assert_eq!((page.sections.len(), page.opening, page.words), (1, false, Some(RETRYING)));
     assert_eq!((entry(known.on_their_way()), entry(0)), ("Requests (1)".into(), "Requests".into()));
+}
+
+#[test]
+fn an_arrived_album_waits_for_library_refresh_before_play() {
+    let mbid = |n: u64| Mbid::new(&format!("a5000000-0000-4000-a000-{n:012}")).unwrap();
+    let album = What::Album(Album {
+        album_id: mbid(100), artist_id: mbid(1),
+        title: Text::new("Cartography of Rain").unwrap(), artist: Text::new("Saffron Pylon").unwrap(),
+    });
+    let mut known = known(vec![Row { what: album.clone(), here: 4, of: 12, ..row(1, State::Coming) }]);
+    let next = look(&mut known);
+    known.took(next, vec![Row { what: album, here: 12, of: 12, ..row(1, State::Here) }], false, 1_000);
+    let page = known.page(DAY, false);
+    let shown = &page.sections[0].rows[0];
+    assert_eq!(shown.line, "Updating your library");
+    assert!(!shown.here, "album Play is held until the post-arrival library refresh finishes");
 }
