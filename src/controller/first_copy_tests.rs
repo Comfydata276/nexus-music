@@ -2042,3 +2042,255 @@ fn right_click_play_on_an_album_artist_matches_page_order_when_get_album_502() {
     assert_eq!(queue(), BT3_EXPECTED, "getAlbum failure falls back to artist page album order");
     assert!(rig.ctl.unreachable.get());
 }
+
+struct FindGateState {
+    in_find: usize,
+    released: bool,
+}
+
+/// Deterministic hold/release hook for `Call::Find`. Dropping it always releases the gate so a
+/// failing assertion never leaves a worker parked.
+struct FindGate {
+    state: Arc<(Mutex<FindGateState>, std::sync::Condvar)>,
+}
+
+impl FindGate {
+    fn wait_entered(&self, count: usize) {
+        let (lock, cv) = &*self.state;
+        let mut guard = lock.lock().unwrap();
+        let end = Instant::now() + Duration::from_secs(20);
+        while guard.in_find < count {
+            let left = end.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "Call::Find #{count} never arrived");
+            let (g, _) = cv.wait_timeout(guard, left).unwrap();
+            guard = g;
+        }
+    }
+
+    fn release(&self) {
+        let (lock, cv) = &*self.state;
+        let mut guard = lock.lock().unwrap();
+        guard.released = true;
+        cv.notify_all();
+    }
+}
+
+impl Drop for FindGate {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// BA11 (SEARCH-STAYS, initial search). With matches on screen and `Call::Find` held, a newer
+/// copy arrives and Enter shows the newly come song; when the held `Call::Find` lands, the newer
+/// library rows stay on screen alongside the beyond-library offer.
+#[test]
+fn late_beyond_library_find_keeps_enter_refreshed_library_rows() {
+    use crate::asks::scene::{Answer, Call};
+
+    let rig = Rig::held("search-stays-show", 1);
+    rig.shelf.lock().unwrap().songs.push(Song { title: "Lantern 1".into(), ..song(91) });
+    rig.ctl.wire();
+
+    let find_gate = Arc::new((Mutex::new(FindGateState { in_find: 0, released: false }), std::sync::Condvar::new()));
+    let find_gate_server = find_gate.clone();
+    let _scene = crate::asks::scene::server(move |call| match call {
+        Call::Find { .. } => {
+            let (lock, cv) = &*find_gate_server;
+            let mut guard = lock.lock().unwrap();
+            guard.in_find += 1;
+            cv.notify_all();
+            while !guard.released {
+                guard = cv.wait(guard).unwrap();
+            }
+            Answer::Found {
+                looked: true,
+                songs: Vec::new(),
+                albums: vec![crate::asks::scene::album(9, "Harbour Moon")],
+                artists: Vec::new(),
+            }
+        }
+        Call::Mine { .. } => Answer::Mine { rows: Vec::new(), more: false },
+        other => panic!("unexpected asks call: {other:?}"),
+    });
+    let gate = FindGate { state: find_gate };
+
+    rig.ctl.asking_changed();
+    rig.ctl.load_library();
+    rig.lets_go();
+    let copy_1 = crate::search::numbered().unwrap().0;
+
+    rig.ctl.navigate(Route::Search("Lantern".into()));
+    gate.wait_entered(1);
+    rig.until("first paint drew copy 1 match", || rig.rows() == 1 && !rig.view().get_loading());
+    assert_eq!(rig.ctl.page.borrow().songs[0].title, "Lantern 1");
+    assert_eq!(rig.ctl.search_whole.borrow().as_ref().unwrap().search_copy.number(), Some(copy_1));
+
+    // A newer copy arrives while Call::Find is held: OL1 keeps rows still until Enter.
+    rig.shelf.lock().unwrap().songs.push(Song { title: "Lantern 2".into(), ..song(92) });
+    rig.ctl.library_wanted();
+    rig.until("copy 2 loaded", || !rig.ctl.library_busy.get() && crate::search::numbered().is_some_and(|(n, _)| n > copy_1));
+    let copy_2 = crate::search::numbered().unwrap().0;
+    assert_eq!(rig.rows(), 1, "OL1: background library copy must leave live matches still until Enter");
+
+    // Enter refreshes from copy 2 while Call::Find is still held.
+    rig.ctl.ui.global::<ui::App>().invoke_search("Lantern".into());
+    rig.until("Enter showed both library rows", || {
+        rig.rows() == 2 && rig.ctl.search_whole.borrow().as_ref().is_some_and(|p| p.search_copy.number() == Some(copy_2))
+    });
+
+    // Release the late Call::Find built on copy 1: both library rows must stay and the offer lands.
+    gate.release();
+    rig.events.rest(&rig.ctl);
+
+    let want = crate::asks::scene::mbid(9);
+    let has_offer = rig.ctl.page.borrow().tail.iter().flat_map(|shelf| &shelf.cards).any(|card| card.id == want.as_str());
+    assert!(has_offer, "late beyond-library offer must appear");
+    let titles: Vec<String> = rig.ctl.page.borrow().songs.iter().map(|s| s.title.clone()).collect();
+    assert_eq!(rig.rows(), 2, "late beyond-library find must keep Enter-refreshed library rows: {titles:?}");
+    assert!(titles.iter().any(|t| t == "Lantern 1") && titles.iter().any(|t| t == "Lantern 2"), "both library songs must stay: {titles:?}");
+    assert_eq!(rig.ctl.search_whole.borrow().as_ref().unwrap().search_copy.number(), Some(copy_2), "search_copy must stay at copy 2");
+}
+
+/// BA11 (SEARCH-STAYS, automatic retry via `looked_beyond_again`). When a retry `Call::Find` is
+/// held, a newer copy arrives and Enter shows the newly come song; when the retry lands, the newer
+/// library rows stay alongside the beyond-library offer.
+#[test]
+fn late_beyond_library_retry_keeps_enter_refreshed_library_rows() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use crate::asks::scene::{Answer, Call};
+
+    let rig = Rig::held("search-stays-again", 1);
+    rig.shelf.lock().unwrap().songs.push(Song { title: "Lantern 1".into(), ..song(91) });
+    rig.ctl.wire();
+
+    let finds = Arc::new(AtomicUsize::new(0));
+    let finds_server = finds.clone();
+    let find_gate = Arc::new((Mutex::new(FindGateState { in_find: 0, released: false }), std::sync::Condvar::new()));
+    let find_gate_server = find_gate.clone();
+    let _scene = crate::asks::scene::server(move |call| match call {
+        Call::Find { .. } => {
+            if finds_server.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Answer::Found { looked: false, songs: Vec::new(), albums: Vec::new(), artists: Vec::new() };
+            }
+            let (lock, cv) = &*find_gate_server;
+            let mut guard = lock.lock().unwrap();
+            guard.in_find += 1;
+            cv.notify_all();
+            while !guard.released {
+                guard = cv.wait(guard).unwrap();
+            }
+            Answer::Found {
+                looked: true,
+                songs: Vec::new(),
+                albums: vec![crate::asks::scene::album(9, "Harbour Moon")],
+                artists: Vec::new(),
+            }
+        }
+        Call::Mine { .. } => Answer::Mine { rows: Vec::new(), more: false },
+        other => panic!("unexpected asks call: {other:?}"),
+    });
+    let gate = FindGate { state: find_gate };
+
+    rig.ctl.asking_changed();
+    rig.ctl.load_library();
+    rig.lets_go();
+    let copy_1 = crate::search::numbered().unwrap().0;
+
+    rig.ctl.navigate(Route::Search("Lantern".into()));
+    rig.events.rest(&rig.ctl);
+    assert_eq!(rig.rows(), 1);
+    assert!(rig.ctl.page.borrow().in_vain.is_some(), "initial find must record in_vain so retry runs");
+
+    // Schedule and trigger the automatic beyond-library retry, held at the gate.
+    rig.ctl.look_when_due();
+    rig.ctl.asking.clock_advance.set(10_000);
+    rig.ctl.look_when_due();
+    gate.wait_entered(1);
+
+    // Newer copy arrives and Enter refreshes while the retry is in flight.
+    rig.shelf.lock().unwrap().songs.push(Song { title: "Lantern 2".into(), ..song(92) });
+    rig.ctl.library_wanted();
+    rig.until("copy 2 loaded", || !rig.ctl.library_busy.get() && crate::search::numbered().is_some_and(|(n, _)| n > copy_1));
+    let copy_2 = crate::search::numbered().unwrap().0;
+    assert_eq!(rig.rows(), 1, "OL1: background library copy must leave live matches still until Enter");
+
+    rig.ctl.ui.global::<ui::App>().invoke_search("Lantern".into());
+    rig.until("Enter showed both library rows", || {
+        rig.rows() == 2 && rig.ctl.search_whole.borrow().as_ref().is_some_and(|p| p.search_copy.number() == Some(copy_2))
+    });
+
+    gate.release();
+    rig.events.rest(&rig.ctl);
+
+    let want = crate::asks::scene::mbid(9);
+    let has_offer = rig.ctl.page.borrow().tail.iter().flat_map(|shelf| &shelf.cards).any(|card| card.id == want.as_str());
+    assert!(has_offer, "retry beyond-library offer must appear");
+    let titles: Vec<String> = rig.ctl.page.borrow().songs.iter().map(|s| s.title.clone()).collect();
+    assert_eq!(rig.rows(), 2, "late retry find must keep Enter-refreshed library rows: {titles:?}");
+    assert!(titles.iter().any(|t| t == "Lantern 1") && titles.iter().any(|t| t == "Lantern 2"), "both library songs must stay: {titles:?}");
+    assert_eq!(rig.ctl.search_whole.borrow().as_ref().unwrap().search_copy.number(), Some(copy_2), "search_copy must stay at copy 2");
+}
+
+/// BA11 guard (OL1 preserved). Without Enter, a newer copy arriving while `Call::Find` is held
+/// must still leave live library rows still when `Call::Find` lands; pressing Enter afterwards
+/// brings in the new song while keeping the beyond-library offer.
+#[test]
+fn late_beyond_library_find_without_enter_leaves_live_rows_still() {
+    use crate::asks::scene::{Answer, Call};
+
+    let rig = Rig::held("search-stays-guard-ol1", 1);
+    rig.shelf.lock().unwrap().songs.push(Song { title: "Lantern 1".into(), ..song(91) });
+    rig.ctl.wire();
+
+    let find_gate = Arc::new((Mutex::new(FindGateState { in_find: 0, released: false }), std::sync::Condvar::new()));
+    let find_gate_server = find_gate.clone();
+    let _scene = crate::asks::scene::server(move |call| match call {
+        Call::Find { .. } => {
+            let (lock, cv) = &*find_gate_server;
+            let mut guard = lock.lock().unwrap();
+            guard.in_find += 1;
+            cv.notify_all();
+            while !guard.released {
+                guard = cv.wait(guard).unwrap();
+            }
+            Answer::Found {
+                looked: true,
+                songs: Vec::new(),
+                albums: vec![crate::asks::scene::album(9, "Harbour Moon")],
+                artists: Vec::new(),
+            }
+        }
+        Call::Mine { .. } => Answer::Mine { rows: Vec::new(), more: false },
+        other => panic!("unexpected asks call: {other:?}"),
+    });
+    let gate = FindGate { state: find_gate };
+
+    rig.ctl.asking_changed();
+    rig.ctl.load_library();
+    rig.lets_go();
+    let copy_1 = crate::search::numbered().unwrap().0;
+
+    rig.ctl.navigate(Route::Search("Lantern".into()));
+    gate.wait_entered(1);
+    rig.until("first paint drew copy 1 match", || rig.rows() == 1 && !rig.view().get_loading());
+
+    rig.shelf.lock().unwrap().songs.push(Song { title: "Lantern 2".into(), ..song(92) });
+    rig.ctl.library_wanted();
+    rig.until("copy 2 loaded", || !rig.ctl.library_busy.get() && crate::search::numbered().is_some_and(|(n, _)| n > copy_1));
+
+    // Release without Enter: OL1 rule holds (rows do not jump while choosing).
+    gate.release();
+    rig.events.rest(&rig.ctl);
+    let want = crate::asks::scene::mbid(9);
+    let has_offer = || rig.ctl.page.borrow().tail.iter().flat_map(|shelf| &shelf.cards).any(|card| card.id == want.as_str());
+    assert!(has_offer(), "beyond-library offer appears");
+    assert_eq!(rig.rows(), 1, "OL1: without Enter, live rows must stay still when Call::Find lands");
+    assert_eq!(rig.ctl.page.borrow().songs[0].title, "Lantern 1");
+
+    // Pressing Enter afterwards shows both rows and keeps the beyond-library offer.
+    rig.ctl.ui.global::<ui::App>().invoke_search("Lantern".into());
+    rig.events.rest(&rig.ctl);
+    assert_eq!(rig.rows(), 2, "Enter afterwards brings in the newly come song");
+    assert!(has_offer(), "beyond-library offer stays after Enter");
+}
