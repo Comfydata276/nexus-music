@@ -769,7 +769,11 @@ mod tests {
         lay(&paths, &part, b"z");
         assert_eq!(read(&paths, "t2-sign-in"), Err(Trouble::Garbled));
         assert!(raw::delete(&paths, &part));
-        assert!(shown(|| raw::get(&paths, &part) == Ok(None)));
+        // The listing too, not only the read: while it is behind, the store still lists what it
+        // says is not there, and that is `Unsure`, rightly. (The lead's ruling, 28 Dec 2026, as
+        // at `shown`: the app never reads straight after its own write or delete, so no person
+        // meets this. It falls if a `vault::read` is ever added outside the start.)
+        assert!(shown(|| raw::get(&paths, &part) == Ok(None) && !listed(&paths, "t2-sign-in").contains(&part)));
         assert_eq!(read(&paths, "t2-sign-in"), Err(Trouble::Garbled));
     }
 
