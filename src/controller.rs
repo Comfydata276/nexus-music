@@ -2938,7 +2938,7 @@ impl Controller {
                     return;
                 }
                 // Has anything that was asked for turned up?
-                ctl.library_looked_after(library_gen, read.is_some());
+                ctl.library_looked_after(library_gen, current);
                 if rerun_for_arrival { ctl.library_wanted(); }
             });
         });
@@ -5126,7 +5126,7 @@ impl Controller {
         }
         if let Some(asked) = data.asked.get(i) {
             row.standing = std::mem::take(&mut row.added);
-            row.may_play = asked.own.is_some();
+            row.may_play = asked.may_play;
             row.may_try_now = asked.may_try_again;
             row.may_take_off = asked.may_take_back;
             row.may_list = asked.may_list();

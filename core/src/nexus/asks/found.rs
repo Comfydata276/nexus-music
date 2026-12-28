@@ -2,7 +2,7 @@
 //! each of it is said to stand.
 
 use super::said::counted;
-use super::{Album, FoundAlbum, FoundArtist, FoundSong, Mark, Refusal, Row, Song, Trouble, What};
+use super::{Album, FoundAlbum, FoundArtist, FoundSong, Mark, Refusal, Row, Song, State, Trouble, What};
 use serde::Serialize;
 
 const REQUEST: &str = "Request a song or a whole album.";
@@ -74,6 +74,19 @@ impl Row {
                 }
             }
         }
+    }
+
+    /// When this is an arrived album whose expected total is known (`self.of > 0`) and `own`
+    /// still has fewer than `self.of` songs of it, says how many are on this PC so ordinary album
+    /// Play stays withheld.
+    pub fn short_line(&self, own: &dyn Own) -> Option<String> {
+        if self.state != State::Here || self.of == 0 {
+            return None;
+        }
+        let What::Album(album) = &self.what else { return None };
+        let id = album.own(own)?;
+        let count = own.album_songs(&id)?;
+        (count < self.of).then(|| format!("{count} of {} songs on this PC", self.of))
     }
 }
 

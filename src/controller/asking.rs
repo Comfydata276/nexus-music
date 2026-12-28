@@ -490,8 +490,9 @@ impl Controller {
 
     fn requests_page(&self) -> PageData {
         let index = crate::search::current();
+        let own = Here::of(index.as_deref());
         let known = self.asking.known.borrow();
-        beyond::requests(&known.page(day_ms(), self.asking.all_arrived.get()), known.connection(), index.as_deref(), self.asking.listed.get())
+        beyond::requests(&known.page_in(day_ms(), self.asking.all_arrived.get(), &own), known.connection(), index.as_deref(), self.asking.listed.get())
     }
 
     pub(super) fn draw_requests(self: &Rc<Self>) {
@@ -718,10 +719,10 @@ impl Controller {
     pub(super) fn request_row(self: &Rc<Self>, row: i32, press: RowPress) {
         let Some(asked) = usize::try_from(row).ok().and_then(|row| self.asked_row(row)) else { return };
         match press {
-            RowPress::Play => self.play_arrived(&asked.what),
+            RowPress::Play if asked.may_play => self.play_arrived(&asked.what),
             RowPress::TakeOff if asked.may_take_back => self.take_back(asked.row),
             RowPress::TryNow if asked.may_try_again => self.ask_again(asked.row),
-            RowPress::TakeOff | RowPress::TryNow => {}
+            RowPress::Play | RowPress::TakeOff | RowPress::TryNow => {}
         }
     }
 
@@ -782,7 +783,7 @@ impl Controller {
         // The menu of a page drawn for another account does nothing.
         if self.asking.known.borrow().connection() != connection { return; }
         match id {
-            "play-asked" => self.play_arrived(&asked.what),
+            "play-asked" if asked.may_play => self.play_arrived(&asked.what),
             "try-now" => self.ask_again(asked.row),
             "take-off" => self.take_back(asked.row),
             "open-asked" => self.open_asked(asked),
@@ -1169,7 +1170,13 @@ impl Controller {
 
     /// Between "arrived" and the new copy of the library there is nothing to play yet.
     fn playable(&self, what: &What) -> bool {
-        !self.asking.known.borrow().album_updating_what(what) && !self.library_ids(what).is_empty()
+        let index = crate::search::current();
+        let own = Here::of(index.as_deref());
+        let (updating, short) = {
+            let known = self.asking.known.borrow();
+            (known.album_updating_what(what), known.album_short_line(what, &own).is_some())
+        };
+        !updating && !short && !self.library_ids(what).is_empty()
     }
 
     /// The library's songs for what was asked for, as this PC's copy has them.
@@ -1183,10 +1190,19 @@ impl Controller {
     }
 
     pub(crate) fn play_arrived(self: &Rc<Self>, what: &What) {
-        let updating = self.asking.known.borrow().album_updating_what(what);
+        let (updating, short) = {
+            let index = crate::search::current();
+            let own = Here::of(index.as_deref());
+            let known = self.asking.known.borrow();
+            (known.album_updating_what(what), known.album_short_line(what, &own))
+        };
         if updating {
             self.toast(asks::UPDATING_LIBRARY);
             self.library_wanted_after_arrival();
+            return;
+        }
+        if let Some(short) = short {
+            self.toast(short);
             return;
         }
         let ids = self.library_ids(what);
@@ -1277,7 +1293,9 @@ impl Controller {
 
     /// `filled`: the playlists that got something, by name.
     fn tell_arrived(self: &Rc<Self>, arrived: &[Row], filled: &[String]) {
-        let playable = matches!(arrived, [one] if self.playable(&one.what));
+        let index = crate::search::current();
+        let own = Here::of(index.as_deref());
+        let playable = matches!(arrived, [one] if one.ready_in(&own) && self.playable(&one.what));
         self.note(Note::arrived(arrived, filled, playable));
     }
 

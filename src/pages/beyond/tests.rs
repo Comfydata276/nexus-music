@@ -224,6 +224,7 @@ fn the_requests_page_has_its_parts_each_with_a_heading_and_what_its_buttons_do()
     assert_eq!(page.asked_sections, ["Arrived", "", "On their way (2)", "", "Couldn't get (1)"]);
     assert_eq!((page.songs[2].artist.as_str(), &page.song_notes[1..3]), ("Brindle Hollow", &["In your library".to_owned(), "Downloading".to_owned()][..]));
     assert_eq!((page.asked[0].own.clone(), page.asked[1].own.clone()), (Some(recording(1)), None), "no button before this PC's copy has it");
+    assert_eq!((page.asked[0].may_play, page.asked[1].may_play), (true, false));
     assert_eq!((page.asked[4].may_take_back, page.asked[4].may_try_again), (true, true));
     assert_eq!((page.empty.as_str(), page.notice.as_str(), page.request_connection), ("", "", ON));
 }
@@ -350,4 +351,25 @@ fn the_files_that_need_a_check_are_under_the_rows_they_were_found_for() {
     let theirs: Vec<Row> = rows.into_iter().map(|row| Row { may_decide: false, ..row }).collect();
     let page = requests(&self::known(theirs).page(2_000, false), ON, None, Some(RowId(2.try_into().unwrap())));
     assert!(page.held.is_empty() && page.asked.iter().all(|asked| !asked.may_list()));
+}
+
+/// An arrived album whose local copy is still short keeps its `own` album id (so the person can
+/// open it and play individual tracks) while withholding `may_play` and stating the local count.
+#[test]
+fn a_short_arrived_album_withholds_play_but_keeps_own_album_link() {
+    let album_id = release_group(101);
+    let songs = (1..=4).map(|n| crate::subsonic::Song {
+        id: recording(n), title: format!("Song {n}"), artist: "Brindle Hollow".into(), album_id: album_id.clone(), ..Default::default()
+    }).collect();
+    let library = Index::new(crate::search::Library {
+        songs,
+        albums: vec![CardData { kind: Kind::Album, id: album_id.clone(), title: "Lanterns".into(), subtitle: "Brindle Hollow".into(), cover: "art-1".into() }],
+        ..Default::default()
+    });
+    let arrived = Row { here: 12, of: 12, ..row(1, What::Album(album_of(101, "Lanterns").album), State::Here) };
+    let known = known(vec![arrived]);
+    let page = requests(&known.page_in(2_000, false, &Here::of(Some(&library))), ON, Some(&library), None);
+    assert_eq!(page.song_notes, ["4 of 12 songs on this PC"]);
+    assert_eq!(page.asked[0].own.as_deref(), Some(album_id.as_str()));
+    assert!(!page.asked[0].may_play);
 }
