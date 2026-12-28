@@ -5,11 +5,12 @@ use native_tls::{Identity, TlsAcceptor};
 use std::io::{BufRead, BufReader};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Barrier, Mutex};
 use std::thread::{self, JoinHandle};
 
 const RELEASE: &str = r#"{"tag_name":"v99.0.0","html_url":"https://anything.example/"}"#;
 const BYTES: &str = "example installer";
+static IDENTITY_IMPORTS: AtomicUsize = AtomicUsize::new(0);
 
 fn client(header_timeout: Duration) -> ureq::Agent {
     let ca = ureq::tls::Certificate::from_der(include_bytes!("../../tests/fixtures/update/ca.der"));
@@ -43,6 +44,7 @@ impl Server {
     fn serve(reply: impl Fn(usize, &mut native_tls::TlsStream<TcpStream>) -> std::io::Result<()> + Send + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
+        IDENTITY_IMPORTS.fetch_add(1, Ordering::Relaxed);
         let identity = Identity::from_pkcs12(include_bytes!("../../tests/fixtures/update/loopback.p12"), "fixture").unwrap();
         let tls = TlsAcceptor::new(identity).unwrap();
         let requests: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -464,4 +466,52 @@ fn wrong_size_or_digest_leaves_no_installer_to_launch() {
             .any(|entry| entry.file_name().to_string_lossy().ends_with(&installer.name)));
     }
     assert_eq!((repo.count(), store.count()), (3, 0));
+}
+
+/// UPDATE-TEST-TLS: starting many loopback stand-ins at the exact same moment must share a
+/// single imported `TlsAcceptor` and never fail TLS accept (on Windows, concurrent
+/// `Identity::from_pkcs12` imports of `loopback.p12` race on the CryptoAPI key container and
+/// fail `tls.accept` with `SEC_E_UNKNOWN_CREDENTIALS`).
+#[test]
+fn concurrent_stand_ins_share_the_loopback_acceptor_without_tls_failures() {
+    const WORKERS: usize = 8;
+    const ROUNDS: usize = 4;
+    let mut failures = Vec::new();
+    for round in 0..ROUNDS {
+        let start = Arc::new(Barrier::new(WORKERS));
+        let handles: Vec<_> = (0..WORKERS)
+            .map(|worker| {
+                let start = start.clone();
+                thread::spawn(move || -> Option<String> {
+                    start.wait();
+                    let api = Server::new(|_| answer("200 OK", "", RELEASE));
+                    match api.check(Duration::from_secs(4)) {
+                        Ok(Some(release)) if release.version == "99.0.0" => {
+                            let errors = api.errors.lock().unwrap().clone();
+                            if errors.is_empty() {
+                                None
+                            } else {
+                                Some(format!("round {round} worker {worker} server_errors: {errors:?}"))
+                            }
+                        }
+                        other => Some(format!(
+                            "round {round} worker {worker}: got {other:?} ({})",
+                            api.summary()
+                        )),
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            if let Some(failure) = handle.join().unwrap() {
+                failures.push(failure);
+            }
+        }
+    }
+    assert!(failures.is_empty(), "concurrent loopback TLS failures:\n{}", failures.join("\n"));
+    assert_eq!(
+        IDENTITY_IMPORTS.load(Ordering::Relaxed),
+        1,
+        "loopback.p12 must be imported once per test binary, not per Server::serve"
+    );
 }
