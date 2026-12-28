@@ -82,6 +82,8 @@ pub struct OwnLists {
     sidebar_wake_ms: std::cell::Cell<Option<u64>>,
     /// The reads of copies on disk under way, by list.
     cold: RefCell<HashMap<String, Cold>>,
+    /// Callers waiting on a read in `cold` (for example a playlist menu action), by list.
+    cold_waiters: RefCell<HashMap<String, Vec<KeptWaiter>>>,
     /// The playlist edits made here still waiting on the server, each with what is done and
     /// said if it has not answered by the limit (C66), and when the next one is due.
     edit_limits: RefCell<rule::EditLimits>,
@@ -99,6 +101,9 @@ pub struct OwnLists {
 
 /// What a playlist edit still waiting does and says at the limit.
 pub(crate) type AtLimit = Box<dyn FnOnce(&Rc<Controller>)>;
+
+/// A caller waiting on an in-flight disk read of a kept list.
+type KeptWaiter = Box<dyn FnOnce(&Rc<Controller>, Option<PageData>)>;
 
 /// The words a playlist edit ends in when the server has not answered by the limit (C66).
 pub(crate) const NO_ANSWER: &str = "The server didn't answer in time.";
@@ -210,6 +215,7 @@ impl Default for OwnLists {
             sidebar_wake: slint::Timer::default(),
             sidebar_wake_ms: Default::default(),
             cold: RefCell::default(),
+            cold_waiters: RefCell::default(),
             edit_limits: RefCell::default(),
             pending_removes: RefCell::default(),
             at_limit: RefCell::default(),
@@ -356,6 +362,7 @@ impl Controller {
         self.own_lists.sidebar_wake_ms.set(None);
         // (A read of the last account's copies still under way is not taken: `turn`.)
         self.own_lists.cold.borrow_mut().clear();
+        self.own_lists.cold_waiters.borrow_mut().clear();
     }
 
     /// Offline mode was switched on or off: on, nothing is asked, and no answer on its way is
@@ -869,6 +876,28 @@ impl Controller {
         true
     }
 
+    /// Calls `then` on the UI thread with the kept copy of `key` (memory, or read from disk via
+    /// [`Controller::read_kept`]), or `None` if there is no kept copy or the list is gone.
+    pub(crate) fn with_kept_list(
+        self: &Rc<Self>,
+        key: &str,
+        then: impl FnOnce(&Rc<Controller>, Option<PageData>) + 'static,
+    ) {
+        if self.own_lists.lists.borrow().is_gone(key) {
+            then(self, None);
+            return;
+        }
+        if let Some((_, data)) = self.kept_list(key) {
+            then(self, Some(data));
+            return;
+        }
+        if self.read_kept(key, None) {
+            self.own_lists.cold_waiters.borrow_mut().entry(key.to_string()).or_default().push(Box::new(then));
+        } else {
+            then(self, None);
+        }
+    }
+
     /// Liked songs' copy on disk, read into memory as an account is entered: opening it then
     /// shows it at once.
     pub(crate) fn preload_lists(&self) {
@@ -921,6 +950,11 @@ impl Controller {
             // (A copy handed over since is in memory: the newest known.)
             None => self.kept_list(key),
         };
+
+        let waiters = self.own_lists.cold_waiters.borrow_mut().remove(key).unwrap_or_default();
+        for waiter in waiters {
+            waiter(self, kept.as_ref().map(|(_, data)| data.clone()));
+        }
 
         let shown = self.own_lists.shown.borrow().clone().filter(|shown| shown.key == key && shown.waiting);
         let Some(shown) = shown else { return };

@@ -787,10 +787,50 @@ impl Controller {
                     },
                 );
             }
-            Target::Playlist { id, .. } => self.request(
-                move |client| client.playlist(&id).map(|p| p.songs),
-                move |ctl, result| finish(ctl, result, then, otherwise),
-            ),
+            Target::Playlist { id, .. } => {
+                enum PlaylistSongs {
+                    Found(Vec<Song>),
+                    Away(crate::subsonic::ApiError, bool),
+                }
+                let key = format!("playlist:{id}");
+                let offline_key = key.clone();
+                let ask = move |ctl: &Rc<Controller>, fallback: bool, then: Then, otherwise: Otherwise| {
+                    ctl.request(
+                        move |client| match client.playlist(&id) {
+                            Ok(playlist) => Ok(PlaylistSongs::Found(playlist.songs)),
+                            Err(err @ crate::subsonic::ApiError::Network(_)) if fallback => {
+                                Ok(PlaylistSongs::Away(err, client.busy_for().is_some()))
+                            }
+                            Err(err) => Err(err),
+                        },
+                        move |ctl, result| match result {
+                            Ok(PlaylistSongs::Found(songs)) => finish(ctl, Ok(songs), then, otherwise),
+                            Ok(PlaylistSongs::Away(err, busy)) => ctl.with_kept_list(&key, move |ctl, kept| {
+                                if let Some(page) = kept {
+                                    if !busy && !ctl.settings.borrow().offline {
+                                        ctl.set_unreachable(true);
+                                    }
+                                    finish(ctl, Ok(page.songs), then, otherwise);
+                                } else {
+                                    finish(ctl, Err(err), then, otherwise);
+                                }
+                            }),
+                            Err(err) => finish(ctl, Err(err), then, otherwise),
+                        },
+                    );
+                };
+                if self.is_offline() {
+                    self.with_kept_list(&offline_key, move |ctl, kept| {
+                        if let Some(page) = kept {
+                            finish(ctl, Ok(page.songs), then, otherwise);
+                        } else {
+                            ask(ctl, false, then, otherwise);
+                        }
+                    });
+                } else {
+                    ask(self, true, then, otherwise);
+                }
+            }
             Target::Artist { id, .. } => {
                 enum ArtistSongs {
                     Found(Vec<Song>),
