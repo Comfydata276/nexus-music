@@ -3858,8 +3858,12 @@ impl Controller {
         }
         // Both a stale copy and a refresh can leave a complete artist on
         // screen. The latter bypasses the cache, so "shown" alone misses it.
+        // A page built offline from downloads alone (`local`) is not a kept server page.
         let refreshing_artist = (shown || force) && !view.get_loading()
-            && matches!(&route, Route::Artist(id) if self.page.borrow().tracks_route == format!("artist-songs:{id}"));
+            && matches!(&route, Route::Artist(id) if {
+                let page = self.page.borrow();
+                !page.local && page.tracks_route == format!("artist-songs:{id}")
+            });
         let downloads = matches!(route, Route::Artist(_) | Route::ArtistSongs(_))
             .then(|| self.downloads.borrow().songs())
             .unwrap_or_default();
