@@ -944,3 +944,31 @@ fn an_admin_s_app_session_does_nothing_the_page_does_and_the_page_s_nothing_an_a
         assert_eq!(backend.post_with(account::SIGN_OUT, Some(session), more, out.bytes()).0, 200);
     }
 }
+
+/// CC1: the lock of a folder this test has just let go of is still held for a moment by a child
+/// that another test was launching meanwhile: it has a copy of every open file until its own
+/// program begins. Played here by a copy of both locks held for 200 ms after `Keeper::close()`
+/// before starting the server the way the direct-store tests do.
+#[test]
+fn a_server_is_started_once_another_tests_child_has_let_go_of_its_folders() {
+    use nexus_music_server::store::keeper::Keeper;
+    let folders = Folders::new("let-go");
+    let (_lease, listen) = loopback::child();
+    let settings = folders.settings(listen);
+    set_up(&settings, EMAIL);
+    {
+        let (keeper, _) = Keeper::open(&folders.root.join("state"), &folders.root.join("data"), now_ms()).unwrap();
+        keeper.close();
+    }
+    let copies = ["state", "data"].map(|folder| {
+        let file = std::fs::File::options().read(true).write(true).open(folders.root.join(folder).join("lock")).unwrap();
+        file.try_lock().unwrap();
+        file
+    });
+    let child = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        drop(copies);
+    });
+    let _backend = Serving::start(&settings, listen);
+    child.join().unwrap();
+}
