@@ -483,9 +483,10 @@ impl TrackView {
         // On Songs, "Date added, newest first" is the page's own album-day block order: keep it
         // rather than reversing same-day ties (while leaving the sort button's choice untouched).
         if self.sort != 0 && !(self.key == "songs" && self.sort == SORT_ADDED && self.descending) {
-            if self.key == "songs" && self.descending {
-                // Reverse only the chosen key on Songs so ties (and tracks within each album)
-                // stay in forward order instead of flipping albums backwards (BA9).
+            if (self.key == "songs" || self.key.starts_with("artist-songs:")) && self.descending {
+                // Reverse only the chosen key on Songs and an artist's "All songs" so ties (and
+                // tracks within each album) stay in forward order instead of flipping albums
+                // backwards (BA9 / ALL-SONGS-ZA). Playlists, Liked songs, and Downloads stay below.
                 use std::cmp::Reverse;
                 map.sort_by_cached_key(|&i| {
                     let song = &songs[i];
