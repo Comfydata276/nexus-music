@@ -1377,13 +1377,11 @@ fn the_same_copy_asks_for_nothing_and_offers_from_beyond_the_library_stay() {
     assert!(has_offer());
 }
 
-/// BA2: pressing "+" or "Request all" on a kept shelf under an old connection number shows the
-/// out-of-date toast and refreshes the page instead of failing silently.
+/// BA2: pressing "+" on a kept artist shelf under an old connection number shows the out-of-date
+/// toast and refreshes the page instead of failing silently; pressing again after refresh succeeds.
 #[test]
-fn stale_shelf_plus_and_request_all_toast_and_refresh_the_page() {
+fn stale_shelf_plus_toasts_and_refreshes_the_page() {
     let expected = "This page was out of date. Try again in a moment.";
-
-    // 1. "+" on a kept artist shelf under an old connection number.
     let rig = KeptArtistRig::open("ba2-stale-plus");
     {
         let mut page = rig.ctl.page.borrow_mut();
@@ -1402,9 +1400,13 @@ fn stale_shelf_plus_and_request_all_toast_and_refresh_the_page() {
     rig.ctl.ask_for_album_card(crate::asks::scene::mbid(9).as_str());
     rig.drain();
     assert_eq!(rig.asked.load(std::sync::atomic::Ordering::SeqCst), 1, "pressing + after refresh sends the request");
-    drop(rig);
+}
 
-    // 2. "Request all" on an outside artist page under an old connection number.
+/// BA2: pressing "Request all" on an outside artist page under an old connection number shows the
+/// out-of-date toast and refreshes the page instead of failing silently; pressing again opens the prompt.
+#[test]
+fn stale_request_all_toasts_and_refreshes_the_page() {
+    let expected = "This page was out of date. Try again in a moment.";
     let rig = KeptArtistRig::open("ba2-stale-request-all");
     rig.ctl.navigate(Route::OutsideArtist(crate::asks::scene::mbid(1).as_str().into()));
     rig.drain();
