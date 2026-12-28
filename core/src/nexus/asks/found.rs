@@ -288,11 +288,18 @@ impl FoundAlbum {
         })
     }
 
-    /// The button of its page, given the marks of its listed songs. None if every listed song is
-    /// already here (`Mark::Here`); an empty song list falls back to [`FoundAlbum::button`] so an
-    /// album whose track list could not be read can still be asked for whole.
+    /// The button of its page, given the marks of its listed songs. Hidden only when songs of this
+    /// album are already here with no known total (`some_here`), every listed song is already here
+    /// (`Mark::Here`), and the album is free or retryable (leaving in-flight `Asking…` /
+    /// `Requested` visible, and keeping `Request album` / `Request the rest` when the album itself
+    /// is not here or is known to be short). An empty song list falls back to
+    /// [`FoundAlbum::button`] so an album whose track list could not be read can still be asked for.
     pub fn page_button(&self, mark: Mark, songs: &[Mark]) -> Option<String> {
-        if !songs.is_empty() && songs.iter().all(|song| *song == Mark::Here) {
+        if self.some_here().is_some()
+            && matches!(mark, Mark::Free | Mark::TryAgain(_))
+            && !songs.is_empty()
+            && songs.iter().all(|song| *song == Mark::Here)
+        {
             return None;
         }
         self.button(mark)
