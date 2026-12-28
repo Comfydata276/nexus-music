@@ -682,6 +682,37 @@ pub(crate) fn mix_changed(home: &mut PageData, rule: u64, rules: Option<&crate::
     }
 }
 
+/// Adds the "Made for you" shelf at the front of Home from this PC's copy of the library,
+/// if Home does not already have it (for example when Home was read before the first copy
+/// arrived).
+pub(crate) fn with_made_for_you(home: &mut PageData, index: Option<&crate::search::Index>) {
+    if home.shelves.iter().any(|shelf| shelf.title == MADE_FOR_YOU) {
+        return;
+    }
+    if let Some(shelf) = made_for_you_shelf(index) {
+        home.shelves.insert(0, shelf);
+        if home.empty == EMPTY_LIBRARY {
+            home.empty.clear();
+        }
+    }
+}
+
+fn made_for_you_shelf(index: Option<&crate::search::Index>) -> Option<ShelfData> {
+    let mixes: Vec<CardData> = index
+        .map(crate::mixes::all)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|mix| CardData {
+            kind: Kind::Mix,
+            id: mix.id,
+            title: mix.title,
+            subtitle: mix.about,
+            cover: mix.songs.iter().map(|song| song.cover_art.clone()).find(|cover| !cover.is_empty()).unwrap_or_default(),
+        })
+        .collect();
+    (!mixes.is_empty()).then(|| ShelfData { title: MADE_FOR_YOU.into(), route: String::new(), wrap: false, cards: mixes })
+}
+
 /// What Home and Songs say of a library with nothing in it.
 const EMPTY_LIBRARY: &str = "Your library is empty. Add music to your music server and it will show up here.";
 
@@ -806,20 +837,7 @@ fn home(client: &Client) -> ApiResult<PageData> {
     }
     // Lists put together from what's been played.
     let index = crate::search::current();
-    let mixes: Vec<CardData> = index
-        .as_deref()
-        .map(crate::mixes::all)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|mix| CardData {
-            kind: Kind::Mix,
-            id: mix.id,
-            title: mix.title,
-            subtitle: mix.about,
-            cover: mix.songs.iter().map(|song| song.cover_art.clone()).find(|cover| !cover.is_empty()).unwrap_or_default(),
-        })
-        .collect();
-    let made = (!mixes.is_empty()).then(|| ShelfData { title: MADE_FOR_YOU.into(), route: String::new(), wrap: false, cards: mixes });
+    let made = made_for_you_shelf(index.as_deref());
     let often = frequent.iter().map(CardData::album).collect();
     let frequent = &frequent[..frequent.len().min(12)];
     let shelves: Vec<ShelfData> = [
@@ -1699,6 +1717,32 @@ mod tests {
         let mut other = PageData { shelves: home(&[]).shelves, ..Default::default() };
         been_a_while(&mut other, &many, &[], NOW);
         assert_eq!(other.shelves.len(), 2);
+    }
+
+    #[test]
+    fn made_for_you_is_added_first_once_and_does_not_duplicate_kept_shelf() {
+        let songs: Vec<Song> = (1..=10).map(|n| Song { id: format!("song:recording:{n}"), title: format!("Song {n}"), play_count: 3, ..Default::default() }).collect();
+        let index = crate::search::Index::new(crate::search::Library { songs, ..Default::default() });
+        let mut page = PageData {
+            shelves: vec![ShelfData { title: "Recently added".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        with_made_for_you(&mut page, None);
+        assert_eq!(page.shelves.iter().map(|shelf| shelf.title.as_str()).collect::<Vec<_>>(), ["Recently added"]);
+        for _ in 0..2 {
+            with_made_for_you(&mut page, Some(&index));
+            assert_eq!(page.shelves.iter().map(|shelf| shelf.title.as_str()).collect::<Vec<_>>(), [MADE_FOR_YOU, "Recently added"]);
+        }
+        let mut kept = PageData {
+            shelves: vec![
+                ShelfData { title: MADE_FOR_YOU.into(), cards: vec![CardData { kind: Kind::Mix, id: "rule:1".into(), title: "Custom".into(), ..Default::default() }], ..Default::default() },
+                ShelfData { title: "Recently played".into(), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        with_made_for_you(&mut kept, Some(&index));
+        assert_eq!(kept.shelves.iter().map(|shelf| shelf.title.as_str()).collect::<Vec<_>>(), [MADE_FOR_YOU, "Recently played"]);
+        assert_eq!(kept.shelves[0].cards.iter().map(|card| card.title.as_str()).collect::<Vec<_>>(), ["Custom"]);
     }
 
     /// C98: the album goes from "Not in your library" to "Albums" in one step, and nothing
