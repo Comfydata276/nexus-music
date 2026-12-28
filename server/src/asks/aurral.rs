@@ -14,6 +14,7 @@
 //!   from the list says nothing.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use axum::http::Method;
@@ -739,7 +740,15 @@ fn album_doing(album: &AlbumStatus) -> AlbumDoing {
 }
 
 fn unknown_line(of: &str, status: &str) -> Option<String> {
+    const MOST_REMEMBERED: usize = 64;
+    static SEEN: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
     let word: String = status.chars().take(40).collect();
+    let mut seen = SEEN.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    let key = (of.to_owned(), word.clone());
+    if seen.contains(&key) || seen.len() >= MOST_REMEMBERED {
+        return None;
+    }
+    seen.insert(key);
     Some(format!("Aurral gave a word for {of} that this server does not know: {word:?}."))
 }
 
