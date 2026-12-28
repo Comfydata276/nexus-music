@@ -3061,6 +3061,112 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `nexus-effects` itself, on this thread: each list is given to it at its time (in ms), and
+    /// it ends at `end`, as with the app. How long after that it returned.
+    fn worked(paths: &config::Paths, lists: Vec<(u64, Vec<Do>)>, end: u64) -> Duration {
+        let (sender, jobs) = mpsc::channel();
+        let epoch = epoch_now();
+        let until = Instant::now() + Duration::from_millis(end);
+        let giver = std::thread::spawn(move || {
+            let began = Instant::now();
+            for (at, dos) in lists {
+                std::thread::sleep(Duration::from_millis(at).saturating_sub(began.elapsed()));
+                let _ = sender.send(Job::Batch(Batch::of(epoch, dos, Cause::Other)));
+            }
+            std::thread::sleep(until.saturating_duration_since(Instant::now()));
+        });
+        worker(paths.clone(), jobs);
+        let late = Instant::now().saturating_duration_since(until);
+        giver.join().unwrap();
+        late
+    }
+
+    /// Signed in, as kept; and what a sign-out of it does: its note kept and what signing in left
+    /// forgotten; then, once the server has taken it, its note forgotten.
+    fn signed_in_and_out(paths: &config::Paths) -> [Vec<Do>; 2] {
+        assert!(keep_saved(paths, epoch_now(), saved(), &Cause::Other));
+        let text = serde_json::to_string(&view().record).unwrap();
+        assert!(text.len() > vault::BLOB_MAX, "in parts");
+        assert!(vault::shown(|| vault::alone(paths, SIGNED_IN, &text)));
+        let signed_out = saved();
+        let kept = Note {
+            request: 9,
+            revoke: signed_out.sign_out.unwrap(),
+            nexus: signed_out.nexus,
+            backend_id: signed_out.backend_id.clone(),
+            restore: 1,
+            made_ms: given().now_ms,
+        };
+        let told = Forget::Note { backend_id: signed_out.backend_id, session: kept.session() };
+        [vec![Do::Keep(Keep::Note(kept)), Do::Forget(Forget::Saved)], vec![Do::Forget(told)]]
+    }
+
+    /// SIGN-OUT-HOLDS: on real Windows the store brought back, within a second, what it had said
+    /// was deleted and shown gone (28 Dec 2026, with another program writing to it at that
+    /// moment). A sign-out is for good all the same, though that happens twice.
+    #[test]
+    fn a_sign_out_holds_though_the_store_brings_the_sign_in_back() {
+        let (_one, dir, paths) = profile("sign-out-holds");
+        let [out, told] = signed_in_and_out(&paths);
+        vault::comes_back(SIGNED_IN, Duration::from_millis(400), 2);
+        worked(&paths, vec![(0, out), (100, told)], 3_800);
+        assert!(vault::shown(|| vault::gone(&paths, SIGNED_IN)), "the sign-in is there again");
+        assert!(vault::shown(|| vault::gone(&paths, &note_slot(0))), "the server knows: nothing is left to tell");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// SIGN-OUT-HOLDS: the same when this PC was signed out from elsewhere: nothing was asked for
+    /// here, so there is no note of it, and only the second look keeps the sign-in away.
+    #[test]
+    fn a_sign_out_from_elsewhere_holds_though_the_store_brings_the_sign_in_back() {
+        let (_one, dir, paths) = profile("signed-out-elsewhere");
+        let _ = signed_in_and_out(&paths);
+        vault::comes_back(SIGNED_IN, Duration::from_millis(400), 1);
+        worked(&paths, vec![(0, vec![Do::Forget(Forget::Saved)])], 2_800);
+        assert!(vault::shown(|| vault::gone(&paths, SIGNED_IN)), "the sign-in is there again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// SIGN-OUT-HOLDS: who signs in within that second, the same person or another, stays signed
+    /// in: the second look is for the sign-in that was signed out, and for no other.
+    #[test]
+    fn a_new_sign_in_right_after_a_sign_out_stays() {
+        let (_one, dir, paths) = profile("sign-out-and-in");
+        for account in [7, 8] {
+            let [out, told] = signed_in_and_out(&paths);
+            let new = Saved {
+                account: AccountId::new(account).unwrap(),
+                session: Session::from_hex(&"ba".repeat(32)),
+                sign_out: Some(SignOutNote { session: SessionId::new(5).unwrap(), secret: SignOutSecret::from_hex(&"dc".repeat(32)).unwrap() }),
+                ..saved()
+            };
+            worked(&paths, vec![(0, out), (100, told), (300, vec![Do::Keep(Keep::Saved(new))])], 2_800);
+            let text = serde_json::to_string(&view().record).unwrap();
+            assert!(text.contains(&"ba".repeat(32)), "account {account}: the new one is what the app goes by");
+            assert!(vault::shown(|| vault::alone(&paths, SIGNED_IN, &text)), "account {account}: the new sign-in is gone");
+            assert!(vault::shown(|| vault::gone(&paths, &note_slot(0))), "account {account}: a note is left");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// SIGN-OUT-HOLDS: the app closed inside that second is not held up by it, and the next start
+    /// does not open as the person who signed out, though the server had taken the sign-out.
+    #[test]
+    fn a_start_after_a_sign_out_cut_short_by_closing_does_not_open_as_that_person() {
+        let (_one, dir, paths) = profile("sign-out-closed");
+        let [out, told] = signed_in_and_out(&paths);
+        vault::comes_back(SIGNED_IN, Duration::from_millis(400), 1);
+        let late = worked(&paths, vec![(0, out), (100, told)], 200);
+        assert!(late < Duration::from_millis(500), "closing waited {late:?}");
+        std::thread::sleep(Duration::from_millis(500));
+        let (kept, _) = read_in_time(&paths, |_, _| false).unwrap();
+        assert!(kept.saved.is_some(), "the store brought it back");
+        let dos = Client::default().start(app(), kept, &given());
+        assert!(!dos.iter().any(|thing| matches!(thing, Do::Hand(Hand::Login { .. }))), "opened as the person who signed out");
+        assert!(dos.iter().any(|thing| matches!(thing, Do::Forget(Forget::Saved))), "and it is forgotten now");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A keep that does not hold stops what follows it in the same list.
     #[test]
     fn a_keep_that_does_not_hold_stops_what_follows() {

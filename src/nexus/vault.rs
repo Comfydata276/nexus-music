@@ -187,6 +187,7 @@ fn lists(paths: &Paths, such: impl Fn(&str) -> bool) -> bool {
 /// it was done: if not, what was there is there still.
 pub fn forget(paths: &Paths, name: &str) -> bool {
     let before = parts_of(paths, name);
+    tests_forgetting(paths, name);
     if !delete(paths, name) {
         return false;
     }
@@ -250,6 +251,7 @@ fn parts_of(paths: &Paths, name: &str) -> Option<Parts> {
 
 /// What the store says is kept under `name` (a test may have it say something else).
 fn ask(paths: &Paths, name: &str) -> Result<Option<Vec<u8>>, ()> {
+    tests_bring_back(paths);
     match tests_answer(name) {
         Some(answer) => Ok(answer),
         None => raw::get(paths, name),
@@ -258,6 +260,7 @@ fn ask(paths: &Paths, name: &str) -> Result<Option<Vec<u8>>, ()> {
 
 /// The names the store lists (a test may have the listing fail).
 fn names(paths: &Paths) -> Result<Vec<String>, ()> {
+    tests_bring_back(paths);
     if tests_no_listing() { Err(()) } else { raw::names(paths) }
 }
 
@@ -613,6 +616,64 @@ fn tests_no_entry(name: &str) -> bool {
 fn tests_no_entry(_: &str) -> bool {
     false
 }
+
+/// A store that brings back what it said was deleted, as Windows' did (28 Dec 2026).
+#[cfg(test)]
+struct Back {
+    name: String,
+    after: Duration,
+    /// How many forgets of `name` are still undone so.
+    times: usize,
+    /// What the last forget took, and when it is there again.
+    taken: Option<(std::time::Instant, Vec<(String, Vec<u8>)>)>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static BACK: std::cell::RefCell<Option<Back>> = const { std::cell::RefCell::new(None) };
+}
+
+/// On this thread, the record `name` is there again, whole, `after` each of its next `times`
+/// forgets. (It is put back by this thread, the first time the store is asked anything after
+/// that moment: nothing can tell it from a store that did it on the moment.)
+#[cfg(test)]
+pub fn comes_back(name: &str, after: Duration, times: usize) {
+    BACK.with(|back| *back.borrow_mut() = Some(Back { name: name.to_string(), after, times, taken: None }));
+}
+
+#[cfg(test)]
+fn tests_forgetting(paths: &Paths, name: &str) {
+    BACK.with(|back| {
+        let mut back = back.borrow_mut();
+        let Some(back) = back.as_mut().filter(|back| back.name == name && back.times > 0) else { return };
+        // The parts first, the head last, as a write has them.
+        let mut names = listed(paths, name);
+        names.reverse();
+        let taken: Vec<_> = names.into_iter().filter_map(|name| Some((raw::get(paths, &name).ok()??, name))).map(|(bytes, name)| (name, bytes)).collect();
+        if !taken.is_empty() {
+            back.times -= 1;
+            back.taken = Some((std::time::Instant::now() + back.after, taken));
+        }
+    });
+}
+
+#[cfg(not(test))]
+fn tests_forgetting(_: &Paths, _: &str) {}
+
+#[cfg(test)]
+fn tests_bring_back(paths: &Paths) {
+    let due = BACK.with(|back| {
+        let mut back = back.borrow_mut();
+        let back = back.as_mut()?;
+        if back.taken.as_ref()?.0 > std::time::Instant::now() { None } else { back.taken.take() }
+    });
+    for (name, bytes) in due.into_iter().flat_map(|(_, taken)| taken) {
+        assert!(raw::put(paths, &name, &bytes), "{name}");
+    }
+}
+
+#[cfg(not(test))]
+fn tests_bring_back(_: &Paths) {}
 
 /// On this thread, the `nth` time from now (from 1) that the store is asked for exactly
 /// `name`, it says "not there", once, whatever is there.
