@@ -406,6 +406,66 @@ pub fn artist_albums(songs: &[Song], artist_id: &str) -> Vec<Album> {
     albums
 }
 
+/// Orders songs newest-first while keeping each album's same-day arrivals together in album
+/// order (`album_place()`, then title).
+///
+/// Songs with the same non-empty `album_id` that arrived on the same local calendar day (under
+/// `offset_seconds`, seconds east of UTC) form one block; a song with an empty `album_id` is
+/// its own single-song block. Blocks go by their newest song (newest first, undated last),
+/// then album title, then album id, then local day. Within a block songs follow
+/// `album_place()`, then title, then song id.
+pub fn sort_newest_first<S: std::borrow::Borrow<Song>>(songs: &mut [S], offset_seconds: i32) {
+    use std::cmp::Reverse;
+    use std::collections::HashMap;
+
+    const DAY_MS: i64 = 86_400_000;
+    let offset_ms = i64::from(offset_seconds) * 1000;
+    let local_day = |at_ms: Option<i64>| at_ms.map(|ms| ms.saturating_add(offset_ms).div_euclid(DAY_MS));
+
+    // Per (album_id, local_day) block: (newest arrival ms, smallest non-empty album title).
+    let mut blocks: HashMap<(String, Option<i64>), (Option<i64>, String)> = HashMap::new();
+    for item in songs.iter() {
+        let song: &Song = <S as std::borrow::Borrow<Song>>::borrow(item);
+        if song.album_id.is_empty() {
+            continue;
+        }
+        let at_ms = crate::time::parse_time_millis(&song.created);
+        let day = local_day(at_ms);
+        let entry = blocks
+            .entry((song.album_id.clone(), day))
+            .or_insert_with(|| (at_ms, song.album.clone()));
+        if at_ms > entry.0 {
+            entry.0 = at_ms;
+        }
+        if !song.album.is_empty() && (entry.1.is_empty() || song.album < entry.1) {
+            entry.1 = song.album.clone();
+        }
+    }
+
+    songs.sort_by_cached_key(|item| {
+        let song: &Song = <S as std::borrow::Borrow<Song>>::borrow(item);
+        let at_ms = crate::time::parse_time_millis(&song.created);
+        let day = local_day(at_ms);
+        let (block_newest, block_album) = if song.album_id.is_empty() {
+            (at_ms, song.album.clone())
+        } else {
+            blocks
+                .get(&(song.album_id.clone(), day))
+                .cloned()
+                .unwrap_or_else(|| (at_ms, song.album.clone()))
+        };
+        (
+            Reverse(block_newest),
+            block_album,
+            song.album_id.clone(),
+            Reverse(day),
+            song.album_place(),
+            song.title.clone(),
+            song.id.clone(),
+        )
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -627,5 +687,136 @@ mod tests {
         songs.sort_by_key(Song::album_place);
         let ids: Vec<&str> = songs.iter().map(|song| song.id.as_str()).collect();
         assert_eq!(ids, ["d1t1005", "d2t1", "d5m", "dmax"]);
+    }
+
+    #[test]
+    fn sort_newest_first_groups_same_day_albums_and_respects_controls() {
+        let make = |id: &str, album_id: &str, album: &str, disc: u32, track: u32, title: &str, created: &str| Song {
+            id: id.into(),
+            album_id: album_id.into(),
+            album: album.into(),
+            disc_number: disc,
+            track,
+            title: title.into(),
+            created: created.into(),
+            ..Default::default()
+        };
+        let ids_of = |songs: &[Song]| songs.iter().map(|song| song.id.as_str()).collect::<Vec<_>>();
+
+        // Case 1 & 2: two albums 1 ms apart (one two-disc) + song added to first album a week later.
+        let mut songs = vec![
+            make("c11", "al-c", "Copper Rooms", 1, 1, "One", "2026-12-21T12:05:00.001Z"),
+            make("c12", "al-c", "Copper Rooms", 1, 2, "Two", "2026-12-21T12:05:00.002Z"),
+            make("c21", "al-c", "Copper Rooms", 2, 1, "Three", "2026-12-21T12:05:00.003Z"),
+            make("c22", "al-c", "Copper Rooms", 2, 2, "Four", "2026-12-21T12:05:00.004Z"),
+            make("g1", "al-g", "Glass Harbour", 1, 1, "G1", "2026-12-21T12:05:00.005Z"),
+            make("g2", "al-g", "Glass Harbour", 1, 2, "G2", "2026-12-21T12:05:00.006Z"),
+            make("g3", "al-g", "Glass Harbour", 1, 3, "G3", "2026-12-21T12:05:00.007Z"),
+            make("c23", "al-c", "Copper Rooms", 2, 3, "Bonus", "2026-12-28T12:05:00.000Z"),
+        ];
+        // Also verify `&Song` slices work identically.
+        let mut refs: Vec<&Song> = songs.iter().collect();
+        sort_newest_first(&mut refs, 0);
+        let ref_ids: Vec<String> = refs.iter().map(|song| song.id.clone()).collect();
+        sort_newest_first(&mut songs, 0);
+        assert_eq!(ids_of(&songs), ["c23", "g1", "g2", "g3", "c11", "c12", "c21", "c22"]);
+        assert_eq!(ref_ids, ["c23", "g1", "g2", "g3", "c11", "c12", "c21", "c22"]);
+
+        // Case 3: two albums of one name with interleaved arrival timestamps never mix.
+        let mut interleaved = vec![
+            make("a1", "al-a", "Echoes", 1, 1, "A1", "2026-12-20T12:05:00.001Z"),
+            make("b1", "al-b", "Echoes", 1, 1, "B1", "2026-12-20T12:05:00.002Z"),
+            make("a2", "al-a", "Echoes", 1, 2, "A2", "2026-12-20T12:05:00.003Z"),
+            make("b2", "al-b", "Echoes", 1, 2, "B2", "2026-12-20T12:05:00.004Z"),
+        ];
+        sort_newest_first(&mut interleaved, 0);
+        assert_eq!(ids_of(&interleaved), ["b1", "b2", "a1", "a2"]);
+
+        // Case 4: two albums of one name with the exact same newest millisecond tie-break by album_id.
+        let mut same_ms_name = vec![
+            make("b2", "al-b", "Echoes", 1, 2, "B2", "2026-12-20T12:05:00.005Z"),
+            make("b1", "al-b", "Echoes", 1, 1, "B1", "2026-12-20T12:05:00.001Z"),
+            make("a2", "al-a", "Echoes", 1, 2, "A2", "2026-12-20T12:05:00.005Z"),
+            make("a1", "al-a", "Echoes", 1, 1, "A1", "2026-12-20T12:05:00.002Z"),
+        ];
+        sort_newest_first(&mut same_ms_name, 0);
+        assert_eq!(ids_of(&same_ms_name), ["a1", "a2", "b1", "b2"]);
+
+        // Case 5: different-name albums with exact same newest millisecond tie-break by album title.
+        let mut same_ms_title = vec![
+            make("z1", "al-1", "Zebra", 1, 1, "Z", "2026-12-20T12:05:00.005Z"),
+            make("a1", "al-2", "Alder", 1, 1, "A", "2026-12-20T12:05:00.005Z"),
+        ];
+        sort_newest_first(&mut same_ms_title, 0);
+        assert_eq!(ids_of(&same_ms_title), ["a1", "z1"]);
+
+        // Case 6: albumless singles (empty album_id) stand as their own blocks.
+        let mut singles = vec![
+            make("s-old", "", "", 0, 0, "Old", "2026-12-21T12:05:00.002Z"),
+            make("al2", "al-1", "Room", 1, 2, "R2", "2026-12-21T12:05:00.004Z"),
+            make("al1", "al-1", "Room", 1, 1, "R1", "2026-12-21T12:05:00.003Z"),
+            make("s-new", "", "", 0, 0, "Gamma", "2026-12-21T12:05:00.006Z"),
+            make("s-tie-b", "", "", 0, 0, "Beta", "2026-12-21T12:05:00.006Z"),
+            make("s-tie-a", "", "", 0, 0, "Alpha", "2026-12-21T12:05:00.006Z"),
+        ];
+        sort_newest_first(&mut singles, 0);
+        assert_eq!(ids_of(&singles), ["s-tie-a", "s-tie-b", "s-new", "al1", "al2", "s-old"]);
+
+        // Case 9: within-block order follows album_place(), then title, then song id.
+        let mut within = vec![
+            make("d2t1", "al-w", "Box", 2, 1, "A", "2026-12-21T12:05:00.001Z"),
+            make("d1t1005", "al-w", "Box", 1, 1005, "A", "2026-12-21T12:05:00.002Z"),
+            make("beta", "al-w", "Box", 1, 1, "Beta", "2026-12-21T12:05:00.003Z"),
+            make("s2", "al-w", "Box", 1, 1, "Alpha", "2026-12-21T12:05:00.004Z"),
+            make("s1", "al-w", "Box", 1, 1, "Alpha", "2026-12-21T12:05:00.005Z"),
+        ];
+        sort_newest_first(&mut within, 0);
+        assert_eq!(ids_of(&within), ["s1", "s2", "beta", "d1t1005", "d2t1"]);
+
+        // Case 10: undated songs sort last, with album songs still grouped in album order.
+        let mut undated = vec![
+            make("u2", "al-u", "Undated", 1, 2, "U2", ""),
+            make("u-solo", "", "", 0, 0, "Solo", ""),
+            make("dated", "al-d", "Dated", 1, 1, "D1", "2026-12-28T12:00:00Z"),
+            make("u1", "al-u", "Undated", 1, 1, "U1", ""),
+        ];
+        sort_newest_first(&mut undated, 0);
+        assert_eq!(ids_of(&undated), ["dated", "u-solo", "u1", "u2"]);
+    }
+
+    #[test]
+    fn sort_newest_first_uses_supplied_local_day_offset_across_midnights() {
+        let make = |id: &str, album_id: &str, track: u32, created: &str| Song {
+            id: id.into(),
+            album_id: album_id.into(),
+            album: "Night".into(),
+            disc_number: 1,
+            track,
+            title: id.into(),
+            created: created.into(),
+            ..Default::default()
+        };
+        let order = |songs: &[Song], offset_seconds: i32| {
+            let mut copy = songs.to_vec();
+            sort_newest_first(&mut copy, offset_seconds);
+            copy.into_iter().map(|song| song.id).collect::<Vec<_>>()
+        };
+
+        // Case 7: straddles UTC midnight, but same local day at UTC+10 and UTC-5.
+        let utc_midnight = vec![
+            make("t1", "al-tz", 1, "2026-12-28T23:30:00Z"),
+            make("t2", "al-tz", 2, "2026-12-29T00:30:00Z"),
+        ];
+        assert_eq!(order(&utc_midnight, 0), ["t2", "t1"]);
+        assert_eq!(order(&utc_midnight, 10 * 3600), ["t1", "t2"]);
+        assert_eq!(order(&utc_midnight, -5 * 3600), ["t1", "t2"]);
+
+        // Case 8: straddles local midnight at UTC+10, but same UTC day.
+        let local_midnight = vec![
+            make("t1", "al-mid", 1, "2026-12-28T13:59:59Z"),
+            make("t2", "al-mid", 2, "2026-12-28T14:00:01Z"),
+        ];
+        assert_eq!(order(&local_midnight, 10 * 3600), ["t2", "t1"]);
+        assert_eq!(order(&local_midnight, 0), ["t1", "t2"]);
     }
 }

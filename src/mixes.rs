@@ -110,7 +110,7 @@ impl Rules {
         let mut songs = once(index.library.songs.iter().filter(|song| self.lets_in(song, now)).collect());
         match self.order {
             1 => songs.sort_by(|a, b| b.play_count.cmp(&a.play_count).then_with(|| a.title.cmp(&b.title))),
-            2 => songs.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| a.title.cmp(&b.title))),
+            2 => nexus_core::model::sort_newest_first(&mut songs, crate::local_time::now().offset().local_minus_utc()),
             3 => songs.sort_by_key(|song| crate::added::parse_time(&song.played)),
             _ => shuffle_for_today(&mut songs, &format!("rule:{}", self.id), now),
         }
