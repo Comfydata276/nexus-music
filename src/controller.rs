@@ -7350,5 +7350,52 @@ mod artist_revisit {
         let _ = std::fs::remove_dir_all(folder);
         assert!(frames.iter().all(|(title, count, bio, outside)| title == "Popular" && *count > 0 && !bio.is_empty() && *outside), "{frames:?}");
     }
+
+    /// AT1: a track number above 9999 (such as a date prefix like 20241224 on an untagged file)
+    /// is not shown as a track number on an album page; plausible track numbers 1..=9999 still are.
+    #[test]
+    fn an_implausible_track_number_is_not_shown_on_an_album_page() {
+        let _loop = test_loop::take();
+        let folder = std::env::temp_dir().join(config::temp_for(std::path::Path::new("track-numbers")));
+        let ctl = Controller::test_window(Paths::in_dir(&folder));
+        let song = |id: &str, track: u32| Song { id: id.into(), title: id.into(), track, ..Default::default() };
+        let data = PageData {
+            album_numbers: true,
+            songs: vec![
+                song("s0", 0),
+                song("s1", 1),
+                song("s9999", 9999),
+                song("s10000", 10_000),
+                song("sdate", 20_241_224),
+            ],
+            ..Default::default()
+        };
+        let shown: Vec<String> = (0..data.songs.len()).map(|i| ctl.track_row_at(&data, i).number.into()).collect();
+        ctl.release_test_window();
+        let _ = std::fs::remove_dir_all(folder);
+        assert_eq!(shown, ["", "1", "9999", "", ""]);
+    }
+
+    /// AT1: sorting by album orders songs by `(disc, track)` as a pair rather than
+    /// `disc * 1000 + track`, so disc numbers past four million never overflow/wrap and a track
+    /// past 1000 stays on its own disc.
+    #[test]
+    fn sorting_by_album_orders_large_disc_and_track_numbers_as_a_pair() {
+        let song = |id: &str, album: &str, disc: u32, track: u32| Song {
+            id: id.into(), title: id.into(), album: album.into(), disc_number: disc, track, ..Default::default()
+        };
+        let songs = vec![
+            song("d5m", "Field Notes", 5_000_000, 1),
+            song("d1t2", "Field Notes", 1, 2),
+            song("dmax", "Field Notes", u32::MAX, 1),
+            song("d1t1", "Field Notes", 1, 1),
+            song("a_d2t1", "Archive", 2, 1),
+            song("a_d1t1005", "Archive", 1, 1005),
+        ];
+        let mut view = TrackView { sort: 3, ..TrackView::default() };
+        view.arrange(&songs, &[]);
+        let ordered: Vec<&str> = view.map.iter().map(|&i| songs[i].id.as_str()).collect();
+        assert_eq!(ordered, ["a_d1t1005", "a_d2t1", "d1t1", "d1t2", "d5m", "dmax"]);
+    }
 }
 
