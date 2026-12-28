@@ -1941,6 +1941,32 @@ mod tests {
         assert_eq!(page.offers.iter().map(|offer| (offer.artist.as_str(), offer.artist_id.as_str())).collect::<Vec<_>>(), [("Acacia", "acacia")]);
     }
 
+    /// Recommendations under a playlist cap songs per credited performer, not per album owner,
+    /// so three compilation songs by three performers are all taken while a third by one performer
+    /// is still left out.
+    #[test]
+    fn playlist_recommendations_count_compilation_songs_by_performer_not_album_owner() {
+        let server = crate::subsonic::fake::server(|path, _, stream| {
+            crate::subsonic::fake::ok(stream, if path.starts_with("/rest/getSimilarSongs?") {
+                r#""similarSongs":{"song":[
+                    {"id":"s2","title":"Shade","artist":"Acacia","artistId":"various","albumId":"sampler","artists":[{"id":"acacia","name":"Acacia"}]},
+                    {"id":"s3","title":"Moss","artist":"Birch","artistId":"various","albumId":"sampler","artists":[{"id":"birch","name":"Birch"}]},
+                    {"id":"s4","title":"Bark","artist":"Cedar","artistId":"various","albumId":"sampler","artists":[{"id":"cedar","name":"Cedar"}]},
+                    {"id":"s5","title":"Root","artist":"Acacia","artistId":"various","albumId":"sampler","artists":[{"id":"acacia","name":"Acacia"}]},
+                    {"id":"s6","title":"Leaf","artist":"Acacia","artistId":"various","albumId":"sampler","artists":[{"id":"acacia","name":"Acacia"}]}
+                ]}"#
+            } else { "" });
+        });
+        let page = PageData {
+            playlist: Some(crate::subsonic::Playlist { id: "p1".into(), ..Default::default() }),
+            songs: vec![Song { id: "s1".into(), title: "Seed".into(), artist: "Alder".into(), size: 1, ..Default::default() }],
+            ..Default::default()
+        };
+        let page = playlist_extras(&Client::new(&server, "tester", "secret"), &page).expect("recommendations");
+        let artists: Vec<&str> = page.offers.iter().map(|offer| offer.artist_id.as_str()).collect();
+        assert_eq!(artists, ["acacia", "birch", "cedar", "acacia"]);
+    }
+
     #[test]
     fn artist_page_with_popular_shows_all_songs_control_and_never_builds_or_requests_fans_also_like() {
         use std::io::Write;

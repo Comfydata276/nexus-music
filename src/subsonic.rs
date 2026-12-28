@@ -1751,6 +1751,33 @@ mod tests {
         assert_eq!(like("away", vec![], &[]), None, "no answer isn't nothing found");
     }
 
+    /// A compilation song whose `artist_id` is the album's owner asks for its credited performer,
+    /// not "Various Artists", when the song itself has too few similar songs.
+    #[test]
+    fn songs_like_a_compilation_song_asks_for_its_performer_not_the_album_owner() {
+        let address = fake::server(move |target, _, stream| {
+            let body = if target.contains("id=acacia") {
+                r#""similarSongs":{"song":[{"id":"song:recording:right"}]}"#
+            } else if target.contains("id=various") {
+                r#""similarSongs":{"song":[{"id":"song:recording:wrong"}]}"#
+            } else {
+                r#""similarSongs":{"song":[]}"#
+            };
+            fake::ok(stream, body);
+        });
+        let client = Client::new(&address, "walker", "made-up");
+        let song = Song {
+            id: "song:recording:one".into(),
+            artist: "Acacia".into(),
+            artist_id: "various".into(),
+            artists: vec![Credit { id: "acacia".into(), name: "Acacia".into(), ..Default::default() }],
+            album_artists: vec![Credit { id: "various".into(), name: "Various Artists".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let got: Vec<String> = client.songs_like(&song, 40, &HashSet::new()).unwrap().into_iter().map(|s| s.id).collect();
+        assert_eq!(got, ["song:recording:right"]);
+    }
+
     #[test]
     fn c94_proxy_outages_name_the_music_server_and_an_unrecognised_address_keeps_its_hint() {
         for status in [502, 503, 504, 404] {
