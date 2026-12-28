@@ -892,6 +892,83 @@ test("a download that broke off says so, and that the server tries it again only
   assert.match(textOf(list.children[1]), /Couldn’t get it\. The download didn’t come through\.(?! This server)/);
 });
 
+test("a request being tried again shows its try number and next try time", async () => {
+  const retryAt = listeningTime + 120_000;
+  const when = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(retryAt);
+  const { list } = await requestsPage(() => doneAsks({ list: { rows: [
+    { ...songAsked(9, "asked", { why: "interrupted", may_take_back: true }), retry: { number: 1, of: 3, next_ms: retryAt } },
+    { ...songAsked(8, "coming", { may_take_back: true }), retry: { number: 2, of: 3 } },
+    { ...songAsked(7, "asked", { why: "interrupted", may_take_back: true }), retry: { next_ms: retryAt } },
+    { ...songAsked(6, "asked", { may_take_back: true }), retry: { number: 1, of: 3, next_ms: retryAt } },
+  ], more: false } }));
+  assert.ok(textOf(list.children[0]).includes("Asked for. The download didn’t come through. This server tries it again by itself. Next try (1 of 3) at " + when + "."));
+  assert.ok(textOf(list.children[1]).includes("Downloading. Trying again (2 of 3)."));
+  assert.ok(textOf(list.children[2]).includes("Asked for. The download didn’t come through. This server tries it again by itself. Next try at " + when + "."));
+  assert.ok(textOf(list.children[3]).includes("Asked for. Next try (1 of 3) at " + when + "."));
+
+  const bad = await requestsPage(() => doneAsks({ list: { rows: [
+    { ...songAsked(5, "asked", { may_take_back: true }), retry: { number: 4, of: 3 } },
+  ], more: false } }));
+  assert.equal(bad.page.from("request-history-status").textContent, "Couldn’t load requests. Select Try again.");
+});
+
+test("the request history labels when its snapshot was read and refreshes from the top on demand", async () => {
+  const { page, calls, details, list } = await requestsPage((count, call) => {
+    if (call.list.before === 10) return doneAsks({ list: { rows: [songAsked(9, "here")], more: false } });
+    if (count === 1) return doneAsks({ list: { rows: [songAsked(10, "waiting", { may_take_back: true })], more: true } });
+    return doneAsks({ list: { rows: [songAsked(11, "asked", { may_take_back: true })], more: false } });
+  });
+  const firstRead = page.from("request-history-read").textContent;
+  assert.match(firstRead, /^Snapshot read .+\.$/);
+  page.advance(120_000);
+  await page.click("request-history-more");
+  await settle();
+  assert.equal(list.children.length, 2);
+  assert.equal(page.from("request-history-read").textContent, firstRead, "older rows keep the snapshot time");
+  page.click("request-history-refresh");
+  await settle();
+  assert.deepEqual(JSON.parse(calls.at(-1)).call, { list: { before: null, which: "all" } });
+  assert.equal(list.children.length, 1, "refresh reloads from the top");
+  assert.notEqual(page.from("request-history-read").textContent, firstRead);
+  details.open = false;
+  details.events.get("toggle")();
+  assert.equal(page.from("request-history-read").textContent, "");
+});
+
+test("cancelling or finishing a request removes it from the unfinished list", async () => {
+  const held = [{ held: "job-1", found_ms: 55, title: "Night Walk", doubts: ["longer"] }];
+  const { page, list } = await requestsPage((count, call) => {
+    if (call.list) {
+      return doneAsks({ list: { rows: call.list.which === "open" ? [
+        songAsked(12, "waiting", { may_take_back: true }),
+        songAsked(11, "check", { why: "needs_review", may_take_back: true, held }),
+      ] : [], more: false } });
+    }
+    if (call.take_back) return doneAsks({ row: songAsked(12, "taken_back", { may_try_again: true }) });
+    return doneAsks({ row: songAsked(11, "here") });
+  });
+  page.from("request-history-open").checked = true;
+  page.from("request-history-open").events.get("change")();
+  await settle();
+  assert.equal(list.children.length, 2);
+  page.press("request-history-list", "Cancel it");
+  await settle();
+  assert.equal(list.children.length, 1);
+  assert.doesNotMatch(textOf(list), /Cancelled\./);
+  page.press("request-history-list", "Keep it");
+  await settle();
+  assert.equal(list.children.length, 0);
+  assert.equal(page.from("request-history-status").textContent, "Nothing is being looked for now.");
+});
+
+test("a not_allowed request points to this server’s permission before Aurral", async () => {
+  const { list } = await requestsPage(() => doneAsks({ list: { rows: [
+    songAsked(5, "failed", { why: "not_allowed" }),
+  ], more: false } }));
+  assert.ok(textOf(list.children[0]).includes(
+    "Couldn’t get it. Requests weren’t allowed. Check this person’s permission here first, then their Aurral account."));
+});
+
 test("a request is cancelled or tried again where it stands", async () => {
   const { page, calls, list } = await requestsPage((count, call) => call.list ?
     doneAsks({ list: { rows: count === 1 ? [albumAsked] : [], more: false } }) :
