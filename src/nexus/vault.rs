@@ -179,7 +179,7 @@ pub fn write(paths: &Paths, name: &str, value: &str) -> bool {
 
 /// Whether the store's listing could be read and has no name that is `such`.
 fn lists_none(paths: &Paths, such: impl Fn(&str) -> bool) -> bool {
-    raw::names(paths).is_ok_and(|all| !all.iter().any(|name| such(name)))
+    names(paths).is_ok_and(|all| !all.iter().any(|name| such(name)))
 }
 
 /// Forgets what is kept under `name` (forgetting what is not there is done). Says whether
@@ -193,7 +193,7 @@ pub fn forget(paths: &Paths, name: &str) -> bool {
     if let Some(before) = before {
         remove_parts(paths, name, &before.generation, before.count);
     }
-    if let Ok(all) = raw::names(paths) {
+    if let Ok(all) = names(paths) {
         let prefix = format!("{name}{PART}");
         for part in all.iter().filter(|other| other.starts_with(&prefix)) {
             let _ = raw::delete(paths, part);
@@ -221,7 +221,7 @@ pub fn sweep(paths: &Paths, names: &[&str]) {
 
 /// The parts listed under `name` that its head, as the store gives it now, does not name.
 fn strays(paths: &Paths, name: &str) -> Vec<String> {
-    let Ok(all) = raw::names(paths) else { return Vec::new() };
+    let Ok(all) = names(paths) else { return Vec::new() };
     let current = match ask(paths, name) {
         Ok(None) if all.iter().any(|other| other == name) => return Vec::new(),
         Ok(None) => None,
@@ -255,6 +255,11 @@ fn ask(paths: &Paths, name: &str) -> Result<Option<Vec<u8>>, ()> {
     }
 }
 
+/// The names the store lists (a test may have the listing fail).
+fn names(paths: &Paths) -> Result<Vec<String>, ()> {
+    if tests_no_listing() { Err(()) } else { raw::names(paths) }
+}
+
 /// Deletes the one credential `name`. "No such entry" is done only if the store does not list
 /// it either: else it is tried again for a second, and then not done. (A test may have the
 /// store say "no such entry".)
@@ -266,7 +271,7 @@ fn delete(paths: &Paths, name: &str) -> bool {
         let told = if tests_no_entry(name) { Ok(false) } else { raw::remove(paths, name) };
         match told {
             Ok(true) => return true,
-            Ok(false) if !raw::names(paths).is_ok_and(|all| all.iter().any(|other| other == name)) => return true,
+            Ok(false) if !names(paths).is_ok_and(|all| all.iter().any(|other| other == name)) => return true,
             Ok(false) => {}
             Err(()) => return false,
         }
@@ -555,6 +560,23 @@ struct Say {
 thread_local! {
     static SAY: std::cell::RefCell<Option<Say>> = const { std::cell::RefCell::new(None) };
     static NO_ENTRY: std::cell::RefCell<Option<(String, usize)>> = const { std::cell::RefCell::new(None) };
+    static NO_LISTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn tests_no_listing() -> bool {
+    NO_LISTING.get()
+}
+
+#[cfg(not(test))]
+fn tests_no_listing() -> bool {
+    false
+}
+
+/// On this thread, whether every listing of the store fails from now.
+#[cfg(test)]
+pub fn no_listing(fails: bool) {
+    NO_LISTING.set(fails);
 }
 
 #[cfg(test)]

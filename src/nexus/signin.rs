@@ -1455,10 +1455,10 @@ fn read_kept(paths: &config::Paths) -> Result<(Kept, View), vault::Trouble> {
 /// store that never agrees with itself does not keep the person out.
 const UNSURE_TRIES: usize = 6;
 
-/// What is kept, once it could be read; `wait` says so and waits before each further try, and
-/// ends it (`None`) with `true`. A store that cannot be asked at all is asked for as long as
+/// What is kept, once it could be read; `wait` waits so long before each further try, says so
+/// if it is to, and ends it (`None`) with `true`. A store that cannot be asked at all is asked for as long as
 /// that lasts.
-fn read_in_time(paths: &config::Paths, mut wait: impl FnMut() -> bool) -> Option<(Kept, View)> {
+fn read_in_time(paths: &config::Paths, mut wait: impl FnMut(Duration, bool) -> bool) -> Option<(Kept, View)> {
     let mut unsure = 0;
     loop {
         match read_kept_by(paths, if unsure < UNSURE_TRIES { vault::read } else { vault::read_as_it_stands }) {
@@ -1466,7 +1466,7 @@ fn read_in_time(paths: &config::Paths, mut wait: impl FnMut() -> bool) -> Option
             Err(vault::Trouble::Unsure) => unsure += 1,
             Err(_) => {}
         }
-        if wait() {
+        if wait(Duration::from_secs(10), true) {
             return None;
         }
     }
@@ -1476,12 +1476,14 @@ fn read_in_time(paths: &config::Paths, mut wait: impl FnMut() -> bool) -> Option
 /// done as any list is.
 fn start_machine(paths: &config::Paths) -> Option<Batch> {
     crate::sync::shared::retry_queue_scrubs(&paths.settings);
-    let (mut kept, view) = read_in_time(paths, || {
+    let (mut kept, view) = read_in_time(paths, |pause, say| {
         note(format_args!("kept unreadable for now: start later"));
-        window_now(|| {
-            crate::controller::with(|ctl| ctl.toast("Windows Credential Manager couldn't be read. Nexus Music will try again shortly."));
-        });
-        wait_or_quit(Duration::from_secs(10))
+        if say {
+            window_now(|| {
+                crate::controller::with(|ctl| ctl.toast("Windows Credential Manager couldn't be read. Nexus Music will try again shortly."));
+            });
+        }
+        wait_or_quit(pause)
     })?;
     *VIEW.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = view;
     let (batch, boot_offline) = {
@@ -2826,26 +2828,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The start itself: one wrong "not there" costs one wait, and all is found. Told so every
-    /// time, it goes by it after [`UNSURE_TRIES`] waits, and starts.
+    /// The start itself: one wrong "not there" costs one wait of a second, unsaid, and all is
+    /// found. Told so every time, it goes by it after five such waits and two of 10 s that are
+    /// said, and starts.
     #[test]
     fn a_start_asks_again_and_not_for_ever() {
         let (_one, dir, paths) = profile("unsure");
         keep_both(&paths);
-        let mut waits = 0;
+        let mut waits = Vec::new();
         vault::miss_once(Some((DEVICE, 2)));
-        let (kept, _) = read_in_time(&paths, || { waits += 1; false }).unwrap();
+        let (kept, _) = read_in_time(&paths, |pause, say| { waits.push((pause.as_secs(), say)); false }).unwrap();
         vault::miss_once(None);
-        assert_eq!(waits, 1);
+        assert_eq!(waits, [(1, false)]);
         assert!(kept.device_secret.is_some() && kept.saved.is_some() && kept.unreadable.is_empty());
-        let mut waits = 0;
+        let mut waits = Vec::new();
         vault::miss_always(DEVICE);
-        let (kept, _) = read_in_time(&paths, || { waits += 1; false }).unwrap();
-        assert_eq!(waits, UNSURE_TRIES);
+        let (kept, _) = read_in_time(&paths, |pause, say| { waits.push((pause.as_secs(), say)); false }).unwrap();
+        assert_eq!(waits, [(1, false), (1, false), (1, false), (1, false), (1, false), (10, true), (10, true)]);
         assert!(kept.device_secret.is_none() && kept.saved.is_some());
         // The app ending ends it.
-        assert!(read_in_time(&paths, || true).is_none());
+        assert!(read_in_time(&paths, |_, _| true).is_none());
         vault::miss_once(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// On a PC where the store's listing fails and its reads work, what is not there (most of
+    /// the slots for notes, always) is not there: the start does not wait.
+    #[test]
+    fn a_start_whose_listing_fails_does_not_wait() {
+        let (_one, dir, paths) = profile("no-listing");
+        keep_both(&paths);
+        let mut waits = 0;
+        vault::no_listing(true);
+        let (kept, _) = read_in_time(&paths, |_, _| { waits += 1; false }).unwrap();
+        vault::no_listing(false);
+        assert_eq!(waits, 0);
+        assert!(kept.device_secret.is_some() && kept.saved.is_some() && kept.notes.is_empty() && kept.unreadable.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
