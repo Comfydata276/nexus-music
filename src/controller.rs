@@ -7122,6 +7122,14 @@ mod artist_links {
         let _ = std::fs::remove_dir_all(folder);
     }
 
+    #[test]
+    fn same_row_notices_when_a_songs_credited_performer_changes() {
+        let one = sampled("s1", "Leaves", &[("acacia", "Acacia")]);
+        let other = Song { artists: vec![credit("birch", "Acacia")], ..one.clone() };
+        assert!(same_row(&one, &one.clone()));
+        assert!(!same_row(&one, &other));
+    }
+
     /// The server has no page for a performer without an album of their own ("couldn't find that
     /// item"): it is made from their songs in this PC's copy of the library. The server did answer,
     /// so nothing is taken for out of reach. With no song of theirs, what the server said stands.
