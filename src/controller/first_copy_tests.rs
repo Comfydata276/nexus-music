@@ -1601,9 +1601,11 @@ fn performer_page_falls_back_to_downloads_on_gateway_502() {
 }
 
 /// OFFLINE-MENU-LATERS (Item 2, O10 LATER 2). A proxy's HTTP 502 on right-click Play for an artist
-/// (whether on `getArtist` or while fetching an album in `getAlbum`) falls back to local songs.
+/// (`getArtist` returns 502) falls back to local songs and marks unreachable.
 #[test]
 fn right_click_play_on_an_artist_falls_back_on_gateway_502() {
+    let rig = Rig::held("gateway-artist-menu", 0);
+    rig.ctl.client().unwrap().ping().unwrap();
     let comp = |number: usize| Song {
         album: "Comp".into(),
         album_id: "comp".into(),
@@ -1611,11 +1613,6 @@ fn right_click_play_on_an_artist_falls_back_on_gateway_502() {
         album_artists: vec![Credit { id: "various".into(), name: "Various Artists".into(), ..Default::default() }],
         ..guests(number)
     };
-    let gateway = "Your music server isn't answering (HTTP status 502).";
-
-    // Case 1: getArtist returns 502.
-    let rig = Rig::held("gateway-artist-menu", 0);
-    rig.ctl.client().unwrap().ping().unwrap();
     let (birch_a, birch_b) = (comp(14), comp(15));
     crate::search::set_current(Some(crate::search::Index::new(crate::search::Library {
         songs: vec![birch_a, birch_b.clone()],
@@ -1628,6 +1625,7 @@ fn right_click_play_on_an_artist_falls_back_on_gateway_502() {
         at: 1,
     });
     rig.shelf.lock().unwrap().http_status = Some(502);
+    let gateway = "Your music server isn't answering (HTTP status 502).";
     let said = || rig.ctl.ui.global::<ui::Toast>().get_text().to_string();
     let queue = || rig.ctl.playback.borrow().queue.iter().map(|song| song.id.clone()).collect::<Vec<_>>();
     rig.ctl.toast("");
@@ -1636,9 +1634,12 @@ fn right_click_play_on_an_artist_falls_back_on_gateway_502() {
     rig.until("artist 502 played", || queue() == ["s15"] || said() == gateway);
     assert_eq!(queue(), ["s15"], "{}", said());
     assert!(rig.ctl.unreachable.get(), "502 fallback noted the server is unreachable");
-    drop(rig);
+}
 
-    // Case 2: getArtist succeeds, getAlbum returns 502.
+/// OFFLINE-MENU-LATERS (Item 2, O10 LATER 2). A proxy's HTTP 502 while fetching an artist's album
+/// (`getArtist` succeeds, `getAlbum` returns 502) falls back to local songs and marks unreachable.
+#[test]
+fn right_click_play_on_an_artist_album_falls_back_on_gateway_502() {
     let rig = Rig::held("gateway-artist-album-menu", 0);
     rig.ctl.client().unwrap().ping().unwrap();
     let (acacia_a, acacia_b) = (song(1), song(2));
@@ -1653,6 +1654,7 @@ fn right_click_play_on_an_artist_falls_back_on_gateway_502() {
         at: 1,
     });
     rig.shelf.lock().unwrap().album_http_status = Some(502);
+    let gateway = "Your music server isn't answering (HTTP status 502).";
     let said = || rig.ctl.ui.global::<ui::Toast>().get_text().to_string();
     let queue = || rig.ctl.playback.borrow().queue.iter().map(|song| song.id.clone()).collect::<Vec<_>>();
     rig.ctl.toast("");
@@ -1728,100 +1730,122 @@ fn right_click_play_on_a_playlist_falls_back_on_gateway_502() {
     assert!(rig.ctl.unreachable.get(), "502 fallback noted the server is unreachable");
 }
 
-/// OFFLINE-MENU-LATERS (Item 2 guards). HTTP 4xx, Subsonic's own error answers (e.g. code 50), and
-/// a wrong password (code 40) are NOT treated as "no answer" in any of the four fall-backs.
-#[test]
-fn non_gateway_errors_do_not_fall_back_to_local_copies() {
-    let setup = |name: &str| {
-        let rig = Rig::held(name, 0);
-        rig.ctl.client().unwrap().ping().unwrap();
-        let comp = |number: usize| Song {
-            album: "Comp".into(),
-            album_id: "comp".into(),
-            artist_id: "various".into(),
-            album_artists: vec![Credit { id: "various".into(), name: "Various Artists".into(), ..Default::default() }],
-            ..guests(number)
-        };
-        let (birch_a, birch_b) = (comp(14), comp(15));
-        let (s1, s2) = (song(1), song(2));
-        crate::search::set_current(Some(crate::search::Index::new(crate::search::Library {
-            songs: vec![birch_a, birch_b.clone(), s1.clone(), s2.clone()],
-            ..Default::default()
-        })));
-        rig.ctl.downloads.borrow_mut().add(crate::downloads::Entry { song: birch_b, file: "tide15.flac".into(), bytes: 5, at: 1 });
-        rig.ctl.downloads.borrow_mut().add(crate::downloads::Entry { song: s2.clone(), file: "tide02.flac".into(), bytes: 5, at: 1 });
-        let kept = PageData { title: "Road".into(), songs: vec![s1, s2], ..Default::default() };
-        let key = "playlist:p1";
-        let dir = rig.ctl.pages_dir().unwrap();
-        super::store_page(&dir.join(super::file_name(key)), &kept);
-        rig.ctl.remember(key, Instant::now(), kept);
-        rig
+fn setup_non_gateway_rig(name: &str) -> Rig {
+    let rig = Rig::held(name, 0);
+    rig.ctl.client().unwrap().ping().unwrap();
+    let comp = |number: usize| Song {
+        album: "Comp".into(),
+        album_id: "comp".into(),
+        artist_id: "various".into(),
+        album_artists: vec![Credit { id: "various".into(), name: "Various Artists".into(), ..Default::default() }],
+        ..guests(number)
     };
+    let (birch_a, birch_b) = (comp(14), comp(15));
+    let (s1, s2) = (song(1), song(2));
+    crate::search::set_current(Some(crate::search::Index::new(crate::search::Library {
+        songs: vec![birch_a, birch_b.clone(), s1.clone(), s2.clone()],
+        ..Default::default()
+    })));
+    rig.ctl.downloads.borrow_mut().add(crate::downloads::Entry { song: birch_b, file: "tide15.flac".into(), bytes: 5, at: 1 });
+    rig.ctl.downloads.borrow_mut().add(crate::downloads::Entry { song: s2.clone(), file: "tide02.flac".into(), bytes: 5, at: 1 });
+    let kept = PageData { title: "Road".into(), songs: vec![s1, s2], ..Default::default() };
+    let key = "playlist:p1";
+    let dir = rig.ctl.pages_dir().unwrap();
+    super::store_page(&dir.join(super::file_name(key)), &kept);
+    rig.ctl.remember(key, Instant::now(), kept);
+    rig
+}
 
-    // 4xx (403) and Subsonic error (code 50): none of the four arms fall back or mark unreachable.
-    let cases: [(&str, Option<u16>, Option<i64>, &str); 2] = [
-        ("guard-403", Some(403), None, "That address didn't answer like a music server. Check the address (HTTP status 403)."),
-        ("guard-subsonic-50", None, Some(50), "This account isn't allowed to do that."),
-    ];
-    for (name, status, code, expected) in cases {
-        let rig = setup(name);
-        {
-            let mut shelf = rig.shelf.lock().unwrap();
-            shelf.http_status = status;
-            shelf.error_code = code;
-        }
-        let said = || rig.ctl.ui.global::<ui::Toast>().get_text().to_string();
-        let queue = || rig.ctl.playback.borrow().queue.iter().map(|song| song.id.clone()).collect::<Vec<_>>();
-        for (kind, id, title) in [
-            (ui::CardKind::Artist, "birch", "Birch"),
-            (ui::CardKind::Album, "comp", "Comp"),
-            (ui::CardKind::Playlist, "p1", "Road"),
-        ] {
-            rig.ctl.toast("");
-            rig.ctl.open_card_menu(&ui::Card { kind, id: id.into(), title: title.into(), ..Default::default() }, 0., 0.);
-            rig.ctl.menu_activated("play");
-            rig.until("non-gateway menu error", || said() == expected || !queue().is_empty());
-            assert_eq!(said(), expected, "{name} {id}");
-            assert!(queue().is_empty(), "{name} {id} must not fall back");
-            assert!(!rig.ctl.unreachable.get(), "{name} {id} must not mark unreachable");
-        }
-        rig.ctl.navigate(Route::Artist("birch".into()));
-        rig.until("non-gateway artist page error", || !rig.view().get_loading() && !rig.view().get_error().is_empty());
-        assert_eq!(rig.view().get_error().as_str(), expected, "{name} artist page");
-        assert!(!rig.ctl.page.borrow().local && rig.rows() == 0, "{name} artist page must not fall back");
-        assert!(!rig.ctl.unreachable.get(), "{name} artist page must not mark unreachable");
+fn assert_non_gateway_all_arms(name: &str, status: Option<u16>, code: Option<i64>, expected: &str) {
+    let rig = setup_non_gateway_rig(name);
+    {
+        let mut shelf = rig.shelf.lock().unwrap();
+        shelf.http_status = status;
+        shelf.error_code = code;
     }
-
-    // Wrong password (code 40): each arm on a fresh client so `was_refused()` doesn't mask the next.
-    for (name, kind, id, title) in [
-        ("guard-40-artist", ui::CardKind::Artist, "birch", "Birch"),
-        ("guard-40-album", ui::CardKind::Album, "comp", "Comp"),
-        ("guard-40-playlist", ui::CardKind::Playlist, "p1", "Road"),
+    let said = || rig.ctl.ui.global::<ui::Toast>().get_text().to_string();
+    let queue = || rig.ctl.playback.borrow().queue.iter().map(|song| song.id.clone()).collect::<Vec<_>>();
+    for (kind, id, title) in [
+        (ui::CardKind::Artist, "birch", "Birch"),
+        (ui::CardKind::Album, "comp", "Comp"),
+        (ui::CardKind::Playlist, "p1", "Road"),
     ] {
-        let rig = setup(name);
-        rig.shelf.lock().unwrap().error_code = Some(40);
-        let said = || rig.ctl.ui.global::<ui::Toast>().get_text().to_string();
-        let queue = || rig.ctl.playback.borrow().queue.iter().map(|song| song.id.clone()).collect::<Vec<_>>();
         rig.ctl.toast("");
         rig.ctl.open_card_menu(&ui::Card { kind, id: id.into(), title: title.into(), ..Default::default() }, 0., 0.);
         rig.ctl.menu_activated("play");
-        rig.until("refused menu error", || said() == crate::subsonic::REFUSED || !queue().is_empty());
-        assert_eq!(said(), crate::subsonic::REFUSED, "{name}");
-        assert!(queue().is_empty(), "{name} must not fall back on wrong password");
+        rig.until("non-gateway menu error", || said() == expected || !queue().is_empty());
+        assert_eq!(said(), expected, "{name} {id}");
+        assert!(queue().is_empty(), "{name} {id} must not fall back");
+        assert!(!rig.ctl.unreachable.get(), "{name} {id} must not mark unreachable");
     }
-    let rig = setup("guard-40-page");
+    rig.ctl.navigate(Route::Artist("birch".into()));
+    rig.until("non-gateway artist page error", || !rig.view().get_loading() && !rig.view().get_error().is_empty());
+    assert_eq!(rig.view().get_error().as_str(), expected, "{name} artist page");
+    assert!(!rig.ctl.page.borrow().local && rig.rows() == 0, "{name} artist page must not fall back");
+    assert!(!rig.ctl.unreachable.get(), "{name} artist page must not mark unreachable");
+}
+
+fn assert_wrong_password_menu_arm(name: &str, kind: ui::CardKind, id: &str, title: &str) {
+    let rig = setup_non_gateway_rig(name);
+    rig.shelf.lock().unwrap().error_code = Some(40);
+    let said = || rig.ctl.ui.global::<ui::Toast>().get_text().to_string();
+    let queue = || rig.ctl.playback.borrow().queue.iter().map(|song| song.id.clone()).collect::<Vec<_>>();
+    rig.ctl.toast("");
+    rig.ctl.open_card_menu(&ui::Card { kind, id: id.into(), title: title.into(), ..Default::default() }, 0., 0.);
+    rig.ctl.menu_activated("play");
+    rig.until("refused menu error", || said() == crate::subsonic::REFUSED || !queue().is_empty());
+    assert_eq!(said(), crate::subsonic::REFUSED, "{name}");
+    assert!(queue().is_empty(), "{name} must not fall back on wrong password");
+}
+
+/// OFFLINE-MENU-LATERS (Item 2 guards). HTTP 4xx is NOT treated as "no answer" in any of the four fall-backs.
+#[test]
+fn non_gateway_errors_do_not_fall_back_to_local_copies() {
+    assert_non_gateway_all_arms(
+        "guard-403",
+        Some(403),
+        None,
+        "That address didn't answer like a music server. Check the address (HTTP status 403).",
+    );
+}
+
+/// OFFLINE-MENU-LATERS (Item 2 guard). Subsonic error code 50 is NOT treated as "no answer".
+#[test]
+fn subsonic_error_50_does_not_fall_back_to_local_copies() {
+    assert_non_gateway_all_arms("guard-subsonic-50", None, Some(50), "This account isn't allowed to do that.");
+}
+
+/// OFFLINE-MENU-LATERS (Item 2 guard). Wrong password (code 40) does not fall back on artist menu.
+#[test]
+fn wrong_password_does_not_fall_back_on_artist_menu() {
+    assert_wrong_password_menu_arm("guard-40-artist", ui::CardKind::Artist, "birch", "Birch");
+}
+
+/// OFFLINE-MENU-LATERS (Item 2 guard). Wrong password (code 40) does not fall back on album menu.
+#[test]
+fn wrong_password_does_not_fall_back_on_album_menu() {
+    assert_wrong_password_menu_arm("guard-40-album", ui::CardKind::Album, "comp", "Comp");
+}
+
+/// OFFLINE-MENU-LATERS (Item 2 guard). Wrong password (code 40) does not fall back on playlist menu.
+#[test]
+fn wrong_password_does_not_fall_back_on_playlist_menu() {
+    assert_wrong_password_menu_arm("guard-40-playlist", ui::CardKind::Playlist, "p1", "Road");
+}
+
+/// OFFLINE-MENU-LATERS (Item 2 guard). Wrong password (code 40) does not fall back on performer page.
+#[test]
+fn wrong_password_does_not_fall_back_on_performer_page() {
+    let rig = setup_non_gateway_rig("guard-40-page");
     rig.shelf.lock().unwrap().error_code = Some(40);
     rig.ctl.navigate(Route::Artist("birch".into()));
     rig.until("refused artist page error", || !rig.view().get_loading() && !rig.view().get_error().is_empty());
     assert!(!rig.ctl.page.borrow().local && rig.rows() == 0, "wrong password artist page must not fall back");
 }
 
-/// OFFLINE-MENU-LATERS (Item 3, O10 BT3). Offline or when the server falls away (on `getArtist` or
-/// `getAlbum`), right-click Play on an album artist queues their own albums in the artist page's
-/// order (newest album first, disc/track/title within each album) and excludes guest songs elsewhere;
-/// a performer with no albums keeps credited songs A to Z.
-#[test]
-fn right_click_play_on_an_album_artist_matches_artist_page_order_offline_and_away() {
+const BT3_EXPECTED: [&str; 5] = ["s-new-1", "s-new-2", "s-new-3", "s-old-1", "s-old-2"];
+
+fn seed_bt3_library(rig: &Rig) {
     let credit = |id: &str, name: &str| Credit { id: id.into(), name: name.into(), ..Default::default() };
     let album_song = |id: &str, title: &str, album_id: &str, album: &str, year: u32, disc: u32, track: u32| Song {
         id: id.into(),
@@ -1871,7 +1895,7 @@ fn right_click_play_on_an_album_artist_matches_artist_page_order_offline_and_awa
         size: 1,
         ..Default::default()
     };
-    let all_songs = || vec![
+    let songs = vec![
         // Newer album (2024): titles reverse track order so A-Z disagrees with disc/track order.
         album_song("s-new-1", "Zeta", "alb-new", "Zebra", 2024, 1, 1),
         album_song("s-new-2", "Beta", "alb-new", "Zebra", 2024, 1, 2),
@@ -1880,32 +1904,32 @@ fn right_click_play_on_an_album_artist_matches_artist_page_order_offline_and_awa
         album_song("s-old-1", "Delta", "alb-old", "Harbour", 2020, 1, 1),
         album_song("s-old-2", "Gamma", "alb-old", "Harbour", 2020, 1, 2),
         // Guest appearance on another artist's newer album (title "Aardvark" would sort first A-Z).
-        guest_song.clone(),
+        guest_song,
         // Performer without an album: credited songs stay A to Z (Alder before Willow).
         comp_song("s-birch-1", "Willow", 1),
         comp_song("s-birch-2", "Alder", 2),
     ];
-    let seed = |rig: &Rig| {
-        let songs = all_songs();
-        for (i, s) in songs.iter().enumerate() {
-            rig.ctl.downloads.borrow_mut().add(crate::downloads::Entry {
-                song: s.clone(),
-                file: format!("bt3-{i}.flac").into(),
-                bytes: 5,
-                at: 1,
-            });
-        }
-        crate::search::set_current(Some(crate::search::Index::new(crate::search::Library {
-            songs,
-            ..Default::default()
-        })));
-    };
-    let expected = ["s-new-1", "s-new-2", "s-new-3", "s-old-1", "s-old-2"];
+    for (i, s) in songs.iter().enumerate() {
+        rig.ctl.downloads.borrow_mut().add(crate::downloads::Entry {
+            song: s.clone(),
+            file: format!("bt3-{i}.flac").into(),
+            bytes: 5,
+            at: 1,
+        });
+    }
+    crate::search::set_current(Some(crate::search::Index::new(crate::search::Library {
+        songs,
+        ..Default::default()
+    })));
+}
 
-    // 1. Offline mode: artist page Play and right-click menu Play produce the exact same queue;
-    //    guest song excluded; performer without an album keeps credited A-Z order.
+/// OFFLINE-MENU-LATERS (Item 3, O10 BT3). Offline, right-click Play on an album artist queues their
+/// own albums in the artist page's order (newest album first, disc/track/title within each album)
+/// and excludes guest songs elsewhere; a performer with no albums keeps credited songs A to Z.
+#[test]
+fn right_click_play_on_an_album_artist_matches_artist_page_order_offline_and_away() {
     let rig = Rig::held("bt3-offline", 0);
-    seed(&rig);
+    seed_bt3_library(&rig);
     rig.ctl.set_offline_mode(true);
     let queue = || rig.ctl.playback.borrow().queue.iter().map(|song| song.id.clone()).collect::<Vec<_>>();
 
@@ -1915,7 +1939,7 @@ fn right_click_play_on_an_album_artist_matches_artist_page_order_offline_and_awa
     rig.ctl.play_page(true);
     rig.until("artist page played offline", || !queue().is_empty());
     let page_queue = queue();
-    assert_eq!(page_queue, expected, "artist page plays newest album first in disc/track order without guest song");
+    assert_eq!(page_queue, BT3_EXPECTED, "artist page plays newest album first in disc/track order without guest song");
 
     rig.ctl.playback.borrow_mut().queue.clear();
     rig.ctl.open_card_menu(&ui::Card { kind: ui::CardKind::Artist, id: "acacia".into(), title: "Acacia".into(), ..Default::default() }, 0., 0.);
@@ -1929,30 +1953,36 @@ fn right_click_play_on_an_album_artist_matches_artist_page_order_offline_and_awa
     rig.ctl.menu_activated("play");
     rig.until("performer menu played offline", || !queue().is_empty());
     assert_eq!(queue(), ["s-birch-2", "s-birch-1"], "performer without an album keeps credited A-Z order");
-    drop(rig);
+}
 
-    // 2. Server fell away on getArtist (drops): same page-order album list without guest song.
+/// OFFLINE-MENU-LATERS (Item 3, O10 BT3). When the server falls away on `getArtist`, right-click
+/// Play on an album artist falls back to the same artist-page album order without guest songs.
+#[test]
+fn right_click_play_on_an_album_artist_matches_page_order_when_get_artist_drops() {
     let rig = Rig::held("bt3-away-artist", 0);
     rig.ctl.client().unwrap().ping().unwrap();
-    seed(&rig);
+    seed_bt3_library(&rig);
     rig.shelf.lock().unwrap().drops = true;
     let queue = || rig.ctl.playback.borrow().queue.iter().map(|song| song.id.clone()).collect::<Vec<_>>();
     rig.ctl.open_card_menu(&ui::Card { kind: ui::CardKind::Artist, id: "acacia".into(), title: "Acacia".into(), ..Default::default() }, 0., 0.);
     rig.ctl.menu_activated("play");
     rig.until("artist away getArtist played", || !queue().is_empty());
-    assert_eq!(queue(), expected, "getArtist failure falls back to artist page album order");
+    assert_eq!(queue(), BT3_EXPECTED, "getArtist failure falls back to artist page album order");
     assert!(rig.ctl.unreachable.get());
-    drop(rig);
+}
 
-    // 3. Server fell away on getAlbum (getArtist succeeds, getAlbum 502): same album list.
+/// OFFLINE-MENU-LATERS (Item 3, O10 BT3). When `getArtist` succeeds and `getAlbum` fails with 502,
+/// right-click Play on an album artist falls back to the same artist-page album order.
+#[test]
+fn right_click_play_on_an_album_artist_matches_page_order_when_get_album_502() {
     let rig = Rig::held("bt3-away-album", 0);
     rig.ctl.client().unwrap().ping().unwrap();
-    seed(&rig);
+    seed_bt3_library(&rig);
     rig.shelf.lock().unwrap().album_http_status = Some(502);
     let queue = || rig.ctl.playback.borrow().queue.iter().map(|song| song.id.clone()).collect::<Vec<_>>();
     rig.ctl.open_card_menu(&ui::Card { kind: ui::CardKind::Artist, id: "acacia".into(), title: "Acacia".into(), ..Default::default() }, 0., 0.);
     rig.ctl.menu_activated("play");
     rig.until("artist away getAlbum played", || !queue().is_empty());
-    assert_eq!(queue(), expected, "getAlbum failure falls back to artist page album order");
+    assert_eq!(queue(), BT3_EXPECTED, "getAlbum failure falls back to artist page album order");
     assert!(rig.ctl.unreachable.get());
 }
