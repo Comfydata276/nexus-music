@@ -250,11 +250,12 @@ impl Kept {
 
     /// Like [`Kept::library_read`], requiring a refresh that began strictly after the arrival
     /// (`refresh > after_gen`), checking album track totals ([`Row::ready_in`]), and ending the
-    /// wait after [`super::ALBUM_WAIT_LOOKS`] post-arrival refreshes or [`super::ALBUM_WAIT_MS`].
+    /// wait after [`super::ALBUM_WAIT_LOOKS`] post-arrival refreshes (or [`super::ALBUM_WAIT_MS`]
+    /// when an album is pending).
     pub fn library_read_after(&mut self, refresh: u64, own: &dyn Own, now_s: i64, at_ms: u64) -> Option<Vec<Row>> {
         self.fills.retain(|fill| now_s.saturating_sub(fill.asked) < WAITED_FOR_S);
+        let expired = self.has_expired_telling(at_ms);
         let Some(telling) = &mut self.telling else { return Some(Vec::new()) };
-        let expired = telling.since_ms.is_some_and(|since| at_ms.saturating_sub(since) >= super::ALBUM_WAIT_MS);
         if !expired {
             if refresh <= telling.after_gen {
                 return None;
@@ -273,9 +274,12 @@ impl Kept {
         Some(told.arrived)
     }
 
-    /// Whether a pending arrival announcement has reached [`super::ALBUM_WAIT_MS`].
+    /// Whether a pending album arrival announcement has reached [`super::ALBUM_WAIT_MS`].
+    /// Song-only arrivals stay pending through the five-minute library read deferral so they are
+    /// announced once, when this PC's copy can play them.
     pub fn has_expired_telling(&self, at_ms: u64) -> bool {
-        self.telling.as_ref().is_some_and(|telling| telling.since_ms.is_some_and(|since| at_ms.saturating_sub(since) >= super::ALBUM_WAIT_MS))
+        self.telling_album()
+            && self.telling.as_ref().is_some_and(|telling| telling.since_ms.is_some_and(|since| at_ms.saturating_sub(since) >= super::ALBUM_WAIT_MS))
     }
 
     /// Whether a pending arrival announcement includes an album.
