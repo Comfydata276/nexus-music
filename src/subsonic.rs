@@ -1576,8 +1576,54 @@ fn network_hint(err: &ureq::Error) -> String {
 #[cfg(test)]
 pub(crate) mod fake {
     use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::{TcpListener, TcpStream};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Stops a [`stoppable_server`] accept thread when dropped.
+    pub struct StopServer {
+        stop: Arc<AtomicBool>,
+        addr: SocketAddr,
+    }
+
+    impl Drop for StopServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = TcpStream::connect_timeout(&self.addr, std::time::Duration::from_millis(50));
+        }
+    }
+
+    fn handle_stream(mut stream: TcpStream, answer: &(dyn Fn(&str, Option<u64>, &mut TcpStream) + Send + Sync)) {
+        let mut lines = BufReader::new(stream.try_clone().unwrap());
+        let mut first = String::new();
+        // A connection that sends nothing isn't a request.
+        if lines.read_line(&mut first).unwrap_or(0) == 0 {
+            return;
+        }
+        let (mut from, mut form) = (None, 0);
+        loop {
+            let mut line = String::new();
+            if lines.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.to_lowercase().strip_prefix("range: bytes=") {
+                from = value.split('-').next().and_then(|n| n.trim().parse().ok());
+            }
+            if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                form = value.trim().parse().unwrap_or(0);
+            }
+        }
+        let mut target = first.split_whitespace().nth(1).unwrap_or_default().to_string();
+        // A long request's parameters come in its body: given as if in the address.
+        if form > 0 {
+            let mut body = vec![0; form];
+            if lines.read_exact(&mut body).is_err() {
+                return;
+            }
+            target = format!("{target}?{}", String::from_utf8_lossy(&body));
+        }
+        answer(&target, from, &mut stream);
+    }
 
     /// Starts a web server for one test and gives its address. `answer` is given each request:
     /// its path and query (as in "/rest/ping?u=..."), where a byte range asked for starts,
@@ -1589,41 +1635,30 @@ pub(crate) mod fake {
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let answer = answer.clone();
-                std::thread::spawn(move || {
-                    let mut stream = stream;
-                    let mut lines = BufReader::new(stream.try_clone().unwrap());
-                    let mut first = String::new();
-                    // A connection that sends nothing isn't a request.
-                    if lines.read_line(&mut first).unwrap_or(0) == 0 {
-                        return;
-                    }
-                    let (mut from, mut form) = (None, 0);
-                    loop {
-                        let mut line = String::new();
-                        if lines.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
-                            break;
-                        }
-                        if let Some(value) = line.to_lowercase().strip_prefix("range: bytes=") {
-                            from = value.split('-').next().and_then(|n| n.trim().parse().ok());
-                        }
-                        if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
-                            form = value.trim().parse().unwrap_or(0);
-                        }
-                    }
-                    let mut target = first.split_whitespace().nth(1).unwrap_or_default().to_string();
-                    // A long request's parameters come in its body: given as if in the address.
-                    if form > 0 {
-                        let mut body = vec![0; form];
-                        if lines.read_exact(&mut body).is_err() {
-                            return;
-                        }
-                        target = format!("{target}?{}", String::from_utf8_lossy(&body));
-                    }
-                    answer(&target, from, &mut stream);
-                });
+                std::thread::spawn(move || handle_stream(stream, &*answer));
             }
         });
         address
+    }
+
+    /// Like [`server`], returning a guard whose drop ends the accept thread.
+    pub fn stoppable_server(answer: impl Fn(&str, Option<u64>, &mut TcpStream) + Send + Sync + 'static) -> (String, StopServer) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let address = format!("http://{addr}");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        let answer = Arc::new(answer);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                if stopping.load(Ordering::SeqCst) {
+                    break;
+                }
+                let answer = answer.clone();
+                std::thread::spawn(move || handle_stream(stream, &*answer));
+            }
+        });
+        (address, StopServer { stop, addr })
     }
 
     /// Answers with a Subsonic response holding `fields` (a JSON object's insides).
