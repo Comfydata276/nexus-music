@@ -7935,5 +7935,113 @@ mod artist_revisit {
         drop(ctl);
         let _ = std::fs::remove_dir_all(&folder);
     }
+
+    /// ALL-SONGS-ZA (case 15): on an artist's "All songs" page (`artist-songs:<id>`), descending
+    /// Album, Artist, Title, and Duration sorts reverse only the chosen key so tracks within each
+    /// album and ties stay forward, and `order_for` matches the rows shown. Playlists, Liked
+    /// songs, and Downloads keep their existing tie reversal untouched.
+    #[test]
+    fn artist_all_songs_descending_sorts_keep_albums_and_ties_forward() {
+        let _loop = test_loop::take();
+        let folder = std::env::temp_dir().join(config::temp_for(std::path::Path::new("artist-songs-za")));
+        let _ = std::fs::create_dir_all(&folder);
+        let ctl = Controller::test_window(Paths::in_dir(&folder));
+        let make = |id: &str, title: &str, artist: &str, artist_id: &str, album_id: &str, album: &str, disc: u32, track: u32, duration: u32| Song {
+            id: id.into(),
+            title: title.into(),
+            artist: artist.into(),
+            artist_id: artist_id.into(),
+            album_id: album_id.into(),
+            album: album.into(),
+            disc_number: disc,
+            track,
+            duration,
+            ..Default::default()
+        };
+        let mut g2 = make("g2", "Echo", "Birch feat. Alder", "art-2", "al-g", "Glass Harbour", 1, 2, 300);
+        g2.artists = vec![
+            nexus_core::model::Credit { id: "art-2".into(), name: "Birch".into(), ..Default::default() },
+            nexus_core::model::Credit { id: "art-1".into(), name: "Alder".into(), ..Default::default() },
+        ];
+        let library = crate::search::Library {
+            artists: vec![crate::pages::CardData {
+                kind: crate::pages::Kind::Artist,
+                id: "art-1".into(),
+                title: "Alder".into(),
+                ..Default::default()
+            }],
+            songs: vec![
+                make("c11", "Echo", "Alder", "art-1", "al-c", "Copper Rooms", 1, 1, 200),
+                make("c12", "Drift", "Alder", "art-1", "al-c", "Copper Rooms", 1, 2, 200),
+                make("c21", "Echo", "Alder", "art-1", "al-c", "Copper Rooms", 2, 1, 180),
+                make("g1", "Moss", "Alder", "art-1", "al-g", "Glass Harbour", 1, 1, 200),
+                g2,
+            ],
+            ..Default::default()
+        };
+        let client = Client::new("http://127.0.0.1:9", "walker", "made-up");
+        client.set_offline(true);
+        let route = Route::ArtistSongs("art-1".into());
+        crate::search::set_current(Some(crate::search::Index::new(library)));
+        let page = crate::pages::load(&client, &route).unwrap();
+        crate::search::set_current(None);
+        ctl.nav.borrow_mut().history.push(HistoryEntry { route, scroll: 0. });
+        ctl.apply_page(page, 0.);
+
+        let shown = || ctl.visible_songs().into_iter().map(|song| song.id).collect::<Vec<_>>();
+        let via_order = || {
+            let page = ctl.page.borrow();
+            ctl.order_for("artist-songs:art-1", &page.songs)
+                .into_iter()
+                .map(|i| page.songs[i].id.clone())
+                .collect::<Vec<_>>()
+        };
+
+        // Own A-to-Z order.
+        assert_eq!(shown(), ["c12", "c11", "c21", "g2", "g1"]);
+
+        // Album A to Z, then Album Z to A: Glass Harbour before Copper Rooms, tracks forward 1..n.
+        ctl.set_track_sort(3);
+        assert_eq!(shown(), ["c11", "c12", "c21", "g1", "g2"]);
+        ctl.set_track_sort(3);
+        assert_eq!(shown(), ["g1", "g2", "c11", "c12", "c21"]);
+        assert_eq!(via_order(), ["g1", "g2", "c11", "c12", "c21"]);
+
+        // Artist Z to A: Birch feat. Alder before Alder, Alder ties stay in forward own order.
+        ctl.set_track_sort(2);
+        ctl.set_track_sort(2);
+        assert_eq!(shown(), ["g2", "c12", "c11", "c21", "g1"]);
+        assert_eq!(via_order(), ["g2", "c12", "c11", "c21", "g1"]);
+
+        // Title Z to A: Moss, Echo ties in forward own order (c11, c21, g2), Drift.
+        ctl.set_track_sort(1);
+        ctl.set_track_sort(1);
+        assert_eq!(shown(), ["g1", "c11", "c21", "g2", "c12"]);
+        assert_eq!(via_order(), ["g1", "c11", "c21", "g2", "c12"]);
+
+        // Duration longest first: 300 s, 200 s ties in forward own order (c12, c11, g1), 180 s.
+        ctl.set_track_sort(4);
+        ctl.set_track_sort(4);
+        assert_eq!(shown(), ["g2", "c12", "c11", "g1", "c21"]);
+        assert_eq!(via_order(), ["g2", "c12", "c11", "g1", "c21"]);
+
+        // Guards: playlists, Liked songs, and Downloads keep their existing tie reversal untouched.
+        let pair = vec![
+            Song { id: "first".into(), album: "Same".into(), disc_number: 1, track: 1, ..Default::default() },
+            Song { id: "second".into(), album: "Same".into(), disc_number: 1, track: 2, ..Default::default() },
+        ];
+        for key in ["playlist:p", "liked", "downloads"] {
+            let mut by_added = TrackView { key: key.into(), sort: SORT_ADDED, descending: true, ..Default::default() };
+            by_added.arrange(&pair, &[100, 100]);
+            assert_eq!(by_added.map, [1, 0], "{key} Date added desc");
+            let mut by_album = TrackView { key: key.into(), sort: 3, descending: true, ..Default::default() };
+            by_album.arrange(&pair, &[]);
+            assert_eq!(by_album.map, [1, 0], "{key} Album desc");
+        }
+
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 }
 
