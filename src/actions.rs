@@ -748,10 +748,45 @@ impl Controller {
             Target::None | Target::Request { .. } | Target::Outside { .. } => otherwise(self),
             Target::Song { song, .. } => then(self, vec![song]),
             Target::Songs { songs, .. } => finish(self, Ok(songs), then, otherwise),
-            Target::Album { id, .. } => self.request(
-                move |client| client.album(&id).map(|a| a.songs),
-                move |ctl, result| finish(ctl, result, then, otherwise),
-            ),
+            Target::Album { id, .. } => {
+                enum AlbumSongs {
+                    Found(Vec<Song>),
+                    Local(Vec<Song>, bool),
+                }
+                let offline = self.is_offline();
+                let downloads = self.downloads.borrow().songs();
+                self.request(
+                    move |client| {
+                        if offline {
+                            let local = crate::pages::local_album_songs(crate::search::current().as_deref(), &downloads, &id);
+                            if !local.is_empty() {
+                                return Ok(AlbumSongs::Found(local));
+                            }
+                        }
+                        match client.album(&id) {
+                            Ok(album) => Ok(AlbumSongs::Found(album.songs)),
+                            Err(crate::subsonic::ApiError::Network(err)) => {
+                                let local = crate::pages::local_album_songs(crate::search::current().as_deref(), &downloads, &id);
+                                if !local.is_empty() {
+                                    return Ok(AlbumSongs::Local(local, client.busy_for().is_some()));
+                                }
+                                Err(crate::subsonic::ApiError::Network(err))
+                            }
+                            Err(err) => Err(err),
+                        }
+                    },
+                    move |ctl, result| match result {
+                        Ok(AlbumSongs::Local(songs, busy)) => {
+                            if !busy && !ctl.settings.borrow().offline {
+                                ctl.set_unreachable(true);
+                            }
+                            finish(ctl, Ok(songs), then, otherwise);
+                        }
+                        Ok(AlbumSongs::Found(songs)) => finish(ctl, Ok(songs), then, otherwise),
+                        Err(e) => finish(ctl, Err(e), then, otherwise),
+                    },
+                );
+            }
             Target::Playlist { id, .. } => self.request(
                 move |client| client.playlist(&id).map(|p| p.songs),
                 move |ctl, result| finish(ctl, result, then, otherwise),
@@ -759,11 +794,20 @@ impl Controller {
             Target::Artist { id, .. } => {
                 enum ArtistSongs {
                     Found(Vec<Song>),
+                    Local(Vec<Song>, bool),
                     Waiting(String),
                 }
                 let waiting_id = id.clone();
+                let offline = self.is_offline();
+                let downloads = self.downloads.borrow().songs();
                 self.request(
                     move |client| {
+                        if offline {
+                            let local = crate::pages::local_artist_songs(crate::search::current().as_deref(), &downloads, &id);
+                            if !local.is_empty() {
+                                return Ok(ArtistSongs::Found(local));
+                            }
+                        }
                         let artist = match client.artist(&id) {
                             // A guest, or a performer on a compilation: the songs their page is made of.
                             Err(crate::subsonic::ApiError::Server { code: 70, message }) => {
@@ -777,11 +821,28 @@ impl Controller {
                                     .map(|page| ArtistSongs::Found(page.songs))
                                     .ok_or(crate::subsonic::ApiError::Server { code: 70, message });
                             }
+                            Err(crate::subsonic::ApiError::Network(err)) => {
+                                let local = crate::pages::local_artist_songs(crate::search::current().as_deref(), &downloads, &id);
+                                if !local.is_empty() {
+                                    return Ok(ArtistSongs::Local(local, client.busy_for().is_some()));
+                                }
+                                return Err(crate::subsonic::ApiError::Network(err));
+                            }
                             answer => answer?,
                         };
                         let mut songs = Vec::new();
                         for album in artist.albums.iter().take(40) {
-                            songs.extend(client.album(&album.id)?.songs);
+                            match client.album(&album.id) {
+                                Ok(album) => songs.extend(album.songs),
+                                Err(crate::subsonic::ApiError::Network(err)) => {
+                                    let local = crate::pages::local_artist_songs(crate::search::current().as_deref(), &downloads, &id);
+                                    if !local.is_empty() {
+                                        return Ok(ArtistSongs::Local(local, client.busy_for().is_some()));
+                                    }
+                                    return Err(crate::subsonic::ApiError::Network(err));
+                                }
+                                Err(err) => return Err(err),
+                            }
                         }
                         Ok(ArtistSongs::Found(songs))
                     },
@@ -797,6 +858,12 @@ impl Controller {
                                 otherwise(ctl);
                                 ctl.toast(crate::search::missing().words());
                             }
+                        }
+                        Ok(ArtistSongs::Local(songs, busy)) => {
+                            if !busy && !ctl.settings.borrow().offline {
+                                ctl.set_unreachable(true);
+                            }
+                            finish(ctl, Ok(songs), then, otherwise);
                         }
                         Ok(ArtistSongs::Found(songs)) => finish(ctl, Ok(songs), then, otherwise),
                         Err(e) => finish(ctl, Err(e), then, otherwise),
