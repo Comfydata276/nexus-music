@@ -42,6 +42,8 @@ struct Shelf {
     broken: bool,
     /// It has no good answer to anything.
     away: bool,
+    /// Closes every connection without replying, producing a network error.
+    drops: bool,
     /// How often it was asked how its library is.
     looks: usize,
     /// Whether a `search3` call has arrived and is waiting on `held`.
@@ -91,6 +93,7 @@ impl Rig {
         let shelf = Arc::new(Mutex::new(Shelf { songs: (1..=songs).map(song).collect(), held: true, ..Default::default() }));
         let served = shelf.clone();
         let address = fake::server(move |target, _, stream| match target.split('?').next().unwrap() {
+            _ if served.lock().unwrap().drops => return,
             _ if served.lock().unwrap().away => fake::failed(stream, 0),
             "/rest/getScanStatus" => {
                 let mut shelf = served.lock().unwrap();
@@ -783,4 +786,42 @@ fn a_failed_page_from_a_signed_out_account_does_not_mark_the_new_server_unreacha
     rig.events.rest(&rig.ctl);
     assert!(!rig.ctl.unreachable.get(), "old account's network failure must not mark the new server unreachable");
     assert_eq!((rig.view().get_error().as_str(), tile_titles()), ("", vec!["New Lantern".to_string()]));
+}
+
+/// FIRST-MOMENTS-4 (O10 round 2 LATER E). A performer's page made from downloads while the server
+/// was away is `local`, not a kept server page. When the server comes back while there is still no
+/// copy of the library, the app's own refresh replaces it with the waiting page so it fills once
+/// the copy arrives.
+#[test]
+fn an_offline_performers_page_made_from_downloads_is_replaced_when_the_server_returns() {
+    let rig = Rig::held("first-copy-offline-downloads-return", 13);
+    {
+        let mut shelf = rig.shelf.lock().unwrap();
+        shelf.songs.push(guests(14));
+        shelf.songs.push(guests(15));
+        shelf.drops = true;
+    }
+    rig.ctl.downloads.borrow_mut().add(crate::downloads::Entry {
+        song: guests(14),
+        file: "tide14.flac".into(),
+        bytes: 5,
+        at: 1,
+    });
+    // Server away, no library copy: the page is made offline from the one downloaded song.
+    rig.ctl.navigate(Route::Artist("birch".into()));
+    rig.events.rest(&rig.ctl);
+    assert!(rig.ctl.page.borrow().local, "built offline from downloads");
+    assert!(rig.ctl.unreachable.get(), "the network failure noted the server is away");
+    assert_eq!((rig.view().get_title().as_str(), rig.view().get_meta().as_str(), rig.view().get_empty().as_str()), ("Birch", "1 song", ""));
+    // Server comes back while search3 is still held: check_connection refreshes the open page.
+    rig.shelf.lock().unwrap().drops = false;
+    rig.ctl.check_connection();
+    rig.events.rest(&rig.ctl);
+    assert!(!rig.ctl.unreachable.get());
+    assert!(!rig.ctl.page.borrow().local, "the offline page must not be kept as a server page");
+    assert_eq!((rig.view().get_title().as_str(), rig.view().get_empty().as_str(), rig.view().get_error().as_str()), ("Birch", WAITING, ""));
+    // Once the library copy arrives, the waiting page fills with all of Birch's songs and biography.
+    rig.ctl.load_library();
+    rig.lets_go();
+    assert_eq!((rig.rows(), rig.view().get_title().as_str(), rig.view().get_meta().as_str(), rig.view().get_about().as_str()), (2, "Birch", "2 songs", "From the coast."));
 }
