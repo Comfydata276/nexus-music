@@ -377,11 +377,16 @@ fn remote_file_name(address: &str) -> String {
     format!("web-{}", crate::ids::file_key(address))
 }
 
+fn cover_path(dir: &Path, id: &str, size: u32) -> PathBuf {
+    let remote = id.starts_with("https://") || id.starts_with("http://");
+    dir.join(if remote { remote_file_name(id) } else { file_name(id, size) })
+}
+
 /// Reads a cover file from the disk cache, downloading it first if needed. An `id` that's a
 /// web address (the cover of an album that isn't in the library) is fetched from there.
 fn cover_file(client: &Client, dir: &Path, id: &str, size: u32) -> Result<(Vec<u8>, PathBuf), Miss> {
     let remote = id.starts_with("https://") || id.starts_with("http://");
-    let path = dir.join(if remote { remote_file_name(id) } else { file_name(id, size) });
+    let path = cover_path(dir, id, size);
     let (lock, done) = &IN_FLIGHT;
     {
         let mut busy = lock.lock().unwrap();
@@ -426,16 +431,28 @@ fn decode(client: &Client, dir: &Path, id: &str, source: u32) -> Result<image::D
     })
 }
 
+fn decode_cached(dir: &Path, id: &str, source: u32) -> Result<image::DynamicImage, Miss> {
+    let path = cover_path(dir, id, source);
+    let bytes = fs::read(&path).map_err(|_| Miss::Later)?;
+    image::load_from_memory(&bytes).map_err(|_| {
+        let _ = fs::remove_file(&path);
+        Miss::Later
+    })
+}
+
 /// The picture `id`. The server is asked for its own first: what somebody gave a playlist there is
 /// the playlist's picture. Only where it has none is a playlist's drawn from its songs' covers,
 /// and from as many as can be had while it can't be asked. The turn is that of those covers.
 fn load_any(client: &Client, dir: &Path, id: &str, size: CoverSize, playlists: &Playlists) -> (Option<u64>, Result<Loaded, Miss>) {
     let Some(mut own) = playlists.get(id) else { return (None, load(client, dir, id, size)) };
-    let mut later = false;
+    let (mut later, mut away) = (false, false);
     if !own.server_has_none(NONE_FOR) {
         match load(client, dir, id, size) {
             Err(Miss::NoPicture) => playlists.none(id),
-            Err(Miss::Later) => later = true,
+            Err(Miss::Later) => {
+                later = true;
+                away = true;
+            }
             theirs => return (Some(own.turn), theirs),
         }
     }
@@ -449,13 +466,17 @@ fn load_any(client: &Client, dir: &Path, id: &str, size: CoverSize, playlists: &
         match client.playlist(&own.id) {
             Ok(playlist) => own = playlists.read(id, own.turn, &playlist).unwrap_or(own),
             Err(ApiError::Server { code: 70, .. }) => return (Some(own.turn), Err(Miss::NoPicture)),
-            Err(_) => later = true,
+            Err(_) => {
+                later = true;
+                away = true;
+            }
         }
     }
     later |= !own.sure;
     let (mut tiles, mut first) = (Vec::new(), "");
     for cover in &own.covers {
-        match decode(client, dir, cover, MEDIUM) {
+        let tile = if away { decode_cached(dir, cover, MEDIUM) } else { decode(client, dir, cover, MEDIUM) };
+        match tile {
             Ok(tile) => {
                 if tiles.is_empty() {
                     first = cover;
@@ -463,7 +484,10 @@ fn load_any(client: &Client, dir: &Path, id: &str, size: CoverSize, playlists: &
                 tiles.push(tile);
             }
             Err(Miss::NoPicture) => continue,
-            Err(Miss::Later) => later = true,
+            Err(Miss::Later) => {
+                later = true;
+                away = true;
+            }
         }
         if tiles.len() == playlist_art::PLACES {
             break;
@@ -471,7 +495,19 @@ fn load_any(client: &Client, dir: &Path, id: &str, size: CoverSize, playlists: &
     }
     let drawn = match tiles.len() {
         0 => Err(if later { Miss::Later } else { Miss::NoPicture }),
-        // (As sharp as the album's own.)
+        // (As sharp as the album's own; disk-only once the server couldn't be reached.)
+        1 if away => {
+            let source = size.source();
+            let (decoded, fallback) = if source != MEDIUM && !first.starts_with("https://") && !first.starts_with("http://") {
+                match decode_cached(dir, first, source) {
+                    Ok(decoded) => (decoded, false),
+                    Err(_) => (tiles.pop().unwrap(), true),
+                }
+            } else {
+                (tiles.pop().unwrap(), false)
+            };
+            Ok(finished(decoded, size, fallback))
+        }
         1 => load(client, dir, first, size),
         _ => Ok(finished(playlist_art::drawn(&tiles, size.edge()), size, false)),
     };
