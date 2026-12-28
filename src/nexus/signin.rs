@@ -2694,17 +2694,20 @@ mod tests {
 
     /// A profile of its own, and nothing kept under the names a test reads (on Windows the
     /// store is the user's own, and these are the app's own names: the tests that use them are
-    /// run one at a time, by the lock taken here; the vault's own tests run beside them).
+    /// run one at a time, by the lock taken here, and the vault's own tests take turns with them).
     pub(super) fn profile(name: &str) -> (std::sync::MutexGuard<'static, ()>, std::path::PathBuf, config::Paths) {
         // One at a time: they share the driver's view of what is kept. Apart from the tests
         // that hold the window's loop, too: what the machine posts must not reach theirs.
+        vault::take_turn();
         let one = crate::controller::test_loop::apart();
         let (dir, paths) = reset_profile(name);
         (one, dir, paths)
     }
 
-    // The caller holds the shared window loop or its exclusive guard.
+    // The caller holds the shared window loop or its exclusive guard, and took its turn with the
+    // store before that.
     pub(super) fn reset_profile(name: &str) -> (std::path::PathBuf, config::Paths) {
+        assert!(vault::has_turn(), "vault::take_turn() before the window's loop");
         *view() = View { slots: vec![None; NOTE_SLOTS], ..View::default() };
         NOT_KEPT.store(false, Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!("nexus-signin-{name}-{}", std::process::id()));
@@ -3683,6 +3686,7 @@ mod quit_hold_tests {
     /// The window, parked: what the worker posts to it waits in `window.jobs` until the test
     /// runs it, as a window thread frozen at a hide holds it.
     fn parked(name: &str) -> (Loop, std::path::PathBuf, config::Paths) {
+        vault::take_turn();
         let window = test_loop::take();
         let (dir, paths) = super::tests::reset_profile(name);
         (window, dir, paths)

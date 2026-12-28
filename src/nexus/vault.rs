@@ -672,6 +672,38 @@ pub fn shown(so: impl Fn() -> bool) -> bool {
     came
 }
 
+/// For the tests: this test's turn with Windows' store, from here until its thread ends. The
+/// store is the user's own, one for all, and when several threads write to it at once it can
+/// lose what it said was done (seen on real Windows, 28 Dec 2026: 8 deletes of 3,840 made at
+/// the same moment were never done; one put never came; by one thread, nothing in 13,000).
+/// The app writes from one thread, so a test that writes beside another tests something else.
+/// (Elsewhere each test's store is its own, and nothing waits.)
+///
+/// **Taken before the window's loop, never after it** ([`has_turn`] holds the tests to that):
+/// a test that has the turn and waits for the loop beside one that has the loop and waits for
+/// the turn would both wait for ever.
+#[cfg(test)]
+pub fn take_turn() {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    HELD.with(|held| {
+        let mut held = held.borrow_mut();
+        if held.is_none() {
+            *held = Some(cfg!(windows).then(|| TURN.lock().unwrap_or_else(|poisoned| poisoned.into_inner())));
+        }
+    });
+}
+
+#[cfg(test)]
+thread_local! {
+    static HELD: std::cell::RefCell<Option<Option<std::sync::MutexGuard<'static, ()>>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether this thread took its turn (said the same on every system).
+#[cfg(test)]
+pub fn has_turn() -> bool {
+    HELD.with(|held| held.borrow().is_some())
+}
+
 /// For the tests: `value` reads back whole under `name`.
 #[cfg(test)]
 pub fn reads_back(paths: &Paths, name: &str, value: &str) -> bool {
@@ -709,13 +741,14 @@ mod tests {
     use super::*;
 
     fn paths() -> (tempdir::Dir, Paths) {
+        take_turn();
         let dir = tempdir::Dir::new();
         let paths = Paths::in_dir(dir.path());
         (dir, paths)
     }
 
-    /// The names this test kept (on Windows the store is the user's own, shared by every test,
-    /// and GitHub's Check runs the tests side by side there: each test keeps names of its own).
+    /// The names this test kept (on Windows the store is the user's own, shared by every test:
+    /// each keeps names of its own, and has the store to itself while it runs, [`take_turn`]).
     fn mine(paths: &Paths, prefix: &str) -> Vec<String> {
         raw::names(paths).unwrap().into_iter().filter(|name| name.starts_with(prefix)).collect()
     }
