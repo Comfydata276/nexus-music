@@ -388,4 +388,5 @@ fn in_offline_mode_a_page_without_a_copy_says_what_it_waits_for() {
     rig.says(OFFLINE);
     rig.ctl.set_offline_mode(false);
     rig.until("the library came", || rig.rows() == 13);
+    rig.events.rest(&rig.ctl);
 }

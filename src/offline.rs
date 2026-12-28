@@ -382,6 +382,7 @@ impl Controller {
         if on {
             self.toast("Offline mode: only downloaded songs will play");
             self.navigate(Route::Downloads);
+            self.look_if_missing();
         } else {
             // Find out whether the server is really there before assuming so.
             self.check_connection();
@@ -527,6 +528,7 @@ impl Controller {
         self.ask_for_lyrics_again();
         self.sync_collections();
         self.refresh_shared();
+        self.look_if_missing();
     }
 }
 

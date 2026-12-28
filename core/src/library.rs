@@ -122,6 +122,47 @@ impl Waits {
     }
 }
 
+/// Why there is no copy of the library yet: what a page that waits for the first says, and when the
+/// library is looked at again by itself.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Missing {
+    /// It is being read, or is about to be.
+    #[default]
+    Coming,
+    /// The server is going through its files: what it would hand out now is half a library.
+    Scanning,
+    /// It was looked at, and the server did not answer, or not to the end.
+    Failed,
+    /// Offline mode is on: nothing is asked.
+    Offline,
+}
+
+impl Missing {
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::Coming => "Your library is still being fetched. It'll be here in a moment.",
+            Self::Scanning => "Your music server is still going through its files. Your library will be here soon after it's done.",
+            Self::Failed => "Your library couldn't be fetched just now. It's tried again by itself.",
+            Self::Offline => "Your library hasn't been fetched to this PC yet. It will be once Offline mode is off.",
+        }
+    }
+
+    /// How long after a look that came to nothing the next is, in ms; `before`: how many had, in a
+    /// row, before it. None: not sooner than the app looks anyway (every five minutes).
+    ///
+    /// Ten seconds, and twice as long each time. While the server goes through its files a look is
+    /// two small questions, so it goes on once a minute: somebody waits for the end of that. One that
+    /// fails may have read most of a large library first, so it stops once five minutes have gone by.
+    pub fn again_ms(self, before: u32) -> Option<u64> {
+        let after = 10_000u64 << before.min(5);
+        match self {
+            Self::Scanning => Some(after.min(60_000)),
+            Self::Failed => (after < 5 * 60_000).then_some(after),
+            Self::Coming | Self::Offline => None,
+        }
+    }
+}
+
 /// `indexes` of the answer to `getIndexes`, as far as a [`Stamp`] needs it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -155,6 +196,27 @@ mod tests {
         let waits = Waits::of(Some(1), false).unwrap();
         assert!(!waits.without_a_copy());
         assert_eq!((waits.over(None), waits.over(Some(1)), waits.over(Some(2))), (false, false, true));
+    }
+
+    #[test]
+    fn a_library_that_is_not_here_yet_is_looked_at_again_soon_and_then_seldom() {
+        let waits = |why: Missing| (0..7).map(|before| why.again_ms(before).map(|ms| ms / 1000)).collect::<Vec<_>>();
+        assert_eq!(waits(Missing::Scanning), [Some(10), Some(20), Some(40), Some(60), Some(60), Some(60), Some(60)]);
+        assert_eq!(waits(Missing::Failed), [Some(10), Some(20), Some(40), Some(80), Some(160), None, None]);
+        for why in [Missing::Coming, Missing::Offline] {
+            assert_eq!(waits(why), [None; 7]);
+        }
+        assert_eq!(Missing::Scanning.again_ms(u32::MAX), Some(60_000));
+        assert_eq!(Missing::Failed.again_ms(u32::MAX), None);
+    }
+
+    /// "In a moment" is said only while it is being read.
+    #[test]
+    fn a_library_that_is_not_on_its_way_is_not_promised_in_a_moment() {
+        assert_eq!(Missing::default(), Missing::Coming);
+        for why in [Missing::Scanning, Missing::Failed, Missing::Offline] {
+            assert!(!why.words().contains("in a moment"), "{why:?}");
+        }
     }
 
     #[test]

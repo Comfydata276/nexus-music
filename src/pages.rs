@@ -682,8 +682,6 @@ pub(crate) fn mix_changed(home: &mut PageData, rule: u64, rules: Option<&crate::
     }
 }
 
-/// What a page made from the copy of the library says while there is none.
-const NO_COPY_YET: &str = "Your library is still being fetched. It'll be here in a moment.";
 /// What Home and Songs say of a library with nothing in it.
 const EMPTY_LIBRARY: &str = "Your library is empty. Add music to your music server and it will show up here.";
 
@@ -697,7 +695,7 @@ fn mix(id: &str) -> PageData {
             label: "Made for you".into(),
             title: "Mix".into(),
             show_number: true,
-            empty: if copy.is_some() { "There isn't enough listening to make this mix from yet." } else { NO_COPY_YET }.into(),
+            empty: if copy.is_some() { "There isn't enough listening to make this mix from yet." } else { crate::search::missing().words() }.into(),
             waits,
             ..Default::default()
         };
@@ -1132,7 +1130,7 @@ fn all_songs() -> PageData {
         show_number: true,
         local: true,
         waits: Waits::of(copy, !songs.is_empty()),
-        empty: if copy.is_some() { EMPTY_LIBRARY } else { NO_COPY_YET }.into(),
+        empty: if copy.is_some() { EMPTY_LIBRARY } else { crate::search::missing().words() }.into(),
         context: "Songs".into(),
         songs,
         ..Default::default()
@@ -1198,7 +1196,7 @@ fn artist_songs_from(index: Option<&crate::search::Index>, downloads: &[Song], c
         empty: if library_loaded {
             "No songs by this artist in your library.".into()
         } else {
-            NO_COPY_YET.into()
+            crate::search::missing().words().into()
         },
         context: name,
         songs,
@@ -1256,8 +1254,10 @@ fn artist_with_downloads(client: &Client, id: &str, downloads: &[Song]) -> ApiRe
             return Ok(artist_offline(crate::search::current().as_deref(), downloads, id));
         }
         Err(crate::subsonic::ApiError::Server { code: 70, message }) => {
-            return artist_of_songs(crate::search::current().as_deref(), id)
-                .ok_or(crate::subsonic::ApiError::Server { code: 70, message });
+            let index = crate::search::current();
+            // With no copy yet nobody knows whether a song credits them: the page waits for it.
+            if index.is_none() { return Ok(artist_waiting(downloads, id)); }
+            return artist_of_songs(index.as_deref(), id).ok_or(crate::subsonic::ApiError::Server { code: 70, message });
         }
         Err(other) => return Err(other),
     };
@@ -1329,6 +1329,31 @@ pub(crate) fn artist_of_songs(index: Option<&crate::search::Index>, id: &str) ->
         songs,
         ..Default::default()
     })
+}
+
+/// The same page while there is no copy of the library to make it from.
+fn artist_waiting(downloads: &[Song], id: &str) -> PageData {
+    let (_, name, ..) = local_artist_parts(None, downloads, id);
+    let name = if name.is_empty() { "Artist".into() } else { name };
+    PageData {
+        label: "Artist".into(),
+        title: name.clone(),
+        cover_round: true,
+        waits: Waits::of(None, false),
+        empty: crate::search::missing().words().into(),
+        context: name,
+        ..Default::default()
+    }
+}
+
+/// A page that waited for a copy of the library, made again now that another is here. Only an
+/// artist the server had no page for waits: theirs is made from the copy, and nothing is asked.
+pub(crate) fn load_waited(client: &Client, route: &Route, downloads: &[Song]) -> ApiResult<PageData> {
+    match route {
+        Route::Artist(id) => artist_of_songs(crate::search::current().as_deref(), id)
+            .ok_or_else(|| crate::subsonic::ApiError::Server { code: 70, message: String::new() }),
+        _ => load_with_downloads(client, route, downloads),
+    }
 }
 
 /// Builds an artist page from what this PC holds (library copy and downloads) when Offline
@@ -1454,7 +1479,7 @@ fn artist_extras(client: &Client, id: &str, page: &PageData, publish: &mut dyn F
 fn artist_extras_with(
     client: &Client, id: &str, page: &PageData, asking: bool, publish: &mut dyn FnMut(PageData),
 ) -> Option<PageData> {
-    if page.local || client.is_offline() {
+    if page.local || page.waits.is_some() || client.is_offline() {
         return None;
     }
     let name = page.title.clone();
