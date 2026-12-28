@@ -2294,3 +2294,171 @@ fn late_beyond_library_find_without_enter_leaves_live_rows_still() {
     assert_eq!(rig.rows(), 2, "Enter afterwards brings in the newly come song");
     assert!(has_offer(), "beyond-library offer stays after Enter");
 }
+
+/// BA13 (SEARCH-ONCE, Order 1: late beyond-library answer lands after Enter). When a song arrives
+/// in a newer copy while `Call::Find` is held, Enter shows it among the library rows, and when the
+/// held `Call::Find` lands listing that same song alongside other offers, the just-come song stands
+/// once (as the library row) while the other offers and buttons stay untouched.
+#[test]
+fn just_come_song_stands_once_when_late_find_lands_after_enter() {
+    use crate::asks::scene::{Answer, Call};
+    use nexus_core::nexus::asks::{FoundSong, Mark};
+
+    let rig = Rig::held("search-once-after-enter", 1);
+    rig.shelf.lock().unwrap().songs.push(Song { title: "Lantern 1".into(), ..song(91) });
+    rig.ctl.wire();
+
+    let find_gate = Arc::new((Mutex::new(FindGateState { in_find: 0, released: false }), std::sync::Condvar::new()));
+    let find_gate_server = find_gate.clone();
+    let _scene = crate::asks::scene::server(move |call| match call {
+        Call::Find { .. } => {
+            let (lock, cv) = &*find_gate_server;
+            let mut guard = lock.lock().unwrap();
+            guard.in_find += 1;
+            cv.notify_all();
+            while !guard.released {
+                guard = cv.wait(guard).unwrap();
+            }
+            Answer::Found {
+                looked: true,
+                songs: vec![
+                    FoundSong { song: crate::asks::scene::song(92, "Lantern 2"), have: true, year: Some(1998), picture: None },
+                    FoundSong { song: crate::asks::scene::song(93, "Distant Lantern"), have: false, year: Some(1998), picture: None },
+                ],
+                albums: vec![crate::asks::scene::album(9, "Harbour Moon")],
+                artists: Vec::new(),
+            }
+        }
+        Call::Mine { .. } => Answer::Mine { rows: Vec::new(), more: false },
+        other => panic!("unexpected asks call: {other:?}"),
+    });
+    let gate = FindGate { state: find_gate };
+
+    rig.ctl.asking_changed();
+    rig.ctl.load_library();
+    rig.lets_go();
+    let copy_1 = crate::search::numbered().unwrap().0;
+
+    rig.ctl.navigate(Route::Search("Lantern".into()));
+    gate.wait_entered(1);
+    rig.until("first paint drew copy 1 match", || rig.rows() == 1 && !rig.view().get_loading());
+
+    // Newer copy brings "Lantern 2" with the matching recording id; OL1 keeps rows still until Enter.
+    let arrived_id = format!("song:recording:{}", crate::asks::scene::mbid(92).as_str());
+    rig.shelf.lock().unwrap().songs.push(Song {
+        id: arrived_id,
+        title: "Lantern 2".into(),
+        artist: "Brindle Hollow".into(),
+        ..song(92)
+    });
+    rig.ctl.library_wanted();
+    rig.until("copy 2 loaded", || !rig.ctl.library_busy.get() && crate::search::numbered().is_some_and(|(n, _)| n > copy_1));
+    let copy_2 = crate::search::numbered().unwrap().0;
+    assert_eq!(rig.rows(), 1, "OL1: background library copy must leave live matches still until Enter");
+
+    rig.ctl.ui.global::<ui::App>().invoke_search("Lantern".into());
+    rig.until("Enter showed both library rows", || {
+        rig.rows() == 2 && rig.ctl.search_whole.borrow().as_ref().is_some_and(|p| p.search_copy.number() == Some(copy_2))
+    });
+
+    gate.release();
+    rig.events.rest(&rig.ctl);
+
+    let page = rig.ctl.page.borrow();
+    let library_titles: Vec<&str> = page.songs.iter().map(|s| s.title.as_str()).collect();
+    assert_eq!(rig.rows(), 2, "both library songs must stay above: {library_titles:?}");
+    assert!(library_titles.contains(&"Lantern 1") && library_titles.contains(&"Lantern 2"), "library rows: {library_titles:?}");
+    let offer_titles: Vec<&str> = page.offers.iter().map(|o| o.title.as_str()).collect();
+    assert_eq!(offer_titles, ["Distant Lantern"], "just-come song must not stand twice below: {offer_titles:?}");
+    assert_eq!(page.offers[0].mark, Mark::Free, "remaining offer button stays untouched");
+    let want_album = crate::asks::scene::mbid(9);
+    assert!(page.tail.iter().flat_map(|s| &s.cards).any(|c| c.id == want_album.as_str()), "beyond-library album offer stays");
+}
+
+/// BA13 (SEARCH-ONCE, Order 2: beyond-library answer lands first, then copy arrives, then Enter).
+/// While choosing before Enter, OL1 keeps the live rows still; once Enter brings the just-come song
+/// into the library rows above, it no longer stands twice with a tick below, while other offers and
+/// buttons stay untouched.
+#[test]
+fn just_come_song_stands_once_when_find_lands_before_enter() {
+    use crate::asks::scene::{Answer, Call};
+    use nexus_core::nexus::asks::{FoundSong, Mark};
+
+    let rig = Rig::held("search-once-before-enter", 1);
+    rig.shelf.lock().unwrap().songs.push(Song { title: "Lantern 1".into(), ..song(91) });
+    rig.ctl.wire();
+
+    let find_gate = Arc::new((Mutex::new(FindGateState { in_find: 0, released: false }), std::sync::Condvar::new()));
+    let find_gate_server = find_gate.clone();
+    let _scene = crate::asks::scene::server(move |call| match call {
+        Call::Find { .. } => {
+            let (lock, cv) = &*find_gate_server;
+            let mut guard = lock.lock().unwrap();
+            guard.in_find += 1;
+            cv.notify_all();
+            while !guard.released {
+                guard = cv.wait(guard).unwrap();
+            }
+            Answer::Found {
+                looked: true,
+                songs: vec![
+                    FoundSong { song: crate::asks::scene::song(92, "Lantern 2"), have: false, year: Some(1998), picture: None },
+                    FoundSong { song: crate::asks::scene::song(93, "Distant Lantern"), have: false, year: Some(1998), picture: None },
+                ],
+                albums: vec![crate::asks::scene::album(9, "Harbour Moon")],
+                artists: Vec::new(),
+            }
+        }
+        Call::Mine { .. } => Answer::Mine { rows: Vec::new(), more: false },
+        other => panic!("unexpected asks call: {other:?}"),
+    });
+    let gate = FindGate { state: find_gate };
+
+    rig.ctl.asking_changed();
+    rig.ctl.load_library();
+    rig.lets_go();
+
+    rig.ctl.navigate(Route::Search("Lantern".into()));
+    gate.wait_entered(1);
+    gate.release();
+    rig.events.rest(&rig.ctl);
+
+    {
+        let page = rig.ctl.page.borrow();
+        let offer_titles: Vec<&str> = page.offers.iter().map(|o| o.title.as_str()).collect();
+        assert_eq!(rig.rows(), 1);
+        assert_eq!(offer_titles, ["Lantern 2", "Distant Lantern"]);
+        assert_eq!((page.offers[0].mark, page.offers[1].mark), (Mark::Free, Mark::Free));
+    }
+
+    // Newer copy arrives with "Lantern 2": OL1 keeps rows still before Enter (tick shows below).
+    let arrived_id = format!("song:recording:{}", crate::asks::scene::mbid(92).as_str());
+    rig.shelf.lock().unwrap().songs.push(Song {
+        id: arrived_id,
+        title: "Lantern 2".into(),
+        artist: "Brindle Hollow".into(),
+        ..song(92)
+    });
+    rig.ctl.library_wanted();
+    rig.events.rest(&rig.ctl);
+    {
+        let page = rig.ctl.page.borrow();
+        assert_eq!(rig.rows(), 1, "OL1: background library copy must leave live matches still until Enter");
+        assert_eq!(page.offers.len(), 2, "offers stay still until Enter");
+        assert_eq!(page.offers[0].mark, Mark::Here, "just-come song is ticked before Enter");
+    }
+
+    // Enter brings "Lantern 2" into the library rows above and removes its duplicate below.
+    rig.ctl.ui.global::<ui::App>().invoke_search("Lantern".into());
+    rig.events.rest(&rig.ctl);
+
+    let page = rig.ctl.page.borrow();
+    let library_titles: Vec<&str> = page.songs.iter().map(|s| s.title.as_str()).collect();
+    assert_eq!(rig.rows(), 2, "both library songs shown after Enter: {library_titles:?}");
+    assert!(library_titles.contains(&"Lantern 1") && library_titles.contains(&"Lantern 2"), "library rows: {library_titles:?}");
+    let offer_titles: Vec<&str> = page.offers.iter().map(|o| o.title.as_str()).collect();
+    assert_eq!(offer_titles, ["Distant Lantern"], "just-come song must not stand twice below after Enter: {offer_titles:?}");
+    assert_eq!(page.offers[0].mark, Mark::Free, "remaining offer button stays untouched");
+    let want_album = crate::asks::scene::mbid(9);
+    assert!(page.tail.iter().flat_map(|s| &s.cards).any(|c| c.id == want_album.as_str()), "beyond-library album offer stays");
+}

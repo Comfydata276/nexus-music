@@ -433,3 +433,64 @@ fn a_short_arrived_album_withholds_play_but_keeps_own_album_link() {
     assert_eq!(page.asked[0].own.as_deref(), Some(album_id.as_str()));
     assert!(!page.asked[0].may_play);
 }
+
+/// BA13 (`with_library_finds`): when newer library rows go above an existing beyond-library
+/// answer, songs, complete/unknown-total albums and artists now shown above are taken out below by
+/// the same rule as `asks::under`, while unshown library songs (with ticks), partial albums
+/// ("4 of 12 here") and unowned offers stay; if nothing remains below, its section heading clears.
+#[test]
+fn with_library_finds_takes_out_what_rows_above_now_show() {
+    let idx = index();
+    let base = PageData { context: "“tide”".into(), ..Default::default() };
+    let page = searched(
+        &base,
+        ON,
+        found(
+            vec![
+                FoundSong { have: true, ..song(1, "Isobar") },
+                FoundSong { have: true, ..song(2, "Halfway Tram") },
+                song(3, "Unheard"),
+            ],
+            vec![
+                FoundAlbum { have: true, ..album_of(101, "Lanterns") },
+                FoundAlbum { here: Some(4), of: Some(12), ..album_of(102, "Half Album") },
+                FoundAlbum { here: Some(3), of: None, ..album_of(103, "Some Here") },
+            ],
+            vec![artist_of(5, "Saffron Pylon"), artist_of(6, "Vesna Karrow")],
+        ),
+        Some(&idx),
+    );
+    let now = PageData {
+        songs: vec![mine(recording(1), "Isobar")],
+        lead: vec![ShelfData {
+            title: "Artists".into(),
+            cards: vec![CardData { kind: Kind::Artist, id: format!("artist:mbid:{}", mbid(5).as_str()), title: "Saffron Pylon".into(), ..Default::default() }],
+            ..Default::default()
+        }],
+        shelves: vec![ShelfData {
+            title: "Albums".into(),
+            cards: vec![
+                CardData { kind: Kind::Album, id: release_group(101), title: "Lanterns".into(), ..Default::default() },
+                CardData { kind: Kind::Album, id: release_group(102), title: "Half Album".into(), ..Default::default() },
+                CardData { kind: Kind::Album, id: release_group(103), title: "Some Here".into(), ..Default::default() },
+            ],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+
+    let shown = super::super::with_library_finds(&page, now);
+    let offer_titles: Vec<&str> = shown.offers.iter().map(|o| o.title.as_str()).collect();
+    assert_eq!(offer_titles, ["Halfway Tram", "Unheard"], "shown song dropped; unshown library song and unowned offer stay");
+    let album_ids: Vec<&str> = shown.tail.iter().filter(|s| s.title == "Albums").flat_map(|s| &s.cards).map(|c| c.id.as_str()).collect();
+    assert_eq!(album_ids, [mbid(102).as_str()], "complete and unknown-total albums dropped; partial 4-of-12 album stays");
+    let artist_ids: Vec<&str> = shown.tail.iter().filter(|s| s.title == "Artists").flat_map(|s| &s.cards).map(|c| c.id.as_str()).collect();
+    assert_eq!(artist_ids, [mbid(6).as_str()], "shown artist dropped; other outside artist stays");
+    assert_eq!(shown.offers_title, "Not in your library");
+
+    // When the last remaining offer moves above, the empty "Not in your library" section clears.
+    let single = searched(&base, ON, found(vec![FoundSong { have: true, ..song(1, "Isobar") }], vec![], vec![]), Some(&idx));
+    let cleared = super::super::with_library_finds(&single, PageData { songs: vec![mine(recording(1), "Isobar")], ..Default::default() });
+    assert!(cleared.offers.is_empty() && cleared.tail.is_empty());
+    assert_eq!((cleared.offers_title.as_str(), cleared.offers_note.as_str(), cleared.empty.as_str()), ("", "", ""));
+}
