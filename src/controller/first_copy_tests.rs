@@ -1471,6 +1471,62 @@ fn stale_request_all_toasts_and_refreshes_the_page() {
     assert!(rig.ctl.prompt.borrow().is_some(), "pressing Request all after refresh opens the prompt");
 }
 
+/// BA12: choosing "Request" from the right-click menu on a stale kept shelf shows the out-of-date
+/// toast, asks nothing, and refreshes the page; choosing it again after refresh asks once.
+#[test]
+fn stale_menu_request_toasts_and_refreshes_the_page() {
+    let expected = "This page was out of date. Try again in a moment.";
+    let rig = KeptArtistRig::open("ba12-stale-menu-ask");
+    {
+        let mut page = rig.ctl.page.borrow_mut();
+        page.request_connection = 5;
+        if let Some(beyond) = page.beyond.as_mut() {
+            beyond.connection = 5;
+        }
+    }
+    rig.ctl.toast("");
+    rig.ctl.open_outside_card_menu(crate::asks::scene::mbid(9).as_str(), 0., 0.);
+    rig.ctl.menu_activated("ask");
+    assert_eq!(rig.ctl.ui.global::<ui::Toast>().get_text().as_str(), expected, "right-click Request on stale shelf must say the page was out of date");
+    rig.drain();
+    assert_eq!(rig.asked.load(std::sync::atomic::Ordering::SeqCst), 0, "stale menu Request must not ask");
+    assert_eq!(rig.ctl.page.borrow().request_connection, crate::asks::scene::ON, "page refreshed to active connection");
+    // Opening the menu again after the refresh and choosing Request asks once.
+    rig.ctl.open_outside_card_menu(crate::asks::scene::mbid(9).as_str(), 0., 0.);
+    rig.ctl.menu_activated("ask");
+    rig.drain();
+    assert_eq!(rig.asked.load(std::sync::atomic::Ordering::SeqCst), 1, "menu Request after refresh asks once");
+}
+
+/// BA12: choosing "Request the whole album" from the right-click menu under an old connection
+/// number shows the out-of-date toast, asks nothing, and refreshes the page; choosing it again
+/// under the refreshed connection asks once for the whole album.
+#[test]
+fn stale_menu_request_whole_album_toasts_and_refreshes_the_page() {
+    let expected = "This page was out of date. Try again in a moment.";
+    let rig = KeptArtistRig::open("ba12-stale-menu-ask-album");
+    {
+        let mut page = rig.ctl.page.borrow_mut();
+        page.request_connection = 5;
+        if let Some(beyond) = page.beyond.as_mut() {
+            beyond.connection = 5;
+        }
+    }
+    let what = nexus_core::nexus::asks::What::Song(crate::asks::scene::song(8, "Slow Rain"));
+    rig.ctl.toast("");
+    rig.ctl.outside_menu_chosen("ask-album", 5, &what, None);
+    assert_eq!(rig.ctl.ui.global::<ui::Toast>().get_text().as_str(), expected, "right-click Request the whole album on stale page must say it was out of date");
+    assert!(rig.ctl.prompt.borrow().is_none(), "stale ask-album opens no prompt");
+    rig.drain();
+    assert_eq!(rig.asked.load(std::sync::atomic::Ordering::SeqCst), 0, "stale ask-album must not ask");
+    assert_eq!(rig.ctl.page.borrow().request_connection, crate::asks::scene::ON, "page refreshed to active connection");
+    // Choosing Request the whole album under the refreshed connection asks once.
+    let refreshed = rig.ctl.page.borrow().request_connection;
+    rig.ctl.outside_menu_chosen("ask-album", refreshed, &what, None);
+    rig.drain();
+    assert_eq!(rig.asked.load(std::sync::atomic::Ordering::SeqCst), 1, "ask-album after refresh asks once");
+}
+
 /// OFFLINE-MENU-LATERS (Item 1, O10 LATER 4). Right-click Play on a kept playlist card while
 /// offline (in memory or on disk only) plays its downloaded songs via `own_lists`'s kept copy;
 /// online uses the server, and a never-kept playlist still reports offline.
