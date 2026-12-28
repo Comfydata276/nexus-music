@@ -195,10 +195,14 @@ fn get(
             .filter(|time| !time.is_zero()).ok_or(CheckError::TimedOut)?;
         let config = request.config().timeout_global(Some(remaining)).timeout_per_read(read_idle);
         let response = config.build().call().map_err(|err| {
-            let reason = match err {
+            let reason = match &err {
                 ureq::Error::Timeout(_) => CheckError::TimedOut,
                 _ => CheckError::Request,
             };
+            #[cfg(test)]
+            if matches!(reason, CheckError::Request) {
+                eprintln!("[update test] get hop {followed} failed after {:?}: {err} ({err:?})", started.elapsed());
+            }
             if trace {
                 eprintln!("[trace] update download: hop {followed} failed after {:?}: {reason}", started.elapsed());
             }
