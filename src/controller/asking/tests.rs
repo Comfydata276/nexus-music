@@ -1741,25 +1741,41 @@ fn artist_batch_skips_non_retryable_albums_and_names_them() {
 }
 
 /// A partial local album holds Play and shows "Updating your library" as soon as the server
-/// says complete, until the post-arrival library refresh completes.
+/// says complete, until a post-arrival library refresh sees all expected tracks. When the
+/// automatic refresh bound expires while still short, it shows "4 of 12 songs on this PC" and
+/// keeps withholding album Play until a later library update brings the remaining tracks.
 #[test]
 fn a_partial_album_holds_play_until_post_arrival_refresh() {
     let _loop = test_loop::take();
     let page = Page::new("nexus-asks-s4-hold");
     let ctl = &page.ctl;
-    let own = format!("album:release-group:{}", scene::mbid(100).as_str());
-    let set_tracks = |count: u32| {
-        let songs: Vec<crate::subsonic::Song> = (1..=count).map(|n| crate::subsonic::Song {
-            id: format!("song:recording:{}", scene::mbid(n as u64).as_str()),
-            title: format!("Song {n}"),
-            album_id: own.clone(),
-            track: n,
-            ..Default::default()
-        }).collect();
-        let albums = vec![crate::pages::CardData { kind: Kind::Album, id: own.clone(), title: "Cartography of Rain".into(), ..Default::default() }];
+    let album_id = |n: u64| format!("album:release-group:{}", scene::mbid(n).as_str());
+    let set_albums = |items: &[(u64, &str, u32)]| {
+        let mut songs = Vec::new();
+        let mut albums = Vec::new();
+        for &(id_num, title, count) in items {
+            let own = album_id(id_num);
+            albums.push(crate::pages::CardData { kind: Kind::Album, id: own.clone(), title: title.into(), ..Default::default() });
+            for n in 1..=count {
+                songs.push(crate::subsonic::Song {
+                    id: format!("song:recording:{}", scene::mbid(id_num * 100 + n as u64).as_str()),
+                    title: format!("{title} {n}"),
+                    album_id: own.clone(),
+                    track: n,
+                    ..Default::default()
+                });
+            }
+        }
         crate::search::set_current(Some(crate::search::Index::new(crate::search::Library { songs, albums, ..Default::default() })));
     };
-    set_tracks(4);
+    let menu = || {
+        ctl.open_track_menu(0, 0.0, 0.0);
+        ctl.ui.global::<ui::Menu>().get_entries().iter().map(|entry| entry.label.to_string()).collect::<Vec<_>>()
+    };
+
+    // Case 1: 12 of 12 on the FIRST post-arrival refresh releases immediately, while a pre-arrival
+    // refresh and an incomplete/scanning refresh do not.
+    set_albums(&[(100, "Cartography of Rain", 4), (101, "Marsh Bell", 4), (102, "Tides", 4)]);
     let what = What::Album(scene::album(100, "Cartography of Rain").album);
     page.read(vec![Row { here: 4, of: 12, ..scene::row(1, what.clone(), State::Coming) }]);
     page.read(vec![Row { here: 12, of: 12, ..scene::row(1, what.clone(), State::Here) }]);
@@ -1767,36 +1783,77 @@ fn a_partial_album_holds_play_until_post_arrival_refresh() {
     let row = ctl.tracks_model.row_data(0).unwrap();
     assert_eq!(row.standing.as_str(), "Updating your library");
     assert!(!row.may_play, "must not offer Play for the old 4-song subset");
+    assert_eq!(menu(), ["Go to album"], "menu withholds Play while updating but keeps Go to album");
     ctl.play_arrived(&what);
     assert!(ctl.playback.borrow().queue.is_empty(), "must not queue the old subset while updating");
     assert_eq!(page.note().0, "Updating your library");
 
-    // A refresh that began before the arrival does not release Play.
+    // Pre-arrival refresh and an incomplete/scanning refresh do not release Play.
     ctl.library_looked_after(0, true);
+    let incomplete = ctl.asking.known.borrow_mut().library_started();
+    ctl.library_looked_after(incomplete, false);
     let row = ctl.tracks_model.row_data(0).unwrap();
     assert_eq!((row.standing.as_str(), row.may_play), ("Updating your library", false));
 
-    // First post-arrival refresh still sees 4 of 12 songs: stays updating.
-    ctl.library_looked();
-    let row = ctl.tracks_model.row_data(0).unwrap();
-    assert_eq!((row.standing.as_str(), row.may_play), ("Updating your library", false));
-
-    // Second post-arrival refresh has all 12 songs: Play is released and queues all 12.
-    set_tracks(12);
+    // First completed post-arrival refresh with all 12 songs releases Play immediately.
+    set_albums(&[(100, "Cartography of Rain", 12), (101, "Marsh Bell", 4), (102, "Tides", 4)]);
     ctl.library_looked();
     let row = ctl.tracks_model.row_data(0).unwrap();
     assert_eq!((row.standing.as_str(), row.may_play), ("In your library", true));
+    assert_eq!(menu(), ["Play", "Go to album"]);
     ctl.play_arrived(&what);
     assert_eq!(ctl.playback.borrow().queue.len(), 12);
 
-    // Timeout bound: a stalled refresh releases Play after ALBUM_WAIT_MS on look_when_due.
-    let other = What::Album(scene::album(101, "Marsh Bell").album);
-    page.read(vec![Row { here: 4, of: 12, ..scene::row(2, other.clone(), State::Coming) }]);
-    page.read(vec![Row { here: 12, of: 12, ..scene::row(2, other, State::Here) }]);
+    // Case 2: two unchanged post-arrival checks with 4 of 12 end automatic checking, say
+    // "4 of 12 songs on this PC", and REFUSE to offer or run album Play until 12 arrive later.
+    ctl.playback.borrow_mut().queue.clear();
+    let short_what = What::Album(scene::album(101, "Marsh Bell").album);
+    let short_row = Row { here: 12, of: 12, ..scene::row(2, short_what.clone(), State::Here) };
+    page.read(vec![Row { here: 4, of: 12, ..scene::row(2, short_what.clone(), State::Coming) }]);
+    page.read(vec![short_row.clone()]);
+    ctl.library_looked();
+    let row = ctl.tracks_model.row_data(0).unwrap();
+    assert_eq!((row.standing.as_str(), row.may_play), ("Updating your library", false));
+
+    // Second post-arrival check still sees 4 of 12: must NOT release Play for the old 4 songs.
+    ctl.library_looked();
+    let row = ctl.tracks_model.row_data(0).unwrap();
+    assert_eq!((row.standing.as_str(), row.may_play), ("4 of 12 songs on this PC", false));
+    assert_eq!(menu(), ["Go to album"], "short album withholds Play in menu too");
+    ctl.request_row(0, RowPress::Play);
+    assert!(ctl.playback.borrow().queue.is_empty(), "row Play must not queue short subset");
+    ctl.play_arrived(&short_what);
+    assert!(ctl.playback.borrow().queue.is_empty(), "direct Play must not queue short subset");
+    assert_eq!(page.note().0, "4 of 12 songs on this PC");
+    ctl.tell_arrived(&[short_row], &[]);
+    assert_eq!(page.note().1, "", "arrival toast must not offer Play while short");
+
+    // A later ordinary library update brings all 12 songs: Play unlocks automatically.
+    set_albums(&[(100, "Cartography of Rain", 12), (101, "Marsh Bell", 12), (102, "Tides", 4)]);
+    ctl.library_looked();
+    let row = ctl.tracks_model.row_data(0).unwrap();
+    assert_eq!((row.standing.as_str(), row.may_play), ("In your library", true));
+    assert_eq!(menu(), ["Play", "Go to album"]);
+    ctl.play_arrived(&short_what);
+    assert_eq!(ctl.playback.borrow().queue.len(), 12);
+
+    // Case 3: timeout bound (ALBUM_WAIT_MS) with album 102 seeded at 4 of 12 must NOT release Play.
+    ctl.playback.borrow_mut().queue.clear();
+    let stalled_what = What::Album(scene::album(102, "Tides").album);
+    let stalled_row = Row { here: 12, of: 12, ..scene::row(3, stalled_what.clone(), State::Here) };
+    page.read(vec![Row { here: 4, of: 12, ..scene::row(3, stalled_what.clone(), State::Coming) }]);
+    page.read(vec![stalled_row.clone()]);
     assert_eq!(ctl.tracks_model.row_data(0).unwrap().standing.as_str(), "Updating your library");
     ctl.asking.clock_advance.set(asks::ALBUM_WAIT_MS + 1);
     ctl.look_when_due();
-    assert_eq!(ctl.tracks_model.row_data(0).unwrap().standing.as_str(), "In your library");
+    let row = ctl.tracks_model.row_data(0).unwrap();
+    assert_eq!((row.standing.as_str(), row.may_play), ("4 of 12 songs on this PC", false));
+    assert_eq!(menu(), ["Go to album"], "timed-out short album withholds Play in menu");
+    ctl.play_arrived(&stalled_what);
+    assert!(ctl.playback.borrow().queue.is_empty(), "timed-out short album must not queue old subset");
+    assert_eq!(page.note().0, "4 of 12 songs on this PC");
+    ctl.tell_arrived(&[stalled_row], &[]);
+    assert_eq!(page.note().1, "", "timed-out arrival toast must not offer Play while short");
     crate::search::set_current(None);
 }
 
