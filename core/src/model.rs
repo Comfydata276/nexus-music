@@ -149,6 +149,19 @@ impl Song {
         self.linked_artist().0
     }
 
+    /// The track number to show on an album page, if it is a plausible track number (`1..=9999`).
+    /// Larger numbers (such as a date prefix like `20241224` taken from a file name with no track
+    /// tag) are omitted rather than shown as a track number.
+    pub fn shown_track(&self) -> Option<u32> {
+        (1..=9999).contains(&self.track).then_some(self.track)
+    }
+
+    /// The song's position within its album for sorting: `(disc, track)` as a pair so large disc
+    /// or track numbers never overflow or wrap.
+    pub fn album_place(&self) -> (u32, u32) {
+        (self.disc_number, self.track)
+    }
+
     /// Whether `artist_id` is credited on this song: as its primary artist, among its
     /// track artists (e.g. a feature or compilation), or among its album artists.
     /// Matched strictly by id so two artists with the same name are never mixed.
@@ -590,5 +603,29 @@ mod tests {
         assert_eq!(albums[1].song_count, 1);
         assert_eq!(albums[1].duration, 200);
         assert!(artist_albums(&songs, "art-none").is_empty());
+    }
+
+    #[test]
+    fn shown_track_omits_zero_and_numbers_above_9999() {
+        let shown = |track| Song { track, ..Default::default() }.shown_track();
+        assert_eq!(shown(0), None);
+        assert_eq!(shown(1), Some(1));
+        assert_eq!(shown(9999), Some(9999));
+        assert_eq!(shown(10_000), None);
+        assert_eq!(shown(20_241_224), None);
+        assert_eq!(shown(u32::MAX), None);
+    }
+
+    #[test]
+    fn album_place_orders_discs_and_tracks_as_a_pair() {
+        let mut songs = [
+            Song { id: "d5m".into(), disc_number: 5_000_000, track: 1, ..Default::default() },
+            Song { id: "d2t1".into(), disc_number: 2, track: 1, ..Default::default() },
+            Song { id: "d1t1005".into(), disc_number: 1, track: 1005, ..Default::default() },
+            Song { id: "dmax".into(), disc_number: u32::MAX, track: 1, ..Default::default() },
+        ];
+        songs.sort_by_key(Song::album_place);
+        let ids: Vec<&str> = songs.iter().map(|song| song.id.as_str()).collect();
+        assert_eq!(ids, ["d1t1005", "d2t1", "d5m", "dmax"]);
     }
 }
