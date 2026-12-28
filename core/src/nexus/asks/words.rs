@@ -4,6 +4,18 @@ use super::said::counted;
 use super::{Row, State, WHO_DECIDES, What, Why, held};
 
 impl Row {
+    /// Whether this row's state and why allow trying again (asking again for what is not
+    /// allowed, or cannot be told apart, would only end the same way).
+    fn can_try_again(&self) -> bool {
+        self.state.may_try_again() && !(self.state == State::Failed && matches!(self.why, Some(Why::NotAllowed | Why::Unclear)))
+    }
+
+    /// The one retry eligibility check for a row: on the Requests page, on cards and album
+    /// pages, in the artist's count and in batches.
+    pub fn retryable(&self) -> bool {
+        self.may_try_again && self.can_try_again()
+    }
+
     /// Fills in what may be done with it, from its state and why. (Asking again for what is
     /// not allowed, or cannot be told apart, would only end the same way.)
     ///
@@ -14,10 +26,9 @@ impl Row {
         if goes_on && matches!(self.what, What::Song(_)) && !self.held.is_empty() {
             (self.state, self.why) = (State::Check, Some(Why::NeedsReview));
         }
-        let pointless = self.state == State::Failed && matches!(self.why, Some(Why::NotAllowed | Why::Unclear));
         Self {
             may_take_back: self.state.may_take_back(),
-            may_try_again: self.state.may_try_again() && !pointless,
+            may_try_again: self.can_try_again(),
             may_decide: WHO_DECIDES.asker_may() && !self.held.is_empty() && goes_on,
             ..self
         }

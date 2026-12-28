@@ -1701,3 +1701,41 @@ fn pictures_scrolled_past_are_not_fetched() {
     assert!(again.is_subset(&asked()), "seen again, and not fetched");
     events.finish();
 }
+
+/// Failed NotAllowed and Unclear albums are excluded from the artist prompt and named as skipped,
+/// and their context menu leads to Requests instead of offering Try again.
+#[test]
+fn artist_batch_skips_non_retryable_albums_and_names_them() {
+    let _loop = test_loop::take();
+    let page = Page::new("nexus-asks-s3-skipped");
+    let ctl = &page.ctl;
+    let _scene = scene::server(|call| match call {
+        Call::Mine { .. } => Answer::Mine { rows: Vec::new(), more: false },
+        other => panic!("{other:?}"),
+    });
+    let unclear_album = scene::album(101, "Lanterns");
+    let retryable_album = scene::album(102, "Marsh Bell");
+    let fresh_album = scene::album(103, "Tides");
+    let rows = vec![
+        Row { why: Some(asks::Why::NotFound), ..scene::row(2, What::Album(retryable_album.album.clone()), State::Failed) }.with_buttons(),
+        Row { why: Some(asks::Why::Unclear), ..scene::row(1, What::Album(unclear_album.album.clone()), State::Failed) }.with_buttons(),
+    ];
+    page.read(rows);
+    page.leave();
+
+    let artist = Route::OutsideArtist(scene::mbid(1).as_str().into());
+    ctl.nav.borrow_mut().history[0].route = artist;
+    ctl.apply_page(beyond::artist(ON, &scene::artist(1, "Brindle Hollow"), vec![unclear_album, retryable_album, fresh_album], Beside::default(), None), 0.0);
+    assert_eq!(ctl.ui.global::<ui::View>().get_action(), "Request all 2 albums");
+
+    ctl.open_outside_card_menu(scene::mbid(101).as_str(), 0.0, 0.0);
+    let menu: Vec<String> = ctl.ui.global::<ui::Menu>().get_entries().iter().map(|entry| entry.label.to_string()).collect();
+    assert_eq!(menu, ["Go to Requests", "Open album"]);
+
+    ctl.prompt_request_all();
+    let prompt = ctl.ui.global::<ui::Prompt>();
+    assert_eq!(prompt.get_title(), "Request 2 albums by Brindle Hollow?");
+    assert_eq!(prompt.get_message(), "Singles and EPs aren't included. Skipped (can't be tried again): “Lanterns”.");
+    let Some(crate::actions::PromptAction::RequestAll { wants, .. }) = ctl.prompt.borrow_mut().take() else { panic!("expected RequestAll prompt") };
+    assert_eq!(wants.iter().map(What::title).collect::<Vec<_>>(), ["Marsh Bell", "Tides"]);
+}

@@ -125,6 +125,7 @@ fn an_album_says_how_it_stands_last() {
         (Mark::Asking, "Brindle Hollow • Asking…", "Brindle Hollow • Asking…", Some("Asking…"), Some("Asking…")),
         (Mark::Requested(row()), "Brindle Hollow • Requested", "Brindle Hollow • Requested", Some("Requested"), Some("Requested")),
         (Mark::TryAgain(row()), "Brindle Hollow • Couldn't get it", "Brindle Hollow • 4 of 12 here", Some("Try again"), Some("Request the rest (8)")),
+        (Mark::CannotAsk(row()), "Brindle Hollow • Couldn't get it", "Brindle Hollow • 4 of 12 here", None, None),
         (Mark::Here, "Brindle Hollow • In your library", "Brindle Hollow • In your library", None, None),
     ] {
         assert_eq!((one.line(mark, false).as_str(), one.button(mark).as_deref()), (line, button));

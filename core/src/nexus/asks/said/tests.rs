@@ -115,4 +115,26 @@ fn many_are_asked_about_first() {
     let unmade = |list: &str| Fill { playlist: String::new(), ..fill(list) };
     assert_eq!(detail(&[unmade("a"), unmade("a")]), "They go into “List a” as they arrive.");
     assert_eq!(detail(&[unmade("a"), unmade("b")]), "They go into their playlists as they arrive.");
+
+    let names = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    assert_eq!(Question::all_albums(2, "Saffron Pylon").skipping(&[]).detail, "Singles and EPs aren't included.");
+    assert_eq!(
+        Question::all_albums(2, "Saffron Pylon").skipping(&names(&["Lanterns"])).detail,
+        "Singles and EPs aren't included. Skipped (can't be tried again): “Lanterns”."
+    );
+    assert_eq!(
+        Question::all_albums(2, "Saffron Pylon").skipping(&names(&["Lanterns", "Marsh Bell"])).detail,
+        "Singles and EPs aren't included. Skipped (can't be tried again): “Lanterns” and “Marsh Bell”."
+    );
+    assert_eq!(
+        Question::all_albums(2, "Saffron Pylon").skipping(&names(&["A", "B", "C"])).detail,
+        "Singles and EPs aren't included. Skipped (can't be tried again): “A”, “B” and “C”."
+    );
+    assert_eq!(
+        Question::all_albums(2, "Saffron Pylon").skipping(&names(&["A", "B", "C", "D", "E", "F"])).detail,
+        "Singles and EPs aren't included. Skipped (can't be tried again): “A”, “B”, “C”, “D”, “E” and 1 more."
+    );
+    assert_eq!(Question::songs(2, &[]).skipping(&names(&["Isobar"])).detail, "Skipped (can't be tried again): “Isobar”.");
+    assert_eq!(nothing_left(&[]), NOTHING_LEFT);
+    assert_eq!(nothing_left(&names(&["Isobar"])), "Nothing left to ask for. Skipped (can't be tried again): “Isobar”.");
 }

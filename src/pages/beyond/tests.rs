@@ -1,6 +1,6 @@
 use super::*;
 use nexus_core::nexus::account::RequestId;
-use nexus_core::nexus::asks::{Album, Doubt, Held, HeldId, Story, Mbid, Refusal, Row, Song, State, Text};
+use nexus_core::nexus::asks::{Album, Doubt, Held, HeldId, Story, Mbid, Refusal, Row, Song, State, Text, Why};
 
 const ON: u64 = 7;
 
@@ -172,6 +172,13 @@ fn an_artist_offers_all_albums_at_once_but_not_the_singles() {
     let requests = known(vec![row(1, What::Album(album_of(102, "Tides").album), State::Waiting)]);
     mark(&mut page, &requests, None);
     assert_eq!((page.action.as_str(), page.tail[0].cards[2].subtitle.as_str()), ("", "1998 • Requested"), "one is asked for by its own button");
+    let unclear = Row { why: Some(Why::Unclear), ..row(2, What::Album(album_of(102, "Tides").album), State::Failed) }.with_buttons();
+    let requests = known(vec![unclear]);
+    mark(&mut page, &requests, None);
+    assert_eq!((page.action.as_str(), page.card_ui(&page.tail[0].cards[2]).offered), ("", crate::ui::Offered::CannotAsk), "unclear album is excluded from artist count and card button");
+    let mut blocked_page = album(ON, album_of(102, "Tides"), &[], None);
+    mark(&mut blocked_page, &requests, None);
+    assert_eq!(blocked_page.action, "", "no Try again button on an unclear album page");
 }
 
 #[test]
