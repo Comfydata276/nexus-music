@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use nexus_core::library::Waits;
+use nexus_core::library::{Missing, Waits};
 use slint::{ComponentHandle, Model};
 
 use super::{Controller, FRESH_FOR, Route, test_loop};
@@ -33,6 +33,8 @@ struct Shelf {
     away: bool,
     /// How often it was asked how its library is.
     looks: usize,
+    /// Whether a `search3` call has arrived and is waiting on `held`.
+    in_search: bool,
 }
 
 struct Rig {
@@ -82,6 +84,7 @@ impl Rig {
             }
             "/rest/getIndexes" => fake::ok(stream, r#""indexes":{"lastModified":1}"#),
             "/rest/search3" => {
+                served.lock().unwrap().in_search = true;
                 while served.lock().unwrap().held { std::thread::sleep(Duration::from_millis(5)); }
                 if served.lock().unwrap().broken { return fake::failed(stream, 0); }
                 let songs = if target.contains("&songOffset=0") { served.lock().unwrap().songs.clone() } else { Vec::new() };
@@ -124,6 +127,15 @@ impl Rig {
         self.shelf.lock().unwrap().held = false;
         self.events.rest(&self.ctl);
         assert!(crate::search::current().is_some());
+    }
+
+    /// Waits until the library read has reached `search3` and is held there.
+    fn wait_in_search(&self) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !self.shelf.lock().unwrap().in_search {
+            assert!(Instant::now() < end, "search3 was never reached");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// The library is looked at, which comes to nothing: how long until it is by itself, in seconds.
@@ -426,4 +438,182 @@ fn offline_mode_switched_off_with_the_server_away_the_page_says_it_could_not_be_
     rig.events.rest(&rig.ctl);
     rig.says(FAILED);
     assert!(rig.ctl.library_later.running());
+}
+
+/// L1. Looks made in Offline mode or while the server is known to be away ask nothing and must not
+/// use up the retry pace: a failed look on return still tries again in 10 s (or at the next step).
+#[test]
+fn looks_while_offline_or_away_do_not_use_up_the_retry_pace() {
+    let rig = Rig::held("first-copy-pace", 13);
+    rig.shelf.lock().unwrap().held = false;
+    rig.ctl.set_offline_mode(true);
+    for _ in 0..6 {
+        assert_eq!(rig.looks_in_vain(), None);
+    }
+    assert_eq!(rig.shelf.lock().unwrap().looks, 0);
+    // Offline mode goes off while the server is away: that first real failure starts at 10 s.
+    rig.shelf.lock().unwrap().away = true;
+    rig.ctl.set_offline_mode(false);
+    rig.events.rest(&rig.ctl);
+    assert_eq!((rig.ctl.library_later.running(), rig.ctl.library_later.interval().as_secs()), (true, 10));
+    assert!(rig.ctl.unreachable.get(), "the ping noted the server is away");
+    // Further looks while away ask nothing and leave the pace where it was.
+    for _ in 0..6 {
+        assert_eq!(rig.looks_in_vain(), None);
+    }
+    // Back online, with search3 broken: the second real failure still tries again in 20 s.
+    rig.shelf.lock().unwrap().away = false;
+    rig.shelf.lock().unwrap().broken = true;
+    rig.ctl.set_unreachable(false);
+    rig.ctl.came_online();
+    rig.events.rest(&rig.ctl);
+    assert_eq!((rig.ctl.library_later.running(), rig.ctl.library_later.interval().as_secs()), (true, 20));
+    // Once it succeeds, the pace clears and the timer stops.
+    rig.shelf.lock().unwrap().broken = false;
+    rig.ctl.load_library();
+    rig.events.rest(&rig.ctl);
+    assert_eq!(crate::search::current().unwrap().library.songs.len(), 13);
+    assert!(!rig.ctl.library_later.running());
+}
+
+/// L2. Sign out and in again during the first read: the new sign-in's look was dropped while the
+/// old one held `library_busy`, so when the old one ends (with a library or with a failure) the
+/// new account's library is read at once, and the old account's copy is never installed.
+#[test]
+fn signing_out_and_in_again_during_the_first_read_still_fetches_the_new_library() {
+    for old_fails in [false, true] {
+        let name = if old_fails { "first-copy-relogin-fail" } else { "first-copy-relogin-ok" };
+        let rig = Rig::held(name, 13);
+        let second_songs: Vec<Song> = (1..=5).map(song).collect();
+        let second_address = fake::server(move |target, _, stream| match target.split('?').next().unwrap() {
+            "/rest/getScanStatus" => fake::ok(stream, r#""scanStatus":{"scanning":false,"count":5}"#),
+            "/rest/getIndexes" => fake::ok(stream, r#""indexes":{"lastModified":1}"#),
+            "/rest/search3" => {
+                let songs = if target.contains("&songOffset=0") { second_songs.clone() } else { Vec::new() };
+                fake::ok(stream, &format!(r#""searchResult3":{{"song":{}}}"#, serde_json::to_string(&songs).unwrap()));
+            }
+            "/rest/getAlbumList2" => fake::ok(stream, r#""albumList2":{"album":[]}"#),
+            _ => fake::ok(stream, ""),
+        });
+        rig.ctl.load_library();
+        rig.wait_in_search();
+        // Sign out and sign in as another account while the first read is still in flight.
+        rig.ctl.leave("");
+        rig.ctl.enter(Client::new(&second_address, "second", "fixture"), None, true);
+        rig.opens_waiting(Route::Songs, "Songs");
+        if old_fails {
+            rig.shelf.lock().unwrap().broken = true;
+        }
+        rig.shelf.lock().unwrap().held = false;
+        rig.events.rest(&rig.ctl);
+        assert_eq!(crate::search::current().as_ref().map(|index| index.library.songs.len()), Some(5), "old_fails={old_fails}");
+        assert_eq!((rig.rows(), rig.view().get_meta().as_str()), (5, "5 songs, newest first"), "old_fails={old_fails}");
+    }
+}
+
+/// L2. Signing out while the first read is in flight: when that read ends, it does not put the
+/// signed-out account's library in place.
+#[test]
+fn signing_out_during_the_first_read_does_not_keep_the_old_accounts_library() {
+    let rig = Rig::held("first-copy-signout", 13);
+    rig.ctl.load_library();
+    rig.wait_in_search();
+    rig.ctl.leave("");
+    rig.shelf.lock().unwrap().held = false;
+    rig.events.rest(&rig.ctl);
+    assert!(crate::search::current().is_none());
+    assert!(!rig.ctl.library_busy.get());
+}
+
+/// L3. Opening a performer without an album before the first copy shows the name known from
+/// where the person clicked (a card, a song row, a right-click menu, or Back), never "Artist".
+#[test]
+fn a_performers_waiting_page_shows_the_name_from_where_they_were_clicked() {
+    let rig = Rig::held("first-copy-performer-name", 13);
+    rig.shelf.lock().unwrap().songs.push(guests(14));
+    rig.ctl.load_library();
+    let waits_on = |id: &str| {
+        rig.ctl.current_route() == Some(Route::Artist(id.into()))
+            && !rig.view().get_loading()
+            && !rig.ctl.page.borrow().pending
+            && rig.view().get_empty() == WAITING
+    };
+    // Clicked from a search result card or a single-performer song row.
+    rig.ctl.open_card(&ui::Card { kind: ui::CardKind::Artist, id: "birch".into(), title: "Birch".into(), ..Default::default() });
+    rig.until("birch waits", || waits_on("birch"));
+    assert_eq!((rig.view().get_title().as_str(), rig.view().get_error().as_str(), rig.rows()), ("Birch", "", 0));
+    // Leave and press Back while there is still no copy: the name stays.
+    rig.ctl.navigate(Route::Home);
+    rig.until("home came", || rig.ctl.current_route() == Some(Route::Home) && !rig.view().get_loading());
+    rig.ctl.step(-1);
+    rig.until("back on birch", || waits_on("birch"));
+    assert_eq!(rig.view().get_title().as_str(), "Birch");
+    // Right-click menu on a song crediting two performers -> "Go to Cedar".
+    let duet = Song {
+        artist: "Alder, Cedar".into(),
+        artists: vec![
+            Credit { id: "alder".into(), name: "Alder".into(), ..Default::default() },
+            Credit { id: "cedar".into(), name: "Cedar".into(), ..Default::default() },
+        ],
+        ..song(15)
+    };
+    rig.ctl.open_song_menu(duet.clone(), 0., 0.);
+    rig.ctl.menu_activated("go-artist:cedar");
+    rig.until("cedar waits", || waits_on("cedar"));
+    assert_eq!(rig.view().get_title().as_str(), "Cedar");
+    // Clicking the artist link on a multi-performer song row takes the linked credit's name.
+    rig.ctl.page.borrow_mut().songs = vec![duet];
+    rig.ctl.open_card(&ui::Card { kind: ui::CardKind::Artist, id: "alder".into(), title: "Alder, Cedar".into(), ..Default::default() });
+    rig.until("alder waits", || waits_on("alder"));
+    assert_eq!(rig.view().get_title().as_str(), "Alder");
+    // Return to Birch and let the copy arrive: fills and keeps what is typed in the search box.
+    rig.ctl.open_card(&ui::Card { kind: ui::CardKind::Artist, id: "birch".into(), title: "Birch".into(), ..Default::default() });
+    rig.until("birch waits again", || waits_on("birch"));
+    let app = rig.ctl.ui.global::<ui::App>();
+    app.set_search_text("Tid".into());
+    rig.lets_go();
+    assert_eq!((rig.rows(), rig.view().get_title().as_str(), app.get_search_text().as_str()), (1, "Birch", "Tid"));
+}
+
+/// L4. Right-click Play, Play next and Add to queue on a performer without an album, before the
+/// first copy arrives, say the waiting words instead of a false "couldn't find", and leave the
+/// queue untouched. Once the copy is here, Play plays them and someone absent is said not to be found.
+#[test]
+fn right_click_play_on_a_performer_before_the_first_copy_says_the_library_waits() {
+    let rig = Rig::held("first-copy-performer-play", 13);
+    rig.shelf.lock().unwrap().songs.push(guests(14));
+    {
+        let mut playback = rig.ctl.playback.borrow_mut();
+        playback.order = vec![0];
+        playback.cursor = 0;
+        playback.queue = vec![song(1)];
+    }
+    rig.ctl.load_library();
+    let said = || rig.ctl.ui.global::<ui::Toast>().get_text().to_string();
+    let queue = || rig.ctl.playback.borrow().queue.iter().map(|song| song.id.clone()).collect::<Vec<_>>();
+    let press = |artist: &str, name: &str, entry: &str| {
+        rig.ctl.toast("");
+        rig.ctl.open_card_menu(&ui::Card { kind: ui::CardKind::Artist, id: artist.into(), title: name.into(), ..Default::default() }, 0., 0.);
+        rig.ctl.menu_activated(entry);
+    };
+    for entry in ["play", "play-next", "add-queue"] {
+        press("birch", "Birch", entry);
+        rig.until("the toast came", || !said().is_empty());
+        assert_eq!(said().as_str(), WAITING, "{entry}");
+        assert_eq!(queue(), ["s1"], "queue left alone on {entry}");
+    }
+    // Reflects the current reason the library is missing (e.g. Scanning).
+    crate::search::set_missing(Missing::Scanning);
+    press("birch", "Birch", "play");
+    rig.until("scanning toast came", || !said().is_empty());
+    assert_eq!(said().as_str(), SCANNING);
+    assert_eq!(queue(), ["s1"]);
+    // Once the library arrives, Play plays Birch and an absent artist says couldn't find.
+    rig.lets_go();
+    press("birch", "Birch", "play");
+    rig.until("birch played", || queue() == ["s14"]);
+    let missing = "The server couldn't find that item.";
+    press("cedar", "Cedar", "play");
+    rig.until("cedar not found", || said() == missing);
+    assert_eq!(queue(), ["s14"]);
 }
