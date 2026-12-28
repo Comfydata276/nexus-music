@@ -701,7 +701,9 @@ mod tests {
             created: created.into(),
             ..Default::default()
         };
-        let ids_of = |songs: &[Song]| songs.iter().map(|song| song.id.as_str()).collect::<Vec<_>>();
+        fn ids_of(songs: &[Song]) -> Vec<&str> {
+            songs.iter().map(|song| song.id.as_str()).collect()
+        }
 
         // Case 1 & 2: two albums 1 ms apart (one two-disc) + song added to first album a week later.
         let mut songs = vec![
