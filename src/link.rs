@@ -6849,7 +6849,10 @@ impl Controller {
                 }
                 let songs: Vec<Song> = play.songs.iter().filter_map(|id| found.get(id).cloned()).collect();
                 // The song that was tapped, or none: never another of its list.
-                let Some(begin) = play.songs.get(play.index).and_then(|id| songs.iter().position(|song| &song.id == id)) else {
+                let Some(begin) = play.songs.get(play.index)
+                    .filter(|id| found.contains_key(*id))
+                    .map(|_| play.songs[..play.index].iter().filter(|id| found.contains_key(*id)).count())
+                else {
                     ctl.link_offer_ends(words::outcome(Outcome::Refused(Why::Cannot), "This computer"));
                     return ctl.link_host_step();
                 };
