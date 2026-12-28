@@ -545,7 +545,7 @@ fn same_row(a: &Song, b: &Song) -> bool {
     a.id == b.id
         && a.title == b.title
         && a.artist_label() == b.artist_label()
-        && a.artist_id == b.artist_id
+        && a.artist_link() == b.artist_link()
         && a.album == b.album
         && a.album_id == b.album_id
         && a.cover_art == b.cover_art
