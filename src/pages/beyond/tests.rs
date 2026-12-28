@@ -235,7 +235,7 @@ fn the_words_of_the_page_are_in_place_of_the_rows_or_above_them() {
     fresh.select(ON);
     assert_eq!(of(&fresh), (0, "Checking requests…".into(), String::new()));
     let (rows, words, notice) = of(&known(Vec::new()));
-    assert!(rows == 0 && words.starts_with("You haven't asked for any music yet") && notice.is_empty());
+    assert!(rows == 0 && words == "No requests to show. Search for something that isn't in your library." && notice.is_empty());
     let mut away = known(vec![row(1, What::Song(song(1, "Isobar").song), State::Coming)]);
     let look = away.look(20_000).unwrap();
     away.failed(look, Trouble::NoAnswer, 20_000);

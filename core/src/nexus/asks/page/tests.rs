@@ -1,5 +1,5 @@
 use super::*;
-use crate::nexus::asks::{ALBUM_WAIT_MS, Album, Held, HeldId, Look, Mbid, Own, RowId, Song, Text, What};
+use crate::nexus::asks::{ALBUM_WAIT_MS, ARRIVED_SHOWN_MS, Album, Held, HeldId, Look, Mbid, Own, RowId, Song, Text, What};
 
 const DAY: u64 = 24 * 60 * 60 * 1000;
 
@@ -153,4 +153,12 @@ fn an_arrived_album_waits_for_library_refresh_before_play() {
     let r = unknown.library_started();
     assert!(!unknown.library_read(r, &AlbumCopy(4), 2_000));
     assert!(unknown.page(DAY, false).sections[0].rows[0].here);
+}
+
+#[test]
+fn an_empty_page_says_no_requests_to_show() {
+    let expected = Some("No requests to show. Search for something that isn't in your library.");
+    assert_eq!(known(Vec::new()).page(0, false).words, expected, "genuinely empty");
+    assert_eq!(known(vec![row(1, State::TakenBack)]).page(DAY, false).words, expected, "only row taken off");
+    assert_eq!(known(vec![row(1, State::Here)]).page(DAY + ARRIVED_SHOWN_MS + 1, false).words, expected, "only row aged past 14 days");
 }
