@@ -79,6 +79,7 @@ impl Row {
             (State::Failed, _) => "Couldn't get it. It may be looked for again later".into(),
             // (Not on which album: a song that was there already may be on another than was asked for.)
             (State::Here, _) => "In your library".into(),
+            (State::TakenBack, Some(Why::NotCleared)) => "Taken off the list. Its download may not have stopped. Tell the server's admin".into(),
             (State::TakenBack, _) => "Taken off the list".into(),
         }
     }

@@ -1,6 +1,6 @@
 //! What is said after a press, and asked before one: the same in both apps.
 
-use super::{Fill, Refusal, Row, RowId, State, Trouble, Went, What};
+use super::{Fill, Refusal, Row, RowId, State, Trouble, Went, What, Why};
 use serde::{Deserialize, Serialize};
 
 /// How long a note with a button stands.
@@ -126,7 +126,8 @@ impl Note {
             State::Here => None,
             State::TakenBack => {
                 let stays = if matches!(row.what, What::Album(_)) && row.here > 0 { " What's already here stays." } else { "" };
-                Some(Self::with(format!("Took “{title}” off the list.{stays}"), Button::Undo(row.row)))
+                let unsure = if row.why == Some(Why::NotCleared) { " Its download may not have stopped. Tell the server's admin." } else { "" };
+                Some(Self::with(format!("Took “{title}” off the list.{stays}{unsure}"), Button::Undo(row.row)))
             }
             _ => Some(Self::plain(format!("Looking for “{title}” again."))),
         }

@@ -50,6 +50,9 @@ fn a_press_is_answered_in_words() {
 fn a_change_is_answered_in_words() {
     assert_eq!(said(Note::changed(&row(song("Isobar"), State::TakenBack, 0))), ("Took “Isobar” off the list.".into(), "Undo"));
     assert_eq!(said(Note::changed(&row(album(), State::TakenBack, 3))), ("Took “Tides” off the list. What's already here stays.".into(), "Undo"));
+    let unsure = |what, here| said(Note::changed(&Row { why: Some(Why::NotCleared), ..row(what, State::TakenBack, here) }));
+    assert_eq!(unsure(song("Isobar"), 0), ("Took “Isobar” off the list. Its download may not have stopped. Tell the server's admin.".into(), "Undo"));
+    assert_eq!(unsure(album(), 3).0, "Took “Tides” off the list. What's already here stays. Its download may not have stopped. Tell the server's admin.");
     assert_eq!(said(Note::changed(&row(song("Isobar"), State::Asked, 0))), ("Looking for “Isobar” again.".into(), ""));
     assert_eq!(Note::changed(&row(song("Isobar"), State::Here, 1)), None);
     assert_eq!(said(Note::not_changed(Trouble::Refused { reason: Refusal::NotNow }, false)).0, Refusal::NotNow.sentence());
