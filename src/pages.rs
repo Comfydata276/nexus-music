@@ -1346,6 +1346,15 @@ fn artist_waiting(downloads: &[Song], id: &str) -> PageData {
     }
 }
 
+/// Gives a waiting artist page the name already known from where the person clicked, if neither
+/// downloads nor the server had one.
+pub(crate) fn name_waiting_artist(page: &mut PageData, name: &str) {
+    if page.waits.is_some_and(Waits::without_a_copy) && page.title == "Artist" && !name.is_empty() {
+        page.title = name.to_string();
+        page.context = name.to_string();
+    }
+}
+
 /// A page that waited for a copy of the library, made again now that another is here. Only an
 /// artist the server had no page for waits: theirs is made from the copy, and nothing is asked.
 pub(crate) fn load_waited(client: &Client, route: &Route, downloads: &[Song]) -> ApiResult<PageData> {
