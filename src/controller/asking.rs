@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use nexus_core::nexus::account::RequestId;
-use nexus_core::nexus::asks::{self, Button, Due, Fill, Go, Kept, Known, Left, Look, Mark, Note, NOTE_MS, Question, Row, RowId, Sampled, State, Suggested, This, Trouble, Went, What};
+use nexus_core::nexus::asks::{self, Button, Due, Fill, Go, Kept, Known, Left, Look, Mark, Note, NOTE_MS, Pressed, Question, Row, RowId, Sampled, State, Suggested, This, Trouble, Went, What};
 use nexus_core::chosen::{Chosen, Place};
 use slint::{ComponentHandle, Model};
 
@@ -354,6 +354,21 @@ impl Controller {
             let mut known = self.asking.known.borrow_mut();
             known.select(number);
             known.look(now)
+        };
+        if let Some(look) = look {
+            self.read_requests(context, look);
+        }
+    }
+
+    /// Returning to a search, artist or outside-album page: refreshes request marks if the last
+    /// look is stale ([`asks::STALE_MARKS_MS`]).
+    pub(super) fn look_requests_if_stale(self: &Rc<Self>) {
+        let Some((context, number)) = self.asking_as() else { return };
+        let now = self.asking_clock();
+        let look = {
+            let mut known = self.asking.known.borrow_mut();
+            if known.connection() != number { return; }
+            known.look_if_stale(now)
         };
         if let Some(look) = look {
             self.read_requests(context, look);
@@ -847,12 +862,17 @@ impl Controller {
                 if !ctl.waits_for(context, number) { return; }
                 match answer {
                     Ok(row) => {
-                        ctl.asking.known.borrow_mut().pressed(number, id, row.clone(), clock());
+                        let outcome = ctl.asking.known.borrow_mut().pressed_row(number, id, row.clone(), ctl.asking_clock());
                         if row.state == State::Here {
                             ctl.already_here(&row.what);
                         } else {
                             ctl.keep_from(number, |kept, _| kept.asked(&row));
-                            ctl.note(Some(Note::asked(&row)));
+                            let note = match outcome {
+                                Pressed::Reused => Note::asked_for(&row, true),
+                                Pressed::Asked => Note::asked_for(&row, false),
+                                Pressed::Ignored | Pressed::Here => Note::asked(&row),
+                            };
+                            ctl.note(Some(note));
                         }
                     }
                     Err(trouble) => {

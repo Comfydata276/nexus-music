@@ -33,7 +33,7 @@ mod words;
 pub use found::{COULD_NOT_LOOK, Found, Own, Under, UnderAlbum, UnderSong, all_albums, not_shown, under, look_again_ms};
 pub use held::{Deciders, Doubt, HELD_MAX, Held, HeldId, This, WHO_DECIDES};
 pub use kept::{Due, Fill, Kept, wants};
-pub use known::{ALBUM_WAIT_LOOKS, ALBUM_WAIT_MS, ARRIVED_SHOWN_MS, Go, Known, LOOK_ELSEWHERE_MS, LOOK_MS, Left, Look, Mark, Parts};
+pub use known::{ALBUM_WAIT_LOOKS, ALBUM_WAIT_MS, ARRIVED_SHOWN_MS, Go, Known, LOOK_ELSEWHERE_MS, LOOK_MS, Left, Look, Mark, Parts, Pressed, STALE_MARKS_MS};
 pub use many::Went;
 pub use page::{ARRIVED_LISTED, Page, Part, Section, Shown, UPDATING_LIBRARY, entry};
 pub use said::{Button, NOTE_MS, NOTHING_LEFT, Note, OFFLINE, Question, nothing_left};
