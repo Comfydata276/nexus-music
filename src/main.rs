@@ -125,7 +125,8 @@ fn main() -> Result<(), slint::PlatformError> {
     controller.saver.flush();
     journal::finish();
     diagnostics::finish(&controller);
-    // What the Nexus server's component still has running is ended (at most two seconds).
+    // What the Nexus server's component still has running is ended (at most four seconds: 2 s
+    // for an in-flight start, 2 s for all helpers together).
     nexus::shutdown();
     // The window's thread ends here, in order, while its values are whole: nothing of the
     // app's is left for them to drop after `main` (C55). The component's timers and slots

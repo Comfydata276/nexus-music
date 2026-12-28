@@ -38,8 +38,8 @@ unsafe extern "system" fn on_message(
     if message == WM_ENDSESSION {
         if wparam.0 != 0 {
             crate::controller::with(|ctl| ctl.end_windows_session());
-            // What the Nexus server's component still has running is ended (at most two
-            // seconds a helper), as `main` ends it.
+            // What the Nexus server's component still has running is ended (at most 2 s for an
+            // in-flight start and 2 s for all helpers together), as `main` ends it.
             crate::nexus::shutdown();
         }
         return LRESULT(0);
