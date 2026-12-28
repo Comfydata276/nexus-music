@@ -450,6 +450,7 @@ fn match_published_artist(disk: bool) {
     use crate::pages::{CardData, Kind};
     use crate::subsonic::{self, fake};
 
+    crate::nexus::vault::take_turn();
     let events = test_loop::take();
     let (dir, paths) = reset_profile(if disk { "stats-disk" } else { "stats-online" });
     let rig = CallsRig::offering(&[proto::HAS_ACCOUNTS, stats::CAPABILITY, lookback::CAPABILITY]);
@@ -1017,6 +1018,7 @@ mod december {
     }
 
     fn a_failed_refresh_is_said_at_the_foot(december: bool) {
+        crate::nexus::vault::take_turn();
         refresh_page(&crate::controller::test_loop::take(), december, |page| {
             let ctl = &page.win.ctl;
             let at = page.scroll();
@@ -1054,6 +1056,7 @@ mod december {
     /// press comes while it is out; that press's own look then speaks for itself.
     #[test]
     fn only_a_look_pressed_for_is_said_at_the_foot() {
+        crate::nexus::vault::take_turn();
         let events = crate::controller::test_loop::take();
         for december in [true, false] {
             refresh_page(&events, december, |page| {
