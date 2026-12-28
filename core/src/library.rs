@@ -122,6 +122,48 @@ impl Waits {
     }
 }
 
+/// Which copy of the library an open search page's library finds came from, and whether a newer
+/// copy calls for looking the same words up again.
+///
+/// Copies are numbered in the app (`search::numbered`). A search answered by the server before
+/// the first copy arrived, or read from disk after a restart, has `None` and is looked up once
+/// a copy is in place. Each copy is looked through once per search page, never again while the
+/// same copy stays in place.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SearchCopy {
+    copy: Option<u64>,
+}
+
+impl SearchCopy {
+    /// A search page whose library finds came from `copy` (`None` when the server was asked
+    /// before any copy had arrived).
+    pub fn of(copy: Option<u64>) -> Self {
+        Self { copy }
+    }
+
+    /// The copy number used, if any.
+    pub fn number(self) -> Option<u64> {
+        self.copy
+    }
+
+    /// Whether a search page for `query` (whose shown `context` matches `"“{query}”"` and is
+    /// not a link) should be looked up again in `now`, the copy currently in place, given
+    /// `in_flight` (the copy already being looked up for these same words, if any).
+    pub fn look_again(self, query: &str, context: &str, now: Option<u64>, in_flight: Option<u64>) -> Option<u64> {
+        if query.is_empty() {
+            return None;
+        }
+        if context.strip_prefix('\u{201c}').and_then(|s| s.strip_suffix('\u{201d}')) != Some(query) {
+            return None;
+        }
+        let copy = now?;
+        if self.copy == Some(copy) || in_flight == Some(copy) {
+            return None;
+        }
+        Some(copy)
+    }
+}
+
 /// Why there is no copy of the library yet: what a page that waits for the first says, and when the
 /// library is looked at again by itself.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -231,6 +273,27 @@ mod tests {
         let waits = Waits::of(Some(1), false).unwrap();
         assert!(!waits.without_a_copy());
         assert_eq!((waits.over(None), waits.over(Some(1)), waits.over(Some(2))), (false, false, true));
+    }
+
+    #[test]
+    fn a_search_looks_up_again_once_per_copy_and_never_on_the_same_copy() {
+        let from_server = SearchCopy::of(None);
+        assert_eq!(from_server.number(), None);
+        assert_eq!(from_server.look_again("lantern", "\u{201c}lantern\u{201d}", None, None), None);
+        assert_eq!(from_server.look_again("lantern", "\u{201c}lantern\u{201d}", Some(1), None), Some(1));
+        assert_eq!(from_server.look_again("lantern", "\u{201c}lantern\u{201d}", Some(1), Some(1)), None);
+
+        let from_copy = SearchCopy::of(Some(1));
+        assert_eq!(from_copy.number(), Some(1));
+        assert_eq!(from_copy.look_again("lantern", "\u{201c}lantern\u{201d}", Some(1), None), None);
+        assert_eq!(from_copy.look_again("lantern", "\u{201c}lantern\u{201d}", Some(2), None), Some(2));
+        assert_eq!(from_copy.look_again("lantern", "\u{201c}lantern\u{201d}", Some(2), Some(2)), None);
+        assert_eq!(from_copy.look_again("lantern", "\u{201c}lantern\u{201d}", None, None), None);
+
+        // Empty queries, pasted links, and another query's page still on screen are left alone.
+        assert_eq!(from_copy.look_again("", "\u{201c}\u{201d}", Some(2), None), None);
+        assert_eq!(from_copy.look_again("https://example.invalid/album", "that link", Some(2), None), None);
+        assert_eq!(from_copy.look_again("lantern", "\u{201c}other\u{201d}", Some(2), None), None);
     }
 
     #[test]
