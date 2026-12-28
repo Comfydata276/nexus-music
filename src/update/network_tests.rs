@@ -110,6 +110,7 @@ impl Server {
     }
 
     fn summary(&self) -> String {
+        thread::sleep(Duration::from_millis(200));
         let requests = self.requests.lock().unwrap().len();
         let errors = self.errors.lock().unwrap().clone();
         format!("connections={}, requests={requests}, server_errors={errors:?}", self.count())
