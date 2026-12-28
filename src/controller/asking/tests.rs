@@ -1958,6 +1958,124 @@ fn song_only_arrivals_preserve_library_spacing_and_idle_ticks_do_not_reserialize
     );
 }
 
+/// Spacing active: a song arrives (pending, silent), then an album arrives on the next Mine read.
+/// The album clears the five-minute wait at once, the song is told once with Play when that read
+/// lands, the album is told once with Play when all of its tracks arrive, and neither is told
+/// twice or lost.
+#[test]
+fn album_arriving_while_song_is_deferred_clears_spacing_and_tells_both_once() {
+    use std::sync::{Arc, Mutex};
+
+    let events = test_loop::take();
+    let page = Page::new("nexus-asks-s4-song-then-album");
+    let ctl = &page.ctl;
+    let rows = Arc::new(Mutex::new(Vec::<Row>::new()));
+    let _scene = scene::server({
+        let rows = rows.clone();
+        move |call| match call {
+            Call::Mine { .. } => Answer::Mine { rows: rows.lock().unwrap().clone(), more: false },
+            other => panic!("{other:?}"),
+        }
+    });
+    ctl.asking_changed();
+    page.leave();
+
+    let album_what = What::Album(scene::album(100, "Cartography of Rain").album);
+    let album_id = format!("album:release-group:{}", scene::mbid(100).as_str());
+    let set_library = |has_song: bool, album_tracks: u32| {
+        let mut songs = Vec::new();
+        if has_song {
+            songs.push(crate::subsonic::Song {
+                id: format!("song:recording:{}", scene::mbid(1).as_str()),
+                title: "Song 1".into(),
+                artist: "Brindle Hollow".into(),
+                ..Default::default()
+            });
+        }
+        for n in 1..=album_tracks {
+            songs.push(crate::subsonic::Song {
+                id: format!("song:recording:{}", scene::mbid(1000 + n as u64).as_str()),
+                title: format!("Track {n}"),
+                album_id: album_id.clone(),
+                track: n,
+                ..Default::default()
+            });
+        }
+        let albums = vec![crate::pages::CardData { kind: Kind::Album, id: album_id.clone(), title: "Cartography of Rain".into(), ..Default::default() }];
+        crate::search::set_current(Some(crate::search::Index::new(crate::search::Library { songs, albums, ..Default::default() })));
+    };
+    let mine = |next_rows: Vec<Row>| {
+        *rows.lock().unwrap() = next_rows;
+        ctl.look_at_requests();
+        let end = Instant::now() + Duration::from_secs(5);
+        while ctl.asking.known.borrow().look_in(ctl.asking_clock(), true, true).is_none() {
+            events.jobs.recv_timeout(end.saturating_duration_since(Instant::now())).expect("mine did not finish")();
+        }
+    };
+    let clear_note = || {
+        ctl.asking.forget_note();
+        ctl.ui.global::<ui::Toast>().set_visible(false);
+    };
+
+    // Initial state: 4 of 12 tracks locally, both Song 1 and Album 2 open, 5-min spacing active.
+    set_library(false, 4);
+    mine(vec![
+        Row { here: 4, of: 12, ..scene::row(2, album_what.clone(), State::Coming) },
+        asked(1, State::Coming),
+    ]);
+    let mut reads = crate::search::Reads::default();
+    reads.looked(0, true);
+    reads.looked(1_000, true);
+    ctl.library_reads.set(reads);
+    assert!(ctl.library_reads.get().wait(2_000).is_some(), "spacing active before arrivals");
+
+    // 1. Song 1 arrives while five-minute spacing is active: stays pending, silent, spacing kept.
+    mine(vec![
+        Row { here: 4, of: 12, ..scene::row(2, album_what.clone(), State::Coming) },
+        asked(1, State::Here),
+    ]);
+    assert!(ctl.library_reads.get().wait(2_000).is_some(), "song-only arrival keeps spacing");
+    assert_eq!(page.note(), (String::new(), String::new()), "song-only arrival stays silent while deferred");
+
+    // 2. Thirty seconds later, Album 2 arrives on the next Mine read: clears spacing at once.
+    ctl.asking.clock_advance.set(30_000);
+    mine(vec![
+        Row { here: 12, of: 12, ..scene::row(2, album_what.clone(), State::Here) },
+        asked(1, State::Here),
+    ]);
+    assert!(ctl.library_reads.get().wait(2_000).is_none(), "album arrival clears five-minute spacing at once");
+    assert_eq!(page.note(), (String::new(), String::new()), "neither told before the library read lands");
+
+    // 3. That library read lands with Song 1 indexed and Album 2 still at 4 of 12:
+    //    Song 1 is told once with Play; Album 2 stays held and is not told yet.
+    set_library(true, 4);
+    ctl.library_looked();
+    assert_eq!(page.note(), ("“Song 1” is in your library.".into(), "Play".into()), "song told once with Play");
+    assert!(ctl.asking.known.borrow().album_updating_what(&album_what), "short album still held");
+    clear_note();
+
+    // 4. Follow-up library read lands with all 12 tracks of Album 2:
+    //    Album 2 is told once with Play without waiting for another Mine read.
+    set_library(true, 12);
+    ctl.library_looked();
+    assert_eq!(page.note(), ("“Cartography of Rain” is in your library.".into(), "Play".into()), "album told once with Play when whole");
+    assert!(!ctl.asking.known.borrow().album_updating_what(&album_what));
+    clear_note();
+
+    // 5. Subsequent library and Mine reads tell neither Song 1 nor Album 2 a second time.
+    ctl.library_looked();
+    assert_eq!(page.note(), (String::new(), String::new()), "neither told twice on library read");
+    mine(vec![
+        Row { here: 12, of: 12, ..scene::row(2, album_what, State::Here) },
+        asked(1, State::Here),
+    ]);
+    ctl.library_looked();
+    assert_eq!(page.note(), (String::new(), String::new()), "neither told twice after another Mine");
+
+    crate::search::set_current(None);
+    events.finish();
+}
+
 /// A quiet second device (zero open rows, zero prior presses) refreshes stale marks when
 /// returning to a cached search page or bringing an artist page back to the front.
 #[test]
