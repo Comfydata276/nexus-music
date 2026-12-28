@@ -579,7 +579,7 @@ impl Controller {
         let Some(what) = &offer.what else { return };
         let Some((route, hint)) = self.page_of(offer) else {
             // It is here, and this PC's copy of the library doesn't say where yet.
-            if offer.mark == Mark::Here { self.already_here(what); }
+            if offer.mark == Mark::Here { self.already_here(what, None); }
             return;
         };
         self.opened_for(&route, what);
