@@ -21,6 +21,7 @@ pub(crate) fn button(mark: Mark) -> crate::ui::Offered {
         Mark::Asking => crate::ui::Offered::Asking,
         Mark::Requested(_) => crate::ui::Offered::Requested,
         Mark::TryAgain(_) => crate::ui::Offered::Again,
+        Mark::CannotAsk(_) => crate::ui::Offered::CannotAsk,
         Mark::Here => crate::ui::Offered::Here,
     }
 }

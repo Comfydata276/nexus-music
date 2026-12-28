@@ -221,7 +221,7 @@ impl FoundAlbum {
             Mark::Asking => Some("Asking…".to_owned()),
             Mark::Requested(_) => Some("Requested".to_owned()),
             Mark::Here => Some("In your library".to_owned()),
-            Mark::TryAgain(_) => self.here_words().or_else(|| Some("Couldn't get it".to_owned())),
+            Mark::TryAgain(_) | Mark::CannotAsk(_) => self.here_words().or_else(|| Some("Couldn't get it".to_owned())),
             Mark::Free => self.here_words(),
         };
         let year = self.year.map(|year| year.to_string());
@@ -241,7 +241,7 @@ impl FoundAlbum {
     /// The button of its page. None: it is all here. Under [`Mark::Asking`] it can't be pressed.
     pub fn button(&self, mark: Mark) -> Option<String> {
         Some(match (mark, self.in_part()) {
-            (Mark::Here, _) => return None,
+            (Mark::Here | Mark::CannotAsk(_), _) => return None,
             (Mark::Asking, _) => "Asking…".into(),
             (Mark::Requested(_), _) => "Requested".into(),
             (_, Some((here, of))) => format!("Request the rest ({})", of - here),

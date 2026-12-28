@@ -720,7 +720,7 @@ component OfferRow inherits Rectangle {
             add := IconButton {
                 width: 36px;
                 height: 36px;
-                visible: root.own || root.offer.mark != Offered.asking;
+                visible: root.own || (root.offer.mark != Offered.asking && root.offer.mark != Offered.cannot-ask);
                 icon: root.settled ? Icons.check : Icons.plus;
                 icon-size: 20px;
                 tint: root.settled ? Theme.accent-bright : Theme.muted;
@@ -906,7 +906,7 @@ component OutsideColumn inherits Rectangle {
                 color: Theme.muted;
                 overflow: elide;
             }
-            if self.album && self.item.offered != Offered.asking: IconButton {
+            if self.album && self.item.offered != Offered.asking && self.item.offered != Offered.cannot-ask: IconButton {
                 x: parent.width - self.width - 2px;
                 property <bool> settled: parent.item.offered == Offered.requested || parent.item.offered == Offered.here;
                 icon: self.settled ? Icons.check : Icons.plus;

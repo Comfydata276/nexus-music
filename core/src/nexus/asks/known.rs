@@ -38,6 +38,9 @@ pub enum Mark {
     Requested(RowId),
     /// It couldn't be had, or not all of it: pressing tries the same request again.
     TryAgain(RowId),
+    /// It failed in a way that cannot be tried again (not allowed or unclear): shown without a
+    /// retry button and skipped by batches.
+    CannotAsk(RowId),
     /// It is in the library, or came while the app was open; the search that shows it may have
     /// been made before that.
     Here,
@@ -323,7 +326,7 @@ impl Known {
         // (Where the album couldn't be had, or not all of it, the song can be asked for by itself;
         // and where it isn't out yet, the song may be out on a single.)
         match self.mark_of(|other| matches!(other, What::Album(album) if album.album_id == *album_id)) {
-            Mark::Free | Mark::TryAgain(_) => alone,
+            Mark::Free | Mark::TryAgain(_) | Mark::CannotAsk(_) => alone,
             Mark::Requested(row) if self.row(row).is_some_and(|row| row.state == State::NotOut) => alone,
             with_album => with_album,
         }
@@ -343,7 +346,13 @@ impl Known {
             State::Here if held.awaited => Mark::Here,
             // Taken off; or here long ago, by the row, and yet the search says it is not.
             State::TakenBack | State::Here => without(),
-            state if state.missing() => if self.changing.contains(&id) { Mark::Asking } else { Mark::TryAgain(id) },
+            state if state.missing() => if self.changing.contains(&id) {
+                Mark::Asking
+            } else if held.row.retryable() {
+                Mark::TryAgain(id)
+            } else {
+                Mark::CannotAsk(id)
+            },
             _ => Mark::Requested(id),
         }
     }
@@ -365,19 +374,27 @@ impl Known {
     }
 
     /// What "Request all 9 albums" asks for: the albums, not the singles and EPs, that are
-    /// neither here nor asked for. It is offered where there are two or more.
+    /// neither here nor asked for nor blocked from retry. It is offered where there are two or more.
     pub fn to_ask(&self, albums: &[FoundAlbum]) -> Vec<What> {
         albums.iter().filter(|album| !album.single && matches!(self.mark_album(album), Mark::Free | Mark::TryAgain(_)))
             .map(|album| What::Album(album.album.clone())).collect()
     }
 
+    /// Non-single albums of an artist that [`Known::to_ask`] skips because their failed row
+    /// cannot be tried again.
+    pub fn skipped_albums(&self, albums: &[FoundAlbum]) -> Vec<String> {
+        albums.iter().filter(|album| !album.single && matches!(self.mark_album(album), Mark::CannotAsk(_)))
+            .map(|album| album.album.title.as_str().to_owned()).collect()
+    }
+
     // ---- pressing --------------------------------------------------------------------------------
 
-    /// The plus was pressed. None: it is asked for already, or that press is still out. A press
-    /// that got no answer goes again as it was, so that nothing is asked for twice.
+    /// The plus was pressed. None: it is asked for already, cannot be tried again, or that press
+    /// is still out. A press that got no answer goes again as it was, so that nothing is asked
+    /// for twice.
     pub fn press(&mut self, what: What, new_id: RequestId) -> Option<Go> {
         match self.mark(&what) {
-            Mark::Asking | Mark::Requested(_) | Mark::Here => return None,
+            Mark::Asking | Mark::Requested(_) | Mark::Here | Mark::CannotAsk(_) => return None,
             Mark::TryAgain(row) => return self.change(row).then_some(Go::Again(row)),
             Mark::Free => {}
         }
@@ -456,14 +473,15 @@ impl Known {
         if self.many.is_some() {
             return false;
         }
+        let wants: Vec<What> = wants.into_iter().filter(|what| !matches!(self.mark(what), Mark::CannotAsk(_))).collect();
         self.many = Many::new(wants, new_id);
         self.many.is_some()
     }
 
-    /// A list of songs was pressed: the ones that are neither on their way nor here. So a list
-    /// longer than may be open at once is finished by pressing it again, when some have arrived.
-    /// `own`: the app's own copy of the library. (The list itself is left as it is: which of its
-    /// songs were taken is not known by their number.)
+    /// A list of songs was pressed: the ones that are neither on their way nor here nor blocked
+    /// from retry. So a list longer than may be open at once is finished by pressing it again,
+    /// when some have arrived. `own`: the app's own copy of the library. (The list itself is left
+    /// as it is: which of its songs were taken is not known by their number.)
     pub fn left_of(&self, wants: &[What], own: &dyn Own) -> Left {
         if self.many.is_some() {
             return Left::StillAsking;
@@ -471,8 +489,24 @@ impl Known {
         if !self.whole || !self.ended.is_empty() {
             return Left::LookFirst;
         }
+        Left::Songs(self.partition_list(wants, own).0)
+    }
+
+    /// Titles of `wants` skipped by [`Known::left_of`] because their failed row cannot be tried
+    /// again.
+    pub fn skipped_of(&self, wants: &[What], own: &dyn Own) -> Vec<String> {
+        if self.many.is_some() || !self.whole || !self.ended.is_empty() {
+            return Vec::new();
+        }
+        self.partition_list(wants, own).1
+    }
+
+    /// Splits a list into `(left_to_ask, skipped_titles)`.
+    fn partition_list(&self, wants: &[What], own: &dyn Own) -> (Vec<What>, Vec<String>) {
         // As `What::same` and `Known::mark` have it, but for a long list and many rows. By the
         // rows' states: a song that came before the app was opened is here, too.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Standing { Ask, Done, Skipped }
         type Name = (bool, String, String);
         fn name(what: &What) -> Name {
             (matches!(what, What::Song(_)), what.title().to_lowercase(), what.artist().to_lowercase())
@@ -483,27 +517,45 @@ impl Known {
                 What::Album(album) => Some((false, album.album_id.as_str())),
             }
         }
-        let mut ids: HashMap<(bool, &str), (RowId, bool)> = HashMap::new();
-        let mut names: HashMap<Name, (RowId, bool)> = HashMap::new();
-        let mut without_id: HashMap<Name, (RowId, bool)> = HashMap::new();
+        let mut ids: HashMap<(bool, &str), (RowId, Standing)> = HashMap::new();
+        let mut names: HashMap<Name, (RowId, Standing)> = HashMap::new();
+        let mut without_id: HashMap<Name, (RowId, Standing)> = HashMap::new();
         // (The newest is last, and says how it stands.)
         for (row, held) in &self.rows {
-            let (what, done) = (&held.row.what, held.row.state.open() || held.row.state == State::Here);
-            names.insert(name(what), (*row, done));
+            let standing = if held.row.state.open() || held.row.state == State::Here {
+                Standing::Done
+            } else if held.row.state.missing() && !held.row.retryable() {
+                Standing::Skipped
+            } else {
+                Standing::Ask
+            };
+            let what = &held.row.what;
+            names.insert(name(what), (*row, standing));
             match id(what) {
-                Some(id) => ids.insert(id, (*row, done)),
-                None => without_id.insert(name(what), (*row, done)),
+                Some(id) => ids.insert(id, (*row, standing)),
+                None => without_id.insert(name(what), (*row, standing)),
             };
         }
-        let done = |what: &What| {
+        let mut left = Vec::new();
+        let mut skipped = Vec::new();
+        for what in wants {
+            if self.had.iter().any(|had| had.same(what))
+                || self.presses.iter().any(|press| press.out && press.what.same(what))
+                || what.own(own).is_some()
+            {
+                continue;
+            }
             let newest = match id(what) {
-                Some(id) => ids.get(&id).max(without_id.get(&name(what))),
+                Some(id) => [ids.get(&id), without_id.get(&name(what))].into_iter().flatten().max_by_key(|(r, _)| *r),
                 None => names.get(&name(what)),
             };
-            newest.is_some_and(|(_, done)| *done) || self.had.iter().any(|had| had.same(what))
-                || self.presses.iter().any(|press| press.out && press.what.same(what)) || what.own(own).is_some()
-        };
-        Left::Songs(wants.iter().filter(|what| !done(what)).cloned().collect())
+            match newest.map(|(_, standing)| *standing) {
+                Some(Standing::Done) => {}
+                Some(Standing::Skipped) => skipped.push(what.title().to_owned()),
+                Some(Standing::Ask) | None => left.push(what.clone()),
+            }
+        }
+        (left, skipped)
     }
 
     /// The `ask_many` to send now.

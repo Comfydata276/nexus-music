@@ -12,6 +12,39 @@ pub const OFFLINE: &str = "Turn off Offline mode to use Requests.";
 /// Said when a list of songs was pressed and none of it is left to ask for ([`super::Left`]).
 pub const NOTHING_LEFT: &str = "Everything on this list is asked for or in your library.";
 
+/// How many skipped titles are named before summarizing the rest.
+const SKIPPED_NAMED: usize = 5;
+
+/// Said when a list of songs was pressed and none of it is left to ask for, naming any skipped
+/// non-retryable titles.
+pub fn nothing_left(skipped: &[String]) -> String {
+    match skipped_sentence(skipped) {
+        Some(note) => format!("Nothing left to ask for. {note}"),
+        None => NOTHING_LEFT.to_owned(),
+    }
+}
+
+fn skipped_sentence(skipped: &[String]) -> Option<String> {
+    if skipped.is_empty() {
+        return None;
+    }
+    let quoted = |title: &str| format!("“{title}”");
+    let list = if skipped.len() > SKIPPED_NAMED {
+        let shown: Vec<String> = skipped[..SKIPPED_NAMED].iter().map(|title| quoted(title)).collect();
+        format!("{} and {} more", shown.join(", "), skipped.len() - SKIPPED_NAMED)
+    } else {
+        match skipped.split_last() {
+            Some((one, [])) => quoted(one),
+            Some((last, before)) => {
+                let head: Vec<String> = before.iter().map(|title| quoted(title)).collect();
+                format!("{} and {}", head.join(", "), quoted(last))
+            }
+            None => return None,
+        }
+    };
+    Some(format!("Skipped (can't be tried again): {list}."))
+}
+
 /// A sentence that passes, with one button at most.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Note {
@@ -65,6 +98,17 @@ impl Question {
             _ => "They go into their playlists as they arrive.".into(),
         };
         Self { title: format!("Request {}?", counted(count, true)), detail, yes: "Request" }
+    }
+
+    /// Names any titles skipped because their failed row cannot be tried again.
+    pub fn skipping(mut self, skipped: &[String]) -> Self {
+        if let Some(note) = skipped_sentence(skipped) {
+            if !self.detail.is_empty() {
+                self.detail.push(' ');
+            }
+            self.detail.push_str(&note);
+        }
+        self
     }
 }
 

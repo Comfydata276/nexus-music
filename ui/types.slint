@@ -6,7 +6,7 @@ export enum CardKind { album, artist, playlist, genre, mix, request, outside-art
 
 // What the button beside something that isn't in the library does: asks for it; nothing, while
 // it is being asked for; opens Requests; tries again; or opens the library's own.
-export enum Offered { free, asking, requested, again, here }
+export enum Offered { free, asking, requested, again, here, cannot-ask }
 
 export struct Track {
     lyric-match: bool,

@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use nexus_core::nexus::account::RequestId;
-use nexus_core::nexus::asks::{self, Button, Due, Fill, Go, Kept, Known, Left, Look, Mark, Note, NOTE_MS, NOTHING_LEFT, Question, Row, RowId, Sampled, State, Suggested, This, Trouble, Went, What};
+use nexus_core::nexus::asks::{self, Button, Due, Fill, Go, Kept, Known, Left, Look, Mark, Note, NOTE_MS, Question, Row, RowId, Sampled, State, Suggested, This, Trouble, Went, What};
 use nexus_core::chosen::{Chosen, Place};
 use slint::{ComponentHandle, Model};
 
@@ -576,7 +576,7 @@ impl Controller {
         match mark {
             Mark::Free => entries.push(self.entry("ask", ask, icons.get_plus())),
             Mark::TryAgain(_) => entries.push(self.entry("ask", "Try again", icons.get_refresh_cw())),
-            Mark::Requested(_) => entries.push(self.entry("requests", "Go to Requests", icons.get_circle_arrow_down())),
+            Mark::Requested(_) | Mark::CannotAsk(_) => entries.push(self.entry("requests", "Go to Requests", icons.get_circle_arrow_down())),
             Mark::Asking | Mark::Here => {}
         }
         // (The library's own album is asked for the rest of from its own menu.)
@@ -804,7 +804,7 @@ impl Controller {
         match go {
             Some(Go::Ask(id, what)) => self.send_press(context, number, id, what),
             Some(Go::Again(row)) => self.send_change(context, number, row, Change::Again),
-            None if matches!(mark, Mark::Requested(_)) => self.navigate(Route::Requests),
+            None if matches!(mark, Mark::Requested(_) | Mark::CannotAsk(_)) => self.navigate(Route::Requests),
             None if mark == Mark::Here => self.already_here(&what),
             None => {}
         }
@@ -906,13 +906,16 @@ impl Controller {
 
     /// Asked first: this is many requests for one press.
     pub(super) fn prompt_request_all(self: &Rc<Self>) {
-        let (name, wants) = {
+        let (name, wants, skipped) = {
             let page = self.page.borrow();
-            let wants = page.beyond.as_ref().map(|found| self.asking.known.borrow().to_ask(&found.albums)).unwrap_or_default();
-            (page.title.clone(), wants)
+            let known = self.asking.known.borrow();
+            let (wants, skipped) = page.beyond.as_ref()
+                .map(|found| (known.to_ask(&found.albums), known.skipped_albums(&found.albums)))
+                .unwrap_or_default();
+            (page.title.clone(), wants, skipped)
         };
         if !wants.is_empty() {
-            self.prompt_many(Question::all_albums(wants.len(), &name), wants, Vec::new());
+            self.prompt_many(Question::all_albums(wants.len(), &name).skipping(&skipped), wants, Vec::new());
         }
     }
 
@@ -924,13 +927,15 @@ impl Controller {
         match self.import_left() {
             // (Some may be here without their playlist having them.)
             Left::Songs(wants) if wants.is_empty() => {
+                let skipped = self.import_skipped();
                 self.wait_for(self.import_to_give());
-                self.toast(NOTHING_LEFT);
+                self.toast(asks::nothing_left(&skipped));
             }
             // (A playlist also waits for what was asked for elsewhere, or came another way.)
             Left::Songs(wants) => {
                 let fills = self.import_to_give();
-                self.prompt_many(Question::songs(wants.len(), &fills), wants, fills);
+                let skipped = self.import_skipped();
+                self.prompt_many(Question::songs(wants.len(), &fills).skipping(&skipped), wants, fills);
             }
             Left::StillAsking => self.note(Some(Note::still_asking())),
             Left::LookFirst => {
@@ -992,6 +997,11 @@ impl Controller {
     fn import_left(&self) -> Left {
         let wants = asks::wants(&self.import_wants());
         self.asking.known.borrow().left_of(&wants, &Here::of(crate::search::current().as_deref()))
+    }
+
+    fn import_skipped(&self) -> Vec<String> {
+        let wants = asks::wants(&self.import_wants());
+        self.asking.known.borrow().skipped_of(&wants, &Here::of(crate::search::current().as_deref()))
     }
 
     fn prompt_many(self: &Rc<Self>, question: Question, wants: Vec<What>, fills: Vec<Fill>) {
