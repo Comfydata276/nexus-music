@@ -788,6 +788,9 @@ pub struct Controller {
     library_busy: Cell<bool>,
     /// A song that showed to be gone while a look was under way (`library_lost`).
     lost_meanwhile: RefCell<Option<String>>,
+    /// An arrival was observed while a library refresh was already in flight: run one more
+    /// refresh as soon as it finishes so Play waits for a refresh begun after the arrival.
+    arrival_refresh_needed: Cell<bool>,
     pub(crate) library_reads: Cell<crate::search::Reads>,
     /// For the look that reads what had to wait: so the last of what arrives is seen too, whatever
     /// else looks meanwhile.
@@ -997,6 +1000,7 @@ impl Controller {
             library_timer: slint::Timer::default(),
             library_busy: Cell::new(false),
             lost_meanwhile: RefCell::new(None),
+            arrival_refresh_needed: Cell::new(false),
             library_reads: Cell::default(),
             library_later: slint::Timer::default(),
             library_misses: Cell::default(),
@@ -2800,6 +2804,19 @@ impl Controller {
         self.load_library();
     }
 
+    /// An arrived request needs a library refresh that begins after the arrival: if one is
+    /// already in flight, queue another immediately after it finishes.
+    pub(crate) fn library_wanted_after_arrival(self: &Rc<Self>) {
+        let mut reads = self.library_reads.get();
+        reads.wanted();
+        self.library_reads.set(reads);
+        if self.library_busy.get() {
+            self.arrival_refresh_needed.set(true);
+            return;
+        }
+        self.load_library();
+    }
+
     /// The server no longer has the song `id`. If this PC's copy of the library lists it, search and
     /// pages would offer it again and again: the copy is read again if the server has changed since.
     pub(crate) fn library_lost(self: &Rc<Self>, id: &str) {
@@ -2820,6 +2837,7 @@ impl Controller {
         if self.library_busy.replace(true) {
             return;
         }
+        let library_gen = self.asking.known.borrow_mut().library_started();
         // Offline, the copy on disk still serves; there's just no asking for a newer one.
         let online = !self.is_offline();
         // Songs that may be downloads under a new id: only a copy read from now on can tell.
@@ -2914,9 +2932,14 @@ impl Controller {
                 ctl.look_for_gone_finds();
                 let lost = ctl.lost_meanwhile.take();
                 if let Some(id) = lost { ctl.library_lost(&id); }
-                if put_off { return ctl.library_put_off(); }
+                let rerun_for_arrival = ctl.arrival_refresh_needed.replace(false);
+                if put_off {
+                    if rerun_for_arrival { ctl.library_wanted(); } else { ctl.library_put_off(); }
+                    return;
+                }
                 // Has anything that was asked for turned up?
-                ctl.library_looked();
+                ctl.library_looked_after(library_gen, read.is_some());
+                if rerun_for_arrival { ctl.library_wanted(); }
             });
         });
     }

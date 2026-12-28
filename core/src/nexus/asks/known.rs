@@ -24,6 +24,12 @@ pub const LOOK_LONGEST_MS: u64 = 60_000;
 pub const LOOK_AFTER_MS: u64 = 10_000;
 /// Between two looks while anything else is in front.
 pub const LOOK_ELSEWHERE_MS: u64 = 5 * 60 * 1000;
+/// Hard time limit for holding Play on a newly arrived album while waiting for the library
+/// refresh (so nothing waits for ever, e.g. while offline or when scanning stalls).
+pub const ALBUM_WAIT_MS: u64 = 60_000;
+/// Maximum completed post-arrival library refreshes before releasing Play on a still-short
+/// album (e.g. when the music server's track count disagrees with Aurral's total).
+pub const ALBUM_WAIT_LOOKS: u8 = 2;
 
 /// How one thing that is not in the library stands with the person.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -101,6 +107,16 @@ pub struct Parts<'a> {
     pub missing: Vec<&'a Row>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct AlbumWait {
+    /// A library refresh must have started strictly after this generation.
+    after_gen: u64,
+    /// Monotonic clock (`at_ms`) when the arrival was observed.
+    since_ms: u64,
+    /// Completed post-arrival refreshes that still saw the album short.
+    looks: u8,
+}
+
 #[derive(Debug, Default)]
 pub struct Known {
     connection: u64,
@@ -108,6 +124,11 @@ pub struct Known {
     /// The look that is out. An older one's answer is not taken.
     looking: Option<u64>,
     rows: BTreeMap<RowId, Held>,
+    /// Monotonic counter of library refreshes started on this connection.
+    library_started: u64,
+    /// Newly arrived albums whose Play is held until a post-arrival library refresh completes
+    /// (and matches `row.of` when known), bounded by [`ALBUM_WAIT_LOOKS`] and [`ALBUM_WAIT_MS`].
+    album_waits: BTreeMap<RowId, AlbumWait>,
     /// The end of the list has been seen: from then on a look goes only as far as it must.
     whole: bool,
     /// The newest row of the last look that was finished: a look that has not come down to it
@@ -205,11 +226,12 @@ impl Known {
             let covered = look.before.is_none_or(|before| *id < before) && last.is_none_or(|last| *id >= last);
             !covered || held.turn > look.turn || there.contains(id)
         });
+        self.album_waits.retain(|id, _| self.rows.contains_key(id));
         for row in rows {
             // The press was taken, though its answer was lost. Pressed once more, when this has
             // been taken off, it is a new request.
             self.presses.retain(|press| press.out || !press.what.same(&row.what));
-            self.put(row, look.turn);
+            self.put(row, look.turn, at_ms);
         }
         let further = last.filter(|last| look.before.is_none_or(|before| *last < before)).filter(|last| {
             !self.whole || self.seen.is_none_or(|seen| *last > seen)
@@ -235,13 +257,102 @@ impl Known {
         self.connection == look.connection && self.looking == Some(look.turn)
     }
 
-    fn put(&mut self, row: Row, turn: u64) {
+    fn put(&mut self, row: Row, turn: u64, at_ms: u64) {
         let before = self.rows.get(&row.row);
         if before.is_some_and(|held| held.turn > turn) {
             return;
         }
+        let just_arrived = row.state == State::Here && before.is_some_and(|held| held.row.state != State::Here);
         let awaited = row.state != State::Here || before.is_some_and(|held| held.awaited);
-        self.rows.insert(row.row, Held { row, turn, awaited });
+        let id = row.row;
+        let is_album = matches!(row.what, What::Album(_));
+        let is_here = row.state == State::Here;
+        self.rows.insert(id, Held { row, turn, awaited });
+        if is_album && just_arrived {
+            self.album_waits.entry(id).or_insert(AlbumWait { after_gen: self.library_started, since_ms: at_ms, looks: 0 });
+        } else if !is_here {
+            self.album_waits.remove(&id);
+        }
+    }
+
+    /// Records that a library refresh has started; pass the returned generation to
+    /// [`Known::library_read`] when that refresh completes.
+    pub fn library_started(&mut self) -> u64 {
+        self.library_started = self.library_started.saturating_add(1);
+        self.library_started
+    }
+
+    /// The generation of the latest library refresh that has started.
+    pub fn library_gen(&self) -> u64 {
+        self.library_started
+    }
+
+    /// Holds Play for any arrived albums reported from [`super::Kept`] (for example after an app
+    /// restart where `Known` did not see the earlier open state).
+    pub fn wait_for_albums(&mut self, rows: &[Row], at_ms: u64) {
+        for row in rows {
+            if row.state == State::Here && matches!(row.what, What::Album(_)) {
+                self.album_waits.entry(row.row).or_insert(AlbumWait {
+                    after_gen: self.library_started,
+                    since_ms: at_ms,
+                    looks: 0,
+                });
+            }
+        }
+    }
+
+    /// Whether any arrived album is currently waiting for a library refresh.
+    pub fn has_album_waits(&self) -> bool {
+        !self.album_waits.is_empty()
+    }
+
+    /// Whether this row is an arrived album waiting for the post-arrival library refresh.
+    pub fn album_updating(&self, row: RowId) -> bool {
+        self.album_waits.contains_key(&row)
+    }
+
+    /// Whether any arrived album matching `what` is currently waiting for the library refresh.
+    pub fn album_updating_what(&self, what: &What) -> bool {
+        self.album_waits.keys().any(|id| self.rows.get(id).is_some_and(|held| held.row.what.same(what)))
+    }
+
+    /// Ends any album wait that has hit the [`ALBUM_WAIT_MS`] deadline. True: at least one ended.
+    pub fn expire_album_waits(&mut self, at_ms: u64) -> bool {
+        let before = self.album_waits.len();
+        self.album_waits.retain(|_, wait| at_ms.saturating_sub(wait.since_ms) < ALBUM_WAIT_MS);
+        self.album_waits.len() != before
+    }
+
+    /// A library refresh started at `refresh` has completed. Releases any waited album whose
+    /// post-arrival refresh now shows all expected tracks (or whose wait reached
+    /// [`ALBUM_WAIT_LOOKS`] or [`ALBUM_WAIT_MS`]). True: at least one album is still short after
+    /// a post-arrival refresh and wants another refresh.
+    pub fn library_read(&mut self, refresh: u64, own: &dyn Own, at_ms: u64) -> bool {
+        let mut wants_more = false;
+        let started = self.library_started;
+        let rows = &self.rows;
+        self.album_waits.retain(|id, wait| {
+            if at_ms.saturating_sub(wait.since_ms) >= ALBUM_WAIT_MS {
+                return false;
+            }
+            let Some(held) = rows.get(id).filter(|held| held.row.state == State::Here) else {
+                return false;
+            };
+            if refresh <= wait.after_gen {
+                return true;
+            }
+            if held.row.ready_in(own) {
+                return false;
+            }
+            wait.looks = wait.looks.saturating_add(1);
+            if wait.looks >= ALBUM_WAIT_LOOKS {
+                return false;
+            }
+            wait.after_gen = started.max(refresh);
+            wants_more = true;
+            true
+        });
+        wants_more
     }
 
     /// How long until it is time to look, 0 for now. None: not as things are; ask again when
@@ -417,7 +528,7 @@ impl Known {
             self.had.push(row.what);
         } else {
             self.turn += 1;
-            self.put(row, self.turn);
+            self.put(row, self.turn, at_ms);
         }
         here
     }
@@ -459,7 +570,7 @@ impl Known {
         self.after = Some(at_ms.saturating_add(LOOK_AFTER_MS));
         if let Some(row) = row {
             self.turn += 1;
-            self.put(row, self.turn);
+            self.put(row, self.turn, at_ms);
         }
     }
 

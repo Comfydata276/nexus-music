@@ -2,7 +2,7 @@
 //! each of it is said to stand.
 
 use super::said::counted;
-use super::{Album, FoundAlbum, FoundArtist, FoundSong, Mark, Refusal, Song, Trouble, What};
+use super::{Album, FoundAlbum, FoundArtist, FoundSong, Mark, Refusal, Row, Song, Trouble, What};
 use serde::Serialize;
 
 const REQUEST: &str = "Request a song or a whole album.";
@@ -17,6 +17,11 @@ pub trait Own {
     fn named(&self, title: &str, artist: &str) -> Vec<String>;
     /// Whether there is an album of this id.
     fn album(&self, id: &str) -> bool;
+    /// How many songs of this album are in the copy, when known. None: only presence is known
+    /// ([`Own::album`]).
+    fn album_songs(&self, _id: &str) -> Option<u32> {
+        None
+    }
 }
 
 impl Song {
@@ -48,6 +53,26 @@ impl What {
         match self {
             Self::Song(song) => song.own(own),
             Self::Album(album) => album.own(own),
+        }
+    }
+}
+
+impl Row {
+    /// Whether `own` has this arrived request ready to play: for a song, the song itself; for an
+    /// album, the album with at least `self.of` songs when that total is known (`self.of > 0`)
+    /// and `own` reports song counts.
+    pub fn ready_in(&self, own: &dyn Own) -> bool {
+        match &self.what {
+            What::Song(song) => song.own(own).is_some(),
+            What::Album(album) => {
+                let Some(id) = album.own(own) else { return false };
+                match own.album_songs(&id) {
+                    None => true,
+                    Some(0) => false,
+                    Some(count) if self.of > 0 => count >= self.of,
+                    Some(_) => true,
+                }
+            }
         }
     }
 }

@@ -223,6 +223,12 @@ impl Own for Here<'_> {
     fn album(&self, id: &str) -> bool {
         self.index.is_some_and(|index| index.library.albums.iter().any(|album| album.id == id))
     }
+
+    fn album_songs(&self, id: &str) -> Option<u32> {
+        let index = self.index?;
+        let count = index.library.songs.iter().filter(|song| song.album_id == id).count();
+        Some(u32::try_from(count).unwrap_or(u32::MAX))
+    }
 }
 
 /// Where what this PC keeps of an account's requests is, in the folder of its account.

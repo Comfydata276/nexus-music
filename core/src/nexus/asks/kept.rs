@@ -69,8 +69,12 @@ pub struct Kept {
 struct Telling {
     arrivals: Arrivals,
     arrived: Vec<Row>,
-    /// The library was looked at once and did not have all of it.
-    looked: bool,
+    /// A library refresh must have started strictly after this generation.
+    after_gen: u64,
+    /// Monotonic clock (`at_ms`) when arrival was noticed; None when time is not tracked.
+    since_ms: Option<u64>,
+    /// Completed post-arrival refreshes that still saw something missing or short.
+    looked: u8,
 }
 
 impl Kept {
@@ -207,8 +211,19 @@ impl Kept {
     /// A look at the list has ended ([`Known::took`] gave no further one). True: something has
     /// come. Have the library looked at now, and then ask [`Kept::library_read`].
     pub fn list_read(&mut self, known: &Known) -> bool {
+        !self.list_read_inner(known, 0, None).is_empty()
+    }
+
+    /// Like [`Kept::list_read`], also recording the library refresh generation and monotonic time
+    /// so a pre-arrival refresh cannot release an arrived album's Play button and nothing waits
+    /// past [`super::ALBUM_WAIT_MS`].
+    pub fn list_read_after(&mut self, known: &Known, after_gen: u64, at_ms: u64) -> Vec<Row> {
+        self.list_read_inner(known, after_gen, Some(at_ms))
+    }
+
+    fn list_read_inner(&mut self, known: &Known, after_gen: u64, since_ms: Option<u64>) -> Vec<Row> {
         if self.telling.is_some() {
-            return false;
+            return Vec::new();
         }
         let mut arrivals = self.arrivals.clone();
         let arrived: Vec<Row> = arrivals.look(known.rows()).into_iter().cloned().collect();
@@ -217,10 +232,11 @@ impl Kept {
         }
         if arrived.is_empty() {
             self.arrivals = arrivals;
-            return false;
+            return Vec::new();
         }
-        self.telling = Some(Telling { arrivals, arrived, looked: false });
-        true
+        let out = arrived.clone();
+        self.telling = Some(Telling { arrivals, arrived, after_gen, since_ms, looked: 0 });
+        out
     }
 
     /// The app's copy of the library is as new as it can be: after every look at it, whatever
@@ -228,10 +244,40 @@ impl Kept {
     /// [`Kept::due`] was seen to. None: that look may have begun before it came, so have the
     /// library looked at once more.
     pub fn library_read(&mut self, own: &dyn Own, now_s: i64) -> Option<Vec<Row>> {
+        let next = self.telling.as_ref().map_or(1, |telling| telling.after_gen.saturating_add(1));
+        self.library_read_after(next, own, now_s, 0)
+    }
+
+    /// Like [`Kept::library_read`], requiring a refresh that began strictly after the arrival
+    /// (`refresh > after_gen`), checking album track totals ([`Row::ready_in`]), and ending the
+    /// wait after [`super::ALBUM_WAIT_LOOKS`] post-arrival refreshes or [`super::ALBUM_WAIT_MS`].
+    pub fn library_read_after(&mut self, refresh: u64, own: &dyn Own, now_s: i64, at_ms: u64) -> Option<Vec<Row>> {
         self.fills.retain(|fill| now_s.saturating_sub(fill.asked) < WAITED_FOR_S);
         let Some(telling) = &mut self.telling else { return Some(Vec::new()) };
-        let all_there = telling.arrived.iter().all(|row| row.what.own(own).is_some());
-        if !all_there && !std::mem::replace(&mut telling.looked, true) {
+        let expired = telling.since_ms.is_some_and(|since| at_ms.saturating_sub(since) >= super::ALBUM_WAIT_MS);
+        if !expired {
+            if refresh <= telling.after_gen {
+                return None;
+            }
+            let all_there = telling.arrived.iter().all(|row| row.ready_in(own));
+            if !all_there {
+                telling.looked = telling.looked.saturating_add(1);
+                if telling.looked < super::ALBUM_WAIT_LOOKS {
+                    telling.after_gen = refresh;
+                    return None;
+                }
+            }
+        }
+        let told = self.telling.take()?;
+        self.arrivals = told.arrivals;
+        Some(told.arrived)
+    }
+
+    /// Releases a pending arrival announcement if [`super::ALBUM_WAIT_MS`] has elapsed without a
+    /// completing post-arrival library refresh.
+    pub fn telling_expired(&mut self, at_ms: u64) -> Option<Vec<Row>> {
+        let expired = self.telling.as_ref()?.since_ms.is_some_and(|since| at_ms.saturating_sub(since) >= super::ALBUM_WAIT_MS);
+        if !expired {
             return None;
         }
         let told = self.telling.take()?;
