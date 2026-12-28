@@ -1158,30 +1158,52 @@ fn local_artist_parts(index: Option<&crate::search::Index>, downloads: &[Song], 
     (songs, name, cover, card.is_some())
 }
 
-/// Songs credited to `id` from this PC's copy of the library and its downloads, with current likes.
+/// Songs for an artist from this PC's copy of the library and its downloads, with current likes.
+/// When this PC has albums of theirs, returns up to 40 albums in the artist page's order (newest
+/// first, each album by disc/track/title); otherwise returns every credited song A to Z.
 pub(crate) fn local_artist_songs(index: Option<&crate::search::Index>, downloads: &[Song], id: &str) -> Vec<Song> {
     let (mut songs, ..) = local_artist_parts(index, downloads, id);
+    let albums = nexus_core::model::artist_albums(&songs, id);
+    if !albums.is_empty() {
+        let ids: Vec<&str> = albums.iter().map(|album| album.id.as_str()).collect();
+        return local_albums_songs(index, downloads, &ids);
+    }
     for song in &mut songs {
         song.starred = crate::search::is_liked(song).then(|| song.starred.clone().unwrap_or_default());
     }
     songs
 }
 
-/// Songs of album `id` from this PC's copy of the library and its downloads, in disc/track order.
-pub(crate) fn local_album_songs(index: Option<&crate::search::Index>, downloads: &[Song], id: &str) -> Vec<Song> {
+/// Songs of up to 40 albums in `ids`'s order, from this PC's copy of the library and its
+/// downloads, each album in disc/track/title order with current likes.
+pub(crate) fn local_albums_songs<S: AsRef<str>>(
+    index: Option<&crate::search::Index>,
+    downloads: &[Song],
+    ids: &[S],
+) -> Vec<Song> {
     let pool = index.map(|i| i.library.songs.as_slice()).unwrap_or(&[]);
     let mut seen = std::collections::HashSet::new();
-    let mut songs: Vec<Song> = pool
-        .iter()
-        .chain(downloads.iter())
-        .filter(|song| song.album_id == id && (song.id.is_empty() || seen.insert(song.id.clone())))
-        .cloned()
-        .collect();
-    songs.sort_by_key(|song| (song.disc_number, song.track, song.title.to_lowercase()));
-    for song in &mut songs {
+    let mut all = Vec::new();
+    for id in ids.iter().take(40) {
+        let id = id.as_ref();
+        let mut local: Vec<Song> = pool
+            .iter()
+            .chain(downloads.iter())
+            .filter(|song| song.album_id == id && (song.id.is_empty() || seen.insert(song.id.clone())))
+            .cloned()
+            .collect();
+        local.sort_by_key(|song| (song.disc_number, song.track, song.title.to_lowercase()));
+        all.extend(local);
+    }
+    for song in &mut all {
         song.starred = crate::search::is_liked(song).then(|| song.starred.clone().unwrap_or_default());
     }
-    songs
+    all
+}
+
+/// Songs of album `id` from this PC's copy of the library and its downloads, in disc/track order.
+pub(crate) fn local_album_songs(index: Option<&crate::search::Index>, downloads: &[Song], id: &str) -> Vec<Song> {
+    local_albums_songs(index, downloads, std::slice::from_ref(&id))
 }
 
 fn artist_songs_with_downloads(client: &Client, id: &str, downloads: &[Song]) -> PageData {

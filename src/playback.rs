@@ -3881,23 +3881,10 @@ impl Controller {
                 let downloads = if use_local { self.downloads.borrow().songs() } else { Vec::new() };
                 self.request(
                     move |client| {
-                        let mut all = Vec::new();
                         if use_local {
-                            let index = crate::search::current();
-                            let pool = index.as_deref().map(|i| i.library.songs.as_slice()).unwrap_or(&[]);
-                            let mut seen = std::collections::HashSet::new();
-                            for id in ids.iter().take(40) {
-                                let mut local: Vec<Song> = pool
-                                    .iter()
-                                    .chain(downloads.iter())
-                                    .filter(|s| s.album_id == *id && (s.id.is_empty() || seen.insert(s.id.clone())))
-                                    .cloned()
-                                    .collect();
-                                local.sort_by_key(|s| (s.disc_number, s.track, s.title.to_lowercase()));
-                                all.extend(local);
-                            }
-                            return Ok(all);
+                            return Ok(crate::pages::local_albums_songs(crate::search::current().as_deref(), &downloads, &ids));
                         }
+                        let mut all = Vec::new();
                         for id in ids.iter().take(40) {
                             all.extend(client.album(id)?.songs);
                         }
