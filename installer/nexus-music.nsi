@@ -13,10 +13,11 @@ ${Using:StrFunc} StrStr
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\NexusMusic"
 ; How long a running copy is given to end by itself before it is ended outright. An update
 ; starts this installer at the press, while the app is still whole, and the app's end follows
-; at once. That end is bounded at about 24 s (Controller::quit and src/main.rs: the queue's
+; at once. That end is bounded at about 26 s (Controller::quit and src/main.rs: the queue's
 ; writer 5 s before the leave, the leave 2 s, the queue's writer again 5 s, the listening
-; journal 5 s, diagnostics 5 s, the Nexus server's component 2 s, besides a few small file
-; writes) and takes well under a second to 4 s as a rule.
+; journal 5 s, diagnostics 5 s, the Nexus server's component up to 4 s — 2 s for any helper
+; start in flight and 2 s to reap, besides a few small file writes) and takes well under a
+; second to 4 s as a rule.
 !define APP_END_WAIT_MS 30000
 ; The longest any one helper (tasklist, taskkill) is waited for. One that takes longer is ended
 ; and counts as "can't be told", so no path leaves a quiet installer waiting for ever.

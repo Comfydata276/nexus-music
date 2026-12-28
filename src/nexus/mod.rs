@@ -15,8 +15,8 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{Mutex, OnceLock};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
 
 use nexus_core::nexus::proto;
@@ -25,6 +25,7 @@ use slint::ComponentHandle;
 use crate::ui;
 
 mod call;
+mod helpers;
 #[cfg(test)]
 pub(crate) fn post_call_allowed(url: &str, authorization: Option<&str>) -> bool {
     call::allowed(false, url, authorization)
@@ -54,8 +55,6 @@ const LATER: Duration = Duration::from_secs(60);
 const BUSY: Duration = Duration::from_secs(1);
 /// The one deadline over a look, from before its process is started to its exit.
 pub const DEADLINE: Duration = Duration::from_secs(10);
-/// The most a killed look's process is waited for, a poll at a time, before it is let go.
-const REAP: Duration = Duration::from_secs(2);
 /// Inside the look's process, ureq's own limits, so that it normally ends by itself first.
 const CONNECT: Duration = Duration::from_secs(5);
 const WHOLE: Duration = Duration::from_secs(8);
@@ -94,9 +93,6 @@ thread_local! {
     static TRIGGER: RefCell<Option<slint::Timer>> = const { RefCell::new(None) };
 }
 
-/// A look is running (of any account): one at a time.
-/// The look's process while it runs: the supervisor's, and `shutdown`'s at the app's end.
-static CHILD: Mutex<Option<Child>> = Mutex::new(None);
 /// This program's own file as it was when the component was installed: a look is only ever
 /// started from it, unchanged.
 static OWN: OnceLock<Option<(PathBuf, u64, Option<SystemTime>)>> = OnceLock::new();
@@ -273,22 +269,18 @@ pub(crate) fn sharing_supported(scope: nexus_core::nexus::client::AppScope) -> b
 }
 
 /// From the first moment of quitting: the machine stops, so that no ask is granted its send,
-/// and every ask's process still running is ended.
+/// and the helper gate closes so no new helper process is started. Returns at once.
 pub fn quitting() {
     signin::stop();
-    call::shutdown();
+    helpers::quitting();
 }
 
-/// At the app's end: a look still running is killed, and reaped without blocking for more
-/// than [`REAP`]. Called by `main` after the window has closed.
+/// At the app's end: closes the helper gate, waits at most 2 s for any in-flight helper start
+/// to register, and kills and reaps every running helper. Called by `main` after the window has
+/// closed (and by `session` on Windows session end).
 pub fn shutdown() {
     signin::stop();
-    call::shutdown();
-    let child = CHILD.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take();
-    if let Some(mut child) = child {
-        end(&mut child);
-        note(format_args!("shutdown {}", child.id()));
-    }
+    helpers::shutdown();
 }
 
 /// The window's thread ends (C55): its timers here, and what they hold, go now, not with the
@@ -482,9 +474,13 @@ fn supervise(url: &str, generation: u64, deadline: Duration) -> Outcome {
 }
 
 /// Runs a look's process under a deadline counted from `began` (before it was started): its
-/// exit status if it ended well within it; otherwise it is killed, reaped for at most
-/// [`REAP`], and there was no answer. Never blocks: every wait is a poll.
-fn run(mut command: Command, generation: u64, began: Instant, deadline: Duration) -> Outcome {
+/// exit status if it ended well within it; otherwise it is killed, reaped, and there was no
+/// answer. Never blocks: every wait is a poll.
+fn run(command: Command, generation: u64, began: Instant, deadline: Duration) -> Outcome {
+    run_with(&helpers::HELPERS, command, generation, began, deadline)
+}
+
+fn run_with(helpers: &helpers::Helpers, mut command: Command, generation: u64, began: Instant, deadline: Duration) -> Outcome {
     command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     #[cfg(windows)]
     {
@@ -492,50 +488,34 @@ fn run(mut command: Command, generation: u64, began: Instant, deadline: Duration
         // No console window for it.
         command.creation_flags(0x0800_0000);
     }
-    let Ok(child) = command.spawn() else { return Outcome::NoAnswer };
-    note(format_args!("spawned {generation} {}", child.id()));
-    *CHILD.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(child);
+    let Ok((number, id, ())) = helpers.start(
+        || began.elapsed() <= deadline,
+        || command.spawn(),
+        |_| Some(()),
+    ) else {
+        return Outcome::NoAnswer;
+    };
+    note(format_args!("spawned {generation} {id}"));
     let status = loop {
-        let mut slot = CHILD.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Ended by `shutdown`: the app is quitting.
-        let Some(child) = slot.as_mut() else { return Outcome::NoAnswer };
-        let id = child.id();
-        let exited = child.try_wait();
-        match exited {
-            Ok(Some(status)) if began.elapsed() <= deadline => {
-                slot.take();
+        match helpers.try_wait(number) {
+            // Ended by `shutdown`: the app is quitting.
+            None => return Outcome::NoAnswer,
+            Some(Ok(Some(status))) if began.elapsed() <= deadline => {
                 note(format_args!("ended {generation} {id} {:?}", status.code()));
                 break status;
             }
-            Ok(None) if began.elapsed() <= deadline => {}
-            _ => {
+            Some(Ok(None)) if began.elapsed() <= deadline => {}
+            Some(_) => {
                 // Past the deadline (being started took some of it, or the answer came too
                 // late), or it cannot be asked: killed, and there was no answer.
-                let mut child = slot.take();
-                drop(slot);
-                if let Some(child) = child.as_mut() {
-                    end(child);
-                }
+                helpers.kill(number);
                 note(format_args!("killed {generation} {id}"));
                 return Outcome::NoAnswer;
             }
         }
-        drop(slot);
         std::thread::sleep(Duration::from_millis(20));
     };
     read_status(status)
-}
-
-/// Kills a look's process and reaps it, a poll at a time, for at most [`REAP`].
-fn end(child: &mut Child) {
-    let _ = child.kill();
-    let began = Instant::now();
-    while began.elapsed() < REAP {
-        if !matches!(child.try_wait(), Ok(None)) {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
 }
 
 /// What a look's process said by its exit status.
@@ -810,12 +790,11 @@ mod tests {
         assert_eq!(run(Command::new("/nonexistent/nexus-music"), 0, now(), quick), Outcome::NoAnswer);
         // A look ended by the app's end is no answer.
         let began = now();
-        let looking = std::thread::spawn(move || run(shell("sleep 30"), 0, began, Duration::from_secs(30)));
+        let helpers = std::sync::Arc::new(helpers::Helpers::new());
+        let probe = helpers.clone();
+        let looking = std::thread::spawn(move || run_with(&probe, shell("sleep 30"), 0, began, Duration::from_secs(30)));
         std::thread::sleep(Duration::from_millis(300));
-        let child = CHILD.lock().unwrap().take();
-        if let Some(mut child) = child {
-            end(&mut child);
-        }
+        helpers.shutdown();
         assert_eq!(looking.join().unwrap(), Outcome::NoAnswer);
         assert!(began.elapsed() < Duration::from_secs(5));
     }
