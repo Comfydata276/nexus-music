@@ -1916,21 +1916,26 @@ fn song_only_arrivals_preserve_library_spacing_and_idle_ticks_do_not_reserialize
     assert!(ctl.library_reads.get().wait(2_000).is_none(), "album arrival clears spacing");
 }
 
-/// A quiet second device refreshes stale marks when returning to a search or artist page, and
-/// shows "Already requested on this account." with Requests when a press reuses an open row.
+/// A quiet second device (zero open rows, zero prior presses) refreshes stale marks when
+/// returning to a cached search page or bringing an artist page back to the front.
 #[test]
-fn a_quiet_device_refreshes_marks_on_return_and_reports_a_reused_row() {
+fn a_quiet_device_refreshes_marks_on_return() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     let events = test_loop::take();
     let page = Page::new("nexus-asks-s5-quiet");
     let ctl = &page.ctl;
     let rows = Arc::new(Mutex::new(Vec::<Row>::new()));
+    let mines = Arc::new(AtomicUsize::new(0));
     let _scene = scene::server({
         let rows = rows.clone();
+        let mines = mines.clone();
         move |call| match call {
-            Call::Mine { .. } => Answer::Mine { rows: rows.lock().unwrap().clone(), more: false },
-            Call::Ask { .. } => Answer::Row { row: asked(1, State::Waiting) },
+            Call::Mine { .. } => {
+                mines.fetch_add(1, Ordering::SeqCst);
+                Answer::Mine { rows: rows.lock().unwrap().clone(), more: false }
+            }
             other => panic!("{other:?}"),
         }
     });
@@ -1944,32 +1949,70 @@ fn a_quiet_device_refreshes_marks_on_return_and_reports_a_reused_row() {
         }
     };
 
-    // Pressing an item that another device already requested reuses the open row without Take back.
-    ctl.ask_for(What::Song(song(1, "Song 1")));
-    run("reused press answered", &|| !page.note().0.is_empty());
-    assert_eq!(page.note(), ("Already requested on this account.".into(), "Requests".into()));
-
-    // Another device requests Song 2 while this device is quiet; returning to a cached search
-    // after STALE_MARKS_MS refreshes the mark from Free to Requested.
-    *rows.lock().unwrap() = vec![asked(2, State::Waiting), asked(1, State::Waiting)];
+    // Cached Search shows Song 2 as Free before another device requests it; fresh return does not call Mine.
     let found = asks::Found { looked: true, songs: vec![FoundSong { song: song(2, "Song 2"), have: false, year: None, picture: None }], ..Default::default() };
     let search_route = Route::Search("Song".into());
     ctl.remember(&search_route.cache_key(), Instant::now(), beyond::searched(&PageData::default(), ON, Ok(found), None));
-    ctl.asking.clock_advance.set(asks::LOOK_MS + 1);
+    ctl.nav.borrow_mut().history[0].route = search_route.clone();
+    ctl.show(search_route.clone(), 0.0, false, None);
+    let mark = || ctl.ui.global::<ui::View>().get_offers().row_data(0).unwrap().mark;
+    assert_eq!(mark(), ui::Offered::Free);
+    assert_eq!(mines.load(Ordering::SeqCst), 0, "fresh return must not issue Mine");
+    page.leave();
+
+    // Another device requests Song 2 while this device is quiet; returning after STALE_MARKS_MS
+    // issues one Mine and flips the mark from Free to Requested.
+    *rows.lock().unwrap() = vec![asked(2, State::Waiting)];
+    ctl.asking.clock_advance.set(asks::STALE_MARKS_MS + 1);
+    ctl.nav.borrow_mut().history[0].route = search_route.clone();
+    ctl.show(search_route.clone(), 0.0, false, None);
+    run("stale search marks refreshed on return", &|| mark() == ui::Offered::Requested);
+    assert_eq!(mines.load(Ordering::SeqCst), 1);
+
+    // Returning again within STALE_MARKS_MS does not issue another Mine.
+    page.leave();
     ctl.nav.borrow_mut().history[0].route = search_route.clone();
     ctl.show(search_route, 0.0, false, None);
-    let mark = || ctl.ui.global::<ui::View>().get_offers().row_data(0).unwrap().mark;
-    run("stale search marks refreshed on return", &|| mark() == ui::Offered::Requested);
+    assert_eq!(mines.load(Ordering::SeqCst), 1);
 
-    // Coming back to the front on an artist page also refreshes stale marks.
+    // Coming back to the front on an artist page after STALE_MARKS_MS issues one Mine and refreshes marks.
     let album = scene::album(101, "Lanterns");
     let artist_route = Route::OutsideArtist(scene::mbid(1).as_str().into());
     ctl.nav.borrow_mut().history[0].route = artist_route;
     ctl.apply_page(beyond::artist(ON, &scene::artist(1, "Brindle Hollow"), vec![album.clone()], Beside::default(), None), 0.0);
     assert_eq!(ctl.page.borrow().tail[0].cards[0].subtitle, "1998");
-    *rows.lock().unwrap() = vec![scene::row(3, What::Album(album.album), State::Waiting), asked(2, State::Waiting), asked(1, State::Waiting)];
-    ctl.asking.clock_advance.set(2 * asks::LOOK_MS + 2);
+    *rows.lock().unwrap() = vec![scene::row(3, What::Album(album.album), State::Waiting), asked(2, State::Waiting)];
+    ctl.asking.clock_advance.set(2 * asks::STALE_MARKS_MS + 2);
     ctl.came_to_front();
     run("stale artist marks refreshed on front", &|| ctl.page.borrow().tail[0].cards[0].subtitle == "1998 • Requested");
+    assert_eq!(mines.load(Ordering::SeqCst), 2);
+    events.finish();
+}
+
+/// Pressing an item that another device already requested reuses the open row and shows
+/// "Already requested on this account." with Requests instead of offering immediate Take back.
+#[test]
+fn a_reused_open_row_offers_requests_instead_of_take_back() {
+    let events = test_loop::take();
+    let page = Page::new("nexus-asks-s5-reused");
+    let ctl = &page.ctl;
+    let _scene = scene::server(|call| match call {
+        Call::Mine { .. } => Answer::Mine { rows: Vec::new(), more: false },
+        Call::Ask { .. } => Answer::Row { row: asked(1, State::Waiting) },
+        other => panic!("{other:?}"),
+    });
+    ctl.asking_changed();
+    page.read(Vec::new());
+    page.leave();
+    let run = |what: &str, until: &dyn Fn() -> bool| {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !until() {
+            events.jobs.recv_timeout(end.saturating_duration_since(Instant::now())).unwrap_or_else(|_| panic!("{what}: {:?}", page.note()))();
+        }
+    };
+
+    ctl.ask_for(What::Song(song(1, "Song 1")));
+    run("reused press answered", &|| !page.note().0.is_empty());
+    assert_eq!(page.note(), ("Already requested on this account.".into(), "Requests".into()));
     events.finish();
 }
