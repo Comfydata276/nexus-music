@@ -284,3 +284,22 @@ fn nightly(data: std::path::PathBuf) {
         eprintln!("The nightly copy couldn't be started ({}); there will be no copies until the backend is started again.", why.kind());
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn put_back_list_shows_a_date_instead_of_raw_milliseconds() {
+        let dir = std::env::temp_dir().join(format!("nexus-put-back-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let copies_dir = copies::folder(&dir);
+        std::fs::create_dir_all(&copies_dir).unwrap();
+        std::fs::write(copies_dir.join("nightly-1-1766914200000.db"), b"").unwrap();
+        let lines = list(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[1].contains("2025-12-28 09:30:00 UTC"), "{}", lines[1]);
+        assert!(!lines[1].contains("1766914200000 ms"), "{}", lines[1]);
+    }
+}
