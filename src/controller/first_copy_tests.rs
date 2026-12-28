@@ -795,14 +795,19 @@ fn a_failed_page_from_a_signed_out_account_does_not_mark_the_new_server_unreacha
 #[test]
 fn an_offline_performers_page_made_from_downloads_is_replaced_when_the_server_returns() {
     let rig = Rig::held("first-copy-offline-downloads-return", 13);
+    // Album owned by Acacia (`album_artists`), with Birch credited only as a guest performer.
+    let guest = |number: usize| Song {
+        album_artists: vec![Credit { id: "acacia".into(), name: "Acacia".into(), ..Default::default() }],
+        ..guests(number)
+    };
     {
         let mut shelf = rig.shelf.lock().unwrap();
-        shelf.songs.push(guests(14));
-        shelf.songs.push(guests(15));
+        shelf.songs.push(guest(14));
+        shelf.songs.push(guest(15));
         shelf.drops = true;
     }
     rig.ctl.downloads.borrow_mut().add(crate::downloads::Entry {
-        song: guests(14),
+        song: guest(14),
         file: "tide14.flac".into(),
         bytes: 5,
         at: 1,
