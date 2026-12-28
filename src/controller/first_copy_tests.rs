@@ -830,3 +830,137 @@ fn an_offline_performers_page_made_from_downloads_is_replaced_when_the_server_re
     rig.lets_go();
     assert_eq!((rig.rows(), rig.view().get_title().as_str(), rig.view().get_meta().as_str(), rig.view().get_about().as_str()), (2, "Birch", "2 songs", "From the coast."));
 }
+
+/// PERFORMER-OFFLINE (OL5). Offline, a performer with two songs on others' albums (one downloaded)
+/// shows both rows with Play enabled, and Play plays the downloaded one. Guard: an artist who owns
+/// albums still shows their Albums shelf with no song rows on the artist page.
+#[test]
+fn performer_without_an_album_opens_and_plays_offline_from_library_and_downloads() {
+    let rig = Rig::held("performer-offline-page", 0);
+    let comp = |number: usize| Song {
+        album: "Comp".into(),
+        album_id: "comp".into(),
+        artist_id: "various".into(),
+        album_artists: vec![Credit { id: "various".into(), name: "Various Artists".into(), ..Default::default() }],
+        ..guests(number)
+    };
+    let own = |number: usize| Song {
+        album_artists: vec![Credit { id: "acacia".into(), name: "Acacia".into(), ..Default::default() }],
+        ..song(number)
+    };
+    let (birch_a, birch_b) = (comp(14), comp(15));
+    crate::search::set_current(Some(crate::search::Index::new(crate::search::Library {
+        songs: vec![own(1), own(2), birch_a, birch_b.clone()],
+        ..Default::default()
+    })));
+    rig.ctl.downloads.borrow_mut().add(crate::downloads::Entry {
+        song: birch_b,
+        file: "tide15.flac".into(),
+        bytes: 5,
+        at: 1,
+    });
+    rig.ctl.set_offline_mode(true);
+    rig.ctl.navigate(Route::Artist("birch".into()));
+    rig.events.rest(&rig.ctl);
+    assert!(rig.ctl.page.borrow().local);
+    assert_eq!((rig.rows(), rig.view().get_can_play(), rig.view().get_title().as_str(), rig.view().get_meta().as_str()), (2, true, "Birch", "2 songs"));
+    rig.ctl.play_page(true);
+    let queue = || rig.ctl.playback.borrow().queue.iter().map(|song| song.id.clone()).collect::<Vec<_>>();
+    assert_eq!(queue(), ["s15"], "Play plays only the downloaded song offline");
+    // Guard: an artist who owns albums keeps their Albums shelf and no song rows, as before.
+    rig.ctl.navigate(Route::Artist("acacia".into()));
+    rig.events.rest(&rig.ctl);
+    assert!(rig.ctl.page.borrow().local);
+    assert_eq!((rig.rows(), rig.view().get_can_play(), rig.view().get_title().as_str()), (0, true, "Acacia"));
+    assert!(rig.ctl.page.borrow().shelves.iter().any(|shelf| shelf.title == "Albums"));
+}
+
+/// PERFORMER-OFFLINE (OL5). In Offline mode, right-click Play on a performer without an album, an
+/// artist with albums, or an album plays their downloaded songs from the library copy and downloads.
+#[test]
+fn right_click_play_on_an_artist_or_album_plays_downloaded_songs_while_offline() {
+    let rig = Rig::held("performer-offline-menu", 0);
+    let comp = |number: usize| Song {
+        album: "Comp".into(),
+        album_id: "comp".into(),
+        artist_id: "various".into(),
+        album_artists: vec![Credit { id: "various".into(), name: "Various Artists".into(), ..Default::default() }],
+        ..guests(number)
+    };
+    let (birch_a, birch_b) = (comp(14), comp(15));
+    let (acacia_a, acacia_b) = (song(1), song(2));
+    crate::search::set_current(Some(crate::search::Index::new(crate::search::Library {
+        songs: vec![acacia_a, acacia_b.clone(), birch_a, birch_b.clone()],
+        ..Default::default()
+    })));
+    rig.ctl.downloads.borrow_mut().add(crate::downloads::Entry {
+        song: birch_b,
+        file: "tide15.flac".into(),
+        bytes: 5,
+        at: 1,
+    });
+    rig.ctl.downloads.borrow_mut().add(crate::downloads::Entry {
+        song: acacia_b,
+        file: "tide02.flac".into(),
+        bytes: 5,
+        at: 1,
+    });
+    rig.ctl.set_offline_mode(true);
+    let said = || rig.ctl.ui.global::<ui::Toast>().get_text().to_string();
+    let queue = || rig.ctl.playback.borrow().queue.iter().map(|song| song.id.clone()).collect::<Vec<_>>();
+    let press = |kind: ui::CardKind, id: &str, title: &str| {
+        rig.ctl.toast("");
+        rig.ctl.open_card_menu(&ui::Card { kind, id: id.into(), title: title.into(), ..Default::default() }, 0., 0.);
+        rig.ctl.menu_activated("play");
+    };
+    // Performer without an album: plays the one downloaded song.
+    press(ui::CardKind::Artist, "birch", "Birch");
+    rig.until("birch played", || queue() == ["s15"] || !said().is_empty());
+    assert_eq!((queue(), said().as_str()), (vec!["s15".to_string()], ""));
+    // Artist with an album: plays their downloaded song.
+    press(ui::CardKind::Artist, "acacia", "Acacia");
+    rig.until("acacia played", || queue() == ["s2"] || !said().is_empty());
+    assert_eq!((queue(), said().as_str()), (vec!["s2".to_string()], ""));
+    // Album card: plays its downloaded song.
+    press(ui::CardKind::Album, "comp", "Comp");
+    rig.until("comp played", || queue() == ["s15"] || !said().is_empty());
+    assert_eq!((queue(), said().as_str()), (vec!["s15".to_string()], ""));
+    // Artist with nothing on this PC: still reports offline and leaves queue intact.
+    press(ui::CardKind::Artist, "cedar", "Cedar");
+    rig.until("cedar offline", || !said().is_empty());
+    assert_eq!(queue(), ["s15"]);
+}
+
+/// PERFORMER-OFFLINE (OL5). With the server away (not manual Offline mode), right-click Play on a
+/// performer falls back to local songs, notes the server is unreachable, and plays what is downloaded.
+#[test]
+fn right_click_play_on_a_performer_falls_back_to_downloads_when_server_is_away() {
+    let rig = Rig::held("performer-away-menu", 0);
+    let comp = |number: usize| Song {
+        album: "Comp".into(),
+        album_id: "comp".into(),
+        artist_id: "various".into(),
+        album_artists: vec![Credit { id: "various".into(), name: "Various Artists".into(), ..Default::default() }],
+        ..guests(number)
+    };
+    let (birch_a, birch_b) = (comp(14), comp(15));
+    crate::search::set_current(Some(crate::search::Index::new(crate::search::Library {
+        songs: vec![birch_a, birch_b.clone()],
+        ..Default::default()
+    })));
+    rig.ctl.downloads.borrow_mut().add(crate::downloads::Entry {
+        song: birch_b,
+        file: "tide15.flac".into(),
+        bytes: 5,
+        at: 1,
+    });
+    rig.shelf.lock().unwrap().drops = true;
+    let said = || rig.ctl.ui.global::<ui::Toast>().get_text().to_string();
+    let queue = || rig.ctl.playback.borrow().queue.iter().map(|song| song.id.clone()).collect::<Vec<_>>();
+    rig.ctl.toast("");
+    rig.ctl.open_card_menu(&ui::Card { kind: ui::CardKind::Artist, id: "birch".into(), title: "Birch".into(), ..Default::default() }, 0., 0.);
+    rig.ctl.menu_activated("play");
+    rig.until("birch played while server away", || queue() == ["s15"] || !said().is_empty());
+    assert_eq!((queue(), said().as_str()), (vec!["s15".to_string()], ""));
+    assert!(rig.ctl.unreachable.get(), "network failure noted the server is unreachable");
+}
