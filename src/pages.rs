@@ -1176,6 +1176,32 @@ fn local_artist_parts(index: Option<&crate::search::Index>, downloads: &[Song], 
     (songs, name, cover, card.is_some())
 }
 
+/// Songs credited to `id` from this PC's copy of the library and its downloads, with current likes.
+pub(crate) fn local_artist_songs(index: Option<&crate::search::Index>, downloads: &[Song], id: &str) -> Vec<Song> {
+    let (mut songs, ..) = local_artist_parts(index, downloads, id);
+    for song in &mut songs {
+        song.starred = crate::search::is_liked(song).then(|| song.starred.clone().unwrap_or_default());
+    }
+    songs
+}
+
+/// Songs of album `id` from this PC's copy of the library and its downloads, in disc/track order.
+pub(crate) fn local_album_songs(index: Option<&crate::search::Index>, downloads: &[Song], id: &str) -> Vec<Song> {
+    let pool = index.map(|i| i.library.songs.as_slice()).unwrap_or(&[]);
+    let mut seen = std::collections::HashSet::new();
+    let mut songs: Vec<Song> = pool
+        .iter()
+        .chain(downloads.iter())
+        .filter(|song| song.album_id == id && (song.id.is_empty() || seen.insert(song.id.clone())))
+        .cloned()
+        .collect();
+    songs.sort_by_key(|song| (song.disc_number, song.track, song.title.to_lowercase()));
+    for song in &mut songs {
+        song.starred = crate::search::is_liked(song).then(|| song.starred.clone().unwrap_or_default());
+    }
+    songs
+}
+
 fn artist_songs_with_downloads(client: &Client, id: &str, downloads: &[Song]) -> PageData {
     let (copy, index) = crate::search::numbered().unzip();
     let page = artist_songs_from(index.as_deref(), downloads, client, id);
@@ -1386,7 +1412,7 @@ pub(crate) fn load_waited(client: &Client, route: &Route, downloads: &[Song]) ->
 /// Builds an artist page from what this PC holds (library copy and downloads) when Offline
 /// mode is on or the server cannot be reached (C71 R2).
 fn artist_offline(index: Option<&crate::search::Index>, downloads: &[Song], id: &str) -> PageData {
-    let (songs, mut name, cover, has_card) = local_artist_parts(index, downloads, id);
+    let (mut songs, mut name, cover, has_card) = local_artist_parts(index, downloads, id);
     let albums = nexus_core::model::artist_albums(&songs, id);
     if name.is_empty() { name = "Artist".into(); }
     if !has_card && songs.is_empty() && albums.is_empty() {
@@ -1402,12 +1428,27 @@ fn artist_offline(index: Option<&crate::search::Index>, downloads: &[Song], id: 
     let (tracks_title, tracks_route, tracks_action) = if !songs.is_empty() {
         ("Songs".into(), format!("artist-songs:{id}"), "All songs".into())
     } else { Default::default() };
+    // A performer with no album of their own lists their songs on the page itself, as
+    // `artist_of_songs` does online; an artist with albums keeps their Albums shelf.
+    let (play, listed) = if albums.is_empty() && !songs.is_empty() {
+        for song in &mut songs {
+            song.starred = crate::search::is_liked(song).then(|| song.starred.clone().unwrap_or_default());
+        }
+        (PlaySource::Songs, songs)
+    } else {
+        (PlaySource::Albums(albums.iter().map(|a| a.id.clone()).collect()), Vec::new())
+    };
+    let can_play = !albums.is_empty() || !listed.is_empty();
+    let empty = if !can_play {
+        "Nothing by this artist is kept on this PC while offline.".into()
+    } else {
+        String::new()
+    };
     PageData {
         label: "Artist".into(), title: name.clone(), meta, cover, cover_round: true, local: true,
-        can_play: !albums.is_empty(), tracks_title, tracks_route, tracks_action,
+        can_play, tracks_title, tracks_route, tracks_action,
         show_album: true, show_cover: true, show_number: true, shelves,
-        empty: if albums.is_empty() && songs.is_empty() { "Nothing by this artist is kept on this PC while offline.".into() } else { String::new() },
-        context: name, play: PlaySource::Albums(albums.iter().map(|a| a.id.clone()).collect()), ..Default::default()
+        empty, context: name, play, songs: listed, ..Default::default()
     }
 }
 
