@@ -150,7 +150,7 @@ impl Shared {
             self.seen.lock().unwrap().broke.get(&row.row).copied().and_then(|times| count(times, BROKE_OFF_AGAIN.len()))
         };
         let (number, of) = match pair { Some((n, max)) => (Some(n), Some(max)), None => (None, None) };
-        let next_ms = (row.state == State::Asked && row.why != Some(Why::Unreachable) && row.next_ms > now).then_some(row.next_ms);
+        let next_ms = (row.state == State::Asked && row.next_ms > now).then_some(row.next_ms);
         (number.is_some() || next_ms.is_some()).then_some(Retry { number, of, next_ms })
     }
 
