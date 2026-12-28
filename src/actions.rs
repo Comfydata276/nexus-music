@@ -765,12 +765,12 @@ impl Controller {
                         }
                         match client.album(&id) {
                             Ok(album) => Ok(AlbumSongs::Found(album.songs)),
-                            Err(crate::subsonic::ApiError::Network(err)) => {
+                            Err(err @ (crate::subsonic::ApiError::Network(_) | crate::subsonic::ApiError::Gateway(_))) => {
                                 let local = crate::pages::local_album_songs(crate::search::current().as_deref(), &downloads, &id);
                                 if !local.is_empty() {
                                     return Ok(AlbumSongs::Local(local, client.busy_for().is_some()));
                                 }
-                                Err(crate::subsonic::ApiError::Network(err))
+                                Err(err)
                             }
                             Err(err) => Err(err),
                         }
@@ -798,7 +798,7 @@ impl Controller {
                     ctl.request(
                         move |client| match client.playlist(&id) {
                             Ok(playlist) => Ok(PlaylistSongs::Found(playlist.songs)),
-                            Err(err @ crate::subsonic::ApiError::Network(_)) if fallback => {
+                            Err(err @ (crate::subsonic::ApiError::Network(_) | crate::subsonic::ApiError::Gateway(_))) if fallback => {
                                 Ok(PlaylistSongs::Away(err, client.busy_for().is_some()))
                             }
                             Err(err) => Err(err),
@@ -861,12 +861,12 @@ impl Controller {
                                     .map(|page| ArtistSongs::Found(page.songs))
                                     .ok_or(crate::subsonic::ApiError::Server { code: 70, message });
                             }
-                            Err(crate::subsonic::ApiError::Network(err)) => {
+                            Err(err @ (crate::subsonic::ApiError::Network(_) | crate::subsonic::ApiError::Gateway(_))) => {
                                 let local = crate::pages::local_artist_songs(crate::search::current().as_deref(), &downloads, &id);
                                 if !local.is_empty() {
                                     return Ok(ArtistSongs::Local(local, client.busy_for().is_some()));
                                 }
-                                return Err(crate::subsonic::ApiError::Network(err));
+                                return Err(err);
                             }
                             answer => answer?,
                         };
@@ -874,12 +874,12 @@ impl Controller {
                         for album in artist.albums.iter().take(40) {
                             match client.album(&album.id) {
                                 Ok(album) => songs.extend(album.songs),
-                                Err(crate::subsonic::ApiError::Network(err)) => {
+                                Err(err @ (crate::subsonic::ApiError::Network(_) | crate::subsonic::ApiError::Gateway(_))) => {
                                     let local = crate::pages::local_artist_songs(crate::search::current().as_deref(), &downloads, &id);
                                     if !local.is_empty() {
                                         return Ok(ArtistSongs::Local(local, client.busy_for().is_some()));
                                     }
-                                    return Err(crate::subsonic::ApiError::Network(err));
+                                    return Err(err);
                                 }
                                 Err(err) => return Err(err),
                             }
