@@ -671,10 +671,18 @@ impl Controller {
 
     pub(crate) fn outside_menu_chosen(self: &Rc<Self>, id: &str, connection: u64, what: &What, page: Option<&Route>) {
         // The menu of a page drawn for another account asks for nothing.
-        let asks = self.asking.known.borrow().connection() == connection;
+        let now = self.asking.known.borrow().connection();
         match id {
-            "ask" if asks => self.ask_for(what.clone()),
-            "ask-album" if asks => if let What::Song(song) = what {
+            "ask" | "ask-album" if now != connection => {
+                if now == 0 {
+                    self.toast(crate::requests::status_text());
+                } else {
+                    self.toast(PAGE_OUT_OF_DATE);
+                    self.refresh_page();
+                }
+            }
+            "ask" => self.ask_for(what.clone()),
+            "ask-album" => if let What::Song(song) = what {
                 let album = self.asking.known.borrow().album_to_ask(song);
                 if let Some(album) = album { self.ask_for(album) }
             },
