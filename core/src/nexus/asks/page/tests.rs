@@ -1,5 +1,5 @@
 use super::*;
-use crate::nexus::asks::{Album, Held, HeldId, Look, Mbid, RowId, Song, Text, What};
+use crate::nexus::asks::{ALBUM_WAIT_MS, Album, Held, HeldId, Look, Mbid, Own, RowId, Song, Text, What};
 
 const DAY: u64 = 24 * 60 * 60 * 1000;
 
@@ -88,16 +88,69 @@ fn what_was_known_stays_with_the_words_for_why_it_may_be_old() {
 
 #[test]
 fn an_arrived_album_waits_for_library_refresh_before_play() {
+    struct AlbumCopy(u32);
+    impl Own for AlbumCopy {
+        fn song(&self, _: &str) -> Option<String> { None }
+        fn named(&self, _: &str, _: &str) -> Vec<String> { Vec::new() }
+        fn album(&self, _: &str) -> bool { self.0 > 0 }
+        fn album_songs(&self, _: &str) -> Option<u32> { Some(self.0) }
+    }
+
     let mbid = |n: u64| Mbid::new(&format!("a5000000-0000-4000-a000-{n:012}")).unwrap();
     let album = What::Album(Album {
         album_id: mbid(100), artist_id: mbid(1),
         title: Text::new("Cartography of Rain").unwrap(), artist: Text::new("Saffron Pylon").unwrap(),
     });
     let mut known = known(vec![Row { what: album.clone(), here: 4, of: 12, ..row(1, State::Coming) }]);
+    let pre = known.library_started();
     let next = look(&mut known);
-    known.took(next, vec![Row { what: album, here: 12, of: 12, ..row(1, State::Here) }], false, 1_000);
+    known.took(next, vec![Row { what: album.clone(), here: 12, of: 12, ..row(1, State::Here) }], false, 1_000);
     let page = known.page(DAY, false);
     let shown = &page.sections[0].rows[0];
     assert_eq!(shown.line, "Updating your library");
     assert!(!shown.here, "album Play is held until the post-arrival library refresh finishes");
+
+    // Pre-arrival refresh finishing does not release Play.
+    assert!(!known.library_read(pre, &AlbumCopy(4), 1_500));
+    assert!(!known.page(DAY, false).sections[0].rows[0].here);
+
+    // First post-arrival refresh still sees only 4 of 12 songs: keep holding and ask once more.
+    let first = known.library_started();
+    assert!(known.library_read(first, &AlbumCopy(4), 2_000));
+    assert_eq!(known.page(DAY, false).sections[0].rows[0].line, "Updating your library");
+    assert!(!known.page(DAY, false).sections[0].rows[0].here);
+
+    // Second post-arrival refresh has all 12 songs: Play is released.
+    let second = known.library_started();
+    assert!(!known.library_read(second, &AlbumCopy(12), 3_000));
+    let shown = &known.page(DAY, false).sections[0].rows[0];
+    assert_eq!((shown.line.as_str(), shown.here), ("In your library", true));
+
+    // Bounded wait 1: two post-arrival refreshes still short (11 of 12) ends the wait.
+    let mut short = self::known(vec![Row { what: album.clone(), here: 4, of: 12, ..row(2, State::Coming) }]);
+    let next = look(&mut short);
+    short.took(next, vec![Row { what: album.clone(), here: 12, of: 12, ..row(2, State::Here) }], false, 1_000);
+    let r1 = short.library_started();
+    assert!(short.library_read(r1, &AlbumCopy(11), 2_000));
+    let r2 = short.library_started();
+    assert!(!short.library_read(r2, &AlbumCopy(11), 3_000));
+    assert!(short.page(DAY, false).sections[0].rows[0].here, "wait ends after 2 post-arrival refreshes");
+
+    // Bounded wait 2: hard time limit (ALBUM_WAIT_MS) ends the wait even with no refresh.
+    let mut stalled = self::known(vec![Row { what: album.clone(), here: 4, of: 12, ..row(3, State::Coming) }]);
+    let next = look(&mut stalled);
+    stalled.took(next, vec![Row { what: album.clone(), here: 12, of: 12, ..row(3, State::Here) }], false, 1_000);
+    assert!(!stalled.expire_album_waits(1_000 + ALBUM_WAIT_MS - 1));
+    assert!(!stalled.page(DAY, false).sections[0].rows[0].here);
+    assert!(stalled.expire_album_waits(1_000 + ALBUM_WAIT_MS));
+    assert!(stalled.page(DAY, false).sections[0].rows[0].here, "wait ends at ALBUM_WAIT_MS");
+
+    // Unknown track total (of == 0): still held until post-arrival refresh completes, then released.
+    let mut unknown = self::known(vec![Row { what: album.clone(), here: 4, of: 0, ..row(4, State::Coming) }]);
+    let next = look(&mut unknown);
+    unknown.took(next, vec![Row { what: album, here: 0, of: 0, ..row(4, State::Here) }], false, 1_000);
+    assert!(!unknown.page(DAY, false).sections[0].rows[0].here);
+    let r = unknown.library_started();
+    assert!(!unknown.library_read(r, &AlbumCopy(4), 2_000));
+    assert!(unknown.page(DAY, false).sections[0].rows[0].here);
 }

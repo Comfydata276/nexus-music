@@ -8,6 +8,8 @@ pub const ARRIVED_LISTED: usize = 4;
 
 const NOTHING_ASKED: &str = "You haven't asked for any music yet. Search for something that isn't in your library.";
 const RETRYING: &str = "Requests can't be reached right now. Nexus Music will retry.";
+/// Shown on an arrived album row while waiting for the post-arrival library refresh.
+pub const UPDATING_LIBRARY: &str = "Updating your library";
 
 /// What the page shows. Nothing on it moves when it is drawn again but what has changed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -77,7 +79,15 @@ impl Known {
 
     fn shown<'a>(&self, row: &'a Row) -> Shown<'a> {
         let still = !self.changing(row.row);
-        Shown { row, line: row.line(), may_take_back: row.may_take_back && still, may_try_again: row.retryable() && still, may_decide: row.may_decide && still, here: row.state == State::Here }
+        let updating = row.state == State::Here && self.album_updating(row.row);
+        Shown {
+            row,
+            line: if updating { UPDATING_LIBRARY.to_owned() } else { row.line() },
+            may_take_back: row.may_take_back && still,
+            may_try_again: row.retryable() && still,
+            may_decide: row.may_decide && still,
+            here: row.state == State::Here && !updating,
+        }
     }
 }
 
