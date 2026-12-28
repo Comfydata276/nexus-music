@@ -162,6 +162,29 @@ fn a_mix_opened_before_the_first_copy_fills_when_it_comes() {
     assert_eq!((rig.rows(), rig.view().get_title().as_str()), (15, "Shanty mix"));
 }
 
+/// At a later start the queue is back before the library is. The page that has nothing yet does not
+/// say that the list is empty: the queue that came from it stays whole.
+#[test]
+fn a_queue_from_songs_stays_whole_when_songs_is_opened_before_the_copy() {
+    let rig = Rig::held("first-copy-queue", 13);
+    let songs = rig.shelf.lock().unwrap().songs.clone();
+    {
+        let mut playback = rig.ctl.playback.borrow_mut();
+        playback.source = Route::Songs.cache_key();
+        playback.source_list = songs.iter().map(|song| song.id.clone()).collect();
+        playback.origins = (0..songs.len()).map(Some).collect();
+        playback.order = (0..songs.len()).collect();
+        playback.cursor = 0;
+        playback.queue = songs;
+    }
+    let queued = || rig.ctl.playback.borrow().order.len();
+    rig.ctl.load_library();
+    rig.opens_waiting(Route::Songs, "Songs");
+    assert_eq!(queued(), 13, "while there is no copy");
+    rig.lets_go();
+    assert_eq!((rig.rows(), queued()), (13, 13));
+}
+
 /// The page was made just before the copy came, and gets to the window just after it.
 #[test]
 fn a_page_made_before_the_copy_and_drawn_after_it_fills() {

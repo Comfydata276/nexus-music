@@ -3817,7 +3817,8 @@ impl Controller {
                     }
                     ctl.remember(&key, Instant::now(), page.clone());
                     ctl.observe_playlist(&page);
-                    ctl.source_list_now(&key, &page.songs);
+                    // (With no copy of the library yet, it says nothing of the list a queue came from.)
+                    if !page.waits.is_some_and(Waits::without_a_copy) { ctl.source_list_now(&key, &page.songs); }
                     if ctl.nav.borrow().generation == generation {
                         ctl.apply_page(page, scroll);
                     }
@@ -3888,7 +3889,7 @@ impl Controller {
                     ctl.remember(&key, Instant::now(), whole.clone());
                 }
                 ctl.observe_playlist(&whole);
-                ctl.source_list_now(&key, &whole.songs);
+                if !whole.waits.is_some_and(Waits::without_a_copy) { ctl.source_list_now(&key, &whole.songs); }
                 if current && on_screen(ctl) {
                     ctl.apply_if_changed(whole);
                 }
