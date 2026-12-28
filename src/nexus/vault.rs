@@ -50,7 +50,7 @@ pub enum Trouble {
 
 /// What is kept under `name`: there (its text), not there, or why it could not be read.
 pub fn read(paths: &Paths, name: &str) -> Result<Option<Zeroizing<String>>, Trouble> {
-    let Some(head) = raw::get(paths, name).map_err(|()| Trouble::Unreachable)? else { return Ok(None) };
+    let Some(head) = ask(paths, name).map_err(|()| Trouble::Unreachable)? else { return Ok(None) };
     let head = Zeroizing::new(head);
     // Every length the store hands back is checked before it is used (W7c item 13).
     if head.len() > BLOB_MAX {
@@ -63,7 +63,7 @@ pub fn read(paths: &Paths, name: &str) -> Result<Option<Zeroizing<String>>, Trou
     let parts = Parts::read(rest.strip_prefix(PARTS).ok_or(Trouble::Garbled)?)?;
     let mut bytes = Zeroizing::new(Vec::with_capacity(parts.len));
     for index in 0..parts.count {
-        match raw::get(paths, &part_name(name, &parts.generation, index)) {
+        match ask(paths, &part_name(name, &parts.generation, index)) {
             Ok(Some(part)) if part.len() <= BLOB_MAX && bytes.len() + part.len() <= parts.len => bytes.extend_from_slice(&Zeroizing::new(part)),
             Ok(Some(part)) => {
                 drop(Zeroizing::new(part));
@@ -145,7 +145,7 @@ pub fn sweep(paths: &Paths, names: &[&str]) {
 
 fn sweep_name(paths: &Paths, name: &str) {
     let Ok(all) = raw::names(paths) else { return };
-    let current = match raw::get(paths, name) {
+    let current = match ask(paths, name) {
         Ok(None) => None,
         Ok(Some(head)) => match Zeroizing::new(head).strip_prefix(MARK).and_then(|rest| rest.strip_prefix(PARTS)).map(Parts::read) {
             Some(Ok(parts)) => Some(parts.generation),
@@ -165,8 +165,13 @@ fn sweep_name(paths: &Paths, name: &str) {
 }
 
 fn generation_of(paths: &Paths, name: &str) -> Option<String> {
-    let head = Zeroizing::new(raw::get(paths, name).ok()??);
+    let head = Zeroizing::new(ask(paths, name).ok()??);
     Parts::read(head.strip_prefix(MARK)?.strip_prefix(PARTS)?).ok().map(|parts| parts.generation)
+}
+
+/// What the store says is kept under `name` (a test may have it say "not there" once).
+fn ask(paths: &Paths, name: &str) -> Result<Option<Vec<u8>>, ()> {
+    if tests_miss(name) { Ok(None) } else { raw::get(paths, name) }
 }
 
 fn remove_parts(paths: &Paths, name: &str, generation: &str, count: usize) {
@@ -418,6 +423,37 @@ pub fn fail_writes(prefix: Option<&str>) {
 }
 
 #[cfg(test)]
+thread_local! {
+    static MISS: std::cell::RefCell<Option<(String, usize)>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn tests_miss(name: &str) -> bool {
+    MISS.with(|miss| {
+        let mut miss = miss.borrow_mut();
+        let Some((_, left)) = miss.as_mut().filter(|(missed, _)| missed == name) else { return false };
+        *left -= 1;
+        let now = *left == 0;
+        if now {
+            *miss = None;
+        }
+        now
+    })
+}
+
+#[cfg(not(test))]
+fn tests_miss(_: &str) -> bool {
+    false
+}
+
+/// On this thread, the `nth` time from now (from 1) that the store is asked for exactly
+/// `name`, it says "not there", once, whatever is there.
+#[cfg(test)]
+pub fn miss_once(name: Option<(&str, usize)>) {
+    MISS.with(|miss| *miss.borrow_mut() = name.map(|(name, nth)| (name.to_string(), nth)));
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -569,5 +605,91 @@ mod tests {
         sweep(&paths, &["t3-sign-in"]);
         assert!(raw::get(&paths, "t3-sign-in~00000000000000aa~0").unwrap().is_none());
         assert_eq!(read(&paths, "t3-sign-in").unwrap().as_deref().map(String::as_str), Some(before.as_str()));
+    }
+
+    /// VAULT-RED: Windows' store said "not there" of what the same thread had just written.
+    /// Whichever time a write asks for its head and is told so, what it wrote is there after
+    /// it, whole, and the next start leaves nothing else.
+    #[test]
+    fn a_wrong_not_there_during_a_write_costs_nothing_of_what_it_wrote() {
+        let (_dir, paths) = paths();
+        let (before, after) = ("b".repeat(2 * BLOB_MAX), "a".repeat(3 * BLOB_MAX));
+        for nth in 1..=3 {
+            assert!(forget(&paths, "t4-sign-in"));
+            for (value, parts) in [(&before, 2), (&after, 3)] {
+                miss_once(Some(("t4-sign-in", nth)));
+                assert!(write(&paths, "t4-sign-in", value), "asked {nth}, {parts} parts");
+                miss_once(None);
+                let kept = read(&paths, "t4-sign-in").map(|kept| kept.map(|text| text.to_string()));
+                assert!(kept.as_ref() == Ok(&Some(value.clone())), "asked {nth}, {parts} parts: {:?}", kept.map(|kept| kept.map(|text| text.len())));
+                sweep(&paths, &["t4-sign-in"]);
+                assert_eq!(mine(&paths, "t4-").len(), 1 + parts, "asked {nth}: the head and its own parts, no others");
+            }
+        }
+        assert!(forget(&paths, "t4-sign-in"));
+    }
+
+    /// The same at a start: one wrong "not there", or a head that does not read, deletes no
+    /// part. Parts with no head by both of the store's answers (its listing and the ask) go.
+    #[test]
+    fn a_start_told_wrongly_that_there_is_no_head_keeps_its_parts() {
+        let (_dir, paths) = paths();
+        let kept = "k".repeat(2 * BLOB_MAX);
+        assert!(write(&paths, "t5-sign-in", &kept));
+        miss_once(Some(("t5-sign-in", 1)));
+        sweep(&paths, &["t5-sign-in"]);
+        miss_once(None);
+        assert_eq!(mine(&paths, "t5-").len(), 3);
+        assert_eq!(read(&paths, "t5-sign-in").unwrap().as_deref().map(String::as_str), Some(kept.as_str()));
+        // Bytes that are no head of this module's say nothing of whose the parts are.
+        assert!(raw::put(&paths, "t5-sign-in", b"not a head"));
+        sweep(&paths, &["t5-sign-in"]);
+        assert_eq!(mine(&paths, "t5-").len(), 3);
+        // A first write cut short before its head.
+        assert!(raw::delete(&paths, "t5-sign-in"));
+        sweep(&paths, &["t5-sign-in"]);
+        assert!(mine(&paths, "t5-").is_empty());
+    }
+
+    /// What is forgotten is gone with all its parts, whatever the store says of the head, and
+    /// with the parts of a write cut short before.
+    #[test]
+    fn a_forget_leaves_no_part_whatever_the_store_says_of_the_head() {
+        let (_dir, paths) = paths();
+        for nth in 1..=2 {
+            assert!(write(&paths, "t6-sign-in", &"f".repeat(2 * BLOB_MAX)));
+            assert!(raw::put(&paths, "t6-sign-in~00000000000000aa~0", b"stray"));
+            miss_once(Some(("t6-sign-in", nth)));
+            assert!(forget(&paths, "t6-sign-in"));
+            miss_once(None);
+            assert!(mine(&paths, "t6-").is_empty(), "asked {nth}");
+        }
+    }
+
+    /// The form 1.0.0 to 1.0.2 wrote, byte for byte: read by this build, and still the one it
+    /// writes, so that either reads what the other kept.
+    #[test]
+    fn the_form_is_the_one_1_0_2_reads_and_writes() {
+        const SHA: &str = "ec26e22c9ceaeb5823043efb0fc1aaafa5dadcff205a5f3e5666fa06a772c8f2";
+        let (_dir, paths) = paths();
+        let value = "b".repeat(2 * BLOB_MAX);
+        for index in 0..2 {
+            assert!(raw::put(&paths, &format!("t7-sign-in~00112233445566ff~{index}"), "b".repeat(2560).as_bytes()));
+        }
+        assert!(raw::put(&paths, "t7-sign-in", format!("nexus-kept-1\nP\n00112233445566ff\n2\n5120\n{SHA}").as_bytes()));
+        sweep(&paths, &["t7-sign-in"]);
+        assert_eq!(read(&paths, "t7-sign-in").unwrap().as_deref().map(String::as_str), Some(value.as_str()));
+        // Written over: the parts before are gone, and what is there is in the same form.
+        assert!(write(&paths, "t7-sign-in", &value));
+        let head = String::from_utf8(raw::get(&paths, "t7-sign-in").unwrap().unwrap()).unwrap();
+        let generation = head.split('\n').nth(2).unwrap().to_string();
+        assert_ne!(generation, "00112233445566ff");
+        assert_eq!(head, format!("nexus-kept-1\nP\n{generation}\n2\n5120\n{SHA}"));
+        let mut names = mine(&paths, "t7-");
+        names.sort();
+        assert_eq!(names, ["t7-sign-in".to_string(), format!("t7-sign-in~{generation}~0"), format!("t7-sign-in~{generation}~1")]);
+        assert!(write(&paths, "t7-sign-in", "short"));
+        assert_eq!(raw::get(&paths, "t7-sign-in").unwrap().unwrap(), b"nexus-kept-1\nW\nshort");
+        assert!(forget(&paths, "t7-sign-in"));
     }
 }
