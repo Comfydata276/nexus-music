@@ -2948,7 +2948,7 @@ impl Controller {
                         ctl.draw_requests();
                         ctl.redraw_suggested();
                         crate::listening::candidates_changed(ctl);
-                        ctl.look_for_search_finds();
+                        ctl.look_for_search_finds(false);
                         ctl.fill_from_library();
                     });
                 }
@@ -3008,7 +3008,7 @@ impl Controller {
                 ctl.downloads_after_library(current, &waited);
                 ctl.look_for_arrived_albums();
                 ctl.look_for_arrived_songs();
-                ctl.look_for_search_finds();
+                ctl.look_for_search_finds(false);
                 let lost = ctl.lost_meanwhile.take();
                 if let Some(id) = lost { ctl.library_lost(&id); }
                 let rerun_for_arrival = ctl.arrival_refresh_needed.replace(false);
@@ -3191,17 +3191,21 @@ impl Controller {
     }
 
     /// OL1 / LW4: whenever another copy of the library is in place, looks the open search's words
-    /// up again in this PC's copy (whether something came or went), once per copy. What was found
-    /// beyond the library, the scroll and the selection stay when nothing in the library differs.
-    fn look_for_search_finds(self: &Rc<Self>) {
+    /// up again in this PC's copy (once per copy) if the page had no copy yet, listed no library
+    /// finds, had a listed find go away, or the person explicitly pressed Enter on the same words.
+    /// A background refresh does not move live finds already on screen under the person's hand.
+    fn look_for_search_finds(self: &Rc<Self>, explicit: bool) {
         let Some(Route::Search(query)) = self.current_route() else { return };
         if self.client().is_none() { return; }
         let Some((number, index)) = crate::search::numbered() else { return };
         let in_flight = self.search_looking.borrow().as_ref()
             .filter(|(q, _)| q == &query)
             .map(|(_, n)| *n);
-        let copy = self.search_whole.borrow().as_ref()
-            .and_then(|page| page.search_copy.look_again(&query, &page.context, Some(number), in_flight));
+        let copy = self.search_whole.borrow().as_ref().and_then(|page| {
+            let no_finds = pages::has_no_library_finds(page);
+            let gone = !no_finds && pages::a_find_has_gone(page, &index);
+            page.search_copy.look_again(&query, &page.context, Some(number), in_flight, no_finds, gone, explicit)
+        });
         let Some(copy) = copy else { return };
         self.search_looking.replace(Some((query.clone(), copy)));
         let route = Route::Search(query.clone());
@@ -3956,7 +3960,7 @@ impl Controller {
                 if age < FRESH_FOR {
                     self.look_for_arrived_albums();
                     self.look_for_arrived_songs();
-                    self.look_for_search_finds();
+                    self.look_for_search_finds(false);
                     self.fill_from_library();
                     self.read_album_again();
                     return;
@@ -4167,7 +4171,7 @@ impl Controller {
                     searches.finished(&key, generation);
                 }
                 // (It was put under what the library had when the search began.)
-                ctl.look_for_search_finds();
+                ctl.look_for_search_finds(false);
                 // (The copy may have come while the page was made.)
                 ctl.fill_from_library();
             });
@@ -5774,7 +5778,7 @@ impl Controller {
                     if matches!(ctl.current_route(), Some(Route::Search(ref current)) if *current == query) {
                         // Navigation to the current route is a no-op; look in the copy if a newer one is here.
                         ctl.resubmit_lyrics(&query);
-                        ctl.look_for_search_finds();
+                        ctl.look_for_search_finds(true);
                         if let Some(data) = ctl.search_whole.borrow().as_ref() {
                             note_search_results(crate::journal::search_ticket(&query), data);
                         }
