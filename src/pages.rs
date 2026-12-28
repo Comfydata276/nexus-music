@@ -2051,8 +2051,11 @@ mod tests {
         // Nobody credited by that id, or another answer than "can't find": what the server said.
         assert!(matches!(artist(&client, "dogwood"), Err(ApiError::Server { code: 70, .. })));
         assert!(matches!(artist(&client, "refused"), Err(ApiError::Server { code: 0, .. })));
+        // Without a copy of the library nobody can say that: the page waits for one.
         crate::search::set_current(None);
-        assert!(matches!(artist(&client, "acacia"), Err(ApiError::Server { code: 70, .. })));
+        let page = artist(&client, "acacia").expect("a page that waits");
+        assert!(page.waits.is_some_and(Waits::without_a_copy) && !page.can_play && !page.local && page.songs.is_empty());
+        assert!(artist_extras_with(&client, "acacia", &page, false, &mut |_| {}).is_none(), "there is nothing to add to yet");
     }
 
     #[test]
