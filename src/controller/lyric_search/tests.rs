@@ -689,7 +689,7 @@ fn an_open_lyrics_page_asks_again_by_itself_a_few_times() {
 }
 
 /// The server may look elsewhere for a song that has no lyrics, for seconds. However many queues
-/// are begun meanwhile, a page is asked for at once; and the newest queue's lyrics come next.
+/// are begun meanwhile, a page is asked for at once; and only the newest queue's lyrics come next.
 #[test]
 fn lyrics_fetched_ahead_never_hold_up_a_page() {
     use crate::subsonic::fake;
@@ -734,17 +734,190 @@ fn lyrics_fetched_ahead_never_hold_up_a_page() {
     let in_time = drawn.load(Ordering::Acquire);
     // (Let go before anything is asserted, so that no worker is left waiting.)
     let mut order = Vec::new();
-    for _ in 0..11 {
+    for _ in 0..2 {
         let_go.send(()).unwrap();
         order.push(next());
     }
+    let_go.send(()).unwrap();
     drop(let_go);
     events.rest(&ctl);
+    while let Ok(id) = asks.try_recv() { order.push(id); }
     assert!(in_time, "the page waited for the lyrics");
-    assert_eq!(order[..4], ["q0s1", "q5s0", "q5s1", "q4s0"]);
+    assert_eq!(order, ["q5s0", "q5s1"]);
     events.finish();
     ctl.release_test_window();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Songs an old prefetch never got to — because another queue took over, or because Offline mode
+/// went on — are not lost for the rest of the session: they are asked when their queue comes
+/// back or the app goes back online.
+#[test]
+fn a_superseded_or_offline_lyrics_prefetch_leaves_unasked_songs_to_be_asked_later() {
+    use crate::subsonic::fake;
+    let events = test_loop::take();
+    let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-lyrics-again")));
+    let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+    let hold = Arc::new(AtomicBool::new(true));
+    let holding = Arc::clone(&hold);
+    let (let_go, held) = std::sync::mpsc::channel::<()>();
+    let held = std::sync::Mutex::new(held);
+    let (asked, asks) = std::sync::mpsc::channel::<String>();
+    let asked = std::sync::Mutex::new(asked);
+    let address = fake::server(move |path, _, stream| {
+        if path.contains("getLyricsBySongId") {
+            let id = path.split(['?', '&']).find_map(|part| part.strip_prefix("id=")).unwrap_or_default().to_string();
+            let _ = asked.lock().unwrap().send(id);
+            if holding.load(Ordering::Acquire) {
+                let _ = held.lock().unwrap().recv();
+            }
+            return fake::ok(stream, r#""lyricsList":{}"#);
+        }
+        fake::ok(stream, "");
+    });
+    ctl.set_test_client(crate::subsonic::Client::new(&address, "walker", "made-up"));
+    let queue = |ids: &[&str]| {
+        {
+            let mut pb = ctl.playback.borrow_mut();
+            pb.queue = ids.iter().map(|id| song(id)).collect();
+            pb.order = (0..ids.len()).collect();
+            pb.cursor = 0;
+        }
+        ctl.fetch_lyrics_ahead();
+    };
+    let next = || asks.recv_timeout(Duration::from_secs(10)).expect("asked for");
+    let drain = || {
+        let mut got = Vec::new();
+        while let Ok(id) = asks.try_recv() { got.push(id); }
+        got
+    };
+
+    queue(&["q0s0", "q0s1", "q0s2"]);
+    assert_eq!(next(), "q0s0");
+    queue(&["q1s0", "q1s1"]);
+    hold.store(false, Ordering::Release);
+    let_go.send(()).unwrap();
+    events.rest(&ctl);
+    let first_switch = drain();
+
+    queue(&["q0s0", "q0s1", "q0s2"]);
+    events.rest(&ctl);
+    let back_to_first = drain();
+
+    hold.store(true, Ordering::Release);
+    queue(&["q2s0", "q2s1"]);
+    assert_eq!(next(), "q2s0");
+    ctl.set_offline_mode(true);
+    hold.store(false, Ordering::Release);
+    let_go.send(()).unwrap();
+    events.rest(&ctl);
+    let while_offline = drain();
+    ctl.set_offline_mode(false);
+    ctl.fetch_lyrics_ahead();
+    events.rest(&ctl);
+    let back_online = drain();
+
+    drop(let_go);
+    crate::search::set_current(None);
+    events.finish();
+    ctl.release_test_window();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(first_switch, ["q1s0", "q1s1"]);
+    assert_eq!(back_to_first, ["q0s1", "q0s2"]);
+    assert_eq!(while_offline, Vec::<String>::new());
+    assert_eq!(back_online, ["q2s1"]);
+}
+
+/// Moving on by one in the same queue — even while a song is already in flight — asks every
+/// upcoming song once each (none skipped, none asked twice). Jumping further ahead asks the new
+/// place next and leaves skipped songs to be asked if the listener goes back.
+#[test]
+fn moving_on_in_the_same_queue_asks_each_upcoming_song_once() {
+    use crate::subsonic::fake;
+    let events = test_loop::take();
+    let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-lyrics-move")));
+    let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+    let hold = Arc::new(AtomicBool::new(true));
+    let holding = Arc::clone(&hold);
+    let (let_go, held) = std::sync::mpsc::channel::<()>();
+    let held = std::sync::Mutex::new(held);
+    let (asked, asks) = std::sync::mpsc::channel::<String>();
+    let asked = std::sync::Mutex::new(asked);
+    let address = fake::server(move |path, _, stream| {
+        if path.contains("getLyricsBySongId") {
+            let id = path.split(['?', '&']).find_map(|part| part.strip_prefix("id=")).unwrap_or_default().to_string();
+            let _ = asked.lock().unwrap().send(id);
+            if holding.load(Ordering::Acquire) {
+                let _ = held.lock().unwrap().recv();
+            }
+            return fake::ok(stream, r#""lyricsList":{}"#);
+        }
+        fake::ok(stream, "");
+    });
+    ctl.set_test_client(crate::subsonic::Client::new(&address, "walker", "made-up"));
+    let load = |ids: &[&str], cursor: usize| {
+        {
+            let mut pb = ctl.playback.borrow_mut();
+            pb.queue = ids.iter().map(|id| song(id)).collect();
+            pb.order = (0..ids.len()).collect();
+            pb.cursor = cursor;
+        }
+        ctl.fetch_lyrics_ahead();
+    };
+    let next = || asks.recv_timeout(Duration::from_secs(10)).expect("asked for");
+    let drain = || {
+        let mut got = Vec::new();
+        while let Ok(id) = asks.try_recv() { got.push(id); }
+        got
+    };
+
+    let songs = ["s0", "s1", "s2", "s3", "s4", "s5", "s6"];
+    load(&songs, 0);
+    assert_eq!(next(), "s0");
+    {
+        ctl.playback.borrow_mut().cursor = 1;
+        ctl.fetch_lyrics_ahead();
+    }
+    let_go.send(()).unwrap();
+    assert_eq!(next(), "s1");
+    {
+        ctl.playback.borrow_mut().cursor = 2;
+        ctl.fetch_lyrics_ahead();
+    }
+    hold.store(false, Ordering::Release);
+    let_go.send(()).unwrap();
+    events.rest(&ctl);
+    let mut moved = vec!["s0".to_string(), "s1".to_string()];
+    moved.extend(drain());
+
+    let jumped = ["t0", "t1", "t2", "t3", "t4", "t5", "t6"];
+    hold.store(true, Ordering::Release);
+    load(&jumped, 0);
+    assert_eq!(next(), "t0");
+    {
+        ctl.playback.borrow_mut().cursor = 5;
+        ctl.fetch_lyrics_ahead();
+    }
+    hold.store(false, Ordering::Release);
+    let_go.send(()).unwrap();
+    events.rest(&ctl);
+    let after_jump = drain();
+    {
+        ctl.playback.borrow_mut().cursor = 1;
+        ctl.fetch_lyrics_ahead();
+    }
+    events.rest(&ctl);
+    let after_return = drain();
+
+    drop(let_go);
+    events.finish();
+    ctl.release_test_window();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(moved, songs);
+    assert_eq!(after_jump, ["t5", "t6"]);
+    assert_eq!(after_return, ["t1", "t2", "t3", "t4"]);
 }
 
 /// Aurral says "ok", and none, of a song without lyrics; and just the same of one that has left the
