@@ -67,19 +67,46 @@ impl wire::Message for Asks {
     const MAX_BYTES: usize = super::account::SMALL_REQUEST_MAX_BYTES;
 }
 
+/// What the server knows of a request it is trying again by itself, for the admin's page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Retry {
+    /// Which automatic try this is (1-based). None when only the next time is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub number: Option<u8>,
+    /// How many automatic tries there are in all. Present whenever `number` is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub of: Option<u8>,
+    /// When the next try is due, in Unix milliseconds, while the row is waiting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_ms: Option<u64>,
+}
+
 /// A row, and whose it is. The person sees neither of the other's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Asked {
     pub account: AccountId,
     pub name: Name,
     pub row: Row,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry: Option<Retry>,
 }
 
 impl wire::Value for Asked {
     fn read(raw: &RawValue) -> Result<Self, BadMessage> {
         let fields = Fields::read(raw)?;
         let row = plain_json(fields.0.get("row").ok_or(BadMessage::Form)?.get())?;
-        Ok(Self { account: fields.get("account")?, name: fields.get("name")?, row })
+        let retry = match fields.0.get("retry") {
+            Some(raw) if raw.get() != "null" => {
+                let retry: Retry = plain_json(raw.get())?;
+                if retry.number.is_none() && retry.next_ms.is_none() { return Err(BadMessage::Form); }
+                if retry.number.is_some() != retry.of.is_some() { return Err(BadMessage::Form); }
+                if let (Some(number), Some(of)) = (retry.number, retry.of) && (number == 0 || number > of) { return Err(BadMessage::Form); }
+                if retry.next_ms == Some(0) { return Err(BadMessage::Form); }
+                Some(retry)
+            }
+            _ => None,
+        };
+        Ok(Self { account: fields.get("account")?, name: fields.get("name")?, row, retry })
     }
 }
 
@@ -145,6 +172,7 @@ mod tests {
                 row: number(row), what: What::Album(album), picture: None, asked_ms: 1_800_000_000_000, arrived_ms: None, state: State::Part, why: Some(Why::NotFound),
                 here: 3, of: 12, percent: None, held: Vec::new(), may_decide: false, may_take_back: false, may_try_again: true,
             },
+            retry: None,
         }
     }
 
@@ -159,8 +187,19 @@ mod tests {
             let sent = Asks { head: RequestHead { speaks: SPEAKS, restore: 3 }, call };
             assert_eq!(read::<Asks>(encode(&sent).unwrap().bytes()).unwrap(), sent);
         }
-        for answer in [Answer::List { rows: vec![asked(9), asked(8)], more: true }, Answer::Row(Box::new(asked(3))), Answer::Not(Refusal::NotNow),
-            Answer::Sources(Sources { lossy: true, youtube: false })] {
+        for answer in [
+            Answer::List {
+                rows: vec![
+                    Asked { retry: Some(Retry { number: Some(2), of: Some(3), next_ms: Some(1_800_000_600_000) }), ..asked(9) },
+                    Asked { retry: Some(Retry { number: Some(1), of: Some(3), next_ms: None }), ..asked(8) },
+                    Asked { retry: Some(Retry { number: None, of: None, next_ms: Some(1_800_000_120_000) }), ..asked(7) },
+                    asked(6),
+                ],
+                more: true,
+            },
+            Answer::Row(Box::new(asked(3))), Answer::Not(Refusal::NotNow),
+            Answer::Sources(Sources { lossy: true, youtube: false }),
+        ] {
             let body = encode(&Reply::Done(answer)).unwrap();
             let again = super::super::read_reply::<Answer>(200, body.bytes()).unwrap();
             assert_eq!(encode(&again).unwrap().bytes(), body.bytes());
@@ -168,9 +207,21 @@ mod tests {
     }
 
     #[test]
+    fn a_malformed_retry_on_an_asked_row_is_refused() {
+        let base = encode(&Reply::Done(Answer::Row(Box::new(asked(3))))).unwrap();
+        let text = std::str::from_utf8(base.bytes()).unwrap();
+        let with = |retry: &str| text.replacen(r#""account":4,"#, &format!(r#""retry":{retry},"account":4,"#), 1);
+        assert!(super::super::read_reply::<Answer>(200, with(r#"{"number":1,"of":3}"#).as_bytes()).is_ok());
+        for bad in ["{}", r#"{"number":1}"#, r#"{"of":3}"#, r#"{"number":0,"of":3}"#, r#"{"number":4,"of":3}"#, r#"{"next_ms":0}"#] {
+            assert!(super::super::read_reply::<Answer>(200, with(bad).as_bytes()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn a_full_page_fits_its_answer() {
         let rows = (1..=PAGE_ROWS as u64).rev().map(|row| {
             let mut asked = asked(row);
+            asked.retry = Some(Retry { number: Some(3), of: Some(3), next_ms: Some(1_800_000_600_000) });
             let What::Album(album) = &mut asked.row.what else { unreachable!() };
             album.title = Text::new(&"\u{1f3b5}".repeat(200)).unwrap();
             album.artist = album.title.clone();

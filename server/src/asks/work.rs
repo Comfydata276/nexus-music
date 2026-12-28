@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use nexus_core::nexus::admin::asks::Retry;
 use nexus_core::nexus::asks::{Mbid, Refusal, RowId, State, What, Why};
 use nexus_core::nexus::kept::Account;
 use nexus_core::nexus::music::{OwnLogin, SealingKey, own_login};
@@ -137,6 +138,20 @@ impl Shared {
         let mut seen = self.seen.lock().unwrap();
         seen.broke.remove(&row);
         seen.begun.remove(&row);
+    }
+
+    /// What this server knows of a row it is trying again by itself, for the admin's page.
+    pub(super) fn retry_of(&self, row: &Kept) -> Option<Retry> {
+        if !row.state.open() || row.state == State::NotOut { return None; }
+        let count = |n: usize, max: usize| (n > 0 && n <= max).then_some((n as u8, max as u8));
+        let pair = if row.state == State::Asked && row.why != Some(Why::Interrupted) {
+            count(row.tries as usize, AGAIN_AFTER.len())
+        } else {
+            self.seen.lock().unwrap().broke.get(&row.row).copied().and_then(|times| count(times, BROKE_OFF_AGAIN.len()))
+        };
+        let (number, of) = match pair { Some((n, max)) => (Some(n), Some(max)), None => (None, None) };
+        let next_ms = (row.state == State::Asked && row.next_ms > 0).then_some(row.next_ms);
+        (number.is_some() || next_ms.is_some()).then_some(Retry { number, of, next_ms })
     }
 
     /// When a row that a look found so is to be tried again by itself, if it is. Only one that was
