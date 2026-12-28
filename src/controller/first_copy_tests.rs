@@ -914,22 +914,23 @@ fn right_click_play_on_an_artist_or_album_plays_downloaded_songs_while_offline()
         rig.ctl.open_card_menu(&ui::Card { kind, id: id.into(), title: title.into(), ..Default::default() }, 0., 0.);
         rig.ctl.menu_activated("play");
     };
+    let offline = "Can't reach the server. Offline mode is on.";
     // Performer without an album: plays the one downloaded song.
     press(ui::CardKind::Artist, "birch", "Birch");
-    rig.until("birch played", || queue() == ["s15"] || !said().is_empty());
-    assert_eq!((queue(), said().as_str()), (vec!["s15".to_string()], ""));
+    rig.until("birch played", || queue() == ["s15"] || said() == offline);
+    assert_eq!(queue(), ["s15"], "{}", said());
     // Artist with an album: plays their downloaded song.
     press(ui::CardKind::Artist, "acacia", "Acacia");
-    rig.until("acacia played", || queue() == ["s2"] || !said().is_empty());
-    assert_eq!((queue(), said().as_str()), (vec!["s2".to_string()], ""));
+    rig.until("acacia played", || queue() == ["s2"] || said() == offline);
+    assert_eq!(queue(), ["s2"], "{}", said());
     // Album card: plays its downloaded song.
     press(ui::CardKind::Album, "comp", "Comp");
-    rig.until("comp played", || queue() == ["s15"] || !said().is_empty());
-    assert_eq!((queue(), said().as_str()), (vec!["s15".to_string()], ""));
+    rig.until("comp played", || queue() == ["s15"] || said() == offline);
+    assert_eq!(queue(), ["s15"], "{}", said());
     // Artist with nothing on this PC: still reports offline and leaves queue intact.
     press(ui::CardKind::Artist, "cedar", "Cedar");
-    rig.until("cedar offline", || !said().is_empty());
-    assert_eq!(queue(), ["s15"]);
+    rig.until("cedar offline", || said() == offline);
+    assert_eq!((said().as_str(), queue()), (offline, vec!["s15".to_string()]));
 }
 
 /// PERFORMER-OFFLINE (OL5). With the server away (not manual Offline mode), right-click Play on a
@@ -961,7 +962,7 @@ fn right_click_play_on_a_performer_falls_back_to_downloads_when_server_is_away()
     rig.ctl.toast("");
     rig.ctl.open_card_menu(&ui::Card { kind: ui::CardKind::Artist, id: "birch".into(), title: "Birch".into(), ..Default::default() }, 0., 0.);
     rig.ctl.menu_activated("play");
-    rig.until("birch played while server away", || queue() == ["s15"] || !said().is_empty());
-    assert_eq!((queue(), said().as_str()), (vec!["s15".to_string()], ""));
+    rig.until("birch played while server away", || queue() == ["s15"] || said().starts_with("Can't reach the server."));
+    assert_eq!(queue(), ["s15"], "{}", said());
     assert!(rig.ctl.unreachable.get(), "network failure noted the server is unreachable");
 }
