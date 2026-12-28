@@ -1131,9 +1131,8 @@ fn all_songs() -> PageData {
     let (copy, index) = crate::search::numbered().unzip();
     let songs = index.map(|index| index.library.songs.clone()).unwrap_or_default();
     let mut songs = crate::ids::one_of_each(songs, |song| &song.id);
-    // The server's dates are text that sorts as time does; the title settles ties (a whole
-    // album arrives at once).
-    songs.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| a.album.cmp(&b.album)).then_with(|| a.track.cmp(&b.track)));
+    // Group same-day arrivals of each album in album order, newest block first (BT1).
+    nexus_core::model::sort_newest_first(&mut songs, crate::local_time::now().offset().local_minus_utc());
     for song in &mut songs {
         // Whether it's liked may have changed since the copy of the library was made.
         song.starred = crate::search::is_liked(song).then(|| song.starred.clone().unwrap_or_default());
