@@ -273,11 +273,20 @@ impl Kept {
         Some(told.arrived)
     }
 
+    /// Whether a pending arrival announcement has reached [`super::ALBUM_WAIT_MS`].
+    pub fn has_expired_telling(&self, at_ms: u64) -> bool {
+        self.telling.as_ref().is_some_and(|telling| telling.since_ms.is_some_and(|since| at_ms.saturating_sub(since) >= super::ALBUM_WAIT_MS))
+    }
+
+    /// Whether a pending arrival announcement includes an album.
+    pub fn telling_album(&self) -> bool {
+        self.telling.as_ref().is_some_and(|telling| telling.arrived.iter().any(|row| matches!(row.what, What::Album(_))))
+    }
+
     /// Releases a pending arrival announcement if [`super::ALBUM_WAIT_MS`] has elapsed without a
     /// completing post-arrival library refresh.
     pub fn telling_expired(&mut self, at_ms: u64) -> Option<Vec<Row>> {
-        let expired = self.telling.as_ref()?.since_ms.is_some_and(|since| at_ms.saturating_sub(since) >= super::ALBUM_WAIT_MS);
-        if !expired {
+        if !self.has_expired_telling(at_ms) {
             return None;
         }
         let told = self.telling.take()?;
