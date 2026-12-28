@@ -164,6 +164,27 @@ fn an_album_with_some_songs_here_and_no_total_says_so() {
     assert_eq!(FoundAlbum { here: Some(0), ..album(1, "Tides") }.page_line(), "1998 • Not in your library");
 }
 
+#[test]
+fn an_album_page_hides_its_button_when_all_listed_songs_are_here() {
+    let some = some_of(100, "Tides");
+    let partial = part(102, "Tides");
+    let plain = album(103, "Tides");
+    for candidate in [&some, &partial, &plain] {
+        for mark in [Mark::Free, Mark::TryAgain(row()), Mark::Requested(row()), Mark::Asking, Mark::CannotAsk(row()), Mark::Here] {
+            assert_eq!(candidate.page_button(mark, &[Mark::Here, Mark::Here]), None, "{mark:?}: all listed songs are here");
+        }
+    }
+    // Guard: one song missing still offers the ordinary button.
+    assert_eq!(some.page_button(Mark::Free, &[Mark::Here, Mark::Free]).as_deref(), Some("Request any missing songs"));
+    assert_eq!(partial.page_button(Mark::Free, &[Mark::Here, Mark::Free]).as_deref(), Some("Request the rest (8)"));
+    assert_eq!(plain.page_button(Mark::Free, &[Mark::Free, Mark::Free]).as_deref(), Some("Request album"));
+    assert_eq!(plain.page_button(Mark::TryAgain(row()), &[Mark::Here, Mark::TryAgain(row())]).as_deref(), Some("Try again"));
+    assert_eq!(plain.page_button(Mark::CannotAsk(row()), &[Mark::Here, Mark::Free]), None);
+    // Guard: an album whose track list could not be read (empty) still offers its button.
+    assert_eq!(some.page_button(Mark::Free, &[]).as_deref(), Some("Request any missing songs"));
+    assert_eq!(plain.page_button(Mark::Free, &[]).as_deref(), Some("Request album"));
+}
+
 /// Under "Not in your library" stands nothing the page shows as the library's own already, unless
 /// songs of it are known to be missing.
 #[test]
