@@ -161,8 +161,9 @@ pub struct Known {
     top: Option<RowId>,
     /// Presses out, and those that got no answer: pressed again they go as they were.
     presses: Vec<Press>,
-    /// What the server had already when it was asked for: no request was made.
-    had: Vec<What>,
+    /// What the server had already when it was asked for (and its expected track total, if known):
+    /// no request was made.
+    had: Vec<(What, u32)>,
     /// Several asked for with one press, while calls of it are to be sent.
     many: Option<Many>,
     /// Those before it, until their rows are read.
@@ -356,10 +357,16 @@ impl Known {
         self.album_waits.keys().any(|id| self.rows.get(id).is_some_and(|held| held.row.what.same(what)))
     }
 
-    /// When the newest row for `what` is an arrived album whose known total is still short in
-    /// `own`, returns the status line (for example `"4 of 12 songs on this PC"`).
+    /// When the newest row (or an already-here press reply before `Mine`) for `what` is an arrived
+    /// album whose known total is still short in `own`, returns the status line (for example
+    /// `"4 of 12 songs on this PC"`).
     pub fn album_short_line(&self, what: &What, own: &dyn Own) -> Option<String> {
-        self.rows.values().rev().find(|held| held.row.what.same(what)).and_then(|held| held.row.short_line(own))
+        self.rows.values().rev()
+            .find(|held| held.row.what.same(what))
+            .and_then(|held| held.row.short_line(own))
+            .or_else(|| self.had.iter().rev()
+                .find(|(had, _)| had.same(what))
+                .and_then(|(had, of)| super::found::album_short(had, *of, own)))
     }
 
     /// Ends any album wait that has hit the [`ALBUM_WAIT_MS`] deadline. True: at least one ended.
@@ -494,7 +501,7 @@ impl Known {
         if pressed || self.many.iter().chain(&self.ended).any(|many| many.asks_for(&it)) {
             return Mark::Asking;
         }
-        let without = || if self.had.iter().any(&it) { Mark::Here } else { Mark::Free };
+        let without = || if self.had.iter().any(|(had, _)| it(had)) { Mark::Here } else { Mark::Free };
         // The newest request for it says how it stands.
         let Some(held) = self.rows.values().rev().find(|held| it(&held.row.what)) else { return without() };
         let id = held.row.row;
@@ -578,7 +585,7 @@ impl Known {
         };
         if row.state == State::Here {
             self.highest = self.highest.max(Some(row.row));
-            self.had.push(row.what);
+            self.had.push((row.what, row.of));
             return Pressed::Here;
         }
         let reused = !retried && row.state.open()
@@ -706,7 +713,7 @@ impl Known {
         let mut left = Vec::new();
         let mut skipped = Vec::new();
         for what in wants {
-            if self.had.iter().any(|had| had.same(what))
+            if self.had.iter().any(|(had, _)| had.same(what))
                 || self.presses.iter().any(|press| press.out && press.what.same(what))
                 || what.own(own).is_some()
             {
