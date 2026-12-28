@@ -365,12 +365,13 @@ impl Controller {
                     // player stands on, which then carries on where it was, as for one in no queue.
                     Some(at) if before && !playing => {
                         let song = {
-                            let mut pb = self.playback.borrow_mut();
-                            let song = pb.order.get(at).and_then(|&entry| pb.queue.get(entry)).cloned();
-                            pb.drop_at(at);
-                            song
+                            let pb = self.playback.borrow();
+                            pb.order.get(at).and_then(|&entry| pb.queue.get(entry)).cloned()
                         };
                         if let Some(song) = song {
+                            if !self.cant_play_offline(&song) {
+                                self.playback.borrow_mut().drop_at(at);
+                            }
                             self.play_before_what_is_paused(song);
                         }
                     }
