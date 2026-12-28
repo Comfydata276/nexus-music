@@ -284,8 +284,20 @@ fn a_partial_album_waits_for_post_arrival_refresh_and_matches_total_within_bound
 
     // Stalled refresh expires at ALBUM_WAIT_MS.
     let mut kept = Kept::default();
+    assert!(!kept.telling_album());
+    assert!(!kept.has_expired_telling(1_000 + ALBUM_WAIT_MS));
     kept.asked(&album_row(2, State::Coming, 4, 12));
     assert_eq!(kept.list_read_after(&known(vec![album_row(2, State::Here, 12, 12)]), 1, 1_000).len(), 1);
+    assert!(kept.telling_album());
+    assert!(!kept.has_expired_telling(1_000 + ALBUM_WAIT_MS - 1));
     assert_eq!(kept.telling_expired(1_000 + ALBUM_WAIT_MS - 1), None);
+    assert!(kept.has_expired_telling(1_000 + ALBUM_WAIT_MS));
     assert_eq!(titles(&kept.telling_expired(1_000 + ALBUM_WAIT_MS).unwrap()), ["Tides"]);
+    assert!(!kept.telling_album());
+
+    // Song-only pending announcement reports telling_album() == false.
+    let mut song_only = Kept::default();
+    song_only.asked(&row("Isobar", 10, State::Coming));
+    assert_eq!(song_only.list_read_after(&known(vec![row("Isobar", 10, State::Here)]), 1, 1_000).len(), 1);
+    assert!(!song_only.telling_album());
 }
