@@ -29,6 +29,7 @@ struct Server {
     address: SocketAddr,
     origin: String,
     requests: Arc<Mutex<Vec<String>>>,
+    errors: Arc<Mutex<Vec<String>>>,
     connections: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
@@ -36,47 +37,87 @@ struct Server {
 
 impl Server {
     fn new(reply: impl Fn(usize) -> String + Send + 'static) -> Self {
-        Self::serve(move |index, stream| {
-            // A deadline can close the client before the response.
-            let _ = stream.write_all(reply(index).as_bytes());
-        })
+        Self::serve(move |index, stream| stream.write_all(reply(index).as_bytes()))
     }
 
-    fn serve(reply: impl Fn(usize, &mut native_tls::TlsStream<TcpStream>) + Send + 'static) -> Self {
+    fn serve(reply: impl Fn(usize, &mut native_tls::TlsStream<TcpStream>) -> std::io::Result<()> + Send + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let identity = Identity::from_pkcs12(include_bytes!("../../tests/fixtures/update/loopback.p12"), "fixture").unwrap();
         let tls = TlsAcceptor::new(identity).unwrap();
         let requests: Arc<Mutex<Vec<String>>> = Arc::default();
+        let errors: Arc<Mutex<Vec<String>>> = Arc::default();
         let connections = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let worker = thread::spawn({
             let requests = requests.clone();
+            let errors = errors.clone();
             let connections = connections.clone();
             let stop = stop.clone();
             move || {
                 for stream in listener.incoming() {
-                    let stream = stream.unwrap();
+                    let stream = match stream {
+                        Ok(stream) => stream,
+                        Err(err) => {
+                            if stop.load(Ordering::Acquire) { break }
+                            errors.lock().unwrap().push(format!("tcp-accept: {err} ({err:?})"));
+                            continue;
+                        }
+                    };
                     if stop.load(Ordering::Acquire) { break }
-                    connections.fetch_add(1, Ordering::Relaxed);
-                    stream.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+                    let conn = connections.fetch_add(1, Ordering::Relaxed) + 1;
+                    if let Err(err) = stream.set_read_timeout(Some(Duration::from_secs(4))) {
+                        errors.lock().unwrap().push(format!("conn {conn} set_read_timeout: {err} ({err:?})"));
+                        continue;
+                    }
                     // Even a plaintext request or failed TLS handshake counts as contact.
-                    let Ok(mut tls) = tls.accept(stream) else { continue };
+                    let mut tls = match tls.accept(stream) {
+                        Ok(tls) => tls,
+                        Err(err) => {
+                            errors.lock().unwrap().push(format!("conn {conn} tls-accept: {err} ({err:?})"));
+                            continue;
+                        }
+                    };
                     let mut reader = BufReader::new(&mut tls);
                     let mut request = String::new();
                     while !request.ends_with("\r\n\r\n") {
-                        if reader.read_line(&mut request).unwrap_or(0) == 0 { break }
+                        match reader.read_line(&mut request) {
+                            Ok(0) => {
+                                if !request.is_empty() && !request.ends_with("\r\n\r\n") {
+                                    errors.lock().unwrap().push(format!("conn {conn} read: unexpected EOF after {} bytes", request.len()));
+                                }
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                errors.lock().unwrap().push(format!("conn {conn} read: {err} ({err:?})"));
+                                break;
+                            }
+                        }
                     }
                     let index = {
                         let mut log = requests.lock().unwrap();
                         log.push(request);
                         log.len() - 1
                     };
-                    reply(index, &mut tls);
+                    if let Err(err) = reply(index, &mut tls) {
+                        errors.lock().unwrap().push(format!("conn {conn} write: {err} ({err:?})"));
+                    }
                 }
             }
         });
-        Self { address, origin: format!("https://{address}"), requests, connections, stop, worker: Some(worker) }
+        Self { address, origin: format!("https://{address}"), requests, errors, connections, stop, worker: Some(worker) }
+    }
+
+    fn summary(&self) -> String {
+        let requests = self.requests.lock().unwrap().len();
+        let errors = self.errors.lock().unwrap().clone();
+        format!("connections={}, requests={requests}, server_errors={errors:?}", self.count())
+    }
+
+    fn assert_check(&self, label: &str, budget: Duration, expected: Result<Option<Release>, CheckError>) {
+        let actual = self.check(budget);
+        assert_eq!(actual, expected, "{label} ({})", self.summary());
     }
 
     fn check(&self, budget: Duration) -> Result<Option<Release>, CheckError> {
@@ -150,7 +191,7 @@ fn list() -> String {
 #[test]
 fn the_beta_channel_reads_the_list_and_offers_the_highest_with_an_installer() {
     let api = Server::new(|_| answer("200 OK", "", &list()));
-    let release = api.check_beta().unwrap().unwrap();
+    let release = api.check_beta().unwrap_or_else(|e| panic!("beta list check failed: {e:?} ({})", api.summary())).unwrap();
     assert_eq!(release.version, "99.1.0");
     assert!(release.beta);
     assert_eq!(release.page, format!("https://github.com/{REPO}/releases/tag/v99.1.0"));
@@ -181,17 +222,17 @@ fn the_beta_channel_passes_over_unsound_entries_for_a_sound_older_one() {
         1 => answer("200 OK", "", "[]"),
         _ => answer("200 OK", "", RELEASE),
     });
-    let release = api.check_beta().unwrap().unwrap();
+    let release = api.check_beta().unwrap_or_else(|e| panic!("beta passes over unsound failed: {e:?} ({})", api.summary())).unwrap();
     assert_eq!((release.version.as_str(), release.beta), ("99.0.1", true));
-    assert_eq!(api.check_beta(), Ok(None));
-    assert_eq!(api.check_beta(), Err(CheckError::InvalidRelease));
+    assert_eq!(api.check_beta(), Ok(None), "empty beta list ({})", api.summary());
+    assert_eq!(api.check_beta(), Err(CheckError::InvalidRelease), "non-array beta list ({})", api.summary());
 }
 
 #[test]
 fn the_stable_channel_reads_one_release_as_before_whatever_its_flags_say() {
     // What it accepts is what it accepted before the channels: the answer's flags are not read.
     let api = Server::new(|_| answer("200 OK", "", r#"{"tag_name":"v99.0.0","prerelease":null,"draft":"x"}"#));
-    let release = api.check(Duration::from_secs(4)).unwrap().unwrap();
+    let release = api.check(Duration::from_secs(4)).unwrap_or_else(|e| panic!("stable check failed: {e:?} ({})", api.summary())).unwrap();
     assert_eq!((release.version.as_str(), release.beta), ("99.0.0", false));
 }
 
@@ -205,7 +246,7 @@ fn release_checks_share_a_rate_limit_across_workers() {
     assert!(checker.again_delay().is_zero());
     let check = || api.check(Duration::from_secs(4));
     let CheckOutcome::Limited(recorded) = checker.check_with(true, check) else {
-        panic!("expected a rate limit");
+        panic!("expected a rate limit ({})", api.summary());
     };
     let limit = recorded.limit;
     assert!(recorded.changed);
@@ -234,11 +275,11 @@ fn retry_after_reaches_core_and_an_ordinary_forbidden_keeps_its_words() {
     });
     let before = chrono::Utc::now().timestamp();
     let Err(CheckError::RateLimited(limit)) = api.check(Duration::from_secs(4)) else {
-        panic!("expected a rate limit");
+        panic!("expected a rate limit ({})", api.summary());
     };
     assert!((before + 120..=chrono::Utc::now().timestamp() + 120).contains(&limit.until()));
     let error = api.check(Duration::from_secs(4)).unwrap_err();
-    assert_eq!(error, CheckError::Status(403));
+    assert_eq!(error, CheckError::Status(403), "ordinary forbidden ({})", api.summary());
     assert_eq!(error.to_string(), "GitHub answered with status 403.");
 }
 
@@ -248,7 +289,7 @@ fn api_same_origin_redirect_returns_the_release() {
         0 => redirect("/published"),
         _ => answer("200 OK", "", RELEASE),
     });
-    let release = api.check(Duration::from_secs(4)).unwrap().unwrap();
+    let release = api.check(Duration::from_secs(4)).unwrap_or_else(|e| panic!("same-origin redirect failed: {e:?} ({})", api.summary())).unwrap();
     assert_eq!(release.version, "99.0.0");
     // This is the destination used by all three browser actions, even with a foreign html_url.
     assert_eq!(release.page, format!("https://github.com/{REPO}/releases/tag/v99.0.0"));
@@ -263,23 +304,26 @@ fn api_same_origin_redirect_returns_the_release() {
 #[test]
 fn api_refuses_downgrade_and_other_origins_before_connecting() {
     let other = Server::new(|_| answer("200 OK", "", RELEASE));
-    for target in [
-        other.origin.replace("https://", "http://"),
-        other.origin.replace("127.0.0.1", "localhost"),
-        other.origin.clone(), // Same host name, different port.
+    for (label, target) in [
+        ("http downgrade", other.origin.replace("https://", "http://")),
+        ("other host", other.origin.replace("127.0.0.1", "localhost")),
+        ("other port", other.origin.clone()), // Same host name, different port.
     ] {
         let api = Server::new(move |_| redirect(&target));
-        assert_eq!(api.check(Duration::from_secs(4)), Err(CheckError::Refused));
-        assert_eq!((api.count(), other.count()), (1, 0));
+        api.assert_check(label, Duration::from_secs(4), Err(CheckError::Refused));
+        assert_eq!((api.count(), other.count()), (1, 0), "{label} ({})", api.summary());
     }
 }
 
 #[test]
 fn api_rejects_missing_and_ambiguous_redirect_destinations() {
-    for headers in ["", "Location: /one\r\nLocation: /two\r\n"] {
+    for (case, headers) in [
+        ("no Location", ""),
+        ("two Locations", "Location: /one\r\nLocation: /two\r\n"),
+    ] {
         let api = Server::new(move |_| answer("302 Found", headers, RELEASE));
-        assert_eq!(api.check(Duration::from_secs(4)), Err(CheckError::Refused));
-        assert_eq!(api.count(), 1);
+        api.assert_check(case, Duration::from_secs(4), Err(CheckError::Refused));
+        assert_eq!(api.count(), 1, "{case} ({})", api.summary());
     }
 }
 
@@ -290,8 +334,8 @@ fn metadata_redirects_share_the_deadline_with_the_final_response() {
         thread::sleep(Duration::from_millis(if i == 0 { 400 } else { 900 }));
         redirect("/next")
     });
-    assert_eq!(api.check(Duration::from_millis(1100)), Err(CheckError::TimedOut));
-    assert_eq!(api.count(), 2);
+    api.assert_check("shared metadata redirect deadline", Duration::from_millis(1100), Err(CheckError::TimedOut));
+    assert_eq!(api.count(), 2, "shared deadline ({})", api.summary());
 }
 
 #[test]
@@ -299,16 +343,16 @@ fn final_metadata_body_only_has_the_remaining_time() {
     let api = Server::serve(|i, stream| {
         if i == 0 {
             thread::sleep(Duration::from_millis(400));
-            let _ = stream.write_all(redirect("/published").as_bytes());
+            stream.write_all(redirect("/published").as_bytes())
         } else {
-            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", RELEASE.len()).unwrap();
-            stream.flush().unwrap();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", RELEASE.len())?;
+            stream.flush()?;
             thread::sleep(Duration::from_millis(900));
-            let _ = stream.write_all(RELEASE.as_bytes());
+            stream.write_all(RELEASE.as_bytes())
         }
     });
-    assert_eq!(api.check(Duration::from_millis(1100)), Err(CheckError::TimedOut));
-    assert_eq!(api.count(), 2);
+    api.assert_check("final metadata body deadline", Duration::from_millis(1100), Err(CheckError::TimedOut));
+    assert_eq!(api.count(), 2, "final body ({})", api.summary());
 }
 
 #[test]
@@ -322,9 +366,9 @@ fn installer_follows_one_or_five_redirects_and_refuses_the_sixth() {
         let repo = Server::new(move |_| redirect(&target));
         let result = repo.download(&store, &repo.installer(), Duration::from_secs(4));
         if hops == 6 {
-            assert_eq!(result.unwrap_err(), CheckError::Refused.to_string());
+            assert_eq!(result.unwrap_err(), CheckError::Refused.to_string(), "hops={hops} repo=({}) store=({})", repo.summary(), store.summary());
         } else {
-            let file = result.unwrap();
+            let file = result.unwrap_or_else(|e| panic!("hops={hops} failed: {e} repo=({}) store=({})", repo.summary(), store.summary()));
             assert_eq!(std::fs::read(&file).unwrap(), BYTES.as_bytes());
             std::fs::remove_file(file).unwrap();
         }
@@ -345,8 +389,13 @@ fn installer_policy_refusal_never_contacts_the_destination_or_retries() {
         let assets = Server::new(move |_| redirect(&target));
         let store_url = assets.origin.clone();
         let repo = Server::new(move |_| redirect(&store_url));
-        assert_eq!(repo.download(&assets, &repo.installer(), Duration::from_secs(4)).unwrap_err(),
-            CheckError::Refused.to_string());
+        assert_eq!(
+            repo.download(&assets, &repo.installer(), Duration::from_secs(4)).unwrap_err(),
+            CheckError::Refused.to_string(),
+            "target={target} repo=({}) assets=({})",
+            repo.summary(),
+            assets.summary()
+        );
         assert_eq!((repo.count(), assets.count(), other.count()), (1, 1, 0));
     }
 }
@@ -358,8 +407,13 @@ fn installer_timeout_ends_after_the_single_fetch() {
         answer("200 OK", "", BYTES)
     });
     let store = Server::new(|_| answer("200 OK", "", BYTES));
-    assert_eq!(repo.download(&store, &repo.installer(), Duration::from_millis(350)).unwrap_err(),
-        CheckError::TimedOut.to_string());
+    assert_eq!(
+        repo.download(&store, &repo.installer(), Duration::from_millis(350)).unwrap_err(),
+        CheckError::TimedOut.to_string(),
+        "repo=({}) store=({})",
+        repo.summary(),
+        store.summary()
+    );
     assert_eq!((repo.count(), store.count()), (1, 0));
 }
 
@@ -373,9 +427,10 @@ fn stalled_installer_body_is_cancelled_by_either_limit() {
         let repo = Server::serve(move |_, stream| {
             let (first, rest) = BYTES.split_at(BYTES.len() / 2);
             let header = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{first}", BYTES.len());
-            if stream.write_all(header.as_bytes()).and_then(|()| stream.flush()).is_err() { return }
+            stream.write_all(header.as_bytes())?;
+            stream.flush()?;
             let _ = wait.recv_timeout(Duration::from_secs(10));
-            let _ = stream.write_all(rest.as_bytes());
+            stream.write_all(rest.as_bytes())
         });
         let source = Source::Installer { repository: &repo.origin, assets: &[] };
         let installer = repo.installer();
@@ -385,8 +440,8 @@ fn stalled_installer_body_is_cancelled_by_either_limit() {
             get(&agent, source, &installer.url, Instant::now() + budget, Some(idle))
         });
         let _ = resume.send(());
-        assert!(progress > 0.0 && progress < 1.0, "the installer must have stalled mid-body");
-        assert_eq!(result.unwrap_err().to_string(), "The download was interrupted.");
+        assert!(progress > 0.0 && progress < 1.0, "the installer must have stalled mid-body ({})", repo.summary());
+        assert_eq!(result.unwrap_err().to_string(), "The download was interrupted.", "({})", repo.summary());
         assert_eq!(repo.count(), 1);
         assert!(!std::env::temp_dir().read_dir().unwrap().flatten()
             .any(|entry| entry.file_name().to_string_lossy().ends_with(&installer.name)));
