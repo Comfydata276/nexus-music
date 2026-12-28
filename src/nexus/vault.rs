@@ -91,7 +91,7 @@ pub fn read_as_it_stands(paths: &Paths, name: &str) -> Read {
 
 fn read_by(paths: &Paths, name: &str, as_it_stands: bool) -> Read {
     let Some(head) = ask(paths, name).map_err(|()| Trouble::Unreachable)? else {
-        return if as_it_stands || lists_none(paths, |other| other == name) { Ok(None) } else { Err(Trouble::Unsure) };
+        return if !as_it_stands && lists(paths, |other| other == name) { Err(Trouble::Unsure) } else { Ok(None) };
     };
     let head = Zeroizing::new(head);
     // Every length the store hands back is checked before it is used (W7c item 13).
@@ -116,8 +116,8 @@ fn read_by(paths: &Paths, name: &str, as_it_stands: bool) -> Read {
                 // one from before that write.
                 let (part, own) = (part_name(name, &parts.generation, index), format!("{name}{PART}{}{PART}", parts.generation));
                 let prefix = format!("{name}{PART}");
-                let lost = lists_none(paths, |other| other == part || (other.starts_with(&prefix) && !other.starts_with(&own)));
-                return Err(if as_it_stands || lost { Trouble::Garbled } else { Trouble::Unsure });
+                let listed = || lists(paths, |other| other == part || (other.starts_with(&prefix) && !other.starts_with(&own)));
+                return Err(if !as_it_stands && listed() { Trouble::Unsure } else { Trouble::Garbled });
             }
             Err(()) => return Err(Trouble::Unreachable),
         }
@@ -177,9 +177,10 @@ pub fn write(paths: &Paths, name: &str, value: &str) -> bool {
     true
 }
 
-/// Whether the store's listing could be read and has no name that is `such`.
-fn lists_none(paths: &Paths, such: impl Fn(&str) -> bool) -> bool {
-    names(paths).is_ok_and(|all| !all.iter().any(|name| such(name)))
+/// Whether the store lists a name that is `such`. A listing that fails says nothing: it is not
+/// taken against what the store answered when it was asked.
+fn lists(paths: &Paths, such: impl Fn(&str) -> bool) -> bool {
+    names(paths).is_ok_and(|all| all.iter().any(|name| such(name)))
 }
 
 /// Forgets what is kept under `name` (forgetting what is not there is done). Says whether
@@ -271,7 +272,7 @@ fn delete(paths: &Paths, name: &str) -> bool {
         let told = if tests_no_entry(name) { Ok(false) } else { raw::remove(paths, name) };
         match told {
             Ok(true) => return true,
-            Ok(false) if !names(paths).is_ok_and(|all| all.iter().any(|other| other == name)) => return true,
+            Ok(false) if !lists(paths, |other| other == name) => return true,
             Ok(false) => {}
             Err(()) => return false,
         }
