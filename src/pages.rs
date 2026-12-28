@@ -684,17 +684,17 @@ pub(crate) fn mix_changed(home: &mut PageData, rule: u64, rules: Option<&crate::
 
 /// Adds the "Made for you" shelf at the front of Home from this PC's copy of the library,
 /// if Home does not already have it (for example when Home was read before the first copy
-/// arrived).
-pub(crate) fn with_made_for_you(home: &mut PageData, index: Option<&crate::search::Index>) {
+/// arrived). Returns true if the shelf was added.
+pub(crate) fn with_made_for_you(home: &mut PageData, index: Option<&crate::search::Index>) -> bool {
     if home.shelves.iter().any(|shelf| shelf.title == MADE_FOR_YOU) {
-        return;
+        return false;
     }
-    if let Some(shelf) = made_for_you_shelf(index) {
-        home.shelves.insert(0, shelf);
-        if home.empty == EMPTY_LIBRARY {
-            home.empty.clear();
-        }
+    let Some(shelf) = made_for_you_shelf(index) else { return false };
+    home.shelves.insert(0, shelf);
+    if home.empty == EMPTY_LIBRARY {
+        home.empty.clear();
     }
+    true
 }
 
 fn made_for_you_shelf(index: Option<&crate::search::Index>) -> Option<ShelfData> {
@@ -1727,12 +1727,12 @@ mod tests {
             shelves: vec![ShelfData { title: "Recently added".into(), ..Default::default() }],
             ..Default::default()
         };
-        with_made_for_you(&mut page, None);
+        assert!(!with_made_for_you(&mut page, None));
         assert_eq!(page.shelves.iter().map(|shelf| shelf.title.as_str()).collect::<Vec<_>>(), ["Recently added"]);
-        for _ in 0..2 {
-            with_made_for_you(&mut page, Some(&index));
-            assert_eq!(page.shelves.iter().map(|shelf| shelf.title.as_str()).collect::<Vec<_>>(), [MADE_FOR_YOU, "Recently added"]);
-        }
+        assert!(with_made_for_you(&mut page, Some(&index)));
+        assert_eq!(page.shelves.iter().map(|shelf| shelf.title.as_str()).collect::<Vec<_>>(), [MADE_FOR_YOU, "Recently added"]);
+        assert!(!with_made_for_you(&mut page, Some(&index)));
+        assert_eq!(page.shelves.iter().map(|shelf| shelf.title.as_str()).collect::<Vec<_>>(), [MADE_FOR_YOU, "Recently added"]);
         let mut kept = PageData {
             shelves: vec![
                 ShelfData { title: MADE_FOR_YOU.into(), cards: vec![CardData { kind: Kind::Mix, id: "rule:1".into(), title: "Custom".into(), ..Default::default() }], ..Default::default() },
@@ -1740,7 +1740,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        with_made_for_you(&mut kept, Some(&index));
+        assert!(!with_made_for_you(&mut kept, Some(&index)));
         assert_eq!(kept.shelves.iter().map(|shelf| shelf.title.as_str()).collect::<Vec<_>>(), [MADE_FOR_YOU, "Recently played"]);
         assert_eq!(kept.shelves[0].cards.iter().map(|card| card.title.as_str()).collect::<Vec<_>>(), ["Custom"]);
     }
