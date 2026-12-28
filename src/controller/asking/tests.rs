@@ -1799,3 +1799,61 @@ fn a_partial_album_holds_play_until_post_arrival_refresh() {
     assert_eq!(ctl.tracks_model.row_data(0).unwrap().standing.as_str(), "In your library");
     crate::search::set_current(None);
 }
+
+/// A quiet second device refreshes stale marks when returning to a search or artist page, and
+/// shows "Already requested on this account." with Requests when a press reuses an open row.
+#[test]
+fn a_quiet_device_refreshes_marks_on_return_and_reports_a_reused_row() {
+    use std::sync::{Arc, Mutex};
+
+    let events = test_loop::take();
+    let page = Page::new("nexus-asks-s5-quiet");
+    let ctl = &page.ctl;
+    let rows = Arc::new(Mutex::new(Vec::<Row>::new()));
+    let _scene = scene::server({
+        let rows = rows.clone();
+        move |call| match call {
+            Call::Mine { .. } => Answer::Mine { rows: rows.lock().unwrap().clone(), more: false },
+            Call::Ask { .. } => Answer::Row { row: asked(1, State::Waiting) },
+            other => panic!("{other:?}"),
+        }
+    });
+    ctl.asking_changed();
+    page.read(Vec::new());
+    page.leave();
+    let run = |what: &str, until: &dyn Fn() -> bool| {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !until() {
+            events.jobs.recv_timeout(end.saturating_duration_since(Instant::now())).unwrap_or_else(|_| panic!("{what}: {:?}", page.note()))();
+        }
+    };
+
+    // Pressing an item that another device already requested reuses the open row without Take back.
+    ctl.ask_for(What::Song(song(1, "Song 1")));
+    run("reused press answered", &|| !page.note().0.is_empty());
+    assert_eq!(page.note(), ("Already requested on this account.".into(), "Requests".into()));
+
+    // Another device requests Song 2 while this device is quiet; returning to a cached search
+    // after STALE_MARKS_MS refreshes the mark from Free to Requested.
+    *rows.lock().unwrap() = vec![asked(2, State::Waiting), asked(1, State::Waiting)];
+    let found = asks::Found { looked: true, songs: vec![FoundSong { song: song(2, "Song 2"), have: false, year: None, picture: None }], ..Default::default() };
+    let search_route = Route::Search("Song".into());
+    ctl.remember(&search_route.cache_key(), Instant::now(), beyond::searched(&PageData::default(), ON, Ok(found), None));
+    ctl.asking.clock_advance.set(asks::LOOK_MS + 1);
+    ctl.nav.borrow_mut().history[0].route = search_route.clone();
+    ctl.show(search_route, 0.0, false, None);
+    let mark = || ctl.ui.global::<ui::View>().get_offers().row_data(0).unwrap().mark;
+    run("stale search marks refreshed on return", &|| mark() == ui::Offered::Requested);
+
+    // Coming back to the front on an artist page also refreshes stale marks.
+    let album = scene::album(101, "Lanterns");
+    let artist_route = Route::OutsideArtist(scene::mbid(1).as_str().into());
+    ctl.nav.borrow_mut().history[0].route = artist_route;
+    ctl.apply_page(beyond::artist(ON, &scene::artist(1, "Brindle Hollow"), vec![album.clone()], Beside::default(), None), 0.0);
+    assert_eq!(ctl.page.borrow().tail[0].cards[0].subtitle, "1998");
+    *rows.lock().unwrap() = vec![scene::row(3, What::Album(album.album), State::Waiting), asked(2, State::Waiting), asked(1, State::Waiting)];
+    ctl.asking.clock_advance.set(2 * asks::LOOK_MS + 2);
+    ctl.came_to_front();
+    run("stale artist marks refreshed on front", &|| ctl.page.borrow().tail[0].cards[0].subtitle == "1998 • Requested");
+    events.finish();
+}

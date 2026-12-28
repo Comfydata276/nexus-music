@@ -1,5 +1,5 @@
 use super::*;
-use crate::nexus::asks::{Album, Mbid, Refusal, Song, Text};
+use crate::nexus::asks::{Album, Mbid, Refusal, Song, Text, Why};
 
 fn text(text: &str) -> Text {
     Text::new(text).unwrap()
@@ -34,6 +34,13 @@ fn a_press_is_answered_in_words() {
     assert_eq!(said(Some(asked)), ("Asked for “Isobar”.".into(), "Take back"));
     let old = Note::asked(&row(song("Isobar"), State::TakenBack, 0));
     assert_eq!(said(Some(old)), ("Couldn't ask for “Isobar”. Try again.".into(), ""), "nothing was asked for");
+    for open in [State::Waiting, State::Coming, State::Check, State::NotOut] {
+        let reused = Note::asked(&row(song("Isobar"), open, 0));
+        assert_eq!(reused.button, Some(Button::Requests), "{open:?}");
+        assert_eq!(said(Some(reused)), ("Already requested on this account.".into(), "Requests"), "{open:?}");
+    }
+    let waiting_retry = Note::asked(&Row { why: Some(Why::Unreachable), ..row(song("Isobar"), State::Asked, 0) });
+    assert_eq!(said(Some(waiting_retry)), ("Already requested on this account.".into(), "Requests"));
     let not = |trouble| said(Note::not_asked(&song("Isobar"), trouble, false)).0;
     assert_eq!(not(Trouble::NoAnswer), "Couldn't ask for “Isobar”. Try again.");
     assert_eq!(not(Trouble::Busy { wait_ms: 5 }), "Couldn't ask for “Isobar”. Try again.");
