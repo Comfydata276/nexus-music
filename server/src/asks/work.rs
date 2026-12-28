@@ -229,13 +229,13 @@ impl Asks {
                 let is_long = long.is_none_or(|at| at.elapsed() >= LOOK_SELDOM);
                 if is_long { long = Some(Instant::now()); }
                 let pace = asks.look(is_long).await;
+                let rest = asks.rest(pace).await;
                 drop(asks);
                 let looked = Instant::now();
                 loop {
                     let wait = match pace {
                         Pace::Often if shared.is_watched() => LOOK_WATCHED,
-                        Pace::Often | Pace::Steady => LOOK_OFTEN,
-                        Pace::Seldom | Pace::Never => LOOK_SELDOM,
+                        _ => rest,
                     };
                     let left = wait.saturating_sub(looked.elapsed());
                     if left.is_zero() { break; }
@@ -524,6 +524,14 @@ impl Asks {
         }
         if long { let _ = self.write(|tx, now| Ok(((), rows::forget(tx, now)?))).await; }
         self.read(rows::pace).await.unwrap_or(Pace::Often)
+    }
+
+    /// How long until the next look, while nobody has Requests open.
+    pub(super) async fn rest(&self, pace: Pace) -> Duration {
+        match pace {
+            Pace::Often | Pace::Steady => LOOK_OFTEN,
+            Pace::Seldom | Pace::Never => LOOK_SELDOM,
+        }
     }
 
     pub(super) async fn look_at(&self, followed: Vec<(Kept, Vec<String>)>) -> Result<(), Trouble> {
