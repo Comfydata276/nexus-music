@@ -200,7 +200,22 @@ const OLDER_INDEX: &str = "lyrics-index.db";
 /// Refuses folders a 0.x server left, whole or in part, before anything is written in either: not
 /// even the lock file, nor what SQLite makes beside a file it opens. A 1.x server starts afresh,
 /// and only in folders that hold nothing but what its own cut-off first start may have left.
+///
+/// This is before the lock, so another server may be making its first store in these folders
+/// meanwhile: found new, and then not empty. So folders that are refused and by now have a store
+/// or data are looked at once more. They are then a server's, as at any later start, and the lock
+/// says whether that one is still at work in them.
 fn nothing_older(state: &Path, folder: &Path) -> Result<(), Refused> {
+    match looked_through(state, folder) {
+        Err(_) if !is_new(state, folder) => looked_through(state, folder),
+        found => found,
+    }
+}
+
+/// Neither data nor a store kept apart is there.
+fn is_new(state: &Path, folder: &Path) -> bool { !there(&data::place(folder)) && !there(&apart::place(state)) }
+
+fn looked_through(state: &Path, folder: &Path) -> Result<(), Refused> {
     let old = |what: String| Err(Refused(data::older(&what)));
     let place = data::place(folder);
     if data::is_older(&place) { return old(format!("The data at {}", place.display())); }
@@ -210,7 +225,7 @@ fn nothing_older(state: &Path, folder: &Path) -> Result<(), Refused> {
     for left in [state.join(OLDER_ID), folder.join(OLDER_INDEX)] {
         if there(&left) { return old(format!("What is in {}", left.display())); }
     }
-    let new = !there(&place) && !there(&apart::place(state));
+    let new = is_new(state, folder);
     #[cfg(test)]
     tests::meanwhile();
     // Copies alone: the nightly job would thin them out as its own.
