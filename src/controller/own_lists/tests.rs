@@ -936,6 +936,8 @@ fn c59_closing_a_reading_ahead_of_a_click_never_overwrites_a_newer_copy() {
     rig.release_all("/rest/getSimilarSongs", Release::Answer);
     rig.settle();
     rig.settle();
+    // What waits is written, and its thread waited for: the disk is looked at once it is quiet.
+    ctl.write_lists_now();
     assert_eq!(rig.kept(PLAYLIST), Some(ids(&["alder"])), "memory: the old list written over the newer");
     assert_eq!(rig.on_disk(PLAYLIST), Some(ids(&["alder"])), "disk: the old list written over the newer");
 }
