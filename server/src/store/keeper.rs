@@ -211,6 +211,8 @@ fn nothing_older(state: &Path, folder: &Path) -> Result<(), Refused> {
         if there(&left) { return old(format!("What is in {}", left.display())); }
     }
     let new = !there(&place) && !there(&apart::place(state));
+    #[cfg(test)]
+    tests::meanwhile();
     // Copies alone: the nightly job would thin them out as its own.
     let copies = within(&copies::folder(folder))?;
     if let Some(copy) = copies.iter().find(|copy| data::is_older(copy)) { return old(format!("The copy {}", copy.display())); }
@@ -1618,4 +1620,129 @@ pub fn take_as_is(state: &Path, folder: &Path, now: u64) -> Result<Said, Refused
     said.push(started.said());
     said.push("Start the backend again.".into());
     Ok(said)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::time::{Duration, SystemTime};
+
+    const NOW: u64 = 1_800_000_000_000;
+
+    thread_local! {
+        /// What another server does between this one's two looks at new folders: once found
+        /// without data or a store, and before what else is in them is listed.
+        static MEANWHILE: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::default();
+    }
+
+    pub(super) fn meanwhile() {
+        let does = MEANWHILE.with(|does| does.borrow_mut().take());
+        if let Some(does) = does { does(); }
+    }
+
+    /// Two new, empty folders: the store's and the data's.
+    fn folders(name: &str) -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("nexus-server-keeper-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let folders = (root.join("state"), root.join("data"));
+        fs::create_dir_all(&folders.0).unwrap();
+        fs::create_dir_all(&folders.1).unwrap();
+        folders
+    }
+
+    /// Every name in both folders, and the folders themselves: when written, and a file's bytes.
+    fn everything(state: &Path, folder: &Path) -> Vec<(PathBuf, SystemTime, Option<Vec<u8>>)> {
+        let mut found = Vec::new();
+        let mut look = vec![state.to_path_buf(), folder.to_path_buf()];
+        while let Some(path) = look.pop() {
+            let meta = fs::symlink_metadata(&path).unwrap();
+            if meta.is_dir() { look.extend(within(&path).unwrap()); }
+            let bytes = meta.is_file().then(|| fs::read(&path).unwrap());
+            found.push((path, meta.modified().unwrap(), bytes));
+        }
+        found.sort();
+        found
+    }
+
+    /// The order that GitHub's machine fell into three times: the second server finds no store
+    /// yet, the first makes its own, and only then the second lists what is in the folders.
+    #[test]
+    fn a_server_that_looks_as_another_makes_its_first_store_says_it_is_in_use_and_changes_nothing() {
+        type Way = fn(&Path, &Path) -> Result<(), Refused>;
+        let ways: [(&str, Way); 3] = [
+            ("start", |state, folder| Keeper::open(state, folder, NOW + 1).map(|_| ())),
+            ("put-back", |state, folder| put_back(state, folder, &folder.join("a-copy.db"), NOW + 1).map(|_| ())),
+            ("take-as-is", |state, folder| take_as_is(state, folder, NOW + 1).map(|_| ())),
+        ];
+        for (way, second) in ways {
+            let (state, folder) = folders(&format!("meanwhile-{way}"));
+            let first = std::rc::Rc::new(RefCell::new(None));
+            let (made, at) = (first.clone(), (state.clone(), folder.clone()));
+            MEANWHILE.set(Some(Box::new(move || {
+                let (keeper, started) = Keeper::open(&at.0, &at.1, NOW).unwrap();
+                assert_eq!(started, Started::Made);
+                let before = everything(&at.0, &at.1);
+                made.replace(Some((keeper, before)));
+            })));
+            let why = second(&state, &folder).err().unwrap_or_else(|| panic!("{way}: two at once")).0;
+            let (keeper, before) = first.take().expect("the first one started");
+            assert!(why.contains("is in use by another Nexus server"), "{way}: {why}");
+            assert!(everything(&state, &folder) == before, "{way}: something was changed");
+            // And the first is whole: closed and started again, it is the same backend.
+            let id = keeper.backend();
+            keeper.close();
+            let (again, started) = opened(&state, &folder);
+            assert_eq!((again.backend(), started), (id, Started::Ready), "{way}");
+            again.close();
+            fs::remove_dir_all(state.parent().unwrap()).unwrap();
+        }
+    }
+
+    /// The same, and the first has stopped again by the time the second lists the folders: what
+    /// is there is a server's own, so the second serves it as any later start does.
+    #[test]
+    fn a_server_that_looks_as_another_comes_and_goes_serves_what_that_one_made() {
+        let (state, folder) = folders("come-and-gone");
+        let (id, at) = (std::rc::Rc::new(RefCell::new(None)), (state.clone(), folder.clone()));
+        let theirs = id.clone();
+        MEANWHILE.set(Some(Box::new(move || {
+            let (keeper, _) = Keeper::open(&at.0, &at.1, NOW).unwrap();
+            theirs.replace(Some(keeper.backend()));
+            keeper.close();
+            settled(&at.0, &at.1);
+        })));
+        let (keeper, started) = Keeper::open(&state, &folder, NOW + 1).unwrap_or_else(|why| panic!("{why}"));
+        assert_eq!((Some(keeper.backend()), started), (id.take(), Started::Ready));
+        keeper.close();
+        fs::remove_dir_all(state.parent().unwrap()).unwrap();
+    }
+
+    /// Somebody's folder in which a lock file was left: nobody holds it, and it is no reason to
+    /// make a new server there.
+    #[test]
+    fn a_lock_file_nobody_holds_does_not_make_somebodys_folder_a_new_servers() {
+        let (state, folder) = folders("left-lock");
+        for file in [state.join(lock::FILE), folder.join(lock::FILE), folder.join("somebody's")] { fs::write(file, "").unwrap(); }
+        let before = everything(&state, &folder);
+        let why = Keeper::open(&state, &folder, NOW).err().unwrap().0;
+        assert!(why.contains("somebody's is there already") && why.contains("two new, empty folders"), "{why}");
+        assert!(everything(&state, &folder) == before);
+        fs::remove_dir_all(state.parent().unwrap()).unwrap();
+    }
+
+    /// (Another test's child process holds what was open here until its program begins.)
+    fn settled(state: &Path, folder: &Path) {
+        let start = Instant::now();
+        while lock::hold(state, folder).is_err() {
+            assert!(start.elapsed() < Duration::from_secs(10), "never let go");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    fn opened(state: &Path, folder: &Path) -> (Keeper, Started) {
+        settled(state, folder);
+        Keeper::open(state, folder, NOW + 2).unwrap_or_else(|why| panic!("{why}"))
+    }
 }
