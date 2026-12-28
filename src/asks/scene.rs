@@ -2,6 +2,7 @@
 //! here, and this PC's copy of the library. Both belong to the whole app, so a test holds the
 //! window's loop (`test_loop`) for as long as it has them.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nexus_core::nexus::account::{AccountId, Receipt, Reply, SessionId, Stamp, StampTag};
@@ -22,6 +23,8 @@ static SERVER: Mutex<Option<Answers>> = Mutex::new(None);
 /// The number of the connection to it.
 pub(crate) const ON: u64 = 7;
 
+static NUMBER: AtomicU64 = AtomicU64::new(ON);
+
 /// The connection ended (`end`), and whether they are signed in still.
 static ENDED: Mutex<Option<bool>> = Mutex::new(None);
 
@@ -29,6 +32,12 @@ static ENDED: Mutex<Option<bool>> = Mutex::new(None);
 /// or the server went away (`signed_in`), or they signed out.
 pub(crate) fn end(signed_in: bool) {
     *ENDED.lock().unwrap() = Some(signed_in);
+}
+
+/// The connection is back under a new number (`number`), for the same test server.
+pub(crate) fn resume(number: u64) {
+    NUMBER.store(number, Ordering::SeqCst);
+    *ENDED.lock().unwrap() = None;
 }
 
 static MORE: Mutex<bool> = Mutex::new(false);
@@ -76,6 +85,7 @@ impl Drop for Scene {
     fn drop(&mut self) {
         *SERVER.lock().unwrap() = None;
         *ENDED.lock().unwrap() = None;
+        NUMBER.store(ON, Ordering::SeqCst);
         *MORE.lock().unwrap() = false;
         *SOUND.lock().unwrap() = None;
         crate::search::set_current(None);
@@ -88,7 +98,7 @@ pub(crate) fn server(answers: impl Fn(Call) -> Answer + Send + Sync + 'static) -
 }
 
 pub(crate) fn connection() -> Option<Connection> {
-    (SERVER.lock().unwrap().is_some() && ENDED.lock().unwrap().is_none()).then(|| Connection { context: context(), number: ON })
+    (SERVER.lock().unwrap().is_some() && ENDED.lock().unwrap().is_none()).then(|| Connection { context: context(), number: NUMBER.load(Ordering::SeqCst) })
 }
 
 pub(super) fn post(body: &[u8]) -> Option<Result<TransportReply, TransportError>> {

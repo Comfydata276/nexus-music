@@ -631,9 +631,24 @@ impl Controller {
 
     pub(crate) fn ask_for_album_card(self: &Rc<Self>, id: &str) {
         if let Some(own) = self.own_album_of(id) { return self.navigate(Route::Album(own)); }
-        let what = self.page.borrow().beyond.as_ref().and_then(|found| found.album(id)).filter(|found| !found.have).map(|found| What::Album(found.album.clone()));
+        let (connection, what) = {
+            let page = self.page.borrow();
+            (
+                page.request_connection,
+                page.beyond.as_ref().and_then(|found| found.album(id)).filter(|found| !found.have).map(|found| What::Album(found.album.clone())),
+            )
+        };
         match what {
-            Some(what) => self.ask_for(what),
+            Some(what) => {
+                let now = self.asking.known.borrow().connection();
+                if now == 0 {
+                    return self.toast(crate::requests::status_text());
+                }
+                if connection != now {
+                    return;
+                }
+                self.ask_for(what);
+            }
             // Its page knows what the page kept from the last time does not.
             None if self.current_route() != Some(Route::OutsideAlbum(id.into())) => self.navigate(Route::OutsideAlbum(id.into())),
             None => {}
@@ -906,11 +921,14 @@ impl Controller {
 
     /// Asked first: this is many requests for one press.
     pub(super) fn prompt_request_all(self: &Rc<Self>) {
-        let (name, wants) = {
+        let (connection, name, wants) = {
             let page = self.page.borrow();
             let wants = page.beyond.as_ref().map(|found| self.asking.known.borrow().to_ask(&found.albums)).unwrap_or_default();
-            (page.title.clone(), wants)
+            (page.request_connection, page.title.clone(), wants)
         };
+        if connection != self.asking.known.borrow().connection() {
+            return;
+        }
         if !wants.is_empty() {
             self.prompt_many(Question::all_albums(wants.len(), &name), wants, Vec::new());
         }
