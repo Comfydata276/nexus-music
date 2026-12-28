@@ -8,7 +8,7 @@ use std::io::{BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Barrier, atomic::{AtomicU64, Ordering}};
+use std::sync::{Arc, Barrier, Weak, atomic::{AtomicU64, Ordering}};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -60,7 +60,7 @@ struct Fixture {
     _lease: Option<socket2::Socket>,
     child_listen: SocketAddr,
     child: Option<Child>,
-    clock_server: Option<(tokio::sync::oneshot::Sender<()>, JoinHandle<()>)>,
+    clock_server: Option<(tokio::sync::oneshot::Sender<()>, JoinHandle<Weak<Accounts>>)>,
     budget: Option<u64>,
     recap_allowance: Option<u64>,
     /// A2-CORE: the clock server says hello without the choice capability, as a server from
@@ -159,6 +159,7 @@ impl Fixture {
                 backend,
                 music: MusicSide::new(MusicClient::from_this_machine().0, "http://aurral:3001".into()),
             });
+            let served = Arc::downgrade(&accounts);
             tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap().block_on(async {
                 let listener = serve::listen(on).unwrap();
                 let address = listener.local_addr().unwrap();
@@ -178,6 +179,7 @@ impl Fixture {
                 serving.abort();
                 let _ = serving.await;
             });
+            served
         });
         self.clock_server = Some((stop, thread));
         self.address = bound.recv_timeout(Duration::from_secs(10)).expect("the clock server did not bind");
@@ -200,8 +202,12 @@ impl Fixture {
         // and hide the original assertion and every test still to run.
         if let Some((stop, thread)) = self.clock_server.take() {
             let _ = stop.send(());
-            if let Err(failure) = thread.join() && !std::thread::panicking() {
-                std::panic::resume_unwind(failure);
+            match thread.join() {
+                // The accounts have the thread that writes, which has the folders' locks, and
+                // letting go of them waits for it: nothing of a stopped server holds a folder.
+                Ok(served) if !std::thread::panicking() => assert_eq!(served.strong_count(), 0, "something outlived the stopped server"),
+                Err(failure) if !std::thread::panicking() => std::panic::resume_unwind(failure),
+                _ => {}
             }
         }
         let Some(mut child) = self.child.take() else { return String::new() };
@@ -864,6 +870,26 @@ fn diagnostics_keep_the_newest_per_device_and_require_a_page_session_for_text() 
     let stats = fixture.stats(&who, &stamp, DeviceId::new(1));
     assert_eq!(json::<i64>(&stats, "$.done.result.starts"), 0);
     assert_eq!(json::<Option<String>>(&stats, "$.done.result.recent[0].event"), None);
+}
+
+/// The lock of a folder this test has just let go of is still held for a moment by a child that
+/// another test was launching meanwhile: it has a copy of every open file until its own program
+/// begins. Played here by a copy that is let go of a little later.
+#[test]
+fn a_server_is_started_once_another_tests_child_has_let_go_of_its_folders() {
+    let mut fixture = Fixture::new("let-go");
+    fixture.set_up();
+    let copies = ["state", "data"].map(|folder| {
+        let file = std::fs::File::options().read(true).write(true).open(fixture.root.join(folder).join("lock")).unwrap();
+        file.try_lock().unwrap();
+        file
+    });
+    let child = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        drop(copies);
+    });
+    fixture.start_with_clock();
+    child.join().unwrap();
 }
 
 #[test]
