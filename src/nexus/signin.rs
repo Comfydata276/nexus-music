@@ -2660,7 +2660,8 @@ mod tests {
     }
 
     /// A profile of its own, and nothing kept under the names a test reads (on Windows the
-    /// store is the user's own: the tests are run one at a time there).
+    /// store is the user's own, and these are the app's own names: the tests that use them are
+    /// run one at a time, by the lock taken here; the vault's own tests run beside them).
     pub(super) fn profile(name: &str) -> (std::sync::MutexGuard<'static, ()>, std::path::PathBuf, config::Paths) {
         // One at a time: they share the driver's view of what is kept. Apart from the tests
         // that hold the window's loop, too: what the machine posts must not reach theirs.
@@ -2678,6 +2679,7 @@ mod tests {
         let paths = config::Paths::in_dir(&dir);
         for kept in [DEVICE, SIGNED_IN].into_iter().map(str::to_string).chain((0..NOTE_SLOTS).map(note_slot)) {
             assert!(vault::forget(&paths, &kept));
+            assert!(vault::shown(|| vault::gone(&paths, &kept)), "{kept}");
         }
         (dir, paths)
     }
@@ -2731,6 +2733,8 @@ mod tests {
         signed_in.notice = None;
         assert!(signed_in.recording_notice_acknowledged().is_some());
         assert!(keep_saved(&paths, epoch_now(), signed_in, &Cause::Other));
+        let text = serde_json::to_string(&view().record).unwrap();
+        assert!(vault::shown(|| vault::alone(&paths, SIGNED_IN, &text)));
         let (kept, _) = read_kept(&paths).unwrap();
         assert!(kept.saved.unwrap().session.is_some());
         assert!(read_notices(&paths).is_empty());
@@ -2748,6 +2752,7 @@ mod tests {
         let text = serde_json::to_string(&record).unwrap();
         assert!(text.len() > vault::BLOB_MAX, "the record is larger than one credential");
         assert!(vault::write(&paths, SIGNED_IN, &text));
+        assert!(vault::shown(|| vault::alone(&paths, SIGNED_IN, &text)));
         for slot in 0..NOTE_SLOTS {
             let kept = Note {
                 request: 1 + slot as u64,
@@ -2758,6 +2763,8 @@ mod tests {
                 made_ms: 5,
             };
             assert!(keep_note(&paths, &kept), "slot {slot}");
+            let text = serde_json::to_string(&kept).unwrap();
+            assert!(vault::shown(|| vault::alone(&paths, &note_slot(slot), &text)), "slot {slot}");
         }
         let (kept, view) = read_kept(&paths).unwrap();
         assert_eq!(serde_json::to_value(kept.saved.as_ref().unwrap()).unwrap(), value);
@@ -2774,8 +2781,9 @@ mod tests {
     #[test]
     fn an_unreadable_note_is_forgotten_by_its_slot_and_the_others_stay() {
         let (_one, dir, paths) = profile("slots");
-        assert!(vault::write(&paths, &note_slot(0), "not a note"));
-        assert!(vault::write(&paths, &note_slot(1), "{\"also\":\"not\"}"));
+        let unreadable = ["not a note", "{\"also\":\"not\"}"];
+        assert!(vault::write(&paths, &note_slot(0), unreadable[0]));
+        assert!(vault::write(&paths, &note_slot(1), unreadable[1]));
         let good = Note {
             request: 9,
             revoke: SignOutNote { session: SessionId::new(3).unwrap(), secret: SignOutSecret::from_hex(&"ef".repeat(32)).unwrap() },
@@ -2784,12 +2792,15 @@ mod tests {
             restore: 1,
             made_ms: 5,
         };
-        assert!(vault::write(&paths, &note_slot(2), &serde_json::to_string(&good).unwrap()));
+        let good = serde_json::to_string(&good).unwrap();
+        assert!(vault::write(&paths, &note_slot(2), &good));
+        assert!(vault::shown(|| [unreadable[0], unreadable[1], good.as_str()].iter().enumerate().all(|(slot, text)| vault::alone(&paths, &note_slot(slot), text))));
         let (kept, read) = read_kept(&paths).unwrap();
         assert_eq!(kept.unreadable, vec![Forget::UnreadableNote { index: 0 }, Forget::UnreadableNote { index: 1 }]);
         *view() = read;
         let epoch = epoch_now();
         assert_eq!(perform(&paths, Batch::of(epoch, vec![Do::Forget(Forget::UnreadableNote { index: 1 }), Do::Forget(Forget::UnreadableNote { index: 0 })], Cause::Other)), Done::All);
+        assert!(vault::shown(|| vault::gone(&paths, &note_slot(0)) && vault::gone(&paths, &note_slot(1))));
         let (kept, _) = read_kept(&paths).unwrap();
         assert_eq!(kept.notes.len(), 1);
         assert!(kept.unreadable.is_empty());
@@ -2966,7 +2977,7 @@ mod tests {
         vault::fail_writes(None);
         assert_eq!(held, Done::NotKept);
         // What followed the keep was not done.
-        assert!(vault::read(&paths, DEVICE).unwrap().is_some());
+        assert!(vault::shown(|| vault::alone(&paths, DEVICE, "{}")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2996,7 +3007,8 @@ mod tests {
             outcome
         });
         assert_eq!(outcome, Ok(Done::All));
-        assert!(vault::read(&paths, DEVICE).unwrap().is_some());
+        let text = serde_json::json!({"secret": "2a".repeat(32), "backend_id": null}).to_string();
+        assert!(vault::shown(|| vault::alone(&paths, DEVICE, &text)));
         // Let the queued writes fail before releasing the shared worker or removing the fixture.
         let (done, drained) = mpsc::channel();
         crate::diagnostics::on_worker(move || {

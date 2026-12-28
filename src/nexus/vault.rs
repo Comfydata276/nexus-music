@@ -480,6 +480,70 @@ pub fn miss_once(name: Option<(&str, usize)>) {
     MISS.with(|miss| *miss.borrow_mut() = name.map(|(name, nth)| (name.to_string(), nth)));
 }
 
+/// For the tests: whether the store comes to show `so`, the exact final state after what was
+/// just written or forgotten: at once, or on Windows within 5 s, since there it can be some
+/// milliseconds behind (the module's notes). Prints a line whenever it had to wait.
+///
+/// **The ruling this stands on** (O10 and the lead, 28 Dec 2026): the app never acts on a read
+/// made straight after its own write. What is kept is read once, at the start (`read_kept`);
+/// after that the worker goes by its own memory. So the wait stands for the time between a
+/// save and the next start, and hides nothing the app does; a part wrongly deleted does not
+/// come back, however long this waits. **If a `vault::read` is ever added outside the start,
+/// the ruling falls, and this wait with it.** `so` only looks: never a `sweep`, a `read_kept`
+/// (it sweeps), a `write` or a `forget`, each of which is done once.
+#[cfg(test)]
+#[track_caller]
+pub fn shown(so: impl Fn() -> bool) -> bool {
+    use std::io::Write;
+    use std::time::{Duration, Instant};
+    if so() {
+        return true;
+    }
+    let (since, at) = (Instant::now(), std::panic::Location::caller());
+    let mut came = false;
+    while cfg!(windows) && !came && since.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(5));
+        came = so();
+    }
+    // Past the harness, which keeps back what a test that passes prints.
+    let thread = std::thread::current();
+    let (test, waited) = (thread.name().unwrap_or("?"), since.elapsed().as_millis());
+    let _ = writeln!(std::io::stderr(), "vault-wait: {test} line {}: {} after {waited} ms", at.line(), if came { "shown" } else { "NOT SHOWN" });
+    came
+}
+
+/// For the tests: `value` reads back whole under `name`.
+#[cfg(test)]
+pub fn reads_back(paths: &Paths, name: &str, value: &str) -> bool {
+    read(paths, name).is_ok_and(|kept| kept.is_some_and(|text| text.as_str() == value))
+}
+
+/// For the tests: every name listed of the record `name`, its head's and its parts', in order.
+#[cfg(test)]
+fn listed(paths: &Paths, name: &str) -> Vec<String> {
+    let prefix = format!("{name}{PART}");
+    let mut names: Vec<String> = raw::names(paths).unwrap().into_iter().filter(|other| other == name || other.starts_with(&prefix)).collect();
+    names.sort();
+    names
+}
+
+/// For the tests: `value` reads back whole, and exactly its head and its own parts are listed.
+#[cfg(test)]
+pub fn alone(paths: &Paths, name: &str, value: &str) -> bool {
+    let mut names = vec![name.to_string()];
+    if let Some(parts) = parts_of(paths, name) {
+        names.extend((0..parts.count).map(|index| part_name(name, &parts.generation, index)));
+    }
+    names.sort();
+    reads_back(paths, name, value) && listed(paths, name) == names
+}
+
+/// For the tests: nothing is there under `name`, no head and no part.
+#[cfg(test)]
+pub fn gone(paths: &Paths, name: &str) -> bool {
+    read(paths, name) == Ok(None) && listed(paths, name).is_empty()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -496,22 +560,11 @@ mod tests {
         raw::names(paths).unwrap().into_iter().filter(|name| name.starts_with(prefix)).collect()
     }
 
-    /// Whether `so` comes true: at once, or on Windows within 5 s, since its store can be some
-    /// milliseconds behind what was just written (the module's notes). What a wrong delete
-    /// took does not come back, however long this waits.
-    fn shown(so: impl Fn() -> bool) -> bool {
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(if cfg!(windows) { 5 } else { 0 });
-        while !so() {
-            if std::time::Instant::now() >= until {
-                return false;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        true
-    }
-
-    fn reads_back(paths: &Paths, name: &str, value: &str) -> bool {
-        read(paths, name).is_ok_and(|kept| kept.is_some_and(|text| text.as_str() == value))
+    /// Puts these bytes there as they are, and waits until the store shows them.
+    #[track_caller]
+    fn lay(paths: &Paths, name: &str, bytes: &[u8]) {
+        assert!(raw::put(paths, name, bytes));
+        assert!(shown(|| raw::get(paths, name).unwrap().is_some_and(|there| there == bytes)), "{name}");
     }
 
     mod tempdir {
@@ -544,7 +597,7 @@ mod tests {
             let value = format!("{}{}", "é".repeat(size / 2), "x".repeat(size % 2));
             assert_eq!(value.len(), size);
             assert!(write(&paths, "t1-sign-in", &value), "{size}");
-            assert_eq!(read(&paths, "t1-sign-in").unwrap().as_deref().map(String::as_str), Some(value.as_str()), "{size}");
+            assert!(shown(|| alone(&paths, "t1-sign-in", &value)), "{size}");
             let head = raw::get(&paths, "t1-sign-in").unwrap().unwrap();
             assert!(head.starts_with(MARK) && head.len() <= BLOB_MAX, "{size}");
             for name in mine(&paths, "t1-") {
@@ -556,7 +609,7 @@ mod tests {
         assert_eq!(parts, RECORD_MAX.div_ceil(BLOB_MAX));
         assert!(!write(&paths, "t1-sign-in", &"x".repeat(RECORD_MAX + 1)));
         assert!(forget(&paths, "t1-sign-in"));
-        assert_eq!(read(&paths, "t1-sign-in"), Ok(None));
+        assert!(shown(|| gone(&paths, "t1-sign-in")));
         assert!(mine(&paths, "t1-").is_empty());
     }
 
@@ -566,18 +619,20 @@ mod tests {
     fn what_does_not_read_is_garbled_never_absent() {
         let (_dir, paths) = paths();
         let utf16: Vec<u8> = "{\"a\":1}".encode_utf16().flat_map(u16::to_le_bytes).collect();
-        assert!(raw::put(&paths, "t2-device", &utf16));
+        lay(&paths, "t2-device", &utf16);
         assert_eq!(read(&paths, "t2-device"), Err(Trouble::Garbled));
-        assert!(raw::put(&paths, "t2-device", b"{\"bare\":\"utf-8\"}"));
+        lay(&paths, "t2-device", b"{\"bare\":\"utf-8\"}");
         assert_eq!(read(&paths, "t2-device"), Err(Trouble::Garbled));
-        assert!(raw::put(&paths, "t2-device", b"nexus-bound-1\nhttps://x\nt"));
+        lay(&paths, "t2-device", b"nexus-bound-1\nhttps://x\nt");
         assert_eq!(read(&paths, "t2-device"), Err(Trouble::Garbled));
         let big = "y".repeat(3 * BLOB_MAX);
         assert!(write(&paths, "t2-sign-in", &big));
+        assert!(shown(|| alone(&paths, "t2-sign-in", &big)));
         let part = mine(&paths, "t2-").into_iter().find(|name| name.ends_with("~1")).unwrap();
-        assert!(raw::put(&paths, &part, b"z"));
+        lay(&paths, &part, b"z");
         assert_eq!(read(&paths, "t2-sign-in"), Err(Trouble::Garbled));
         assert!(raw::delete(&paths, &part));
+        assert!(shown(|| raw::get(&paths, &part) == Ok(None)));
         assert_eq!(read(&paths, "t2-sign-in"), Err(Trouble::Garbled));
     }
 
@@ -601,14 +656,19 @@ mod tests {
         for user in old {
             entry(user).set_secret(user.as_bytes()).unwrap();
         }
+        assert!(shown(|| old.iter().all(|user| entry(*user).get_secret().is_ok_and(|bytes| bytes == user.as_bytes()))));
         assert_eq!(read(&paths, "t8-nexus-sign-in"), Ok(None), "0.x's sign-in is not 1.x's");
         assert!(mine(&paths, "t8-").is_empty());
-        assert!(write(&paths, "t8-nexus-sign-in", &"x".repeat(2 * BLOB_MAX)));
+        let large = "x".repeat(2 * BLOB_MAX);
+        assert!(write(&paths, "t8-nexus-sign-in", &large));
         assert!(write(&paths, "t8-nexus-device", "ours"));
+        assert!(shown(|| alone(&paths, "t8-nexus-sign-in", &large) && alone(&paths, "t8-nexus-device", "ours")));
         sweep(&paths, &["t8-nexus-sign-in", "t8-nexus-device"]);
         assert!(write(&paths, "t8-nexus-sign-in", "ours, short"));
         assert!(entry("secret:v1:t8-nexus-device").get_secret().is_ok(), "under a name of 1.x's own");
+        assert!(shown(|| alone(&paths, "t8-nexus-sign-in", "ours, short")));
         assert!(forget(&paths, "t8-nexus-sign-in") && forget(&paths, "t8-nexus-device"));
+        assert!(shown(|| gone(&paths, "t8-nexus-sign-in") && gone(&paths, "t8-nexus-device")));
         for user in old {
             assert_eq!(entry(user).get_secret().unwrap(), user.as_bytes(), "{user}");
             let _ = entry(user).delete_credential();
@@ -638,18 +698,19 @@ mod tests {
         let (_dir, paths) = paths();
         let before = "b".repeat(2 * BLOB_MAX);
         assert!(write(&paths, "t3-sign-in", &before));
+        assert!(shown(|| alone(&paths, "t3-sign-in", &before)));
         // The head's write fails (the store full): the parts written go, the record stays.
         let after = "a".repeat(5 * BLOB_MAX);
         fail_writes(Some("t3-sign-in"));
         assert!(!write(&paths, "t3-sign-in", &after));
         assert!(!forget(&paths, "t3-sign-in"));
         fail_writes(None);
-        assert_eq!(read(&paths, "t3-sign-in").unwrap().as_deref().map(String::as_str), Some(before.as_str()));
+        assert!(shown(|| alone(&paths, "t3-sign-in", &before)));
         // Parts of a write killed before its head: swept, the record's own kept.
-        assert!(raw::put(&paths, "t3-sign-in~00000000000000aa~0", b"stray"));
+        lay(&paths, "t3-sign-in~00000000000000aa~0", b"stray");
         sweep(&paths, &["t3-sign-in"]);
-        assert!(raw::get(&paths, "t3-sign-in~00000000000000aa~0").unwrap().is_none());
-        assert_eq!(read(&paths, "t3-sign-in").unwrap().as_deref().map(String::as_str), Some(before.as_str()));
+        assert!(shown(|| raw::get(&paths, "t3-sign-in~00000000000000aa~0") == Ok(None)));
+        assert!(shown(|| alone(&paths, "t3-sign-in", &before)));
     }
 
     /// VAULT-RED: Windows' store said "not there" of what the same thread had just written.
@@ -661,13 +722,14 @@ mod tests {
         let (before, after) = ("b".repeat(2 * BLOB_MAX), "a".repeat(3 * BLOB_MAX));
         for nth in 1..=3 {
             assert!(forget(&paths, "t4-sign-in"));
-            for (value, parts) in [(&before, 2), (&after, 3)] {
+            assert!(shown(|| gone(&paths, "t4-sign-in")));
+            for value in [&before, &after] {
                 miss_once(Some(("t4-sign-in", nth)));
-                assert!(write(&paths, "t4-sign-in", value), "asked {nth}, {parts} parts");
+                assert!(write(&paths, "t4-sign-in", value), "asked {nth}, {} bytes", value.len());
                 miss_once(None);
-                assert!(shown(|| reads_back(&paths, "t4-sign-in", value)), "asked {nth}, {parts} parts");
+                assert!(shown(|| reads_back(&paths, "t4-sign-in", value)), "asked {nth}, {} bytes", value.len());
                 sweep(&paths, &["t4-sign-in"]);
-                assert!(shown(|| mine(&paths, "t4-").len() == 1 + parts), "asked {nth}: the head and its own parts, no others");
+                assert!(shown(|| alone(&paths, "t4-sign-in", value)), "asked {nth}, {} bytes: the head and its own parts, no others", value.len());
             }
         }
         assert!(forget(&paths, "t4-sign-in"));
@@ -680,21 +742,21 @@ mod tests {
         let (_dir, paths) = paths();
         let kept = "k".repeat(2 * BLOB_MAX);
         assert!(write(&paths, "t5-sign-in", &kept));
-        assert!(shown(|| reads_back(&paths, "t5-sign-in", &kept)));
+        assert!(shown(|| alone(&paths, "t5-sign-in", &kept)));
+        let names = listed(&paths, "t5-sign-in");
         miss_once(Some(("t5-sign-in", 1)));
         sweep(&paths, &["t5-sign-in"]);
         miss_once(None);
-        assert!(shown(|| mine(&paths, "t5-").len() == 3 && reads_back(&paths, "t5-sign-in", &kept)));
+        assert!(shown(|| alone(&paths, "t5-sign-in", &kept)));
         // Bytes that are no head of this module's say nothing of whose the parts are.
-        assert!(raw::put(&paths, "t5-sign-in", b"not a head"));
-        assert!(shown(|| read(&paths, "t5-sign-in") == Err(Trouble::Garbled)));
+        lay(&paths, "t5-sign-in", b"not a head");
         sweep(&paths, &["t5-sign-in"]);
-        assert!(shown(|| mine(&paths, "t5-").len() == 3));
+        assert!(shown(|| listed(&paths, "t5-sign-in") == names));
         // A first write cut short before its head.
         assert!(raw::delete(&paths, "t5-sign-in"));
-        assert!(shown(|| read(&paths, "t5-sign-in") == Ok(None) && mine(&paths, "t5-").len() == 2));
+        assert!(shown(|| read(&paths, "t5-sign-in") == Ok(None) && listed(&paths, "t5-sign-in") == names[1..]));
         sweep(&paths, &["t5-sign-in"]);
-        assert!(shown(|| mine(&paths, "t5-").is_empty()));
+        assert!(shown(|| gone(&paths, "t5-sign-in")));
     }
 
     /// What is forgotten is gone with all its parts, whatever the store says of the head, and
@@ -703,13 +765,14 @@ mod tests {
     fn a_forget_leaves_no_part_whatever_the_store_says_of_the_head() {
         let (_dir, paths) = paths();
         for nth in 1..=2 {
-            assert!(write(&paths, "t6-sign-in", &"f".repeat(2 * BLOB_MAX)));
-            assert!(raw::put(&paths, "t6-sign-in~00000000000000aa~0", b"stray"));
-            assert!(shown(|| mine(&paths, "t6-").len() == 4));
+            let value = "f".repeat(2 * BLOB_MAX);
+            assert!(write(&paths, "t6-sign-in", &value));
+            assert!(shown(|| alone(&paths, "t6-sign-in", &value)));
+            lay(&paths, "t6-sign-in~00000000000000aa~0", b"stray");
             miss_once(Some(("t6-sign-in", nth)));
             assert!(forget(&paths, "t6-sign-in"));
             miss_once(None);
-            assert!(shown(|| mine(&paths, "t6-").is_empty()), "asked {nth}");
+            assert!(shown(|| gone(&paths, "t6-sign-in")), "asked {nth}");
         }
     }
 
@@ -724,14 +787,13 @@ mod tests {
             assert!(raw::put(&paths, &format!("t7-sign-in~00112233445566ff~{index}"), "b".repeat(2560).as_bytes()));
         }
         assert!(raw::put(&paths, "t7-sign-in", format!("nexus-kept-1\nP\n00112233445566ff\n2\n5120\n{SHA}").as_bytes()));
-        assert!(shown(|| reads_back(&paths, "t7-sign-in", &value) && mine(&paths, "t7-").len() == 3));
+        assert!(shown(|| alone(&paths, "t7-sign-in", &value)));
         sweep(&paths, &["t7-sign-in"]);
-        assert!(shown(|| reads_back(&paths, "t7-sign-in", &value)));
+        assert!(shown(|| alone(&paths, "t7-sign-in", &value)));
         // Written over: the parts before are gone, and what is there is in the same form.
         assert!(write(&paths, "t7-sign-in", &value));
         assert!(shown(|| {
-            let names = mine(&paths, "t7-");
-            names.len() == 3 && !names.iter().any(|name| name.contains("00112233445566ff")) && reads_back(&paths, "t7-sign-in", &value)
+            alone(&paths, "t7-sign-in", &value) && !listed(&paths, "t7-sign-in").iter().any(|name| name.contains("00112233445566ff"))
         }));
         let head = String::from_utf8(raw::get(&paths, "t7-sign-in").unwrap().unwrap()).unwrap();
         let generation = head.split('\n').nth(2).unwrap().to_string();
