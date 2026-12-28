@@ -1769,5 +1769,33 @@ fn a_partial_album_holds_play_until_post_arrival_refresh() {
     assert!(!row.may_play, "must not offer Play for the old 4-song subset");
     ctl.play_arrived(&what);
     assert!(ctl.playback.borrow().queue.is_empty(), "must not queue the old subset while updating");
+    assert_eq!(page.note().0, "Updating your library");
+
+    // A refresh that began before the arrival does not release Play.
+    ctl.library_looked_after(0, true);
+    let row = ctl.tracks_model.row_data(0).unwrap();
+    assert_eq!((row.standing.as_str(), row.may_play), ("Updating your library", false));
+
+    // First post-arrival refresh still sees 4 of 12 songs: stays updating.
+    ctl.library_looked();
+    let row = ctl.tracks_model.row_data(0).unwrap();
+    assert_eq!((row.standing.as_str(), row.may_play), ("Updating your library", false));
+
+    // Second post-arrival refresh has all 12 songs: Play is released and queues all 12.
+    set_tracks(12);
+    ctl.library_looked();
+    let row = ctl.tracks_model.row_data(0).unwrap();
+    assert_eq!((row.standing.as_str(), row.may_play), ("In your library", true));
+    ctl.play_arrived(&what);
+    assert_eq!(ctl.playback.borrow().queue.len(), 12);
+
+    // Timeout bound: a stalled refresh releases Play after ALBUM_WAIT_MS on look_when_due.
+    let other = What::Album(scene::album(101, "Marsh Bell").album);
+    page.read(vec![Row { here: 4, of: 12, ..scene::row(2, other.clone(), State::Coming) }]);
+    page.read(vec![Row { here: 12, of: 12, ..scene::row(2, other, State::Here) }]);
+    assert_eq!(ctl.tracks_model.row_data(0).unwrap().standing.as_str(), "Updating your library");
+    ctl.asking.clock_advance.set(asks::ALBUM_WAIT_MS + 1);
+    ctl.look_when_due();
+    assert_eq!(ctl.tracks_model.row_data(0).unwrap().standing.as_str(), "In your library");
     crate::search::set_current(None);
 }

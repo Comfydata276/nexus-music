@@ -71,6 +71,8 @@ pub(super) struct Asking {
     again: Cell<Option<Again>>,
     /// Which file's button was pressed, for each row whose answer is out.
     deciding: RefCell<Vec<(This, HeldPress)>>,
+    #[cfg(test)]
+    pub(super) clock_advance: Cell<u64>,
 }
 
 /// The page on screen could not be looked for beyond the library: when it is looked for again by
@@ -186,6 +188,17 @@ impl Controller {
         crate::requests::current().map(|connection| (connection.context, connection.number))
     }
 
+    fn asking_clock(&self) -> u64 {
+        #[cfg(test)]
+        {
+            clock().saturating_add(self.asking.clock_advance.get())
+        }
+        #[cfg(not(test))]
+        {
+            clock()
+        }
+    }
+
     /// The account, its server or its right to ask changed: what is known goes with it, and
     /// what this PC keeps of the new one is read.
     pub(super) fn asking_changed(self: &Rc<Self>) {
@@ -213,13 +226,22 @@ impl Controller {
 
     /// Called four times a second while the window can be seen.
     pub(super) fn look_when_due(self: &Rc<Self>) {
+        let now = self.asking_clock();
+        let expired = self.asking.known.borrow_mut().expire_album_waits(now);
+        if expired {
+            self.asked_changed();
+        }
+        let timed_out = self.keep(|kept, _| kept.telling_expired(now)).flatten();
+        if let Some(arrived) = timed_out {
+            self.tell_arrived(&arrived, &[]);
+        }
         let in_front = self.current_route() == Some(Route::Requests);
         let waiting = self.asking.kept.borrow().as_ref().is_some_and(|held| held.kept.waiting());
-        let due = self.asking.known.borrow().look_in(clock(), in_front, waiting) == Some(0);
+        let due = self.asking.known.borrow().look_in(now, in_front, waiting) == Some(0);
         if due {
             self.look_at_requests();
         }
-        self.look_beyond_again(clock());
+        self.look_beyond_again(now);
         if self.current_route() == Some(Route::Home) {
             self.suggest_when_due();
         }
@@ -327,10 +349,11 @@ impl Controller {
 
     pub(super) fn look_at_requests(self: &Rc<Self>) {
         let Some((context, number)) = self.asking_as() else { return };
+        let now = self.asking_clock();
         let look = {
             let mut known = self.asking.known.borrow_mut();
             known.select(number);
-            known.look(clock())
+            known.look(now)
         };
         if let Some(look) = look {
             self.read_requests(context, look);
@@ -341,17 +364,23 @@ impl Controller {
         self.api_pool.spawn(move || {
             let read = Client::new(context).mine(look.before);
             post(move |ctl| {
+                let now = ctl.asking_clock();
                 let ended = match read {
                     Ok((rows, more)) => {
-                        let next = ctl.asking.known.borrow_mut().took(look, rows, more, clock());
+                        let (next, had_waits, has_waits) = {
+                            let mut known = ctl.asking.known.borrow_mut();
+                            let before = known.has_album_waits();
+                            let next = known.took(look, rows, more, now);
+                            (next, before, known.has_album_waits())
+                        };
                         match next {
                             Some(next) => ctl.read_requests(context, next),
-                            None => ctl.look_for_arrivals(),
+                            None => ctl.look_for_arrivals(!had_waits && has_waits),
                         }
                         next.is_none().then_some(None)
                     }
                     Err(trouble) => {
-                        ctl.asking.known.borrow_mut().failed(look, trouble, clock());
+                        ctl.asking.known.borrow_mut().failed(look, trouble, now);
                         ctl.refused(context, trouble);
                         Some(Some(trouble))
                     }
@@ -1120,7 +1149,7 @@ impl Controller {
 
     /// Between "arrived" and the new copy of the library there is nothing to play yet.
     fn playable(&self, what: &What) -> bool {
-        !self.library_ids(what).is_empty()
+        !self.asking.known.borrow().album_updating_what(what) && !self.library_ids(what).is_empty()
     }
 
     /// The library's songs for what was asked for, as this PC's copy has them.
@@ -1134,6 +1163,12 @@ impl Controller {
     }
 
     pub(crate) fn play_arrived(self: &Rc<Self>, what: &What) {
+        let updating = self.asking.known.borrow().album_updating_what(what);
+        if updating {
+            self.toast(asks::UPDATING_LIBRARY);
+            self.library_wanted_after_arrival();
+            return;
+        }
         let ids = self.library_ids(what);
         let Some(index) = crate::search::current().filter(|_| !ids.is_empty()) else { return };
         let mut songs: Vec<crate::subsonic::Song> = ids.iter().filter_map(|id| index.song(id).cloned()).collect();
@@ -1171,26 +1206,47 @@ impl Controller {
 
     /// The list was read. What has come since the last look is told once the library's new
     /// copy is here.
-    fn look_for_arrivals(self: &Rc<Self>) {
-        if self.keep(|kept, known| kept.list_read(known)) == Some(true) {
-            self.load_library();
+    fn look_for_arrivals(self: &Rc<Self>, new_album_wait: bool) {
+        let now = self.asking_clock();
+        let after_gen = self.asking.known.borrow().library_gen();
+        let arrived = self.keep(|kept, known| kept.list_read_after(known, after_gen, now)).unwrap_or_default();
+        if !arrived.is_empty() {
+            self.asking.known.borrow_mut().wait_for_albums(&arrived, now);
+            self.library_wanted_after_arrival();
+        } else if new_album_wait {
+            self.library_wanted_after_arrival();
         }
     }
 
     /// The library was looked at: its copy is as new as when that look began.
     pub(super) fn library_looked(self: &Rc<Self>) {
-        self.asked_changed();
-        if self.asking_as().is_none() { return; }
+        let refresh = self.asking.known.borrow_mut().library_started();
+        self.library_looked_after(refresh, true);
+    }
+
+    pub(super) fn library_looked_after(self: &Rc<Self>, refresh: u64, refreshed: bool) {
+        let now = self.asking_clock();
         let index = crate::search::current();
         let own = Here::of(index.as_deref());
+        let wants_more = if refreshed {
+            self.asking.known.borrow_mut().library_read(refresh, &own, now)
+        } else {
+            false
+        };
+        self.asked_changed();
+        if self.asking_as().is_none() { return; }
+        if !refreshed { return; }
         let read = self.keep(|kept, known| {
             let due = kept.due(known, &own);
-            (due, kept.library_read(&own, chrono::Utc::now().timestamp()))
+            (due, kept.library_read_after(refresh, &own, chrono::Utc::now().timestamp(), now))
         });
-        let Some((due, arrived)) = read else { return };
-        // A look that began before they came says nothing of them: one more.
-        if arrived.is_none() {
-            self.load_library();
+        let Some((due, arrived)) = read else {
+            if wants_more { self.library_wanted_after_arrival(); }
+            return;
+        };
+        // A look that began before they came says nothing of them, or an album is still short: one more.
+        if arrived.is_none() || wants_more {
+            self.library_wanted_after_arrival();
         }
         if due.is_empty() {
             self.tell_arrived(&arrived.unwrap_or_default(), &[]);

@@ -1,5 +1,5 @@
 use super::*;
-use crate::nexus::asks::{Mbid, Refusal, RowId, Song, Text};
+use crate::nexus::asks::{ALBUM_WAIT_MS, Album, Mbid, Refusal, RowId, Song, Text};
 
 /// The app's copy of the library: recordings and their titles.
 struct Copy(Vec<(u64, &'static str)>);
@@ -245,4 +245,40 @@ fn what_came_before_it_could_be_changed_is_still_told() {
     kept.asked(&row("Isobar", 1, State::Here));
     assert!(kept.list_read(&known(vec![row("Isobar", 1, State::Here)])));
     assert_eq!(kept.fills.len(), 1);
+}
+
+#[test]
+fn a_partial_album_waits_for_post_arrival_refresh_and_matches_total_within_bounds() {
+    struct AlbumCopy(u32);
+    impl Own for AlbumCopy {
+        fn song(&self, _: &str) -> Option<String> { None }
+        fn named(&self, _: &str, _: &str) -> Vec<String> { Vec::new() }
+        fn album(&self, _: &str) -> bool { self.0 > 0 }
+        fn album_songs(&self, _: &str) -> Option<u32> { Some(self.0) }
+    }
+    let mbid = |n: u64| Mbid::new(&format!("a5000000-0000-4000-a000-{n:012}")).unwrap();
+    let album_row = |n: u64, state: State, here: u32, of: u32| Row {
+        row: RowId(n.try_into().unwrap()),
+        what: What::Album(Album { album_id: mbid(100), artist_id: mbid(1), title: Text::new("Tides").unwrap(), artist: Text::new("Saffron Pylon").unwrap() }),
+        picture: None, asked_ms: 1, arrived_ms: (state == State::Here).then_some(2), state, why: None, here, of, percent: None,
+        held: Vec::new(), may_decide: false, may_take_back: false, may_try_again: false,
+    };
+
+    let mut kept = Kept::default();
+    kept.asked(&album_row(1, State::Coming, 4, 12));
+    let arrived = kept.list_read_after(&known(vec![album_row(1, State::Here, 12, 12)]), 5, 1_000);
+    assert_eq!(arrived.len(), 1);
+    // Pre-arrival refresh (gen 5 <= 5) does not release or consume a post-arrival check.
+    assert_eq!(kept.library_read_after(5, &AlbumCopy(4), 0, 1_500), None);
+    // First post-arrival refresh (gen 6) still short (4 of 12): wait once more.
+    assert_eq!(kept.library_read_after(6, &AlbumCopy(4), 0, 2_000), None);
+    // Second post-arrival refresh (gen 7) complete (12 of 12): announced.
+    assert_eq!(titles(&kept.library_read_after(7, &AlbumCopy(12), 0, 3_000).unwrap()), ["Tides"]);
+
+    // Stalled refresh expires at ALBUM_WAIT_MS.
+    let mut kept = Kept::default();
+    kept.asked(&album_row(2, State::Coming, 4, 12));
+    assert_eq!(kept.list_read_after(&known(vec![album_row(2, State::Here, 12, 12)]), 1, 1_000).len(), 1);
+    assert_eq!(kept.telling_expired(1_000 + ALBUM_WAIT_MS - 1), None);
+    assert_eq!(titles(&kept.telling_expired(1_000 + ALBUM_WAIT_MS).unwrap()), ["Tides"]);
 }
