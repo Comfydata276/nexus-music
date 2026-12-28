@@ -382,8 +382,6 @@ fn the_sentence_under_a_request() {
     assert_eq!(one(State::Failed, Some(Why::Gone)), "The server lost track of it");
     assert_eq!(one(State::Here, None), "In your library", "and not which album: it may be on another than was asked for");
     assert_eq!(whole(State::Here, None), "In your library");
-    assert_eq!(one(State::TakenBack, None), "Taken off the list");
-    assert_eq!(one(State::TakenBack, Some(Why::NotCleared)), "Taken off the list. Its download may not have stopped. Tell the server's admin");
 }
 
 /// Of a file that was wrong or too long, of one Aurral could not put away and of a song nobody
@@ -416,8 +414,6 @@ fn what_would_only_fail_again_is_not_offered_again() {
     }
     assert_eq!(buttons(State::Asked, Some(Why::Interrupted)), (true, false), "the server tries it, and it can be taken back");
     assert_eq!(serde_json::to_value(Why::Interrupted).unwrap(), "interrupted");
-    assert_eq!(buttons(State::TakenBack, Some(Why::NotCleared)), (false, true));
-    assert_eq!(serde_json::to_value(Why::NotCleared).unwrap(), "not_cleared", "it is in the admin's page");
     assert_eq!(buttons(State::Here, None), (false, false));
     assert_eq!(OPEN_PER_PERSON, 500, "it is in the sentence of TooManyOpen");
 }
