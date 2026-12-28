@@ -384,6 +384,13 @@ impl Controller {
             self.navigate(Route::Downloads);
             self.look_if_missing();
         } else {
+            // With no copy of the library yet, the page that waits for one names Offline mode no
+            // longer: it is looked at now, and what comes of that is said there.
+            if crate::search::current().is_none() {
+                crate::search::set_missing(nexus_core::library::Missing::Coming);
+                self.fill_from_library();
+                self.look_if_missing();
+            }
             // Find out whether the server is really there before assuming so.
             self.check_connection();
             if self.page.borrow().local {
