@@ -28,6 +28,14 @@ struct Shelf {
     /// Holds the final empty `search3` page (`songOffset > 0`), so a read retired mid-flight can
     /// still finish with its songs once released.
     held_last: bool,
+    /// Holds `getAlbumList2` (Home) until released.
+    held_home: bool,
+    /// Closes the stream on `getAlbumList2` without replying, producing a network error.
+    home_drops: bool,
+    /// If set, `getAlbumList2` (`type=recent`) returns an album with this title.
+    home_album: Option<String>,
+    /// Whether `getAlbumList2` (`type=recent`) has arrived and is waiting on `held_home`.
+    in_home: bool,
     /// It is going through its files.
     scanning: bool,
     /// It fails to hand its library out.
@@ -53,6 +61,7 @@ impl Drop for Rig {
         if let Ok(mut shelf) = self.shelf.lock() {
             shelf.held = false;
             shelf.held_last = false;
+            shelf.held_home = false;
         }
         crate::search::set_current(None);
         self.ctl.release_test_window();
@@ -106,7 +115,23 @@ impl Rig {
             "/rest/getArtist" if !target.contains("id=acacia") => fake::failed(stream, 70),
             "/rest/getArtistInfo2" => fake::ok(stream, r#""artistInfo2":{"biography":"From the coast."}"#),
             "/rest/getArtist" => fake::ok(stream, r#""artist":{"id":"acacia","name":"Acacia"}"#),
-            "/rest/getAlbumList2" => fake::ok(stream, r#""albumList2":{"album":[]}"#),
+            "/rest/getAlbumList2" => {
+                if served.lock().unwrap().held_home {
+                    if target.contains("type=recent") {
+                        served.lock().unwrap().in_home = true;
+                    }
+                    while served.lock().unwrap().held_home { std::thread::sleep(Duration::from_millis(5)); }
+                }
+                if served.lock().unwrap().home_drops { return; }
+                let album = served.lock().unwrap().home_album.clone();
+                match album {
+                    Some(name) if target.contains("type=recent") => fake::ok(
+                        stream,
+                        &format!(r#""albumList2":{{"album":[{{"id":"alb-old","name":"{name}","artist":"Acacia"}}]}}"#),
+                    ),
+                    _ => fake::ok(stream, r#""albumList2":{"album":[]}"#),
+                }
+            }
             _ => fake::ok(stream, ""),
         });
         let folder = std::env::temp_dir().join(config::temp_for(Path::new(name)));
@@ -147,6 +172,15 @@ impl Rig {
         let end = Instant::now() + Duration::from_secs(20);
         while !self.shelf.lock().unwrap().in_search {
             assert!(Instant::now() < end, "search3 was never reached");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Waits until Home's `getAlbumList2` (`type=recent`) has arrived and is held there.
+    fn wait_in_home(&self) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !self.shelf.lock().unwrap().in_home {
+            assert!(Instant::now() < end, "getAlbumList2 was never reached");
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -674,4 +708,79 @@ fn a_kept_performers_page_stays_when_requests_refreshes_before_the_copy() {
     rig.ctl.requests_source_changed(true);
     rig.events.rest(&rig.ctl);
     assert_eq!((rig.rows(), rig.view().get_title().as_str(), rig.view().get_empty().as_str(), rig.view().get_error().as_str()), (1, "Birch", "", ""));
+}
+
+fn second_home_server() -> String {
+    fake::server(move |target, _, stream| match target.split('?').next().unwrap() {
+        "/rest/getScanStatus" => fake::ok(stream, r#""scanStatus":{"scanning":false,"count":0}"#),
+        "/rest/getIndexes" => fake::ok(stream, r#""indexes":{"lastModified":1}"#),
+        "/rest/search3" => fake::ok(stream, r#""searchResult3":{"song":[]}"#),
+        "/rest/getAlbumList2" if target.contains("type=recent") => fake::ok(
+            stream,
+            r#""albumList2":{"album":[{"id":"alb-new","name":"New Lantern","artist":"Birch"}]}"#,
+        ),
+        "/rest/getAlbumList2" => fake::ok(stream, r#""albumList2":{"album":[]}"#),
+        _ => fake::ok(stream, ""),
+    })
+}
+
+/// FIRST-MOMENTS-4 (O10 LATER A). A page still loading when the person signs out and signs in as
+/// another account (whose Home shares generation 1) must not be drawn, remembered in memory, or
+/// written to disk under the new sign-in.
+#[test]
+fn a_page_still_loading_at_sign_out_is_not_shown_or_kept_under_the_new_sign_in() {
+    let rig = Rig::held("first-copy-stale-page", 0);
+    {
+        let mut shelf = rig.shelf.lock().unwrap();
+        shelf.held = false;
+        shelf.held_home = true;
+        shelf.home_album = Some("Old Harbour".into());
+    }
+    let second_address = second_home_server();
+    // Account A opens Home (generation 1) and its answer is held in flight.
+    rig.ctl.navigate(Route::Home);
+    rig.wait_in_home();
+    // Sign out and sign in as Account B: its Home is also generation 1.
+    rig.ctl.leave("");
+    rig.ctl.enter(Client::new(&second_address, "second", "fixture"), None, true);
+    let tile_titles = || rig.view().get_tiles().iter().map(|card| card.title.to_string()).collect::<Vec<_>>();
+    rig.until("new home loaded", || tile_titles() == ["New Lantern"]);
+    // Account A's held Home now arrives.
+    rig.shelf.lock().unwrap().held_home = false;
+    rig.events.rest(&rig.ctl);
+    assert_eq!(tile_titles(), ["New Lantern"], "old account's Home must not replace the new one");
+    assert!(rig.ctl.page.borrow().tiles.iter().all(|card| card.title != "Old Harbour"));
+    let cached = rig.ctl.cache.borrow().get("home")
+        .map(|(_, page)| page.tiles.iter().map(|card| card.title.as_str().to_string()).collect::<Vec<_>>());
+    assert_eq!(cached.as_deref(), Some(&["New Lantern".to_string()][..]), "old page must not enter the new sign-in's memory cache");
+    let new_file = rig.ctl.pages_dir().unwrap().join(super::file_name("home"));
+    let disk = std::fs::read_to_string(&new_file).unwrap_or_default();
+    assert!(!disk.contains("Old Harbour"), "old page must not be kept on disk under the new sign-in");
+}
+
+/// FIRST-MOMENTS-4 (O10 LATER A). A page still loading from a signed-out account that fails with a
+/// network error must not mark the new sign-in's server unreachable or put an error on its page.
+#[test]
+fn a_failed_page_from_a_signed_out_account_does_not_mark_the_new_server_unreachable() {
+    let rig = Rig::held("first-copy-stale-page-fail", 0);
+    {
+        let mut shelf = rig.shelf.lock().unwrap();
+        shelf.held = false;
+        shelf.held_home = true;
+    }
+    let second_address = second_home_server();
+    rig.ctl.navigate(Route::Home);
+    rig.wait_in_home();
+    rig.ctl.leave("");
+    rig.ctl.enter(Client::new(&second_address, "second", "fixture"), None, true);
+    let tile_titles = || rig.view().get_tiles().iter().map(|card| card.title.to_string()).collect::<Vec<_>>();
+    rig.until("new home loaded", || tile_titles() == ["New Lantern"]);
+    {
+        let mut shelf = rig.shelf.lock().unwrap();
+        shelf.home_drops = true;
+        shelf.held_home = false;
+    }
+    rig.events.rest(&rig.ctl);
+    assert!(!rig.ctl.unreachable.get(), "old account's network failure must not mark the new server unreachable");
+    assert_eq!((rig.view().get_error().as_str(), tile_titles()), ("", vec!["New Lantern".to_string()]));
 }
