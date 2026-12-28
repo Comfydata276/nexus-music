@@ -444,14 +444,20 @@ fn decode_cached(dir: &Path, id: &str, source: u32) -> Result<image::DynamicImag
 /// the playlist's picture. Only where it has none is a playlist's drawn from its songs' covers,
 /// and from as many as can be had while it can't be asked. The turn is that of those covers.
 fn load_any(client: &Client, dir: &Path, id: &str, size: CoverSize, playlists: &Playlists) -> (Option<u64>, Result<Loaded, Miss>) {
+    fn check_away(client: &Client, away: &mut bool, pinged: &mut bool) {
+        if !*pinged {
+            *pinged = true;
+            *away = client.ping().is_err();
+        }
+    }
     let Some(mut own) = playlists.get(id) else { return (None, load(client, dir, id, size)) };
-    let (mut later, mut away) = (false, false);
+    let (mut later, mut away, mut pinged) = (false, false, false);
     if !own.server_has_none(NONE_FOR) {
         match load(client, dir, id, size) {
             Err(Miss::NoPicture) => playlists.none(id),
             Err(Miss::Later) => {
                 later = true;
-                away = true;
+                check_away(client, &mut away, &mut pinged);
             }
             theirs => return (Some(own.turn), theirs),
         }
@@ -486,7 +492,7 @@ fn load_any(client: &Client, dir: &Path, id: &str, size: CoverSize, playlists: &
             Err(Miss::NoPicture) => continue,
             Err(Miss::Later) => {
                 later = true;
-                away = true;
+                check_away(client, &mut away, &mut pinged);
             }
         }
         if tiles.len() == playlist_art::PLACES {
@@ -943,8 +949,9 @@ mod tests {
         let asked = std::sync::Arc::new(Mutex::new(Vec::new()));
         let seen = asked.clone();
         let address = crate::subsonic::fake::server(move |target, _, stream| {
-            let id = target.split(['?', '&']).find_map(|part| part.strip_prefix("id=")).unwrap_or_default().to_string();
-            seen.lock().unwrap().push(format!("{} {id}", target.split(['/', '?']).nth(2).unwrap_or_default()));
+            let endpoint = target.split(['/', '?']).nth(2).unwrap_or_default();
+            let id = target.split(['?', '&']).find_map(|part| part.strip_prefix("id=")).unwrap_or_default();
+            seen.lock().unwrap().push(if id.is_empty() { endpoint.to_string() } else { format!("{endpoint} {id}") });
             let _ = write!(stream, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         });
         let dir = std::env::temp_dir().join(format!("nexus-covers-away-{}-{}", std::process::id(), fastrand::u64(..)));
@@ -965,14 +972,14 @@ mod tests {
         let drawn = drawn.unwrap();
         assert!(drawn.made && drawn.upgrade_pending && drawn.edge == 0);
         assert_eq!(corners(&drawn), [[0, 0, 200]; 4]);
-        assert_eq!(*asked.lock().unwrap(), ["getCoverArt c0"]);
+        assert_eq!(*asked.lock().unwrap(), ["getCoverArt c0", "ping"]);
 
-        // None on disk: still one network call, not eight.
+        // None on disk: still one failed cover fetch and one ping, not eight tries.
         fs::remove_file(dir.join(file_name("c7", MEDIUM))).unwrap();
         asked.lock().unwrap().clear();
         let (_, missing) = load_any(&client, &dir, "mine", CoverSize::new(64, 48), &playlists);
         assert_eq!(missing.err(), Some(Miss::Later));
-        assert_eq!(*asked.lock().unwrap(), ["getCoverArt c0"]);
+        assert_eq!(*asked.lock().unwrap(), ["getCoverArt c0", "ping"]);
         let _ = fs::remove_dir_all(&dir);
     }
 
