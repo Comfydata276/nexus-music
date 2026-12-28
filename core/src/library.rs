@@ -163,6 +163,41 @@ impl Missing {
     }
 }
 
+/// How many looks at the server's library have ended with no copy here, and when the next is due.
+/// A look that could not ask the server (Offline mode, or the server already known to be away) is
+/// remembered so returning online looks at once, without using up the pace.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Pace {
+    /// At least one look ended with no copy here.
+    missing: bool,
+    /// How many looks in a row actually asked the server and ended with no copy.
+    asked: u32,
+}
+
+impl Pace {
+    /// A copy of the library is here, or nobody is signed in.
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Whether a look ended with no copy here, so returning online should look at once.
+    pub fn missing(self) -> bool {
+        self.missing
+    }
+
+    /// A look ended with no copy here (`why`), and `asked` says whether the server was asked.
+    /// Returns when the next look is due, in ms, if sooner than the usual five minutes.
+    pub fn missed(&mut self, why: Missing, asked: bool) -> Option<u64> {
+        self.missing = true;
+        if !asked || why == Missing::Offline {
+            return None;
+        }
+        let before = self.asked;
+        self.asked = before.saturating_add(1);
+        why.again_ms(before)
+    }
+}
+
 /// `indexes` of the answer to `getIndexes`, as far as a [`Stamp`] needs it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -217,6 +252,28 @@ mod tests {
         for why in [Missing::Scanning, Missing::Failed, Missing::Offline] {
             assert!(!why.words().contains("in a moment"), "{why:?}");
         }
+    }
+
+    /// Looks that asked nothing (Offline mode, server already known to be away) remember that the
+    /// copy is missing without using up the retry pace.
+    #[test]
+    fn looks_that_asked_nothing_do_not_use_up_the_pace() {
+        let mut pace = Pace::default();
+        assert!(!pace.missing());
+        for _ in 0..6 {
+            assert_eq!(pace.missed(Missing::Offline, false), None);
+            assert_eq!(pace.missed(Missing::Failed, false), None);
+        }
+        assert!(pace.missing());
+        assert_eq!(pace.missed(Missing::Failed, true), Some(10_000));
+        // Another spell away or offline leaves the pace where it was.
+        assert_eq!(pace.missed(Missing::Failed, false), None);
+        assert_eq!(pace.missed(Missing::Offline, true), None);
+        let rest: Vec<_> = (0..5).map(|_| pace.missed(Missing::Failed, true).map(|ms| ms / 1000)).collect();
+        assert_eq!(rest, [Some(20), Some(40), Some(80), Some(160), None]);
+        pace.clear();
+        assert!(!pace.missing());
+        assert_eq!(pace.missed(Missing::Failed, true), Some(10_000));
     }
 
     #[test]

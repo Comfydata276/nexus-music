@@ -756,25 +756,53 @@ impl Controller {
                 move |client| client.playlist(&id).map(|p| p.songs),
                 move |ctl, result| finish(ctl, result, then, otherwise),
             ),
-            Target::Artist { id, .. } => self.request(
-                move |client| {
-                    let artist = match client.artist(&id) {
-                        // A guest, or a performer on a compilation: the songs their page is made of.
-                        Err(crate::subsonic::ApiError::Server { code: 70, message }) => {
-                            return crate::pages::artist_of_songs(crate::search::current().as_deref(), &id)
-                                .map(|page| page.songs)
-                                .ok_or(crate::subsonic::ApiError::Server { code: 70, message });
+            Target::Artist { id, .. } => {
+                enum ArtistSongs {
+                    Found(Vec<Song>),
+                    Waiting(String),
+                }
+                let waiting_id = id.clone();
+                self.request(
+                    move |client| {
+                        let artist = match client.artist(&id) {
+                            // A guest, or a performer on a compilation: the songs their page is made of.
+                            Err(crate::subsonic::ApiError::Server { code: 70, message }) => {
+                                let index = crate::search::current();
+                                // With no copy yet nobody knows whether a song credits them: say so,
+                                // never a false "couldn't find".
+                                if index.is_none() {
+                                    return Ok(ArtistSongs::Waiting(message));
+                                }
+                                return crate::pages::artist_of_songs(index.as_deref(), &id)
+                                    .map(|page| ArtistSongs::Found(page.songs))
+                                    .ok_or(crate::subsonic::ApiError::Server { code: 70, message });
+                            }
+                            answer => answer?,
+                        };
+                        let mut songs = Vec::new();
+                        for album in artist.albums.iter().take(40) {
+                            songs.extend(client.album(&album.id)?.songs);
                         }
-                        answer => answer?,
-                    };
-                    let mut songs = Vec::new();
-                    for album in artist.albums.iter().take(40) {
-                        songs.extend(client.album(&album.id)?.songs);
-                    }
-                    Ok(songs)
-                },
-                move |ctl, result| finish(ctl, result, then, otherwise),
-            ),
+                        Ok(ArtistSongs::Found(songs))
+                    },
+                    move |ctl, result| match result {
+                        Ok(ArtistSongs::Waiting(message)) => {
+                            let index = crate::search::current();
+                            if index.is_some() {
+                                let found = crate::pages::artist_of_songs(index.as_deref(), &waiting_id)
+                                    .map(|page| page.songs)
+                                    .ok_or(crate::subsonic::ApiError::Server { code: 70, message });
+                                finish(ctl, found, then, otherwise);
+                            } else {
+                                otherwise(ctl);
+                                ctl.toast(crate::search::missing().words());
+                            }
+                        }
+                        Ok(ArtistSongs::Found(songs)) => finish(ctl, Ok(songs), then, otherwise),
+                        Err(e) => finish(ctl, Err(e), then, otherwise),
+                    },
+                );
+            }
         }
     }
 
@@ -899,8 +927,16 @@ impl Controller {
             return;
         }
         if let Some(artist) = id.strip_prefix("go-artist:") {
+            let name = match &self.menu.borrow().target {
+                Target::Song { song, .. } => song.artists.iter()
+                    .find(|credit| credit.id == artist && !credit.name.is_empty())
+                    .map(|credit| credit.name.clone())
+                    .unwrap_or_default(),
+                _ => String::new(),
+            };
             self.close_menu();
-            return self.navigate(Route::Artist(artist.to_string()));
+            let hint = crate::pages::hint(crate::pages::Kind::Artist, &name, "", "");
+            return self.navigate_with(Route::Artist(artist.to_string()), hint);
         }
         if let Some(index) = id.strip_prefix("eq:").and_then(|i| i.parse().ok()) {
             self.close_menu();
@@ -1029,7 +1065,10 @@ impl Controller {
             ("go-album", Target::Song { song, .. }) => self.navigate(Route::Album(song.album_id.clone())),
             ("details", Target::Song { song, .. }) => self.show_song_details(song),
             ("go-artist", Target::Song { song, .. }) => {
-                self.navigate(Route::Artist(song.artist_link().to_string()))
+                let (id, credited) = song.linked_artist();
+                let name = if credited.is_empty() { song.artist_label() } else { credited };
+                let hint = crate::pages::hint(crate::pages::Kind::Artist, name, "", "");
+                self.navigate_with(Route::Artist(id.to_string()), hint);
             }
             ("radio", Target::Song { song, .. }) => self.start_radio(song.clone()),
             ("remove-playlist", Target::Song { playlist: Some((playlist, chosen)), .. }) => {
