@@ -480,7 +480,9 @@ impl TrackView {
                     || song.album.to_lowercase().contains(&needle)
             })
             .collect();
-        if self.sort != 0 {
+        // On Songs, "Date added, newest first" is the page's own album-day block order: keep it
+        // rather than reversing same-day ties (while leaving the sort button's choice untouched).
+        if self.sort != 0 && !(self.key == "songs" && self.sort == SORT_ADDED && self.descending) {
             let key = |i: &usize| -> (String, i64, u32) {
                 let song = &songs[*i];
                 match self.sort {
@@ -4996,10 +4998,12 @@ impl Controller {
         let (sort, descending) = self.list_sort(key);
         let added: Vec<i64> = if key == "liked" {
             songs.iter().map(|song| song.starred.as_deref().map(crate::added::parse_time).unwrap_or(0)).collect()
+        } else if key == "songs" {
+            songs.iter().map(|song| crate::added::day_start(crate::added::parse_time(&song.created))).collect()
         } else {
             Vec::new()
         };
-        let mut view = TrackView { sort, descending, ..Default::default() };
+        let mut view = TrackView { key: key.into(), sort, descending, ..Default::default() };
         view.arrange(songs, &added);
         view.map
     }
