@@ -1376,3 +1376,52 @@ fn the_same_copy_asks_for_nothing_and_offers_from_beyond_the_library_stay() {
     assert_eq!((rig.rows(), finds.load(Ordering::Relaxed), rig.shelf.lock().unwrap().searches), (1, 1, 0));
     assert!(has_offer());
 }
+
+/// BA2: pressing "+" or "Request all" on a kept shelf under an old connection number shows the
+/// out-of-date toast and refreshes the page instead of failing silently.
+#[test]
+fn stale_shelf_plus_and_request_all_toast_and_refresh_the_page() {
+    let expected = "This page was out of date. Try again in a moment.";
+
+    // 1. "+" on a kept artist shelf under an old connection number.
+    let rig = KeptArtistRig::open("ba2-stale-plus");
+    {
+        let mut page = rig.ctl.page.borrow_mut();
+        page.request_connection = 5;
+        if let Some(beyond) = page.beyond.as_mut() {
+            beyond.connection = 5;
+        }
+    }
+    rig.ctl.toast("");
+    rig.ctl.ask_for_album_card(crate::asks::scene::mbid(9).as_str());
+    assert_eq!(rig.ctl.ui.global::<ui::Toast>().get_text().as_str(), expected, "pressing + on stale shelf must say the page was out of date");
+    rig.drain();
+    assert_eq!(rig.asked.load(std::sync::atomic::Ordering::SeqCst), 0, "stale press must not send a request");
+    assert_eq!(rig.ctl.page.borrow().request_connection, crate::asks::scene::ON, "page refreshed to active connection");
+    // Pressing + again after the refresh succeeds.
+    rig.ctl.ask_for_album_card(crate::asks::scene::mbid(9).as_str());
+    rig.drain();
+    assert_eq!(rig.asked.load(std::sync::atomic::Ordering::SeqCst), 1, "pressing + after refresh sends the request");
+    drop(rig);
+
+    // 2. "Request all" on an outside artist page under an old connection number.
+    let rig = KeptArtistRig::open("ba2-stale-request-all");
+    rig.ctl.navigate(Route::OutsideArtist(crate::asks::scene::mbid(1).as_str().into()));
+    rig.drain();
+    {
+        let mut page = rig.ctl.page.borrow_mut();
+        page.request_connection = 5;
+        if let Some(beyond) = page.beyond.as_mut() {
+            beyond.connection = 5;
+        }
+    }
+    rig.ctl.toast("");
+    rig.ctl.prompt_request_all();
+    assert_eq!(rig.ctl.ui.global::<ui::Toast>().get_text().as_str(), expected, "pressing Request all on stale page must say it was out of date");
+    assert!(rig.ctl.prompt.borrow().is_none(), "stale Request all must not open a prompt");
+    rig.drain();
+    assert_eq!(rig.ctl.page.borrow().request_connection, crate::asks::scene::ON, "outside artist page refreshed to active connection");
+    // Pressing Request all again after the refresh opens the prompt.
+    rig.ctl.prompt_request_all();
+    assert!(rig.ctl.prompt.borrow().is_some(), "pressing Request all after refresh opens the prompt");
+}
