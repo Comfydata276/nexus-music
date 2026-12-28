@@ -712,3 +712,42 @@ fn look_if_stale_respects_failure_backoff() {
     assert_eq!(known.look_if_stale(4 * STALE_MARKS_MS - 1), None);
     assert!(known.look_if_stale(4 * STALE_MARKS_MS).is_some(), "allowed again once backoff expires");
 }
+
+#[test]
+fn pressed_here_album_records_expected_total_for_short_check() {
+    struct AlbumCopy(u32);
+    impl Own for AlbumCopy {
+        fn song(&self, _: &str) -> Option<String> { None }
+        fn named(&self, _: &str, _: &str) -> Vec<String> { Vec::new() }
+        fn album(&self, _: &str) -> bool { self.0 > 0 }
+        fn album_songs(&self, _: &str) -> Option<u32> { Some(self.0) }
+    }
+
+    let album_what = |n: u64, title: &str| What::Album(Album {
+        album_id: mbid(n),
+        artist_id: mbid(1),
+        title: text(title),
+        artist: text("Saffron Pylon"),
+    });
+    let mut known = known(Vec::new());
+    let tides = album_what(100, "Tides");
+    let unknown_total = album_what(101, "Mist");
+
+    // Lost reply, then repeated press returns Here with of=12 before Mine has seen the row.
+    assert!(known.press(tides.clone(), request(1)).is_some());
+    known.not_pressed(ON, request(1), Trouble::NoAnswer, 100);
+    assert_eq!(known.press(tides.clone(), request(2)), Some(Go::Ask(request(1), tides.clone())));
+    let here_12 = Row { what: tides.clone(), here: 12, of: 12, ..row(10, State::Here) };
+    assert_eq!(known.pressed_row(ON, request(1), here_12, 200), Pressed::Here);
+
+    // Local copy still has only 4 of 12 songs: must report short so Play is not offered.
+    assert_eq!(known.album_short_line(&tides, &AlbumCopy(4)).as_deref(), Some("4 of 12 songs on this PC"));
+    // Once all 12 songs are in the local copy, no shortage remains.
+    assert_eq!(known.album_short_line(&tides, &AlbumCopy(12)), None);
+
+    // Control: unknown total (of=0) has no known shortage to enforce.
+    assert!(known.press(unknown_total.clone(), request(3)).is_some());
+    let here_0 = Row { what: unknown_total.clone(), here: 0, of: 0, ..row(11, State::Here) };
+    assert_eq!(known.pressed_row(ON, request(3), here_0, 300), Pressed::Here);
+    assert_eq!(known.album_short_line(&unknown_total, &AlbumCopy(4)), None);
+}
