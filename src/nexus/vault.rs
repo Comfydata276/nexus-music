@@ -22,10 +22,12 @@
 //! that could not be asked is [`Trouble::Unreachable`]; bytes that are there and do not read
 //! are [`Trouble::Garbled`]. Absent is `Ok(None)` alone.
 //!
-//! **One wrong "not there" deletes nothing that is kept** (VAULT-RED): a write deletes only
-//! the parts of the record it replaced, which it read before it began, and never asks the
-//! store which parts are its own; a start deletes parts with no head only if the store's
-//! listing has no head either.
+//! **What was just written is not asked for to decide what to delete** (VAULT-RED). While
+//! other threads keep Credential Manager busy, a read or a listing can be behind this
+//! thread's own writes and deletes for some milliseconds: "not there" of what is there, and
+//! the other way round. So a write deletes only the parts of the record it replaced, which it
+//! read before it began. A start asks for what an earlier run wrote; it deletes parts with no
+//! head only if the store's listing has no head either.
 
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -136,10 +138,14 @@ pub fn write(paths: &Paths, name: &str, value: &str) -> bool {
 /// Forgets what is kept under `name` (forgetting what is not there is done). Says whether
 /// it was done.
 pub fn forget(paths: &Paths, name: &str) -> bool {
+    let before = parts_of(paths, name);
     if !raw::delete(paths, name) {
         return false;
     }
-    // Nothing of it is to stay: every part under the name goes, whoever's it was.
+    // Nothing of it is to stay: its parts, listed or not, and any other under the name.
+    if let Some(before) = before {
+        remove_parts(paths, name, &before.generation, before.count);
+    }
     if let Ok(all) = raw::names(paths) {
         let prefix = format!("{name}{PART}");
         for part in all.iter().filter(|other| other.starts_with(&prefix)) {
@@ -490,6 +496,24 @@ mod tests {
         raw::names(paths).unwrap().into_iter().filter(|name| name.starts_with(prefix)).collect()
     }
 
+    /// Whether `so` comes true: at once, or on Windows within 5 s, since its store can be some
+    /// milliseconds behind what was just written (the module's notes). What a wrong delete
+    /// took does not come back, however long this waits.
+    fn shown(so: impl Fn() -> bool) -> bool {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(if cfg!(windows) { 5 } else { 0 });
+        while !so() {
+            if std::time::Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        true
+    }
+
+    fn reads_back(paths: &Paths, name: &str, value: &str) -> bool {
+        read(paths, name).is_ok_and(|kept| kept.is_some_and(|text| text.as_str() == value))
+    }
+
     mod tempdir {
         pub struct Dir(std::path::PathBuf);
         impl Dir {
@@ -641,10 +665,9 @@ mod tests {
                 miss_once(Some(("t4-sign-in", nth)));
                 assert!(write(&paths, "t4-sign-in", value), "asked {nth}, {parts} parts");
                 miss_once(None);
-                let kept = read(&paths, "t4-sign-in").map(|kept| kept.map(|text| text.to_string()));
-                assert!(kept.as_ref() == Ok(&Some(value.clone())), "asked {nth}, {parts} parts: {:?}", kept.map(|kept| kept.map(|text| text.len())));
+                assert!(shown(|| reads_back(&paths, "t4-sign-in", value)), "asked {nth}, {parts} parts");
                 sweep(&paths, &["t4-sign-in"]);
-                assert_eq!(mine(&paths, "t4-").len(), 1 + parts, "asked {nth}: the head and its own parts, no others");
+                assert!(shown(|| mine(&paths, "t4-").len() == 1 + parts), "asked {nth}: the head and its own parts, no others");
             }
         }
         assert!(forget(&paths, "t4-sign-in"));
@@ -657,19 +680,21 @@ mod tests {
         let (_dir, paths) = paths();
         let kept = "k".repeat(2 * BLOB_MAX);
         assert!(write(&paths, "t5-sign-in", &kept));
+        assert!(shown(|| reads_back(&paths, "t5-sign-in", &kept)));
         miss_once(Some(("t5-sign-in", 1)));
         sweep(&paths, &["t5-sign-in"]);
         miss_once(None);
-        assert_eq!(mine(&paths, "t5-").len(), 3);
-        assert_eq!(read(&paths, "t5-sign-in").unwrap().as_deref().map(String::as_str), Some(kept.as_str()));
+        assert!(shown(|| mine(&paths, "t5-").len() == 3 && reads_back(&paths, "t5-sign-in", &kept)));
         // Bytes that are no head of this module's say nothing of whose the parts are.
         assert!(raw::put(&paths, "t5-sign-in", b"not a head"));
+        assert!(shown(|| read(&paths, "t5-sign-in") == Err(Trouble::Garbled)));
         sweep(&paths, &["t5-sign-in"]);
-        assert_eq!(mine(&paths, "t5-").len(), 3);
+        assert!(shown(|| mine(&paths, "t5-").len() == 3));
         // A first write cut short before its head.
         assert!(raw::delete(&paths, "t5-sign-in"));
+        assert!(shown(|| read(&paths, "t5-sign-in") == Ok(None) && mine(&paths, "t5-").len() == 2));
         sweep(&paths, &["t5-sign-in"]);
-        assert!(mine(&paths, "t5-").is_empty());
+        assert!(shown(|| mine(&paths, "t5-").is_empty()));
     }
 
     /// What is forgotten is gone with all its parts, whatever the store says of the head, and
@@ -680,10 +705,11 @@ mod tests {
         for nth in 1..=2 {
             assert!(write(&paths, "t6-sign-in", &"f".repeat(2 * BLOB_MAX)));
             assert!(raw::put(&paths, "t6-sign-in~00000000000000aa~0", b"stray"));
+            assert!(shown(|| mine(&paths, "t6-").len() == 4));
             miss_once(Some(("t6-sign-in", nth)));
             assert!(forget(&paths, "t6-sign-in"));
             miss_once(None);
-            assert!(mine(&paths, "t6-").is_empty(), "asked {nth}");
+            assert!(shown(|| mine(&paths, "t6-").is_empty()), "asked {nth}");
         }
     }
 
@@ -698,10 +724,15 @@ mod tests {
             assert!(raw::put(&paths, &format!("t7-sign-in~00112233445566ff~{index}"), "b".repeat(2560).as_bytes()));
         }
         assert!(raw::put(&paths, "t7-sign-in", format!("nexus-kept-1\nP\n00112233445566ff\n2\n5120\n{SHA}").as_bytes()));
+        assert!(shown(|| reads_back(&paths, "t7-sign-in", &value) && mine(&paths, "t7-").len() == 3));
         sweep(&paths, &["t7-sign-in"]);
-        assert_eq!(read(&paths, "t7-sign-in").unwrap().as_deref().map(String::as_str), Some(value.as_str()));
+        assert!(shown(|| reads_back(&paths, "t7-sign-in", &value)));
         // Written over: the parts before are gone, and what is there is in the same form.
         assert!(write(&paths, "t7-sign-in", &value));
+        assert!(shown(|| {
+            let names = mine(&paths, "t7-");
+            names.len() == 3 && !names.iter().any(|name| name.contains("00112233445566ff")) && reads_back(&paths, "t7-sign-in", &value)
+        }));
         let head = String::from_utf8(raw::get(&paths, "t7-sign-in").unwrap().unwrap()).unwrap();
         let generation = head.split('\n').nth(2).unwrap().to_string();
         assert_ne!(generation, "00112233445566ff");
@@ -710,7 +741,7 @@ mod tests {
         names.sort();
         assert_eq!(names, ["t7-sign-in".to_string(), format!("t7-sign-in~{generation}~0"), format!("t7-sign-in~{generation}~1")]);
         assert!(write(&paths, "t7-sign-in", "short"));
-        assert_eq!(raw::get(&paths, "t7-sign-in").unwrap().unwrap(), b"nexus-kept-1\nW\nshort");
+        assert!(shown(|| raw::get(&paths, "t7-sign-in").unwrap().is_some_and(|bytes| bytes == b"nexus-kept-1\nW\nshort")));
         assert!(forget(&paths, "t7-sign-in"));
     }
 }
