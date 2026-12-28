@@ -2242,6 +2242,45 @@ mod tests {
         assert!(page.shelves.is_empty() && page.tracks_route.is_empty());
         assert!(page.empty.contains("Nothing by this artist"), "page's own words: {}", page.empty);
     }
+
+    /// BT1: Songs (newest first) keeps each album's same-day arrivals together in album order
+    /// (newest block first), even when files arrived 1 ms apart in rising order; a song added to
+    /// an earlier album a week later stands alone at the top; two albums of one name do not mix;
+    /// and a song without an album stands as its own block.
+    #[test]
+    fn songs_page_keeps_same_day_albums_in_album_order_newest_block_first() {
+        let _loop = crate::controller::test_loop::take();
+        let make = |id: &str, album_id: &str, album: &str, disc: u32, track: u32, created: &str| Song {
+            id: id.into(),
+            title: id.into(),
+            album_id: album_id.into(),
+            album: album.into(),
+            disc_number: disc,
+            track,
+            created: created.into(),
+            ..Default::default()
+        };
+        let songs = vec![
+            make("c11", "al-copper", "Copper Rooms", 1, 1, "2026-12-21T12:05:00.001Z"),
+            make("c12", "al-copper", "Copper Rooms", 1, 2, "2026-12-21T12:05:00.002Z"),
+            make("c21", "al-copper", "Copper Rooms", 2, 1, "2026-12-21T12:05:00.003Z"),
+            make("c22", "al-copper", "Copper Rooms", 2, 2, "2026-12-21T12:05:00.004Z"),
+            make("solo", "", "", 0, 0, "2026-12-21T12:05:00.005Z"),
+            make("g1", "al-glass", "Glass Harbour", 1, 1, "2026-12-21T12:05:00.006Z"),
+            make("g2", "al-glass", "Glass Harbour", 1, 2, "2026-12-21T12:05:00.007Z"),
+            make("g3", "al-glass", "Glass Harbour", 1, 3, "2026-12-21T12:05:00.008Z"),
+            make("c23", "al-copper", "Copper Rooms", 2, 3, "2026-12-28T12:05:00.000Z"),
+            make("ea1", "al-echo-a", "Echoes", 1, 1, "2026-12-20T12:05:00.001Z"),
+            make("eb1", "al-echo-b", "Echoes", 1, 1, "2026-12-20T12:05:00.002Z"),
+            make("ea2", "al-echo-a", "Echoes", 1, 2, "2026-12-20T12:05:00.003Z"),
+            make("eb2", "al-echo-b", "Echoes", 1, 2, "2026-12-20T12:05:00.004Z"),
+        ];
+        crate::search::set_current(Some(crate::search::Index::new(crate::search::Library { songs, ..Default::default() })));
+        let page = all_songs();
+        crate::search::set_current(None);
+        let ids: Vec<&str> = page.songs.iter().map(|song| song.id.as_str()).collect();
+        assert_eq!(ids, ["c23", "g1", "g2", "g3", "solo", "c11", "c12", "c21", "c22", "eb1", "eb2", "ea1", "ea2"]);
+    }
 }
 
 #[cfg(test)]

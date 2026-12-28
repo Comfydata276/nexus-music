@@ -372,4 +372,46 @@ mod tests {
         assert!(one(&index, "rule:8").is_none());
         set_rules(vec![]);
     }
+
+    /// BT1: an own mix ordered "Newest first" uses the same album-day block order as Songs, and
+    /// cuts to the mix's size after sorting.
+    #[test]
+    fn newest_first_mix_keeps_same_day_albums_in_album_order_before_cutting_to_size() {
+        let make = |id: &str, album_id: &str, album: &str, disc: u32, track: u32, created: &str| Song {
+            id: id.into(),
+            title: id.into(),
+            album_id: album_id.into(),
+            album: album.into(),
+            disc_number: disc,
+            track,
+            created: created.into(),
+            ..Default::default()
+        };
+        let mut songs = vec![
+            make("c11", "al-copper", "Copper Rooms", 1, 1, "2026-12-21T12:05:00.001Z"),
+            make("c12", "al-copper", "Copper Rooms", 1, 2, "2026-12-21T12:05:00.002Z"),
+            make("c21", "al-copper", "Copper Rooms", 2, 1, "2026-12-21T12:05:00.003Z"),
+            make("c22", "al-copper", "Copper Rooms", 2, 2, "2026-12-21T12:05:00.004Z"),
+            make("g1", "al-glass", "Glass Harbour", 1, 1, "2026-12-21T12:05:00.005Z"),
+            make("g2", "al-glass", "Glass Harbour", 1, 2, "2026-12-21T12:05:00.006Z"),
+            make("g3", "al-glass", "Glass Harbour", 1, 3, "2026-12-21T12:05:00.007Z"),
+            make("c23", "al-copper", "Copper Rooms", 2, 3, "2026-12-28T12:05:00.000Z"),
+            make("ea1", "al-echo-a", "Echoes", 1, 1, "2026-12-20T12:05:00.001Z"),
+            make("eb1", "al-echo-b", "Echoes", 1, 1, "2026-12-20T12:05:00.002Z"),
+            make("ea2", "al-echo-a", "Echoes", 1, 2, "2026-12-20T12:05:00.003Z"),
+            make("eb2", "al-echo-b", "Echoes", 1, 2, "2026-12-20T12:05:00.004Z"),
+        ];
+        for n in 0..14u32 {
+            let created = format!("2026-12-{:02}T12:05:00.000Z", 6 + n);
+            songs.push(make(&format!("old-{n}"), &format!("al-old-{n}"), &format!("Old {n}"), 1, 1, &created));
+        }
+        let index = Index::new(Library { songs, ..Default::default() });
+        let now = chrono::Utc::now().timestamp();
+        let picked = Rules { order: 2, size: 0, ..Default::default() }.songs(&index, now);
+        let ids: Vec<&str> = picked.iter().map(|song| song.id.as_str()).collect();
+        assert_eq!(ids.len(), 25);
+        assert_eq!(&ids[..12], ["c23", "g1", "g2", "g3", "c11", "c12", "c21", "c22", "eb1", "eb2", "ea1", "ea2"]);
+        assert_eq!(ids[24], "old-1");
+        assert!(!ids.contains(&"old-0"));
+    }
 }
