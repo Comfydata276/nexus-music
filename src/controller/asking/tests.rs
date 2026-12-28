@@ -1874,8 +1874,10 @@ fn song_only_arrivals_preserve_library_spacing_and_idle_ticks_do_not_reserialize
     ctl.look_for_arrivals(false);
     page.leave();
 
-    // A recent library read sets the five-minute spacing window.
+    // A recent post-sign-in library read sets the five-minute spacing window (the first read
+    // after sign-in only marks `looked = true`; the next change read starts `APART_MS`).
     let mut reads = crate::search::Reads::default();
+    reads.looked(0, true);
     reads.looked(1_000, true);
     ctl.library_reads.set(reads);
     assert!(ctl.library_reads.get().wait(2_000).is_some(), "spacing active before arrival");
