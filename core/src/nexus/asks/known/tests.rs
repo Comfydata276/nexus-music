@@ -1,6 +1,6 @@
 use super::*;
 use crate::nexus::asks::Went;
-use crate::nexus::asks::{Album, Held, HeldId, Mbid, Song, Text};
+use crate::nexus::asks::{Album, Held, HeldId, Mbid, Song, Text, Why};
 
 const ON: u64 = 7;
 const DAY: u64 = 24 * 60 * 60 * 1000;
@@ -585,4 +585,36 @@ fn a_very_long_list_does_not_stand_still() {
     }
     known.took(look, vec![row(1, State::Here)], false, 0);
     assert_eq!(known.look_in(0, true, false), Some(LOOK_LONGEST_MS));
+}
+
+#[test]
+fn failed_not_allowed_and_unclear_rows_are_not_retried_or_counted() {
+    let found_album = |n: u64, title: &str| FoundAlbum {
+        album: Album { album_id: mbid(n), artist_id: mbid(2), title: text(title), artist: text("Saffron Pylon") },
+        single: false, have: false, here: None, of: None, year: Some(1998), picture: None,
+    };
+    for why in [Why::NotAllowed, Why::Unclear] {
+        let blocked_album = Row { what: album(50), why: Some(why), ..row(10, State::Failed) }.with_buttons();
+        let retryable_album = Row { what: album(51), why: Some(Why::NotFound), ..row(11, State::Failed) }.with_buttons();
+        let blocked_song = Row { what: song(6), why: Some(why), ..row(12, State::Failed) }.with_buttons();
+        let retryable_song = Row { what: song(7), why: Some(Why::NotFound), ..row(13, State::Failed) }.with_buttons();
+        let mut known = known(vec![retryable_song, blocked_song, retryable_album, blocked_album]);
+
+        let blocked = found_album(50, "Lanterns");
+        let retryable = found_album(51, "Marsh Bell");
+        let fresh = found_album(52, "Tides");
+
+        let mark = known.mark_album(&blocked);
+        assert!(!matches!(mark, Mark::Free | Mark::TryAgain(_)), "{why:?}: {mark:?}");
+        assert_eq!(blocked.button(mark), None, "{why:?}: no Try again on the album page");
+        assert_eq!(known.press(album(50), request(1)), None, "{why:?}: must not send Again");
+        assert_eq!(known.album_to_ask(&on_album(50)), None, "{why:?}: not offered from song menu");
+        assert_eq!(known.to_ask(&[blocked, retryable.clone(), fresh.clone()]), [What::Album(retryable.album), What::Album(fresh.album)], "{why:?}: excluded from artist count and batch");
+        assert_eq!(known.mark(&What::Song(on_album(50))), Mark::Free, "{why:?}: songs of an unclear album can still be asked for one by one");
+
+        let song_mark = known.mark(&song(6));
+        assert!(!matches!(song_mark, Mark::Free | Mark::TryAgain(_)), "{why:?}: {song_mark:?}");
+        assert_eq!(known.press(song(6), request(2)), None, "{why:?}: song must not send Again");
+        assert_eq!(known.left_of(&[song(6), song(7)], &NOTHING), Left::Songs(vec![song(7)]), "{why:?}: excluded from song batch");
+    }
 }
