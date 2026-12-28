@@ -1276,7 +1276,7 @@ fn artist(client: &Client, id: &str) -> ApiResult<PageData> {
 fn artist_with_downloads(client: &Client, id: &str, downloads: &[Song]) -> ApiResult<PageData> {
     let artist = match client.artist(id) {
         Ok(artist) => artist,
-        Err(crate::subsonic::ApiError::Network(_)) => {
+        Err(crate::subsonic::ApiError::Network(_) | crate::subsonic::ApiError::Gateway(_)) => {
             return Ok(artist_offline(crate::search::current().as_deref(), downloads, id));
         }
         Err(crate::subsonic::ApiError::Server { code: 70, message }) => {
