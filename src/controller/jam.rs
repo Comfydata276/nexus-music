@@ -1456,6 +1456,45 @@ mod tests {
         }
     }
 
+    /// AT3: in a Jam, paused, with the music server away: a guest's Play on a queued song that
+    /// isn't downloaded leaves the song in the queue and says it can't play offline.
+    #[test]
+    fn a_guests_play_while_paused_with_the_music_server_away_leaves_the_song_in_the_queue() {
+        let _loop = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-jam-stopped-away")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:9", "made-up", "made-up"));
+        ctl.wire_jam();
+        let _stage = stage::set();
+        let list = |ids: &[&str]| ids.iter().map(|id| song(id)).collect::<Vec<_>>();
+        let mut server = Server {
+            ctl: &ctl, library: list(&["A", "B", "D"]), view: None, record: None, op: 0, heard: String::new(),
+            link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),
+        };
+        ctl.jam_seat(Seat::Mine);
+        ctl.play_songs(list(&["A", "B"]), 0, "", Asked::Song);
+        server.starts();
+        server.adds("D").expect("added");
+        assert_eq!(order(&ctl), "A D* B");
+        ctl.seek_here(42.0);
+        ctl.set_playing_here(false);
+        ctl.jam_seat(Seat::Nobody);
+        let (_, waiting) = server.board();
+        assert_eq!((server.view.as_ref().unwrap().state, waiting), (Playing::Waiting, vec!["Title D".to_owned()]));
+        ctl.set_unreachable(true);
+        let toast = ctl.ui.global::<ui::Toast>();
+        toast.set_text("".into());
+        server.asks(Change::Play(OnSong { song: None }));
+        server.pass(300);
+        assert_eq!(order(&ctl), "A D* B", "D stays in the queue when it can't play offline");
+        assert!(!ctl.playback.borrow().playing);
+        assert_eq!(toast.get_text(), "That isn't downloaded, so it can't play while you're offline");
+        ctl.set_unreachable(false);
+        drop(server);
+        ctl.release_test_window();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// J6: "Guests can steer" switched off before a Jam is started holds from its first view.
     #[test]
     fn steering_off_at_start() {
