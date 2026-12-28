@@ -204,6 +204,24 @@ pub fn forget(paths: &Paths, name: &str) -> bool {
     true
 }
 
+/// A second look at what was forgotten under `name` a moment ago (SIGN-OUT-HOLDS): on real
+/// Windows, with another program writing to the store at the same moment, a delete it had
+/// called done was not, 7 times in 2,892, and 2 of those records had first been shown gone; a
+/// second delete held every time. So what is there again, head or part, by its name or by the
+/// store's listing, is forgotten again. **Not what reads and is not `ours`**: that was kept
+/// since. Says whether there is nothing more to do; if not, it is to be looked at once more.
+pub fn forget_again(paths: &Paths, name: &str, ours: impl Fn(&str) -> bool) -> bool {
+    let prefix = format!("{name}{PART}");
+    match read(paths, name) {
+        Ok(None) if !lists(paths, |other| other.starts_with(&prefix)) => return true,
+        Ok(Some(text)) if !ours(&text) => return true,
+        Err(Trouble::Unreachable) => return false,
+        _ => {}
+    }
+    let _ = forget(paths, name);
+    false
+}
+
 /// At a start: the parts that no head names (a write cut short, a delete that failed) are
 /// removed, for each of `names`, if two looks [`SECOND_LOOK`] apart both find them so (with
 /// none to remove, as at nearly every start, there is one look and no wait). A head that
@@ -707,10 +725,12 @@ fn no_entry(name: Option<(&str, usize)>) {
 ///
 /// **The ruling this stands on** (O10 and the lead, 28 Dec 2026): the app never acts on a read
 /// made straight after its own write. What is kept is read once, at the start (`read_kept`);
-/// after that the worker goes by its own memory. So the wait stands for the time between a
+/// after that the worker goes by its own memory. (The one read outside the start,
+/// [`forget_again`], is made a second after a sign-out, and only to delete once more what it
+/// finds: nothing else is decided by it.) So the wait stands for the time between a
 /// save and the next start, and hides nothing the app does; a part wrongly deleted does not
-/// come back, however long this waits. **If a `vault::read` is ever added outside the start,
-/// the ruling falls, and this wait with it.** `so` only looks: never a `sweep`, a `read_kept`
+/// come back, however long this waits. **If any other `vault::read` is ever added outside the
+/// start, the ruling falls, and this wait with it.** `so` only looks: never a `sweep`, a `read_kept`
 /// (it sweeps), a `write` or a `forget`, each of which is done once.
 #[cfg(test)]
 #[track_caller]
@@ -735,7 +755,7 @@ pub fn shown(so: impl Fn() -> bool) -> bool {
 
 /// For the tests: this test's turn with Windows' store, from here until its thread ends. The
 /// store is the user's own, one for all, and when several threads write to it at once it can
-/// lose what it said was done (seen on real Windows, 28 Dec 2026: 8 deletes of 3,840 made at
+/// lose what it said was done (seen on real Windows, 28 Dec 2026: 12 deletes of 5,940 made at
 /// the same moment were never done; one put never came; by one thread, nothing in 13,000).
 /// The app writes from one thread, so a test that writes beside another tests something else.
 /// (Elsewhere each test's store is its own, and nothing waits.)
@@ -889,7 +909,7 @@ mod tests {
         // The listing too, not only the read: while it is behind, the store still lists what it
         // says is not there, and that is `Unsure`, rightly. (The lead's ruling, 28 Dec 2026, as
         // at `shown`: the app never reads straight after its own write or delete, so no person
-        // meets this. It falls if a `vault::read` is ever added outside the start.)
+        // meets this. It falls if any other `vault::read` is ever added outside the start.)
         assert!(shown(|| raw::get(&paths, &part) == Ok(None) && !listed(&paths, "t2-sign-in").contains(&part)));
         assert_eq!(read(&paths, "t2-sign-in"), Err(Trouble::Garbled));
     }
@@ -1134,5 +1154,37 @@ mod tests {
         assert!(!said, "told so every time: not done");
         assert!(shown(|| alone(&paths, "t12-sign-in", "kept")));
         assert!(forget(&paths, "t12-sign-in"));
+    }
+
+    /// SIGN-OUT-HOLDS: the second look forgets what is there again, whole or in part, whether the
+    /// store gives it or only lists it; it says done only once it finds nothing. What was kept
+    /// since is left.
+    #[test]
+    fn a_second_look_forgets_what_came_back_and_nothing_kept_since() {
+        let (_dir, paths) = paths();
+        let name = "t13-sign-in";
+        let old = "o".repeat(2 * BLOB_MAX);
+        let ours = |text: &str| text == old;
+        assert!(forget_again(&paths, name, ours), "nothing there");
+        assert!(write(&paths, name, &old));
+        assert!(shown(|| alone(&paths, name, &old)));
+        assert!(!forget_again(&paths, name, ours), "it was there");
+        assert!(shown(|| gone(&paths, name)));
+        assert!(forget_again(&paths, name, ours));
+        // One of its parts alone, and its head alone.
+        for left in [part_name(name, "00000000000000aa", 1), name.to_string()] {
+            let head = [MARK, PARTS, Parts { generation: "00000000000000aa".into(), count: 1, len: 1, sha: "0".repeat(64) }.line().as_bytes()].concat();
+            lay(&paths, &left, &head);
+            assert!(shown(|| listed(&paths, name) == [left.clone()]));
+            assert!(!forget_again(&paths, name, ours), "{left}");
+            assert!(shown(|| gone(&paths, name)), "{left}");
+        }
+        // Another record is there since.
+        let new = "n".repeat(2 * BLOB_MAX);
+        assert!(write(&paths, name, &new));
+        assert!(shown(|| alone(&paths, name, &new)));
+        assert!(forget_again(&paths, name, ours));
+        assert!(shown(|| alone(&paths, name, &new)));
+        assert!(forget(&paths, name));
     }
 }
