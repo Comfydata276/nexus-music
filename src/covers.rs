@@ -897,4 +897,46 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&dir);
     }
+
+    /// AT4: when the music server is away (not Offline mode), a playlist's picture stops asking
+    /// the server after the first cover that couldn't be had and draws whatever covers are on
+    /// disk instead of trying up to eight covers in turn.
+    #[test]
+    fn a_playlist_picture_stops_asking_a_failing_server_after_the_first_miss() {
+        use std::io::Write;
+        let asked = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let address = crate::subsonic::fake::server(move |target, _, stream| {
+            let id = target.split(['?', '&']).find_map(|part| part.strip_prefix("id=")).unwrap_or_default().to_string();
+            seen.lock().unwrap().push(format!("{} {id}", target.split(['/', '?']).nth(2).unwrap_or_default()));
+            let _ = write!(stream, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        });
+        let dir = std::env::temp_dir().join(format!("nexus-covers-away-{}-{}", std::process::id(), fastrand::u64(..)));
+        fs::create_dir_all(&dir).unwrap();
+        let client = Client::new(&address, "someone", "secret");
+        let playlists = listed("mine", 8);
+        playlists.none("mine");
+        let songs: Vec<_> = (0..8)
+            .map(|n| crate::subsonic::Song { id: format!("s{n}"), cover_art: format!("c{n}"), ..Default::default() })
+            .collect();
+        playlists.songs(&mine("mine", 8, "first"), &songs, true);
+
+        // Only the eighth cover is on disk; requested at album-page size (source != MEDIUM).
+        image::RgbImage::from_pixel(64, 64, image::Rgb([0, 0, 200]))
+            .save_with_format(dir.join(file_name("c7", MEDIUM)), image::ImageFormat::Png)
+            .unwrap();
+        let (_, drawn) = load_any(&client, &dir, "mine", CoverSize::new(400, 400), &playlists);
+        let drawn = drawn.unwrap();
+        assert!(drawn.made && drawn.upgrade_pending && drawn.edge == 0);
+        assert_eq!(corners(&drawn), [[0, 0, 200]; 4]);
+        assert_eq!(*asked.lock().unwrap(), ["getCoverArt c0"]);
+
+        // None on disk: still one network call, not eight.
+        fs::remove_file(dir.join(file_name("c7", MEDIUM))).unwrap();
+        asked.lock().unwrap().clear();
+        let (_, missing) = load_any(&client, &dir, "mine", CoverSize::new(64, 48), &playlists);
+        assert_eq!(missing.err(), Some(Miss::Later));
+        assert_eq!(*asked.lock().unwrap(), ["getCoverArt c0"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
