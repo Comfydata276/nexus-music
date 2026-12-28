@@ -483,23 +483,42 @@ impl TrackView {
         // On Songs, "Date added, newest first" is the page's own album-day block order: keep it
         // rather than reversing same-day ties (while leaving the sort button's choice untouched).
         if self.sort != 0 && !(self.key == "songs" && self.sort == SORT_ADDED && self.descending) {
-            let key = |i: &usize| -> (String, i64, u32) {
-                let song = &songs[*i];
-                match self.sort {
-                    1 => (song.title.to_lowercase(), 0, 0),
-                    2 => (song.artist_label().to_lowercase(), 0, 0),
-                    3 => {
-                        let (disc, track) = song.album_place();
-                        (song.album.to_lowercase(), i64::from(disc), track)
+            if self.key == "songs" && self.descending {
+                // Reverse only the chosen key on Songs so ties (and tracks within each album)
+                // stay in forward order instead of flipping albums backwards (BA9).
+                use std::cmp::Reverse;
+                map.sort_by_cached_key(|&i| {
+                    let song = &songs[i];
+                    match self.sort {
+                        1 => (Reverse(song.title.to_lowercase()), Reverse(0i64), 0, 0),
+                        2 => (Reverse(song.artist_label().to_lowercase()), Reverse(0i64), 0, 0),
+                        3 => {
+                            let (disc, track) = song.album_place();
+                            (Reverse(song.album.to_lowercase()), Reverse(0i64), disc, track)
+                        }
+                        4 => (Reverse(String::new()), Reverse(i64::from(song.duration)), 0, 0),
+                        _ => (Reverse(String::new()), Reverse(added.get(i).copied().unwrap_or(0)), 0, 0),
                     }
-                    4 => (String::new(), i64::from(song.duration), 0),
-                    _ => (String::new(), added.get(*i).copied().unwrap_or(0), 0),
+                });
+            } else {
+                let key = |i: &usize| -> (String, i64, u32) {
+                    let song = &songs[*i];
+                    match self.sort {
+                        1 => (song.title.to_lowercase(), 0, 0),
+                        2 => (song.artist_label().to_lowercase(), 0, 0),
+                        3 => {
+                            let (disc, track) = song.album_place();
+                            (song.album.to_lowercase(), i64::from(disc), track)
+                        }
+                        4 => (String::new(), i64::from(song.duration), 0),
+                        _ => (String::new(), added.get(*i).copied().unwrap_or(0), 0),
+                    }
+                };
+                // A stable sort, so songs that tie keep the list's own order.
+                map.sort_by_cached_key(key);
+                if self.descending {
+                    map.reverse();
                 }
-            };
-            // A stable sort, so songs that tie keep the list's own order.
-            map.sort_by_cached_key(key);
-            if self.descending {
-                map.reverse();
             }
         }
         self.map = map;
