@@ -4,6 +4,7 @@
 //! few round trips as possible. `enrich` then adds the extras (other albums by the artist,
 //! biography, popular songs), which can be slow because the server may ask others for them.
 
+use nexus_core::library::Waits;
 use serde::{Deserialize, Serialize};
 
 use crate::controller::{Route, count, length};
@@ -246,6 +247,10 @@ pub struct PageData {
     /// call to keep a copy of it on disk as well.
     #[serde(skip)]
     pub local: bool,
+    /// It was made from that copy too, and there was none, or nothing in it for this page: a
+    /// newer copy has it made again (`Controller::fill_from_library`).
+    #[serde(skip)]
+    pub waits: Option<Waits>,
     /// Something that went wrong on this page, and the name of what can be done about it.
     #[serde(default)]
     pub notice: String,
@@ -677,15 +682,23 @@ pub(crate) fn mix_changed(home: &mut PageData, rule: u64, rules: Option<&crate::
     }
 }
 
+/// What a page made from the copy of the library says while there is none.
+const NO_COPY_YET: &str = "Your library is still being fetched. It'll be here in a moment.";
+/// What Home and Songs say of a library with nothing in it.
+const EMPTY_LIBRARY: &str = "Your library is empty. Add music to your music server and it will show up here.";
+
 /// The page for one of the "Made for you" mixes.
 fn mix(id: &str) -> PageData {
-    let made = crate::search::current().and_then(|index| crate::mixes::one(&index, id));
+    let (copy, index) = crate::search::numbered().unzip();
+    let made = index.and_then(|index| crate::mixes::one(&index, id));
+    let waits = Waits::of(copy, made.as_ref().is_some_and(|made| !made.songs.is_empty()));
     let Some(mut made) = made else {
         return PageData {
             label: "Made for you".into(),
             title: "Mix".into(),
             show_number: true,
-            empty: "There isn't enough listening to make this mix from yet.".into(),
+            empty: if copy.is_some() { "There isn't enough listening to make this mix from yet." } else { NO_COPY_YET }.into(),
+            waits,
             ..Default::default()
         };
     };
@@ -708,6 +721,7 @@ fn mix(id: &str) -> PageData {
         show_album: true,
         show_cover: true,
         show_number: true,
+        waits,
         context: made.title,
         songs: made.songs,
         ..Default::default()
@@ -822,7 +836,7 @@ fn home(client: &Client) -> ApiResult<PageData> {
     .flatten()
     .collect();
     let empty = if shelves.is_empty() {
-        "Your library is empty. Add music to your music server and it will show up here.".into()
+        EMPTY_LIBRARY.into()
     } else {
         String::new()
     };
@@ -1098,7 +1112,8 @@ fn playlist_extras(client: &Client, page: &PageData) -> Option<PageData> {
 /// Every song in the library, the newest arrivals first. Made from the copy of the library
 /// kept on this PC, so it's there at once and without the server.
 fn all_songs() -> PageData {
-    let songs = crate::search::current().map(|index| index.library.songs.clone()).unwrap_or_default();
+    let (copy, index) = crate::search::numbered().unzip();
+    let songs = index.map(|index| index.library.songs.clone()).unwrap_or_default();
     let mut songs = crate::ids::one_of_each(songs, |song| &song.id);
     // The server's dates are text that sorts as time does; the title settles ties (a whole
     // album arrives at once).
@@ -1110,13 +1125,14 @@ fn all_songs() -> PageData {
     PageData {
         label: "Library".into(),
         title: "Songs".into(),
-        meta: format!("{}, newest first", count(songs.len() as u32, "song")),
+        meta: if copy.is_some() { format!("{}, newest first", count(songs.len() as u32, "song")) } else { String::new() },
         can_play: !songs.is_empty(),
         show_album: true,
         show_cover: true,
         show_number: true,
         local: true,
-        empty: "Your library is still being fetched. It'll be here in a moment.".into(),
+        waits: Waits::of(copy, !songs.is_empty()),
+        empty: if copy.is_some() { EMPTY_LIBRARY } else { NO_COPY_YET }.into(),
         context: "Songs".into(),
         songs,
         ..Default::default()
@@ -1145,7 +1161,9 @@ fn local_artist_parts(index: Option<&crate::search::Index>, downloads: &[Song], 
 }
 
 fn artist_songs_with_downloads(client: &Client, id: &str, downloads: &[Song]) -> PageData {
-    artist_songs_from(crate::search::current().as_deref(), downloads, client, id)
+    let (copy, index) = crate::search::numbered().unzip();
+    let page = artist_songs_from(index.as_deref(), downloads, client, id);
+    PageData { waits: Waits::of(copy, !page.songs.is_empty()), ..page }
 }
 
 fn artist_songs_from(index: Option<&crate::search::Index>, downloads: &[Song], client: &Client, id: &str) -> PageData {
@@ -1169,7 +1187,7 @@ fn artist_songs_from(index: Option<&crate::search::Index>, downloads: &[Song], c
     PageData {
         label: "All songs".into(),
         title: name.clone(),
-        meta: playlist_meta(&songs),
+        meta: if library_loaded || !songs.is_empty() { playlist_meta(&songs) } else { String::new() },
         cover,
         cover_round: true,
         can_play: !songs.is_empty(),
@@ -1180,7 +1198,7 @@ fn artist_songs_from(index: Option<&crate::search::Index>, downloads: &[Song], c
         empty: if library_loaded {
             "No songs by this artist in your library.".into()
         } else {
-            "Your library is still being fetched. It'll be here in a moment.".into()
+            NO_COPY_YET.into()
         },
         context: name,
         songs,

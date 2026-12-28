@@ -93,6 +93,35 @@ impl Stamp {
     }
 }
 
+/// What a page made out of the copy of the library still waits for. One that lists songs of a
+/// copy waits for nothing, and has none of these: a later copy does not draw it again under
+/// somebody's hand.
+///
+/// Copies go by a number, another for each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Waits {
+    /// The copy it was made of. None: there was none yet.
+    copy: Option<u64>,
+}
+
+impl Waits {
+    /// For a page made of `copy` (None: there was none), and whether it `lists` any song. Without
+    /// a copy it waits also if it does: what it lists then is only what else was to be had.
+    pub fn of(copy: Option<u64>, lists: bool) -> Option<Self> {
+        (copy.is_none() || !lists).then_some(Self { copy })
+    }
+
+    /// Whether the page is to be made again, now that `copy` is the one there is.
+    pub fn over(self, copy: Option<u64>) -> bool {
+        copy.is_some() && copy != self.copy
+    }
+
+    /// Made with no copy at all: it says only that, and is not kept to be shown another time.
+    pub fn without_a_copy(self) -> bool {
+        self.copy.is_none()
+    }
+}
+
 /// `indexes` of the answer to `getIndexes`, as far as a [`Stamp`] needs it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -105,6 +134,28 @@ mod tests {
     use super::*;
 
     const KEPT: Stamp = Stamp { count: 10_829, changed_ms: 1_766_540_000_000 };
+
+    #[test]
+    fn a_page_made_before_the_first_copy_is_made_again_when_it_comes_and_not_kept() {
+        for lists in [false, true] {
+            let waits = Waits::of(None, lists).unwrap();
+            assert!(waits.without_a_copy());
+            assert_eq!((waits.over(None), waits.over(Some(1))), (false, true));
+        }
+    }
+
+    #[test]
+    fn a_page_that_lists_songs_of_a_copy_waits_for_no_other() {
+        assert_eq!(Waits::of(Some(1), true), None);
+    }
+
+    /// Once for each copy: that of a library with nothing in it is not looked at over and over.
+    #[test]
+    fn a_page_for_which_a_copy_had_nothing_is_made_again_from_another() {
+        let waits = Waits::of(Some(1), false).unwrap();
+        assert!(!waits.without_a_copy());
+        assert_eq!((waits.over(None), waits.over(Some(1)), waits.over(Some(2))), (false, false, true));
+    }
 
     #[test]
     fn a_library_that_did_not_change_is_not_fetched() {

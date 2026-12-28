@@ -6,10 +6,12 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use nexus_core::library::Waits;
 use slint::{ComponentHandle, Model};
 
 use super::{Controller, Route, test_loop};
 use crate::config::{self, Paths};
+use crate::pages::PageData;
 use crate::subsonic::{Client, Song, fake};
 use crate::ui;
 
@@ -192,4 +194,32 @@ fn a_later_copy_does_not_draw_a_filled_page_again() {
     rig.events.rest(&rig.ctl);
     assert_eq!(crate::search::current().unwrap().library.songs.len(), 14, "the later copy is here");
     assert_eq!((rig.rows(), rig.view().get_meta().as_str()), (13, "as it was"));
+}
+
+/// Before there is a copy the page does not count what it doesn't know. A library with nothing in
+/// it is said to be empty, not to be on its way; it is looked at once; and its first song comes by itself.
+#[test]
+fn an_empty_library_is_said_to_be_empty_and_its_first_song_comes_by_itself() {
+    let rig = Rig::held("first-copy-empty", 0);
+    rig.ctl.load_library();
+    rig.opens_waiting(Route::Songs, "Songs");
+    assert_eq!((rig.view().get_meta().as_str(), rig.view().get_empty().as_str()), ("", WAITING));
+    rig.lets_go();
+    assert_eq!((rig.rows(), rig.view().get_meta().as_str()), (0, "0 songs, newest first"));
+    assert_eq!(rig.view().get_empty(), "Your library is empty. Add music to your music server and it will show up here.");
+    rig.shelf.lock().unwrap().songs.push(song(1));
+    rig.ctl.library_wanted();
+    rig.events.rest(&rig.ctl);
+    assert_eq!((rig.rows(), rig.view().get_meta().as_str()), (1, "1 song, newest first"));
+}
+
+/// A mix is kept on disk as well, for the next start: not one that only says there is no copy.
+#[test]
+fn a_page_made_with_no_copy_is_not_written_to_disk() {
+    let folder = std::env::temp_dir().join(config::temp_for(Path::new("first-copy-disk")));
+    let file = folder.join("page.json");
+    let page = |copy| PageData { title: "Mix".into(), waits: Waits::of(copy, false), ..Default::default() };
+    assert!(!super::store_page_within(&file, &page(None), None) && !file.exists());
+    assert!(super::store_page_within(&file, &page(Some(1)), None) && file.exists());
+    let _ = std::fs::remove_dir_all(folder);
 }

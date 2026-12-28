@@ -13,6 +13,7 @@ use crate::diagnostics::{self, FaultPlace, FaultShape};
 use crate::audio::engine::Engine;
 use crate::audio::dsp::{EQ_BANDS, EQ_RANGE};
 use crate::config::{self, EQ_PRESETS, Paths, QUALITIES, Settings, VOLUME_LEVELS};
+use nexus_core::library::Waits;
 use nexus_core::update::{Answered, CheckDecision, Downloaded};
 use crate::covers::Covers;
 use crate::jam_guest::aims::Asked;
@@ -2836,6 +2837,7 @@ impl Controller {
                         ctl.draw_requests();
                         ctl.redraw_suggested();
                         crate::listening::candidates_changed(ctl);
+                        ctl.fill_from_library();
                     });
                 }
             }
@@ -2857,7 +2859,10 @@ impl Controller {
             if let crate::search::Looked::New(library, _) = looked {
                 library.save(&file);
                 crate::search::set_current(Some(crate::search::Index::new(library)));
-                post(|ctl| crate::listening::candidates_changed(ctl));
+                post(|ctl| {
+                    crate::listening::candidates_changed(ctl);
+                    ctl.fill_from_library();
+                });
                 renewed = true;
             }
             if renewed && online {
@@ -2885,6 +2890,30 @@ impl Controller {
                 ctl.library_looked();
             });
         });
+    }
+
+    /// The page on screen was made from this PC's copy of the library before there was one, or had
+    /// nothing from it: it is made again once another copy is here, once for each (core's `Waits`).
+    /// A page with songs on it is left as it is. (Not `refresh_page`: that empties the search box,
+    /// in which somebody may be typing.)
+    fn fill_from_library(self: &Rc<Self>) {
+        let Some(route) = self.current_route() else { return };
+        // (While the page just opened is still coming, what is drawn is the one before it.)
+        if self.asking.drawn.borrow().as_ref() != Some(&route) { return; }
+        let copy = crate::search::numbered().map(|(number, _)| number);
+        if !self.page.borrow().waits.is_some_and(|waits| waits.over(copy)) { return; }
+        let downloads = matches!(route, Route::ArtistSongs(_)).then(|| self.downloads.borrow().songs()).unwrap_or_default();
+        let key = route.cache_key();
+        let generation = self.nav.borrow().generation;
+        self.request(
+            move |client| pages::load_with_downloads(client, &route, &downloads),
+            move |ctl, page| {
+                if ctl.nav.borrow().generation != generation { return; }
+                let Ok(page) = page else { return };
+                ctl.remember(&key, Instant::now(), page.clone());
+                ctl.apply_if_changed(page);
+            },
+        );
     }
 
     /// The library has changed again, too soon after it was read. (Nothing is told of what arrived
@@ -3484,6 +3513,7 @@ impl Controller {
     }
 
     pub fn remember(&self, key: &str, at: Instant, data: PageData) {
+        if data.waits.is_some_and(Waits::without_a_copy) { return; }
         let mut cache = self.cache.borrow_mut();
         // The first paint has no worker of its own. Back must start a new
         // lookup even if an earlier visit left a completed copy in memory.
@@ -3685,6 +3715,7 @@ impl Controller {
                     self.look_for_arrived_albums();
                     self.look_for_arrived_songs();
                     self.look_for_gone_finds();
+                    self.fill_from_library();
                     self.read_album_again();
                     return;
                 }
@@ -3866,6 +3897,8 @@ impl Controller {
                 }
                 // (It was put under what the library had when the search began.)
                 ctl.look_for_gone_finds();
+                // (The copy may have come while the page was made.)
+                ctl.fill_from_library();
             });
         });
     }
@@ -6010,7 +6043,8 @@ pub(crate) fn store_page(file: &std::path::Path, page: &PageData) {
 /// none, for a page never kept or one too long).
 pub(crate) fn store_page_within(file: &std::path::Path, page: &PageData, limit: Option<usize>) -> bool {
     // A page made from what's already on this PC is quicker made again than read back.
-    if page.local {
+    // Nor is one that only says that there is no copy of the library yet.
+    if page.local || page.waits.is_some_and(Waits::without_a_copy) {
         return false;
     }
     // The page of a playlist the app keeps for itself holds, as its comment, what the app
