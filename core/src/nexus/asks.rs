@@ -36,7 +36,7 @@ pub use kept::{Due, Fill, Kept, wants};
 pub use known::{ARRIVED_SHOWN_MS, Go, Known, LOOK_ELSEWHERE_MS, LOOK_MS, Left, Look, Mark, Parts};
 pub use many::Went;
 pub use page::{ARRIVED_LISTED, Page, Part, Section, Shown, entry};
-pub use said::{Button, NOTE_MS, NOTHING_LEFT, Note, OFFLINE, Question};
+pub use said::{Button, NOTE_MS, NOTHING_LEFT, Note, OFFLINE, Question, nothing_left};
 pub use sample::{ClipAddress, SOUND_HEADER, SOUND_PATH, SampleDo, SampleMark, Sampled, Sampler, Setting, Sound, TICKET_MS, Ticket};
 pub use suggested::{
     BECAUSE_MAX, Beside, POPULAR_SHOWN, STORY_CHARS, SUGGESTED_SHOWN, SUGGESTED_TITLE, Story, Suggested, Suggestion, artist_answer,

@@ -77,7 +77,7 @@ impl Known {
 
     fn shown<'a>(&self, row: &'a Row) -> Shown<'a> {
         let still = !self.changing(row.row);
-        Shown { row, line: row.line(), may_take_back: row.may_take_back && still, may_try_again: row.may_try_again && still, may_decide: row.may_decide && still, here: row.state == State::Here }
+        Shown { row, line: row.line(), may_take_back: row.may_take_back && still, may_try_again: row.retryable() && still, may_decide: row.may_decide && still, here: row.state == State::Here }
     }
 }
 

@@ -605,16 +605,25 @@ fn failed_not_allowed_and_unclear_rows_are_not_retried_or_counted() {
         let fresh = found_album(52, "Tides");
 
         let mark = known.mark_album(&blocked);
-        assert!(!matches!(mark, Mark::Free | Mark::TryAgain(_)), "{why:?}: {mark:?}");
+        assert_eq!(mark, Mark::CannotAsk(id(10)), "{why:?}: {mark:?}");
         assert_eq!(blocked.button(mark), None, "{why:?}: no Try again on the album page");
         assert_eq!(known.press(album(50), request(1)), None, "{why:?}: must not send Again");
         assert_eq!(known.album_to_ask(&on_album(50)), None, "{why:?}: not offered from song menu");
-        assert_eq!(known.to_ask(&[blocked, retryable.clone(), fresh.clone()]), [What::Album(retryable.album), What::Album(fresh.album)], "{why:?}: excluded from artist count and batch");
+        let list = [blocked, retryable.clone(), fresh.clone()];
+        assert_eq!(known.to_ask(&list), [What::Album(retryable.album), What::Album(fresh.album)], "{why:?}: excluded from artist count and batch");
+        assert_eq!(known.skipped_albums(&list), ["Lanterns"], "{why:?}: skipped title is named");
         assert_eq!(known.mark(&What::Song(on_album(50))), Mark::Free, "{why:?}: songs of an unclear album can still be asked for one by one");
 
         let song_mark = known.mark(&song(6));
-        assert!(!matches!(song_mark, Mark::Free | Mark::TryAgain(_)), "{why:?}: {song_mark:?}");
+        assert_eq!(song_mark, Mark::CannotAsk(id(12)), "{why:?}: {song_mark:?}");
         assert_eq!(known.press(song(6), request(2)), None, "{why:?}: song must not send Again");
         assert_eq!(known.left_of(&[song(6), song(7)], &NOTHING), Left::Songs(vec![song(7)]), "{why:?}: excluded from song batch");
+        assert_eq!(known.skipped_of(&[song(6), song(7)], &NOTHING), ["Song 6"], "{why:?}: skipped song title is named");
+
+        let mut ids = 20..;
+        let mut new_id = || ids.next().and_then(RequestId::new);
+        assert!(!known.press_many(vec![album(50)], &mut new_id), "{why:?}: batch of only non-retryable is empty");
+        assert!(known.press_many(vec![album(50), album(52)], &mut new_id));
+        assert_eq!(known.many_call().unwrap().1, [album(52)], "{why:?}: press_many filters out non-retryable");
     }
 }
