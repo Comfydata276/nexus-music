@@ -41,6 +41,8 @@ fn a_press_is_answered_in_words() {
     }
     let waiting_retry = Note::asked(&Row { why: Some(Why::Unreachable), ..row(song("Isobar"), State::Asked, 0) });
     assert_eq!(said(Some(waiting_retry)), ("Already requested on this account.".into(), "Requests"));
+    assert_eq!(said(Some(Note::asked_for(&row(song("Isobar"), State::Asked, 0), true))), ("Already requested on this account.".into(), "Requests"));
+    assert_eq!(said(Some(Note::asked_for(&row(song("Isobar"), State::Waiting, 0), false))), ("Asked for “Isobar”.".into(), "Take back"));
     let not = |trouble| said(Note::not_asked(&song("Isobar"), trouble, false)).0;
     assert_eq!(not(Trouble::NoAnswer), "Couldn't ask for “Isobar”. Try again.");
     assert_eq!(not(Trouble::Busy { wait_ms: 5 }), "Couldn't ask for “Isobar”. Try again.");

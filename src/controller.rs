@@ -3760,6 +3760,9 @@ impl Controller {
             _ => {}
         }
 
+        if matches!(route, Route::Search(_) | Route::Artist(_) | Route::OutsideArtist(_) | Route::OutsideAlbum(_)) {
+            self.look_requests_if_stale();
+        }
         let key = route.cache_key();
         // Liked songs and a playlist: read, taken and kept by their own rules (C59).
         if own_lists::own_key(&route).is_some() {

@@ -821,6 +821,9 @@ impl Controller {
         {
             self.read_list(route, key, ticket, Stage::of(ticket, Stage::List));
         }
+        if matches!(self.current_route(), Some(Route::Search(_) | Route::Artist(_) | Route::OutsideArtist(_) | Route::OutsideAlbum(_))) {
+            self.look_requests_if_stale();
+        }
         self.arm_list_check();
     }
 

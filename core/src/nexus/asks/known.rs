@@ -24,6 +24,9 @@ pub const LOOK_LONGEST_MS: u64 = 60_000;
 pub const LOOK_AFTER_MS: u64 = 10_000;
 /// Between two looks while anything else is in front.
 pub const LOOK_ELSEWHERE_MS: u64 = 5 * 60 * 1000;
+/// After this long without a look, returning to a search, artist or album page reads the list
+/// again so marks made on another device are not stale.
+pub const STALE_MARKS_MS: u64 = LOOK_MS;
 /// Hard time limit for holding Play on a newly arrived album while waiting for the library
 /// refresh (so nothing waits for ever, e.g. while offline or when scanning stalls).
 pub const ALBUM_WAIT_MS: u64 = 60_000;
@@ -60,6 +63,19 @@ pub enum Go {
     Again(RowId),
 }
 
+/// How the server answered a single press ([`Known::pressed_row`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pressed {
+    /// No matching press was out for this connection.
+    Ignored,
+    /// Already in the library: no request was needed.
+    Here,
+    /// Matched an open row already on this account (for example from another device).
+    Reused,
+    /// Made a new request for this press.
+    Asked,
+}
+
 #[derive(Debug, Clone)]
 struct Held {
     row: Row,
@@ -74,6 +90,8 @@ struct Press {
     what: What,
     id: RequestId,
     out: bool,
+    /// Sent again after an unanswered attempt of this device's own press.
+    retried: bool,
 }
 
 /// What a list of songs still asks for, now that it was pressed ([`Known::left_of`]).
@@ -134,6 +152,9 @@ pub struct Known {
     /// The newest row of the last look that was finished: a look that has not come down to it
     /// may have left some out.
     seen: Option<RowId>,
+    /// The highest row id ever seen on this connection: any open row at or below it already
+    /// existed before a fresh press.
+    highest: Option<RowId>,
     /// The newest row of the look that is out.
     top: Option<RowId>,
     /// Presses out, and those that got no answer: pressed again they go as they were.
@@ -195,6 +216,17 @@ impl Known {
         self.began = at_ms;
         self.top = None;
         Some(Look { connection: self.connection, turn: self.turn, before: None, pages: 1 })
+    }
+
+    /// Returning to a page that shows request marks (search, artist or album): begins a look if
+    /// the last completed look is at least [`STALE_MARKS_MS`] old. None: fresh, not yet read
+    /// once (handled by [`Known::look_in`]), one is out, or held by the server.
+    pub fn look_if_stale(&mut self, at_ms: u64) -> Option<Look> {
+        let stale = self.looked.is_some_and(|(ended, _)| at_ms.saturating_sub(ended) >= STALE_MARKS_MS);
+        if !stale {
+            return None;
+        }
+        self.look(at_ms)
     }
 
     /// The look ended with no answer: what is known stays.
@@ -267,6 +299,7 @@ impl Known {
         let id = row.row;
         let is_album = matches!(row.what, What::Album(_));
         let is_here = row.state == State::Here;
+        self.highest = self.highest.max(Some(id));
         self.rows.insert(id, Held { row, turn, awaited });
         if is_album && just_arrived {
             self.album_waits.entry(id).or_insert(AlbumWait { after_gen: self.library_started, since_ms: at_ms, looks: 0 });
@@ -511,26 +544,35 @@ impl Known {
         }
         if let Some(press) = self.presses.iter_mut().find(|press| press.what.same(&what)) {
             press.out = true;
+            press.retried = true;
             return Some(Go::Ask(press.id, press.what.clone()));
         }
-        self.presses.push(Press { what: what.clone(), id: new_id, out: true });
+        self.presses.push(Press { what: what.clone(), id: new_id, out: true, retried: false });
         Some(Go::Ask(new_id, what))
     }
 
     /// The answer to a press: the row made for it. True: it is in the library already, and no
     /// request was needed.
     pub fn pressed(&mut self, connection: u64, id: RequestId, row: Row, at_ms: u64) -> bool {
-        if !self.answered(connection, id, true, at_ms) {
-            return false;
-        }
-        let here = row.state == State::Here;
-        if here {
+        self.pressed_row(connection, id, row, at_ms) == Pressed::Here
+    }
+
+    /// The answer to a press: whether it was ignored, already in the library, reused an open row
+    /// already on this account, or created a new request.
+    pub fn pressed_row(&mut self, connection: u64, id: RequestId, row: Row, at_ms: u64) -> Pressed {
+        let Some(retried) = self.answered(connection, id, true, at_ms) else {
+            return Pressed::Ignored;
+        };
+        if row.state == State::Here {
+            self.highest = self.highest.max(Some(row.row));
             self.had.push(row.what);
-        } else {
-            self.turn += 1;
-            self.put(row, self.turn, at_ms);
+            return Pressed::Here;
         }
-        here
+        let reused = !retried && row.state.open()
+            && (row.state != State::Asked || row.why.is_some() || self.highest.is_some_and(|highest| row.row <= highest));
+        self.turn += 1;
+        self.put(row, self.turn, at_ms);
+        if reused { Pressed::Reused } else { Pressed::Asked }
     }
 
     /// A press that was turned down, or that got no answer.
@@ -538,18 +580,19 @@ impl Known {
         self.answered(connection, id, !trouble.may_have_been_taken(), at_ms);
     }
 
-    fn answered(&mut self, connection: u64, id: RequestId, for_good: bool, at_ms: u64) -> bool {
+    fn answered(&mut self, connection: u64, id: RequestId, for_good: bool, at_ms: u64) -> Option<bool> {
         if self.connection != connection {
-            return false;
+            return None;
         }
-        let Some(at) = self.presses.iter().position(|press| press.id == id) else { return false };
+        let at = self.presses.iter().position(|press| press.id == id)?;
+        let retried = self.presses[at].retried;
         if for_good {
             self.presses.remove(at);
         } else {
             self.presses[at].out = false;
         }
         self.after = Some(at_ms.saturating_add(LOOK_AFTER_MS));
-        true
+        Some(retried)
     }
 
     /// A row is to be taken off or tried again. False: that is being done already.
