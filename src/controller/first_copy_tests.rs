@@ -983,6 +983,19 @@ impl Drop for KeptArtistRig {
 
 impl KeptArtistRig {
     fn open(name: &str) -> Self {
+        let rig = Self::start(name, true);
+        assert!(rig.ctl.page.borrow().shelves.iter().any(|shelf| shelf.title == crate::pages::NOT_HERE));
+        rig
+    }
+
+    fn open_before_requests(name: &str) -> Self {
+        let rig = Self::start(name, false);
+        assert!(rig.ctl.page.borrow().beyond.is_none());
+        assert!(!rig.ctl.page.borrow().shelves.iter().any(|shelf| shelf.title == crate::pages::NOT_HERE));
+        rig
+    }
+
+    fn start(name: &str, with_requests: bool) -> Self {
         use crate::asks::scene::{self, Answer, Call};
         use nexus_core::nexus::asks::State;
         let events = test_loop::take();
@@ -1001,6 +1014,9 @@ impl KeptArtistRig {
             }
             other => panic!("{other:?}"),
         });
+        if !with_requests {
+            scene::end(true);
+        }
         let server = fake::server(|target, _, stream| {
             let reply = match target.split('?').next().unwrap() {
                 "/rest/getArtist" => r#""artist":{"id":"acacia","name":"Acacia","album":[{"id":"harbour","name":"Harbour","artist":"Acacia","artistId":"acacia"}]}"#,
@@ -1019,7 +1035,6 @@ impl KeptArtistRig {
         let rig = Self { ctl, folder, events, asked, _scene: scene };
         rig.drain();
         assert_eq!((rig.view().get_about().as_str(), rig.rows()), ("From the coast.", 1));
-        assert!(rig.ctl.page.borrow().shelves.iter().any(|shelf| shelf.title == crate::pages::NOT_HERE));
         rig
     }
 
@@ -1154,4 +1169,52 @@ fn kept_artist_pages_are_wiped_when_requests_is_switched_off_or_another_account_
     }));
     rig.drain();
     assert!(!rig.ctl.cache.borrow().contains_key(&key) && !disk.exists(), "flipped off across start wipes memory and disk");
+}
+
+/// OL2 (O10 MUST 1). An artist opened while Requests is unavailable has no "Not in your library"
+/// shelf (`beyond: None`). When Requests returns unchanged (`Redraw`), the open artist reloads its
+/// shelf and its "+" button works, while other artist pages without `beyond` are dropped from
+/// memory only (not disk).
+#[test]
+fn an_artist_opened_before_requests_returns_gets_its_shelf_on_redraw() {
+    let rig = KeptArtistRig::open_before_requests("kept-artist-must1-redraw");
+    let other_key = Route::Artist("birch".into()).cache_key();
+    let other_disk = rig.ctl.pages_dir().unwrap().join(super::file_name(&other_key));
+    let other_page = PageData { title: "Birch".into(), about: "Kept on disk.".into(), ..Default::default() };
+    super::store_page(&other_disk, &other_page);
+    rig.ctl.remember(&other_key, Instant::now(), other_page);
+    assert!(rig.ctl.cache.borrow().contains_key(&other_key) && other_disk.exists());
+
+    crate::asks::scene::resume(9);
+    rig.ctl.requests_changed(crate::requests::Change::Redraw);
+    rig.drain();
+
+    assert!(!rig.ctl.cache.borrow().contains_key(&other_key), "artist page without beyond is dropped from memory");
+    assert!(other_disk.exists(), "disk copy is not wiped");
+    assert!(rig.ctl.page.borrow().shelves.iter().any(|shelf| shelf.title == crate::pages::NOT_HERE), "shelf returns without leaving the page");
+    rig.ctl.ask_for_album_card(crate::asks::scene::mbid(9).as_str());
+    rig.drain();
+    assert_eq!(rig.asked.load(std::sync::atomic::Ordering::SeqCst), 1, "request button works under the new connection");
+}
+
+/// OL2 (O10 MUST 1). Same as above when Requests settles unchanged across a start (`FirstSettled`
+/// matching the remembered `requests_account`).
+#[test]
+fn an_artist_opened_before_requests_settles_gets_its_shelf_on_matching_first_settled() {
+    let rig = KeptArtistRig::open_before_requests("kept-artist-must1-first-settled");
+    let who = crate::asks::scene::who();
+    rig.ctl.settings.borrow_mut().requests_account = config::person_folder(&who.backend.to_hex(), who.account.get());
+
+    crate::asks::scene::resume(9);
+    rig.ctl.requests_changed(crate::requests::Change::FirstSettled(crate::requests::Settled {
+        backend: who.backend,
+        account: who.account,
+        on: true,
+    }));
+    rig.drain();
+
+    assert!(rig.ctl.page.borrow().shelves.iter().any(|shelf| shelf.title == crate::pages::NOT_HERE), "shelf appears once Requests settles");
+    rig.ctl.ask_for_album_card(crate::asks::scene::mbid(9).as_str());
+    rig.drain();
+    assert_eq!(rig.asked.load(std::sync::atomic::Ordering::SeqCst), 1, "request button works under the settled connection");
 }
