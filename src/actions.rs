@@ -1491,10 +1491,10 @@ impl Controller {
         };
         line(if song.artists.len() > 1 { "Artists" } else { "Artist" }, artists);
         line("Album", song.album.clone());
-        line("Track", match (song.disc_number, song.track) {
-            (_, 0) => String::new(),
-            (disc, track) if disc > 1 => format!("{track}, disc {disc}"),
-            (_, track) => track.to_string(),
+        line("Track", match (song.disc_number, song.shown_track()) {
+            (_, None) => String::new(),
+            (disc, Some(track)) if disc > 1 => format!("{track}, disc {disc}"),
+            (_, Some(track)) => track.to_string(),
         });
         line("Year", number(song.year, ""));
         line("Genre", song.genre.clone());
