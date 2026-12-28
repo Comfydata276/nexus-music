@@ -2176,3 +2176,75 @@ fn a_reused_open_row_offers_requests_instead_of_take_back() {
     assert_eq!(page.note(), ("Already requested on this account.".into(), "Requests".into()));
     events.finish();
 }
+
+/// OL3: Home read before this PC's copy of the library arrives gets "Made for you" first, once,
+/// when a copy with plays is in place; a kept Home that already has it gets no second.
+#[test]
+fn home_read_before_library_copy_gets_made_for_you_first_once() {
+    let _loop = test_loop::take();
+    crate::search::set_current(None);
+    let page = Page::new("nexus-home-made-for-you");
+    let ctl = &page.ctl;
+    let shelves = || ctl.ui.global::<ui::View>().get_shelves().iter().map(|shelf| shelf.title.to_string()).collect::<Vec<_>>();
+    let card = |kind: Kind, id: &str, title: &str| pages::CardData { kind, id: id.into(), title: title.into(), ..Default::default() };
+    let shelf = |title: &str, cards: Vec<pages::CardData>| pages::ShelfData { title: title.into(), cards, ..Default::default() };
+
+    // Home is opened and drawn before the library copy arrives: no "Made for you" yet.
+    let home_without = || PageData {
+        title: "Good evening".into(),
+        shelves: vec![
+            shelf("Recently added", vec![card(Kind::Album, "a1", "Drift")]),
+            shelf("Recently played", vec![card(Kind::Album, "a2", "Tides")]),
+        ],
+        ..Default::default()
+    };
+    ctl.nav.borrow_mut().history[0].route = Route::Home;
+    ctl.ui.global::<ui::App>().set_route("home".into());
+    ctl.apply_page(home_without(), 0.0);
+    assert_eq!(shelves(), ["Recently added", "Recently played"]);
+
+    // First start: the library copy arrives with enough played songs to build "Made for you".
+    let songs: Vec<crate::subsonic::Song> = (1..=12)
+        .map(|n| crate::subsonic::Song {
+            id: format!("song:recording:{}", scene::mbid(n).as_str()),
+            title: format!("Song {n}"),
+            artist: "Saffron Pylon".into(),
+            play_count: 5,
+            ..Default::default()
+        })
+        .collect();
+    crate::search::set_current(Some(crate::search::Index::new(crate::search::Library { songs, ..Default::default() })));
+    ctl.library_looked();
+    assert_eq!(shelves(), ["Made for you", "Recently added", "Recently played"], "Made for you appears first once the library copy arrives");
+    // Drawing again does not duplicate it.
+    ctl.redraw_suggested();
+    ctl.library_looked();
+    assert_eq!(shelves(), ["Made for you", "Recently added", "Recently played"], "Made for you appears only once");
+
+    // Reopening a cached Home that was saved before the copy arrived also gets "Made for you" first.
+    ctl.apply_page(home_without(), 0.0);
+    assert_eq!(shelves(), ["Made for you", "Recently added", "Recently played"]);
+
+    // Guard: a kept Home that already has "Made for you" gets no second one and keeps its cards.
+    let kept_home = PageData {
+        title: "Good evening".into(),
+        shelves: vec![
+            shelf("Made for you", vec![card(Kind::Mix, "rule:7", "Evenings")]),
+            shelf("Recently played", vec![card(Kind::Album, "a2", "Tides")]),
+        ],
+        ..Default::default()
+    };
+    ctl.apply_page(kept_home, 0.0);
+    ctl.library_looked();
+    ctl.redraw_suggested();
+    assert_eq!(shelves(), ["Made for you", "Recently played"], "kept Home gets no second Made for you");
+    let made_cards: Vec<String> = ctl.page.borrow().shelves[0].cards.iter().map(|card| card.title.clone()).collect();
+    assert_eq!(made_cards, ["Evenings"], "existing Made for you cards stay untouched");
+
+    // Guard: non-Home pages never get a "Made for you" shelf inserted.
+    ctl.nav.borrow_mut().history[0].route = Route::Search(String::new());
+    ctl.apply_page(PageData { title: "Search".into(), shelves: vec![shelf("Browse by genre", vec![card(Kind::Genre, "Rock", "Rock")])], ..Default::default() }, 0.0);
+    assert_eq!(shelves(), ["Browse by genre"]);
+
+    crate::search::set_current(None);
+}
