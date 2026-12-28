@@ -6,6 +6,8 @@
 
 #[path = "fixtures/loopback.rs"]
 mod loopback;
+#[path = "fixtures/store_lock.rs"]
+mod store_lock;
 
 use std::io::{BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -70,7 +72,10 @@ struct Serving {
 
 impl Serving {
     fn start(settings: &[(&'static str, String)], at: SocketAddr) -> Serving {
-        let child = program(settings, &[]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        if let Some(root) = settings.iter().find(|(name, _)| *name == "NEXUS_STATE").and_then(|(_, path)| std::path::Path::new(path).parent()) {
+            store_lock::before_reopen(root);
+        }
+        let child = store_lock::launch(|| program(settings, &[]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()).unwrap();
         let mut serving = Serving { child: Some(child), at, written: String::new() };
         let start = Instant::now();
         while TcpStream::connect(at).is_err() {
@@ -167,7 +172,7 @@ fn refusal<T>(reply: Reply<T>) -> Refusal {
 
 /// The owner's `set-up`: the first admin, and the one-time code said on its own terminal.
 fn set_up(settings: &[(&'static str, String)], email: &str) -> OneTimeCode {
-    let output = program(settings, &["set-up", email, "Robin"]).output().unwrap();
+    let output = store_lock::launch(|| program(settings, &["set-up", email, "Robin"]).output()).unwrap();
     let said = String::from_utf8_lossy(&output.stdout).to_string();
     assert!(output.status.success(), "{said}{}", String::from_utf8_lossy(&output.stderr));
     let at = said.find("one-time code ").expect("a code") + "one-time code ".len();
@@ -228,7 +233,7 @@ fn a_person_signs_in_end_to_end_and_is_refused_once_signed_out() {
     }
 
     // Set-up happens once: asked again, the command refuses (8.4).
-    let output = program(&settings, &["set-up", "someone-else@example.org"]).output().unwrap();
+    let output = store_lock::launch(|| program(&settings, &["set-up", "someone-else@example.org"]).output()).unwrap();
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("set up already"));
 }
@@ -331,7 +336,7 @@ fn a_wrong_password_and_an_unknown_email_take_about_the_same_time() {
     let mut codes = Vec::new();
     for n in 0..ACCOUNTS {
         let email = format!("listener-{n}@example.org");
-        let output = program(&settings, &["recover", &email]).output().unwrap();
+        let output = store_lock::launch(|| program(&settings, &["recover", &email]).output()).unwrap();
         let said = String::from_utf8_lossy(&output.stdout).to_string();
         let at = said.find("one-time code ").unwrap() + "one-time code ".len();
         codes.push((email, said[at..at + 13].replace('-', "")));
@@ -405,7 +410,7 @@ fn recovery_ends_every_session_kills_the_password_and_its_code_signs_in() {
     let pc = signed_in(status, &body);
     backend.stop();
     // A password forgotten: the owner's command, with no sign-in (8.4).
-    let output = program(&settings, &["recover", EMAIL]).output().unwrap();
+    let output = store_lock::launch(|| program(&settings, &["recover", EMAIL]).output()).unwrap();
     let said = String::from_utf8_lossy(&output.stdout).to_string();
     assert!(output.status.success(), "{said}");
     let at = said.find("one-time code ").unwrap() + "one-time code ".len();
@@ -421,7 +426,7 @@ fn recovery_ends_every_session_kills_the_password_and_its_code_signs_in() {
     assert_eq!(again.device, pc.device, "the same device, known by its secret");
     // A recovery for an email with no account makes an admin's.
     drop(backend);
-    let output = program(&settings, &["recover", "sam@example.org"]).output().unwrap();
+    let output = store_lock::launch(|| program(&settings, &["recover", "sam@example.org"]).output()).unwrap();
     assert!(String::from_utf8_lossy(&output.stdout).contains("an admin's is made"));
 }
 
@@ -551,7 +556,7 @@ fn three_kinds_of_wrong_login_take_about_the_same_time_and_say_the_same_bytes() 
     let mut codes = Vec::new();
     for n in 0..ON + OFF + 1 {
         let email = format!("listener-{n}@example.org");
-        let output = program(&settings, &["recover", &email]).output().unwrap();
+        let output = store_lock::launch(|| program(&settings, &["recover", &email]).output()).unwrap();
         let said = String::from_utf8_lossy(&output.stdout).to_string();
         let at = said.find("one-time code ").unwrap() + "one-time code ".len();
         codes.push((email, said[at..at + 13].replace('-', "")));
@@ -651,7 +656,7 @@ fn the_page_sets_up_once_with_the_code_in_the_log_and_from_its_own_origin_only()
     let (_lease, listen) = loopback::child();
     let mut settings = folders.settings(listen);
     settings.push(("NEXUS_PUBLIC_ORIGIN", PAGE.into()));
-    let mut child = program(&settings, &[]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let mut child = store_lock::launch(|| program(&settings, &[]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()).unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
     let said = "Its set-up code, good for fifteen minutes from now and once, is ";
     let code = loop {
@@ -660,10 +665,13 @@ fn the_page_sets_up_once_with_the_code_in_the_log_and_from_its_own_origin_only()
             break OneTimeCode::typed(&line[at + said.len()..at + said.len() + 13]).unwrap();
         }
     };
+    let mut backend = Serving { child: Some(child), at: listen, written: String::new() };
+    let start = Instant::now();
     while TcpStream::connect(listen).is_err() {
+        assert!(start.elapsed() < Duration::from_secs(20), "the server never listened after logging its set-up code");
+        assert!(backend.child.as_mut().unwrap().try_wait().unwrap().is_none(), "the server ended before listening after logging its set-up code");
         std::thread::sleep(Duration::from_millis(50));
     }
-    let backend = Serving { child: Some(child), at: listen, written: String::new() };
     let body = |code: &OneTimeCode| account::encode(&account::SetUp { code: OneTimeCode::new(code.expose()).unwrap(), email: Email::new(EMAIL).unwrap(), name: Name::new("Robin").unwrap(), password: Password::new(PASSWORD).unwrap() }).unwrap().bytes().to_vec();
     let page = format!("Origin: {PAGE}\r\nX-Nexus-Admin: 1\r\n");
     // Not from the page: malformed, and the code is not spent.
@@ -710,7 +718,7 @@ fn with_strangers_holding_every_general_slot_people_already_known_still_get_in()
     let settings = folders.settings(listen);
     let code = set_up(&settings, EMAIL);
     // A second person's one-time code, by the owner's command, redeemed during the flood.
-    let output = program(&settings, &["recover", "sam@example.org"]).output().unwrap();
+    let output = store_lock::launch(|| program(&settings, &["recover", "sam@example.org"]).output()).unwrap();
     let said = String::from_utf8_lossy(&output.stdout).to_string();
     let at = said.find("one-time code ").unwrap() + "one-time code ".len();
     let sams = OneTimeCode::new(&said[at..at + 13].replace('-', "")).unwrap();
@@ -857,7 +865,7 @@ fn an_admin_s_app_session_does_nothing_the_page_does_and_the_page_s_nothing_an_a
     settings.push(("NEXUS_PUBLIC_ORIGIN", PAGE.into()));
     let code = set_up(&settings, EMAIL);
     let member_email = "member@example.org";
-    let output = program(&settings, &["recover", member_email]).output().unwrap();
+    let output = store_lock::launch(|| program(&settings, &["recover", member_email]).output()).unwrap();
     let said = String::from_utf8_lossy(&output.stdout).to_string();
     let at = said.find("one-time code ").expect("a code") + "one-time code ".len();
     let member_code = OneTimeCode::new(&said[at..at + 13].replace('-', "")).unwrap();
