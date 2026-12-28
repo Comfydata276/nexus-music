@@ -149,7 +149,23 @@ impl SearchCopy {
     /// Whether a search page for `query` (whose shown `context` matches `"“{query}”"` and is
     /// not a link) should be looked up again in `now`, the copy currently in place, given
     /// `in_flight` (the copy already being looked up for these same words, if any).
-    pub fn look_again(self, query: &str, context: &str, now: Option<u64>, in_flight: Option<u64>) -> Option<u64> {
+    ///
+    /// A background library refresh (`explicit == false`) updates an open search only when it had
+    /// no copy yet (`self.copy.is_none()`, e.g. answered by the server before the first copy
+    /// arrived or read from disk), when it currently lists no library finds (`no_library_finds`),
+    /// or when something already listed has gone (`find_gone`, LW4). A page that already lists
+    /// live finds from a copy does not move rows under the person's hand on a background refresh;
+    /// pressing Enter on the same words (`explicit == true`) always checks a newer copy.
+    pub fn look_again(
+        self,
+        query: &str,
+        context: &str,
+        now: Option<u64>,
+        in_flight: Option<u64>,
+        no_library_finds: bool,
+        find_gone: bool,
+        explicit: bool,
+    ) -> Option<u64> {
         if query.is_empty() {
             return None;
         }
@@ -160,7 +176,11 @@ impl SearchCopy {
         if self.copy == Some(copy) || in_flight == Some(copy) {
             return None;
         }
-        Some(copy)
+        if self.copy.is_none() || no_library_finds || find_gone || explicit {
+            Some(copy)
+        } else {
+            None
+        }
     }
 }
 
@@ -279,21 +299,27 @@ mod tests {
     fn a_search_looks_up_again_once_per_copy_and_never_on_the_same_copy() {
         let from_server = SearchCopy::of(None);
         assert_eq!(from_server.number(), None);
-        assert_eq!(from_server.look_again("lantern", "\u{201c}lantern\u{201d}", None, None), None);
-        assert_eq!(from_server.look_again("lantern", "\u{201c}lantern\u{201d}", Some(1), None), Some(1));
-        assert_eq!(from_server.look_again("lantern", "\u{201c}lantern\u{201d}", Some(1), Some(1)), None);
+        assert_eq!(from_server.look_again("lantern", "\u{201c}lantern\u{201d}", None, None, true, false, false), None);
+        assert_eq!(from_server.look_again("lantern", "\u{201c}lantern\u{201d}", Some(1), None, false, false, false), Some(1));
+        assert_eq!(from_server.look_again("lantern", "\u{201c}lantern\u{201d}", Some(1), Some(1), true, false, false), None);
 
         let from_copy = SearchCopy::of(Some(1));
         assert_eq!(from_copy.number(), Some(1));
-        assert_eq!(from_copy.look_again("lantern", "\u{201c}lantern\u{201d}", Some(1), None), None);
-        assert_eq!(from_copy.look_again("lantern", "\u{201c}lantern\u{201d}", Some(2), None), Some(2));
-        assert_eq!(from_copy.look_again("lantern", "\u{201c}lantern\u{201d}", Some(2), Some(2)), None);
-        assert_eq!(from_copy.look_again("lantern", "\u{201c}lantern\u{201d}", None, None), None);
+        // Same copy again asks for nothing, even on explicit Enter.
+        assert_eq!(from_copy.look_again("lantern", "\u{201c}lantern\u{201d}", Some(1), None, true, true, true), None);
+        // Newer copy: updates automatically when empty or when a listed find has gone, not when live
+        // finds are already on screen (rows don't move under the person's hand); explicit Enter does.
+        assert_eq!(from_copy.look_again("lantern", "\u{201c}lantern\u{201d}", Some(2), None, true, false, false), Some(2));
+        assert_eq!(from_copy.look_again("lantern", "\u{201c}lantern\u{201d}", Some(2), None, false, true, false), Some(2));
+        assert_eq!(from_copy.look_again("lantern", "\u{201c}lantern\u{201d}", Some(2), None, false, false, false), None);
+        assert_eq!(from_copy.look_again("lantern", "\u{201c}lantern\u{201d}", Some(2), None, false, false, true), Some(2));
+        assert_eq!(from_copy.look_again("lantern", "\u{201c}lantern\u{201d}", Some(2), Some(2), true, false, true), None);
+        assert_eq!(from_copy.look_again("lantern", "\u{201c}lantern\u{201d}", None, None, true, false, true), None);
 
         // Empty queries, pasted links, and another query's page still on screen are left alone.
-        assert_eq!(from_copy.look_again("", "\u{201c}\u{201d}", Some(2), None), None);
-        assert_eq!(from_copy.look_again("https://example.invalid/album", "that link", Some(2), None), None);
-        assert_eq!(from_copy.look_again("lantern", "\u{201c}other\u{201d}", Some(2), None), None);
+        assert_eq!(from_copy.look_again("", "\u{201c}\u{201d}", Some(2), None, true, false, true), None);
+        assert_eq!(from_copy.look_again("https://example.invalid/album", "that link", Some(2), None, true, false, true), None);
+        assert_eq!(from_copy.look_again("lantern", "\u{201c}other\u{201d}", Some(2), None, true, false, true), None);
     }
 
     #[test]

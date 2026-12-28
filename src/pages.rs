@@ -1497,9 +1497,14 @@ pub(crate) fn a_song_came_in(page: &PageData, id: &str, library: &crate::search:
     })
 }
 
+/// Whether a search page currently lists nothing from the library itself (offers from beyond
+/// the library live in `offers`/`tail`, not `songs`/`lead`/`shelves`).
+pub(crate) fn has_no_library_finds(page: &PageData) -> bool {
+    page.songs.is_empty() && page.lead.is_empty() && page.shelves.is_empty()
+}
+
 /// Whether a song, an album or an artist that this search found in the library is no longer there
 /// under its id (LW4): the song may well be there under another.
-#[cfg(test)]
 pub(crate) fn a_find_has_gone(page: &PageData, library: &crate::search::Index) -> bool {
     fn cards(page: &PageData, kind: Kind) -> impl Iterator<Item = &str> {
         page.lead.iter().chain(&page.shelves).flat_map(|shelf| &shelf.cards).filter(move |card| card.kind == kind).map(|card| card.id.as_str())
