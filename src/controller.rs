@@ -1940,7 +1940,8 @@ impl Controller {
 
     fn finish_quit(self: &Rc<Self>) {
         // From the first moment of shutting down, nothing more is asked of the Nexus server:
-        // no ask is granted its send, and what is running is ended.
+        // no ask is granted its send, no new helper starts, and what is running is ended by
+        // its supervisor or at the end (`shutdown`).
         crate::nexus::quitting();
         self.save_queue();
         // (The settings are written once, waiting for the disk, as the app ends: `main`.)
@@ -1953,7 +1954,8 @@ impl Controller {
     /// local, as `quit` has it, and the journal's last records. Then what waits on others, each
     /// bounded: the line's close (at most 2 s; it ends as soon as the line has closed) and the
     /// diagnostics' last checkpoint (at most 5 s). (The Nexus server's helpers are ended after
-    /// this, by `session`, as `main` ends them: at most 2 s each.)
+    /// this, by `session`, as `main` ends them: at most 2 s for an in-flight start and 2 s for
+    /// all helpers together.)
     #[cfg(windows)]
     pub(crate) fn end_windows_session(self: &Rc<Self>) {
         let waits = self.link_host_leave_word();
