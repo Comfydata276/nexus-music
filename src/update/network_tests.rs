@@ -386,7 +386,8 @@ fn installer_follows_one_or_five_redirects_and_refuses_the_sixth() {
 fn installer_policy_refusal_never_contacts_the_destination_or_retries() {
     let other = Server::new(|_| answer("200 OK", "", BYTES));
     for target in [other.origin.replace("https://", "http://"), other.origin.replace("127.0.0.1", "localhost")] {
-        let assets = Server::new(move |_| redirect(&target));
+        let destination = target.clone();
+        let assets = Server::new(move |_| redirect(&destination));
         let store_url = assets.origin.clone();
         let repo = Server::new(move |_| redirect(&store_url));
         assert_eq!(
