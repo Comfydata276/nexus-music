@@ -5,12 +5,27 @@ use native_tls::{Identity, TlsAcceptor};
 use std::io::{BufRead, BufReader};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Barrier, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 
 const RELEASE: &str = r#"{"tag_name":"v99.0.0","html_url":"https://anything.example/"}"#;
 const BYTES: &str = "example installer";
 static IDENTITY_IMPORTS: AtomicUsize = AtomicUsize::new(0);
+
+/// Imports `loopback.p12` once per test binary and clones the shared `TlsAcceptor`.
+/// On Windows, parallel `Identity::from_pkcs12` calls invoke `PFXImportCertStore` concurrently
+/// for the same key (`friendlyName: loopback`), racing on the CryptoAPI key container so
+/// `tls.accept` intermittently fails with `SEC_E_UNKNOWN_CREDENTIALS`.
+fn acceptor() -> TlsAcceptor {
+    static ACCEPTOR: OnceLock<TlsAcceptor> = OnceLock::new();
+    ACCEPTOR
+        .get_or_init(|| {
+            IDENTITY_IMPORTS.fetch_add(1, Ordering::Relaxed);
+            let identity = Identity::from_pkcs12(include_bytes!("../../tests/fixtures/update/loopback.p12"), "fixture").unwrap();
+            TlsAcceptor::new(identity).unwrap()
+        })
+        .clone()
+}
 
 fn client(header_timeout: Duration) -> ureq::Agent {
     let ca = ureq::tls::Certificate::from_der(include_bytes!("../../tests/fixtures/update/ca.der"));
@@ -44,9 +59,7 @@ impl Server {
     fn serve(reply: impl Fn(usize, &mut native_tls::TlsStream<TcpStream>) -> std::io::Result<()> + Send + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
-        IDENTITY_IMPORTS.fetch_add(1, Ordering::Relaxed);
-        let identity = Identity::from_pkcs12(include_bytes!("../../tests/fixtures/update/loopback.p12"), "fixture").unwrap();
-        let tls = TlsAcceptor::new(identity).unwrap();
+        let tls = acceptor();
         let requests: Arc<Mutex<Vec<String>>> = Arc::default();
         let errors: Arc<Mutex<Vec<String>>> = Arc::default();
         let connections = Arc::new(AtomicUsize::new(0));
