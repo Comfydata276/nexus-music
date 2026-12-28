@@ -3621,13 +3621,13 @@ dialog .choice { border-color: #ffffff24; }
       }
       if (requestHistory.open) {
         writeText(error, Object.hasOwn(requestRefusals, result.not ?? "") ? requestRefusals[result.not] : "That didn’t work. Reload the list to see how it stands.");
+        if (result.not === "not_now" || result.not === "no_such_row") {
+          resetPage(requestHistoryPage);
+          await loadRequestHistory();
+          return;
+        }
       }
       if (stale) return;
-      if (result.not === "not_now" || result.not === "no_such_row") {
-        resetPage(requestHistoryPage);
-        await loadRequestHistory();
-        return;
-      }
     } catch (failed) {
       if (session !== current) return;
       if (requestHistory.open) {
