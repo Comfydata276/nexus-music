@@ -9,19 +9,28 @@ use std::time::{Duration, Instant};
 use nexus_core::library::Waits;
 use slint::{ComponentHandle, Model};
 
-use super::{Controller, Route, test_loop};
+use super::{Controller, FRESH_FOR, Route, test_loop};
 use crate::config::{self, Paths};
 use crate::pages::PageData;
-use crate::subsonic::{Client, Song, fake};
+use crate::subsonic::{Client, Credit, Song, fake};
 use crate::ui;
 
 const WAITING: &str = "Your library is still being fetched. It'll be here in a moment.";
+const SCANNING: &str = "Your music server is still going through its files. Your library will be here soon after it's done.";
+const FAILED: &str = "Your library couldn't be fetched just now. It's tried again by itself.";
+const OFFLINE: &str = "Your library hasn't been fetched to this PC yet. It will be once Offline mode is off.";
 
 /// The music server's library, and whether it holds it back.
 #[derive(Default)]
 struct Shelf {
     songs: Vec<Song>,
     held: bool,
+    /// It is going through its files.
+    scanning: bool,
+    /// It fails to hand its library out.
+    broken: bool,
+    /// How often it was asked how its library is.
+    looks: usize,
 }
 
 struct Rig {
@@ -49,6 +58,11 @@ fn song(number: usize) -> Song {
     }
 }
 
+/// One more song of the album, by somebody the server has no page for.
+fn guests(number: usize) -> Song {
+    Song { artist: "Birch".into(), artists: vec![Credit { id: "birch".into(), name: "Birch".into(), ..Default::default() }], ..song(number) }
+}
+
 impl Rig {
     /// Somebody signed in, on a PC with no copy of the library, whose server has `songs` songs
     /// and does not hand them out yet.
@@ -59,15 +73,19 @@ impl Rig {
         let served = shelf.clone();
         let address = fake::server(move |target, _, stream| match target.split('?').next().unwrap() {
             "/rest/getScanStatus" => {
-                let count = served.lock().unwrap().songs.len();
-                fake::ok(stream, &format!(r#""scanStatus":{{"scanning":false,"count":{count}}}"#));
+                let mut shelf = served.lock().unwrap();
+                shelf.looks += 1;
+                fake::ok(stream, &format!(r#""scanStatus":{{"scanning":{},"count":{}}}"#, shelf.scanning, shelf.songs.len()));
             }
             "/rest/getIndexes" => fake::ok(stream, r#""indexes":{"lastModified":1}"#),
             "/rest/search3" => {
                 while served.lock().unwrap().held { std::thread::sleep(Duration::from_millis(5)); }
+                if served.lock().unwrap().broken { return fake::failed(stream, 0); }
                 let songs = if target.contains("&songOffset=0") { served.lock().unwrap().songs.clone() } else { Vec::new() };
                 fake::ok(stream, &format!(r#""searchResult3":{{"song":{}}}"#, serde_json::to_string(&songs).unwrap()));
             }
+            "/rest/getArtist" if !target.contains("id=acacia") => fake::failed(stream, 70),
+            "/rest/getArtistInfo2" => fake::ok(stream, r#""artistInfo2":{"biography":"From the coast."}"#),
             "/rest/getArtist" => fake::ok(stream, r#""artist":{"id":"acacia","name":"Acacia"}"#),
             "/rest/getAlbumList2" => fake::ok(stream, r#""albumList2":{"album":[]}"#),
             _ => fake::ok(stream, ""),
@@ -103,6 +121,21 @@ impl Rig {
         self.shelf.lock().unwrap().held = false;
         self.events.rest(&self.ctl);
         assert!(crate::search::current().is_some());
+    }
+
+    /// The library is looked at, which comes to nothing: how long until it is by itself, in seconds.
+    fn looks_in_vain(&self) -> Option<u64> {
+        self.ctl.library_later.stop();
+        self.ctl.load_library();
+        self.events.rest(&self.ctl);
+        assert!(crate::search::current().is_none());
+        self.ctl.library_later.running().then(|| self.ctl.library_later.interval().as_secs())
+    }
+
+    /// The page on screen has no rows, and says this.
+    fn says(&self, words: &str) {
+        let view = self.view();
+        assert_eq!((view.get_empty().as_str(), view.get_error().as_str(), view.get_loading(), self.rows()), (words, "", false, 0));
     }
 
     fn view(&self) -> ui::View<'_> {
@@ -245,4 +278,114 @@ fn a_page_made_with_no_copy_is_not_written_to_disk() {
     assert!(!super::store_page_within(&file, &page(None), None) && !file.exists());
     assert!(super::store_page_within(&file, &page(Some(1)), None) && file.exists());
     let _ = std::fs::remove_dir_all(folder);
+}
+
+/// The server has no page for a performer without an album of their own: theirs is made from the
+/// copy. Until there is one it waits as the others do; then it has their songs, and what the server
+/// says of them.
+#[test]
+fn a_performer_without_an_album_opened_before_the_first_copy_fills_when_it_comes() {
+    let rig = Rig::held("first-copy-performer", 13);
+    rig.shelf.lock().unwrap().songs.push(guests(14));
+    rig.ctl.load_library();
+    rig.opens_waiting(Route::Artist("birch".into()), "Artist");
+    rig.says(WAITING);
+    let app = rig.ctl.ui.global::<ui::App>();
+    app.set_search_text("Tid".into());
+    rig.lets_go();
+    let view = rig.view();
+    assert_eq!((rig.rows(), view.get_title().as_str(), view.get_meta().as_str(), view.get_error().as_str()), (1, "Birch", "1 song", ""));
+    assert_eq!((view.get_can_play(), view.get_about().as_str(), app.get_search_text().as_str()), (true, "From the coast.", "Tid"));
+    assert!(!rig.ctl.unreachable.get());
+}
+
+/// Only a library that is here can lack somebody.
+#[test]
+fn a_performer_who_is_not_in_the_library_is_said_not_to_be_found_once_it_is_here() {
+    let rig = Rig::held("first-copy-nobody", 13);
+    rig.ctl.load_library();
+    rig.opens_waiting(Route::Artist("birch".into()), "Artist");
+    rig.says(WAITING);
+    rig.lets_go();
+    assert_eq!((rig.view().get_error().as_str(), rig.view().get_loading()), ("The server couldn't find that item.", false));
+    // Somebody new to the library is found with the copy that has them.
+    rig.shelf.lock().unwrap().songs.push(guests(14));
+    rig.ctl.library_wanted();
+    rig.events.rest(&rig.ctl);
+    assert_eq!((rig.rows(), rig.view().get_title().as_str(), rig.view().get_error().as_str()), (1, "Birch", ""));
+}
+
+/// A later start: the performer's page kept from before is shown, and stays while the library is
+/// read from the disk.
+#[test]
+fn a_performers_page_kept_from_before_is_not_drawn_over_while_there_is_no_copy() {
+    let rig = Rig::held("first-copy-kept", 0);
+    let route = Route::Artist("birch".into());
+    crate::search::set_current(Some(crate::search::Index::new(crate::search::Library { songs: vec![guests(1)], ..Default::default() })));
+    rig.ctl.navigate(route.clone());
+    rig.events.rest(&rig.ctl);
+    let kept = rig.ctl.page.borrow().clone();
+    rig.ctl.navigate(Route::Settings);
+    crate::search::set_current(None);
+    rig.ctl.remember(&route.cache_key(), Instant::now().checked_sub(FRESH_FOR).unwrap(), kept);
+    rig.ctl.navigate(route);
+    rig.events.rest(&rig.ctl);
+    assert_eq!((rig.rows(), rig.view().get_title().as_str(), rig.view().get_error().as_str()), (1, "Birch", ""));
+}
+
+/// The server is going through its files: that is what the page says, and the library is looked at
+/// again soon, then once a minute.
+#[test]
+fn while_the_server_goes_through_its_files_the_page_says_so_and_it_is_looked_at_again_soon() {
+    let rig = Rig::held("first-copy-scan", 13);
+    rig.shelf.lock().unwrap().scanning = true;
+    rig.shelf.lock().unwrap().held = false;
+    let waits: Vec<_> = (0..5).map(|_| rig.looks_in_vain()).collect();
+    assert_eq!(waits, [Some(10), Some(20), Some(40), Some(60), Some(60)]);
+    assert_eq!(rig.shelf.lock().unwrap().looks, 5, "one look, one question how it is");
+    rig.ctl.navigate(Route::Songs);
+    rig.events.rest(&rig.ctl);
+    rig.says(SCANNING);
+    rig.shelf.lock().unwrap().scanning = false;
+    rig.ctl.load_library();
+    rig.lets_go();
+    assert_eq!(rig.rows(), 13);
+    assert!(!rig.ctl.library_later.running());
+}
+
+/// The first reading breaks off while the page stands: the words on it change where they are. It is
+/// tried again soon, more and more seldom, and after five minutes as often as ever.
+#[test]
+fn a_first_reading_that_fails_is_said_on_the_open_page_and_tried_again_soon() {
+    let rig = Rig::held("first-copy-fails", 13);
+    rig.ctl.load_library();
+    rig.opens_waiting(Route::Songs, "Songs");
+    rig.says(WAITING);
+    rig.shelf.lock().unwrap().broken = true;
+    rig.shelf.lock().unwrap().held = false;
+    rig.events.rest(&rig.ctl);
+    rig.says(FAILED);
+    assert_eq!((rig.ctl.library_later.running(), rig.ctl.library_later.interval().as_secs()), (true, 10));
+    let waits: Vec<_> = (0..6).map(|_| rig.looks_in_vain()).collect();
+    assert_eq!(waits, [Some(20), Some(40), Some(80), Some(160), None, None]);
+    rig.says(FAILED);
+    rig.shelf.lock().unwrap().broken = false;
+    rig.ctl.load_library();
+    rig.lets_go();
+    assert_eq!((rig.rows(), rig.view().get_meta().as_str()), (13, "13 songs, newest first"));
+}
+
+/// In Offline mode nothing is on its way, and nothing is asked. Off again, the library is looked at at once.
+#[test]
+fn in_offline_mode_a_page_without_a_copy_says_what_it_waits_for() {
+    let rig = Rig::held("first-copy-offline", 13);
+    rig.shelf.lock().unwrap().held = false;
+    rig.ctl.set_offline_mode(true);
+    assert_eq!(rig.looks_in_vain(), None);
+    assert_eq!(rig.shelf.lock().unwrap().looks, 0);
+    rig.ctl.navigate(Route::Songs);
+    rig.events.rest(&rig.ctl);
+    rig.says(OFFLINE);
+    rig.ctl.set_offline_mode(false);
+    rig.until("the library came", || rig.rows() == 13);
 }
