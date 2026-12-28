@@ -2482,5 +2482,44 @@ fn a_waiting_retrys_future_next_time_stays_shown_while_aurral_is_away_for_a_mome
     let rows = rig.listed_json(&page, listed::Call::List { before: None, which: Which::All })["done"]["list"]["rows"]
         .as_array().unwrap().clone();
     let isobar = rows.iter().find(|r| r["row"]["what"]["song"]["title"] == "Isobar").unwrap();
-    assert_eq!(isobar.get("retry").cloned(), Some(json!({"next_ms": at + 10 * MINUTE})));
+    assert_eq!(isobar.get("retry").cloned(), Some(json!({"number": 2, "of": 3, "next_ms": at + 10 * MINUTE})));
+}
+
+#[test]
+fn a_broken_download_marked_unreachable_keeps_its_try_number_with_its_next_time() {
+    let mut rig = Rig::new("admin-retry-ba3");
+    let page = rig.page();
+    let retry_for = |rig: &Rig, title: &str| {
+        rig.listed_json(&page, listed::Call::List { before: None, which: Which::All })["done"]["list"]["rows"]
+            .as_array().unwrap().iter()
+            .find(|r| r["row"]["what"]["song"]["title"] == title)
+            .and_then(|r| r.get("retry").cloned())
+    };
+    rig.ask(1, song("Isobar"));
+    rig.told();
+    rig.world().fail("Isobar", BROKE_OFF, true);
+    rig.look();
+    rig.bench.advance(2 * MINUTE);
+    rig.told();
+    // Second break-off schedules try 2 of 3 for 10 minutes from now.
+    rig.world().fail("Isobar", BROKE_OFF, true);
+    let at = (rig.asks.accounts.clock)();
+    rig.look();
+    // Another row hits an unreachable Aurral: Isobar is marked Unreachable with tries == 0,
+    // but its future next_ms is still shown, so "(2 of 3)" stands with it.
+    rig.ask(1, song("Marsh Bell"));
+    rig.world().away = true;
+    rig.told();
+    assert_eq!(retry_for(&rig, "Isobar"), Some(json!({"number": 2, "of": 3, "next_ms": at + 10 * MINUTE})));
+
+    // Guard: once tries > 0 (e.g. Aurral returns 503 when Isobar's retry is sent), tries takes
+    // precedence over the in-memory broke count (2) and stays unchanged.
+    rig.world().away = false;
+    rig.told(); // sends Marsh Bell
+    rig.bench.advance(10 * MINUTE);
+    rig.world().refuse.push(("POST /api/playlists/jobs/", 503, "{\"error\":\"busy\"}"));
+    rig.world().refuse.push(("POST /api/library/downloads/track", 503, "{\"error\":\"busy\"}"));
+    let at2 = (rig.asks.accounts.clock)();
+    rig.told();
+    assert_eq!(retry_for(&rig, "Isobar"), Some(json!({"number": 1, "of": 3, "next_ms": at2 + MINUTE})));
 }
