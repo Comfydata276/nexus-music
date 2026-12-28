@@ -4,7 +4,7 @@
 //! few round trips as possible. `enrich` then adds the extras (other albums by the artist,
 //! biography, popular songs), which can be slow because the server may ask others for them.
 
-use nexus_core::library::Waits;
+use nexus_core::library::{SearchCopy, Waits};
 use serde::{Deserialize, Serialize};
 
 use crate::controller::{Route, count, length};
@@ -251,6 +251,9 @@ pub struct PageData {
     /// newer copy has it made again (`Controller::fill_from_library`).
     #[serde(skip)]
     pub waits: Option<Waits>,
+    /// Which copy of the library this search page's library finds came from (OL1).
+    #[serde(skip)]
+    pub(crate) search_copy: SearchCopy,
     /// Something that went wrong on this page, and the name of what can be done about it.
     #[serde(default)]
     pub notice: String,
@@ -884,25 +887,38 @@ fn search(client: &Client, query: &str) -> ApiResult<PageData> {
     }
     // The app's own copy of the library forgives typing mistakes; the server doesn't, and
     // is only asked while that copy hasn't arrived yet.
-    let found = match crate::search::current() {
-        Some(index) => {
-            let mut found = index.search(query, &crate::search::is_liked, 24, 36, nexus_core::search::lyrics::SONGS_LIMIT);
-            for song in &mut found.songs {
-                // Whether it's liked may have changed since the copy was made.
-                song.starred = crate::search::is_liked(song).then(|| song.starred.clone().unwrap_or_default());
-            }
-            found
-        }
+    let (search_copy, found) = match crate::search::numbered() {
+        Some((copy, index)) => (SearchCopy::of(Some(copy)), found_in_copy(query, &index)),
         None => {
             let found = client.search(query, 24, 36, nexus_core::search::lyrics::SONGS_LIMIT as u32)?;
-            crate::search::Results {
-                artists: found.artists.iter().map(CardData::artist).collect(),
-                albums: found.albums.iter().map(CardData::album).collect(),
-                songs: crate::ids::one_of_each(found.songs, |song| &song.id),
-                artist_first: false,
-            }
+            (
+                SearchCopy::of(None),
+                crate::search::Results {
+                    artists: found.artists.iter().map(CardData::artist).collect(),
+                    albums: found.albums.iter().map(CardData::album).collect(),
+                    songs: crate::ids::one_of_each(found.songs, |song| &song.id),
+                    artist_first: false,
+                },
+            )
         }
     };
+    let mut page = search_page(query, found, search_copy);
+    if let Some(connection) = crate::requests::current() {
+        beyond::looking(&mut page, connection.number);
+    }
+    Ok(page)
+}
+
+fn found_in_copy(query: &str, index: &crate::search::Index) -> crate::search::Results {
+    let mut found = index.search(query, &crate::search::is_liked, 24, 36, nexus_core::search::lyrics::SONGS_LIMIT);
+    for song in &mut found.songs {
+        // Whether it's liked may have changed since the copy was made.
+        song.starred = crate::search::is_liked(song).then(|| song.starred.clone().unwrap_or_default());
+    }
+    found
+}
+
+fn search_page(query: &str, found: crate::search::Results, search_copy: SearchCopy) -> PageData {
     let row = |title: &str, cards: Vec<CardData>| {
         (!cards.is_empty()).then(|| ShelfData { title: title.into(), route: String::new(), wrap: false, cards })
     };
@@ -920,7 +936,7 @@ fn search(client: &Client, query: &str) -> ApiResult<PageData> {
     } else {
         String::new()
     };
-    let mut page = PageData {
+    PageData {
         tracks_title: "Songs".into(),
         songs: found.songs,
         show_album: true,
@@ -930,12 +946,14 @@ fn search(client: &Client, query: &str) -> ApiResult<PageData> {
         lead,
         empty,
         context: format!("“{query}”"),
+        search_copy,
         ..Default::default()
-    };
-    if let Some(connection) = crate::requests::current() {
-        beyond::looking(&mut page, connection.number);
     }
-    Ok(page)
+}
+
+/// Looks `query` up in this PC's copy `index` alone, without asking any server.
+pub(crate) fn search_in_copy(query: &str, copy: u64, index: &crate::search::Index) -> PageData {
+    search_page(query, found_in_copy(query, index), SearchCopy::of(Some(copy)))
 }
 
 fn release_kind(album: &Album) -> &'static str {
@@ -1481,6 +1499,7 @@ pub(crate) fn a_song_came_in(page: &PageData, id: &str, library: &crate::search:
 
 /// Whether a song, an album or an artist that this search found in the library is no longer there
 /// under its id (LW4): the song may well be there under another.
+#[cfg(test)]
 pub(crate) fn a_find_has_gone(page: &PageData, library: &crate::search::Index) -> bool {
     fn cards(page: &PageData, kind: Kind) -> impl Iterator<Item = &str> {
         page.lead.iter().chain(&page.shelves).flat_map(|shelf| &shelf.cards).filter(move |card| card.kind == kind).map(|card| card.id.as_str())
