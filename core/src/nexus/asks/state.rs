@@ -52,6 +52,10 @@ pub enum Why {
     NotTaken,
     /// Aurral no longer knows of it.
     Gone,
+    /// With [`State::TakenBack`]: Aurral took it back, and could not make sure that what was
+    /// downloading it stopped. Nobody here can tell whether it did. An app that came before this
+    /// word reads it as nothing to say.
+    NotCleared,
 }
 
 /// A code of a later server's is nothing to say.

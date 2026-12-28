@@ -892,6 +892,13 @@ test("a download that broke off says so, and that the server tries it again only
   assert.match(textOf(list.children[1]), /Couldn’t get it\. The download didn’t come through\.(?! This server)/);
 });
 
+test("one taken off whose download may not have stopped says to check the receiver", async () => {
+  const { list } = await requestsPage(() => doneAsks({ list: { rows: [
+    songAsked(5, "taken_back", { why: "not_cleared", may_try_again: true }), songAsked(4, "taken_back", { may_try_again: true })], more: false } }));
+  assert.match(textOf(list.children[0]), /Cancelled\. Removed from Requests\. Check the receiver before continuing\./);
+  assert.match(textOf(list.children[1]), /Cancelled\.(?! Removed)/);
+});
+
 test("a request is cancelled or tried again where it stands", async () => {
   const { page, calls, list } = await requestsPage((count, call) => call.list ?
     doneAsks({ list: { rows: count === 1 ? [albumAsked] : [], more: false } }) :
