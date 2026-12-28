@@ -1857,6 +1857,65 @@ fn a_partial_album_holds_play_until_post_arrival_refresh() {
     crate::search::set_current(None);
 }
 
+/// Song-only arrivals preserve the five-minute spacing of full library reads (unlike album
+/// arrivals), and idle look_when_due ticks do not serialize kept playlist entries when nothing
+/// has expired.
+#[test]
+fn song_only_arrivals_preserve_library_spacing_and_idle_ticks_do_not_reserialize_kept() {
+    let _loop = test_loop::take();
+    let page = Page::new("nexus-asks-s4-spacing");
+    let ctl = &page.ctl;
+    let _scene = scene::server(|call| match call {
+        Call::Mine { .. } => Answer::Mine { rows: Vec::new(), more: false },
+        other => panic!("{other:?}"),
+    });
+    ctl.asking_changed();
+    page.read(vec![asked(1, State::Coming)]);
+    ctl.look_for_arrivals(false);
+    page.leave();
+
+    // A recent library read sets the five-minute spacing window.
+    let mut reads = crate::search::Reads::default();
+    reads.looked(1_000, true);
+    ctl.library_reads.set(reads);
+    assert!(ctl.library_reads.get().wait(2_000).is_some(), "spacing active before arrival");
+
+    // Song-only arrival must NOT bypass the five-minute spacing.
+    page.read(vec![asked(1, State::Here)]);
+    ctl.look_for_arrivals(false);
+    assert!(ctl.library_reads.get().wait(2_000).is_some(), "song-only arrival must keep five-minute spacing");
+    // Pre-arrival library completion while waiting to tell a song also keeps the spacing.
+    ctl.library_looked_after(0, true);
+    assert!(ctl.library_reads.get().wait(2_000).is_some(), "song-only retry must keep five-minute spacing");
+
+    // Idle look_when_due tick with no expired telling must NOT call keep() / reserialize kept.
+    ctl.asking.kept.borrow_mut().as_mut().unwrap().written = b"sentinel".to_vec();
+    ctl.look_when_due();
+    assert_eq!(
+        ctl.asking.kept.borrow().as_ref().unwrap().written.as_slice(),
+        b"sentinel",
+        "idle look_when_due tick must not reserialize kept"
+    );
+
+    // Once ALBUM_WAIT_MS elapses, look_when_due expires telling and writes kept.
+    ctl.asking.clock_advance.set(asks::ALBUM_WAIT_MS + 1);
+    ctl.look_when_due();
+    assert_ne!(
+        ctl.asking.kept.borrow().as_ref().unwrap().written.as_slice(),
+        b"sentinel",
+        "expired telling updates kept"
+    );
+    ctl.asking.clock_advance.set(0);
+
+    // An album arrival DOES clear the five-minute spacing so the post-arrival check runs now.
+    let album = What::Album(scene::album(100, "Cartography of Rain").album);
+    page.read(vec![Row { here: 4, of: 12, ..scene::row(2, album.clone(), State::Coming) }]);
+    ctl.look_for_arrivals(false);
+    page.read(vec![Row { here: 12, of: 12, ..scene::row(2, album, State::Here) }]);
+    ctl.look_for_arrivals(false);
+    assert!(ctl.library_reads.get().wait(2_000).is_none(), "album arrival clears spacing");
+}
+
 /// A quiet second device refreshes stale marks when returning to a search or artist page, and
 /// shows "Already requested on this account." with Requests when a press reuses an open row.
 #[test]
