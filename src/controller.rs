@@ -3863,6 +3863,7 @@ impl Controller {
         let downloads = matches!(route, Route::Artist(_) | Route::ArtistSongs(_))
             .then(|| self.downloads.borrow().songs())
             .unwrap_or_default();
+        let turn = self.turn.get();
         self.api_pool.spawn(move || {
             let mut page = match pages::load_with_downloads(&client, &route, &downloads) {
                 Ok(page) => page,
@@ -3871,6 +3872,9 @@ impl Controller {
                     let home = matches!(route, Route::Home);
                     let offline_home = home && network;
                     return post(move |ctl| {
+                        if ctl.client().is_none() || ctl.turn.get() != turn {
+                            return;
+                        }
                         if search {
                             if !pages::search_current(&key, generation) {
                                 return;
@@ -3908,6 +3912,9 @@ impl Controller {
             if matches!(route, Route::Artist(_)) && page.local {
                 let busy = client.busy_for().is_some();
                 post(move |ctl| {
+                    if ctl.client().is_none() || ctl.turn.get() != turn {
+                        return;
+                    }
                     if !busy && !ctl.settings.borrow().offline {
                         ctl.set_unreachable(true);
                     }
@@ -3927,6 +3934,9 @@ impl Controller {
                 let page = page.clone();
                 let key = key.clone();
                 post(move |ctl| {
+                    if ctl.client().is_none() || ctl.turn.get() != turn {
+                        return;
+                    }
                     if search && !pages::search_current(&key, generation) {
                         return;
                     }
@@ -3959,6 +3969,9 @@ impl Controller {
                 move |mut part: PageData| {
                     let on_screen = on_screen.clone();
                     post(move |ctl| {
+                        if ctl.client().is_none() || ctl.turn.get() != turn {
+                            return;
+                        }
                         if on_screen(ctl) && part.search_session_current() {
                             // Biography and popular tracks are ready. The missing
                             // albums are still being looked up. Keep the live
@@ -3991,6 +4004,9 @@ impl Controller {
                 store_page(&file, &whole);
             }
             post(move |ctl| {
+                if ctl.client().is_none() || ctl.turn.get() != turn {
+                    return;
+                }
                 if search && !pages::search_current(&key, generation) {
                     return;
                 }
