@@ -1114,6 +1114,21 @@ impl Controller {
     pub(crate) fn release_test_window(&self) {
         CONTROLLER.with(|slot| slot.take());
     }
+}
+
+#[cfg(test)]
+impl Drop for Controller {
+    fn drop(&mut self) {
+        for pool in [
+            &self.api_pool, &self.requests_pool, &self.playlist_pool, &self.quick_pool,
+            &self.download_pool, &self.lyrics_pool, &self.art_pool,
+        ] {
+            pool.shutdown();
+        }
+    }
+}
+
+impl Controller {
 
     /// Runs a server call on the worker pool and hands the result back on the UI thread.
     pub fn request<T: Send + 'static>(

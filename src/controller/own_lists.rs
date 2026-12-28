@@ -191,6 +191,13 @@ fn summed(page: &mut PageData) {
     }
 }
 
+#[cfg(test)]
+impl Drop for OwnLists {
+    fn drop(&mut self) {
+        self.disk.shutdown();
+    }
+}
+
 impl Default for OwnLists {
     fn default() -> Self {
         Self {
