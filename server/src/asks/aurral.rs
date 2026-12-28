@@ -99,6 +99,9 @@ pub(super) struct Fetch {
     pub doing: Doing,
     /// It names the file it is downloading, or was to.
     pub begun: bool,
+    /// A file from the album's folder failed verification and Aurral let the song go to be
+    /// looked for singly.
+    pub wrong_album_file: bool,
     /// What `doing.why` would be if it did.
     pub why_if_begun: Option<Why>,
     pub album: Option<Mbid>,
@@ -288,8 +291,9 @@ impl Aurral<'_> {
         let jobs: Vec<Job> = self.get(admin, &query.path(), JOBS_BYTES, LOOK_WITHIN).await?;
         Ok(jobs.into_iter().map(|job| {
             let begun = job.download_client_id.is_some() || job.remote_filename.is_some();
+            let wrong_album_file = !begun && job.error.as_deref().is_some_and(|error| error.starts_with(WRONG_ALBUM_FILE));
             let doing = |begun| job_doing(&job.status, job.error.as_deref(), begun);
-            let fetch = Fetch { doing: doing(begun), begun, why_if_begun: doing(true).why, album: job.album_mbid.as_deref().and_then(Mbid::new) };
+            let fetch = Fetch { doing: doing(begun), begun, wrong_album_file, why_if_begun: doing(true).why, album: job.album_mbid.as_deref().and_then(Mbid::new) };
             (job.id, fetch)
         }).collect())
     }
@@ -673,6 +677,10 @@ const NO_ANSWER: [&str; 10] = [
     "Request closed without a response", "Connection closed prematurely", "HttpError",
 ];
 
+/// How Aurral 3.5.2 begins what it says of a song whose file from an album's folder failed
+/// verification and was let go to be looked for singly (`albumGrab.ts:514`).
+const WRONG_ALBUM_FILE: &str = "Album file failed verification:";
+
 /// Whether a download broke off, by what Aurral 3.5.2 says of a job that failed: what went wrong
 /// with each of its sources, as "Soulseek: slskd transfer failed; YouTube: No suitable results".
 ///
@@ -685,6 +693,7 @@ const NO_ANSWER: [&str; 10] = [
 /// let go from its album's folder has lost the name: `Shared::saw_begun` of `work.rs` knows.
 fn broke_off(error: &str, begun: bool) -> bool {
     error.split("; ").any(|one| {
+        if one.starts_with(WRONG_ALBUM_FILE) { return false; }
         let said = one.split_once(": ").map_or(one, |(_, said)| said);
         let is = |start: &str| one.starts_with(start) || said.starts_with(start);
         is("slskd ") && !is("slskd not configured") || is("Downloaded file missing") || is("Request to ") || NO_ANSWER.iter().any(|start| is(start)) || begun && is("No ")

@@ -112,12 +112,18 @@ impl Shared {
     /// Aurral lets the rest of its songs go, to be looked for singly, and wipes the file's name from
     /// each: once such a song has failed, only this tells it from one that nobody had.
     ///
-    /// Not one whose file is `held` for a check: that download did not break off.
-    fn note_begun(&self, albums: &[(RowId, Mbid)], running: &HashMap<String, Fetch>, held: &HashMap<String, Doing>) {
+    /// Not one whose file is `held` for a check, nor one whose file from the album's folder failed
+    /// verification: neither download broke off.
+    fn note_begun(
+        &self, albums: &[(RowId, Mbid)], running: &HashMap<String, Fetch>,
+        pending: Option<&HashMap<String, Fetch>>, held: &HashMap<String, Doing>,
+    ) {
         let mut seen = self.seen.lock().unwrap();
         for (row, album) in albums {
             let begun = seen.begun.entry(*row).or_default();
-            begun.retain(|job| !held.contains_key(job));
+            let wrong = |job: &str| running.get(job).is_some_and(|fetch| fetch.wrong_album_file)
+                || pending.is_some_and(|pending| pending.get(job).is_some_and(|fetch| fetch.wrong_album_file));
+            begun.retain(|job| !held.contains_key(job) && !wrong(job));
             begun.extend(running.iter().filter(|(_, job)| job.begun && job.album.as_ref() == Some(album)).map(|(id, _)| id.clone()));
         }
     }
@@ -619,6 +625,7 @@ impl Asks {
         for (job, how) in &waiting {
             if left.remove(job.as_str()) { doing.insert(job.clone(), *how); }
         }
+        let mut pending = None;
         let mut running = None;
         for status in ["pending", "downloading", "saved", "cancel_requested", "failed", "cancelled"] {
             if left.is_empty() { break; }
@@ -626,11 +633,12 @@ impl Asks {
             for (job, fetch) in &jobs {
                 if left.remove(job.as_str()) { doing.insert(job.clone(), fetch.doing); }
             }
-            if status == "downloading" { running = Some(jobs); }
+            if status == "pending" { pending = Some(jobs); }
+            else if status == "downloading" { running = Some(jobs); }
         }
         if !going.is_empty() {
             let running = match running { Some(running) => running, None => aurral.jobs(admin, "downloading").await? };
-            self.shared.note_begun(&going, &running, &waiting);
+            self.shared.note_begun(&going, &running, pending.as_ref(), &waiting);
         }
         // In none of them: it is there, or about to be, or Aurral has forgotten it.
         let mut finished = None;
