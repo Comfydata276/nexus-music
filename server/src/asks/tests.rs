@@ -2376,27 +2376,29 @@ fn a_held_file_whose_time_was_up_is_not_decided_any_more() {
 #[test]
 fn the_admins_list_shows_the_try_number_and_next_time_while_a_broken_download_is_tried_again() {
     let mut rig = Rig::new("admin-retry");
-    let page = rig.page();
-    let retry_of = |rig: &Rig| {
-        rig.listed_json(&page, listed::Call::List { before: None, which: Which::All })["done"]["list"]["rows"][0]
+    let mut page = rig.page();
+    let retry_of = |rig: &Rig, page: &SignedIn| {
+        rig.listed_json(page, listed::Call::List { before: None, which: Which::All })["done"]["list"]["rows"][0]
             .get("retry").cloned()
     };
     rig.ask(1, song("Isobar"));
-    assert_eq!(retry_of(&rig), None, "first ask has no retry");
+    assert_eq!(retry_of(&rig, &page), None, "first ask has no retry");
     rig.told();
-    assert_eq!(retry_of(&rig), None, "first run has no retry");
+    assert_eq!(retry_of(&rig, &page), None, "first run has no retry");
     for (number, wait) in [(1, 2 * MINUTE), (2, 10 * MINUTE), (3, 60 * MINUTE)] {
         rig.world().fail("Isobar", BROKE_OFF, true);
         let at = (rig.asks.accounts.clock)();
         rig.look();
-        assert_eq!(retry_of(&rig), Some(json!({"number": number, "of": 3, "next_ms": at + wait})), "waiting for try {number}");
+        assert_eq!(retry_of(&rig, &page), Some(json!({"number": number, "of": 3, "next_ms": at + wait})), "waiting for try {number}");
         rig.bench.advance(wait);
+        // The admin page's session ends after 30 minutes idle, so the hour wait signs in again.
+        if wait >= 30 * MINUTE { page = rig.page(); }
         rig.told();
-        assert_eq!(retry_of(&rig), Some(json!({"number": number, "of": 3})), "running try {number}");
+        assert_eq!(retry_of(&rig, &page), Some(json!({"number": number, "of": 3})), "running try {number}");
     }
     rig.world().fail("Isobar", BROKE_OFF, true);
     rig.look();
-    assert_eq!(retry_of(&rig), None, "after the last try");
+    assert_eq!(retry_of(&rig, &page), None, "after the last try");
 
     // After a server restart during a wait, next_ms survives in the data without inventing a count.
     let mut rig = Rig::new("admin-retry-restart");
