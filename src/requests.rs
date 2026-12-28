@@ -46,7 +46,125 @@ struct Selection {
     number: u64,
 }
 
-static SELECTED: Mutex<(Option<Selection>, u64)> = Mutex::new((None, 0));
+/// The last settled Requests decision (on or off) for an account on a server, kept in memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Settled {
+    pub backend: nexus_core::nexus::proto::BackendId,
+    pub account: nexus_core::nexus::account::AccountId,
+    pub on: bool,
+}
+
+impl Settled {
+    fn of(session: Context, route: Route) -> Option<Self> {
+        let on = match route {
+            Route::On => true,
+            Route::Off => false,
+            Route::Unavailable => return None,
+        };
+        Some(Self { backend: session.backend, account: session.account, on })
+    }
+
+    /// Whether this settled decision matches what `settings.requests_account` remembered from the
+    /// previous run (no new stored form). When another account previously had Requests on, this
+    /// conservatively returns false so nothing from that account can linger.
+    pub(crate) fn matches_remembered(self, remembered_account: &str) -> bool {
+        let folder = crate::config::person_folder(&self.backend.to_hex(), self.account.get());
+        if self.on {
+            remembered_account == folder
+        } else {
+            remembered_account.is_empty()
+        }
+    }
+}
+
+/// What a Requests state change asks the controller to do with cached pages and active state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Change {
+    /// No connection or settled decision changed: refresh labels/status only.
+    None,
+    /// The active connection changed (offline, probing, or returned with the same settled
+    /// decision): update `asking` and buttons, keep cached artist pages.
+    Redraw,
+    /// The settled decision changed (on/off flipped, or another account/server): wipe cached
+    /// artist/search/outside/requests pages and reload.
+    Wipe,
+    /// First settled decision of this run (no prior in-memory `Settled`): wipe only if it differs
+    /// from what `settings.requests_account` remembered from the previous run.
+    FirstSettled(Settled),
+}
+
+fn settle(previous: &mut Option<Settled>, now: Settled) -> Change {
+    let change = match *previous {
+        Some(prev) if prev == now => Change::Redraw,
+        Some(_) => Change::Wipe,
+        None => Change::FirstSettled(now),
+    };
+    *previous = Some(now);
+    change
+}
+
+struct State {
+    choice: Option<Selection>,
+    settled: Option<Settled>,
+    next: u64,
+}
+
+impl State {
+    const fn new() -> Self {
+        Self { choice: None, settled: None, next: 0 }
+    }
+
+    fn offline_or_unverified(&mut self) -> Option<Change> {
+        self.next = self.next.wrapping_add(1);
+        self.choice.take().map(|_| Change::Redraw)
+    }
+
+    fn begin_probe(&mut self, session: Context) -> (u64, Option<Change>) {
+        self.next = self.next.wrapping_add(1);
+        let notify = if !self.choice.as_ref().is_some_and(|choice| choice.session.same_session(session)) {
+            self.choice = Some(Selection { session, route: None, unreachable: false, number: self.next });
+            Some(Change::Redraw)
+        } else {
+            None
+        };
+        (self.next, notify)
+    }
+
+    fn finish_probe(&mut self, session: Context, probe: u64, route: Route) -> Option<Change> {
+        if self.next != probe { return None; }
+        let choice = self.choice.as_mut()?;
+        let unreachable = route == Route::Unavailable;
+        let route = route.checked(choice.route);
+        let route_changed = choice.route != Some(route);
+        choice.unreachable = unreachable;
+        if route_changed {
+            choice.route = Some(route);
+            choice.number = probe;
+        }
+        let change = match Settled::of(session, route) {
+            Some(now) => {
+                let settled_change = settle(&mut self.settled, now);
+                if route_changed || settled_change != Change::Redraw {
+                    settled_change
+                } else {
+                    Change::None
+                }
+            }
+            None => if route_changed { Change::Redraw } else { Change::None },
+        };
+        Some(change)
+    }
+
+    fn switched_off(&mut self, context: Context) -> bool {
+        if !self.choice.as_ref().is_some_and(|choice| choice.session.same_session(context)) { return false; }
+        self.next = self.next.wrapping_add(1);
+        self.choice = Some(Selection { session: context, route: Some(Route::Off), unreachable: false, number: self.next });
+        self.settled = Some(Settled { backend: context.backend, account: context.account, on: false });
+        true
+    }
+}
+
+static SELECTED: Mutex<State> = Mutex::new(State::new());
 
 /// The status probe out now: its session and when it began (C34, M2). A refresh does not start
 /// another, and so void it, while it is out; the status call's own time limit (35 s) ends it,
@@ -128,7 +246,7 @@ pub(crate) fn always_wanted() -> Wanted {
 fn selected() -> Option<Selection> {
     let session = calls::current();
     let state = SELECTED.lock().ok()?;
-    state.0.filter(|choice| usable(choice, session))
+    state.choice.filter(|choice| usable(choice, session))
 }
 
 fn usable(choice: &Selection, session: Option<Context>) -> bool {
@@ -169,44 +287,38 @@ fn status_for(session: Option<Context>, note: &'static str) -> &'static str {
 pub(crate) fn switched_off(context: Context) {
     if !calls::active(context) { return; }
     let Ok(mut state) = SELECTED.lock() else { return };
-    if !state.0.as_ref().is_some_and(|choice| choice.session.same_session(context)) { return; }
-    state.1 = state.1.wrapping_add(1);
-    state.0 = Some(Selection { session: context, route: Some(Route::Off), unreachable: false, number: state.1 });
+    if !state.switched_off(context) { return; }
     drop(state);
-    crate::controller::post(|controller| controller.requests_source_changed(true));
+    crate::controller::post(|controller| controller.requests_changed(Change::Wipe));
 }
 
 /// Check at account changes, when opening Requests, and at the ordinary refresh interval.
 /// A newer probe or a definitive refusal fences an older answer.
 pub(crate) fn refresh() {
     let Some(session) = calls::current().filter(|session| !session.offline && session.verified) else {
-        if let Ok(mut state) = SELECTED.lock() {
-            state.1 = state.1.wrapping_add(1);
-            if state.0.take().is_some() {
-                crate::controller::post(|controller| controller.requests_source_changed(true));
-            }
+        let notify = SELECTED.lock().ok().and_then(|mut state| state.offline_or_unverified());
+        if let Some(change) = notify {
+            crate::controller::post(move |controller| controller.requests_changed(change));
         }
         return;
     };
     if !crate::controller::with(|controller| controller.requests_window_visible()).unwrap_or(false) { return; }
     let now = std::time::Instant::now();
     let Ok(mut out) = PROBE_OUT.lock() else { return };
-    let has_selection = SELECTED.lock().ok().is_some_and(|state| state.0.as_ref().is_some_and(|choice| choice.session.same_session(session)));
+    let has_selection = SELECTED.lock().ok().is_some_and(|state| state.choice.as_ref().is_some_and(|choice| choice.session.same_session(session)));
     if has_selection && !may_probe(*out, session, now) {
         // A probe of this session is still out: its answer (or its time limit) is awaited (M2).
         return;
     }
     *out = Some((session, now));
     drop(out);
-    let probe = {
+    let (probe, notify) = {
         let Ok(mut state) = SELECTED.lock() else { return };
-        state.1 = state.1.wrapping_add(1);
-        if !state.0.as_ref().is_some_and(|choice| choice.session.same_session(session)) {
-            state.0 = Some(Selection { session, route: None, unreachable: false, number: state.1 });
-            crate::controller::post(|controller| controller.requests_source_changed(true));
-        }
-        state.1
+        state.begin_probe(session)
     };
+    if let Some(change) = notify {
+        crate::controller::post(move |controller| controller.requests_changed(change));
+    }
     std::thread::spawn(move || {
         let status = Client::new(session).status();
         let route = Route::of(status);
@@ -222,19 +334,10 @@ pub(crate) fn refresh() {
             *out = None;
         }
         if !calls::active(session) { return; }
-        let Ok(mut state) = SELECTED.lock() else { return };
-        if state.1 != probe { return; }
-        let Some(choice) = state.0.as_mut() else { return };
-        let unreachable = route == Route::Unavailable;
-        let route = route.checked(choice.route);
-        let changed = choice.route != Some(route);
-        choice.unreachable = unreachable;
-        if changed {
-            choice.route = Some(route);
-            choice.number = probe;
+        let change = SELECTED.lock().ok().and_then(|mut state| state.finish_probe(session, probe, route));
+        if let Some(change) = change {
+            crate::controller::post(move |controller| controller.requests_changed(change));
         }
-        drop(state);
-        crate::controller::post(move |controller| controller.requests_source_changed(changed));
     });
 }
 
@@ -245,7 +348,7 @@ pub(crate) fn refresh() {
 pub(crate) fn probing() -> bool {
     let session = calls::current();
     let state = SELECTED.lock().ok();
-    still_asking(session, state.as_ref().and_then(|state| state.0.as_ref()))
+    still_asking(session, state.as_ref().and_then(|state| state.choice.as_ref()))
 }
 
 fn still_asking(session: Option<Context>, selection: Option<&Selection>) -> bool {
@@ -412,7 +515,7 @@ mod tests {
             fn drop(&mut self) {
                 calls::TEST_LYRICS.set(None);
                 if let Ok(mut state) = SELECTED.lock() {
-                    state.0 = None;
+                    *state = State::new();
                 }
             }
         }
@@ -426,7 +529,11 @@ mod tests {
         let kept = crate::pages::PageData { label: "Artist".into(), title: "Acacia".into(), about: "From the coast.".into(), ..Default::default() };
         assert!(crate::controller::store_page_within(&file, &kept, None) && file.exists());
         let acc = session(true);
-        SELECTED.lock().unwrap().0 = Some(Selection { session: acc, route: Some(Route::On), unreachable: false, number: 1 });
+        {
+            let mut state = SELECTED.lock().unwrap();
+            state.choice = Some(Selection { session: acc, route: Some(Route::On), unreachable: false, number: 1 });
+            state.settled = Some(Settled { backend: acc.backend, account: acc.account, on: true });
+        }
         calls::TEST_LYRICS.set(Some((Context { offline: true, ..acc }, false)));
         refresh();
         while let Ok(job) = events.jobs.try_recv() { job(); }
@@ -434,5 +541,64 @@ mod tests {
         ctl.release_test_window();
         drop(ctl);
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// OL2: only a change in the settled Requests decision (on/off flipped, or a different account
+    /// or server) requests a wipe; offline/unverified spells, probing, and returning with the same
+    /// decision redraw buttons without wiping kept artist pages.
+    #[test]
+    fn settled_decision_wipes_only_when_account_server_or_availability_changes() {
+        use nexus_core::nexus::{account::{AccountId, SessionId}, proto::BackendId};
+        let acc_a = session(true);
+        let acc_a_reconnected = Context { restore: 5, session: SessionId::new(9).unwrap(), ..acc_a };
+        let acc_b = Context { account: AccountId::new(99).unwrap(), ..acc_a };
+        let other_server = Context { backend: BackendId::from_bytes([2; 16]), ..acc_a };
+
+        // Start of run: probing is Redraw (no wipe), first settled delegates to remembered setting.
+        let mut state = State::new();
+        let (p1, begin) = state.begin_probe(acc_a);
+        assert_eq!(begin, Some(Change::Redraw));
+        let expected_on = Settled { backend: acc_a.backend, account: acc_a.account, on: true };
+        assert_eq!(state.finish_probe(acc_a, p1, Route::On), Some(Change::FirstSettled(expected_on)));
+        let folder_a = crate::config::person_folder(&acc_a.backend.to_hex(), acc_a.account.get());
+        assert!(expected_on.matches_remembered(&folder_a));
+        assert!(!expected_on.matches_remembered(""));
+        let expected_off = Settled { on: false, ..expected_on };
+        assert!(expected_off.matches_remembered(""));
+        assert!(!expected_off.matches_remembered(&folder_a));
+
+        // Temporary outage while still on the same session: no wipe.
+        let (p2, begin) = state.begin_probe(acc_a);
+        assert_eq!(begin, None);
+        assert_eq!(state.finish_probe(acc_a, p2, Route::Unavailable), Some(Change::None));
+
+        // Offline mode on, then back online under a new session/restore for the same account: no wipe.
+        assert_eq!(state.offline_or_unverified(), Some(Change::Redraw));
+        let (p3, begin) = state.begin_probe(acc_a_reconnected);
+        assert_eq!(begin, Some(Change::Redraw));
+        assert_eq!(state.finish_probe(acc_a_reconnected, p3, Route::On), Some(Change::Redraw));
+
+        // Admin switches Requests off: Wipe.
+        let (p4, _) = state.begin_probe(acc_a_reconnected);
+        assert_eq!(state.finish_probe(acc_a_reconnected, p4, Route::Off), Some(Change::Wipe));
+
+        // Admin switches Requests back on: Wipe.
+        let (p5, _) = state.begin_probe(acc_a_reconnected);
+        assert_eq!(state.finish_probe(acc_a_reconnected, p5, Route::On), Some(Change::Wipe));
+
+        // Different account settles (even with the same On state): Wipe.
+        assert_eq!(state.offline_or_unverified(), Some(Change::Redraw));
+        let (p6, begin) = state.begin_probe(acc_b);
+        assert_eq!(begin, Some(Change::Redraw));
+        assert_eq!(state.finish_probe(acc_b, p6, Route::On), Some(Change::Wipe));
+
+        // Different Nexus server settles: Wipe.
+        assert_eq!(state.offline_or_unverified(), Some(Change::Redraw));
+        let (p7, _) = state.begin_probe(other_server);
+        assert_eq!(state.finish_probe(other_server, p7, Route::On), Some(Change::Wipe));
+
+        // Explicit switched_off refusal updates settled and wipes.
+        assert!(state.switched_off(other_server));
+        assert_eq!(state.settled, Some(Settled { backend: other_server.backend, account: other_server.account, on: false }));
     }
 }

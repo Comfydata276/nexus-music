@@ -1083,3 +1083,75 @@ fn a_kept_artist_page_refuses_requests_under_an_old_connection_number() {
     rig.drain();
     assert_eq!(rig.asked.load(std::sync::atomic::Ordering::SeqCst), 0, "stale connection number must not send requests");
 }
+
+/// OL2. Going offline and back online for the same account keeps the artist page in memory and on
+/// disk, rebinds its request connection to the new active number, and its request button works.
+#[test]
+fn a_kept_artist_page_survives_offline_and_online_for_the_same_account_and_its_request_button_works() {
+    let rig = KeptArtistRig::open("kept-artist-off-on");
+    let key = Route::Artist("acacia".into()).cache_key();
+    let disk = rig.ctl.pages_dir().unwrap().join(super::file_name(&key));
+    assert!(rig.ctl.cache.borrow().contains_key(&key) && disk.exists());
+    // Go offline: kept in memory and on disk; button refuses.
+    crate::asks::scene::end(true);
+    rig.ctl.set_offline_mode(true);
+    rig.ctl.requests_changed(crate::requests::Change::Redraw);
+    rig.drain();
+    assert!(rig.ctl.cache.borrow().contains_key(&key) && disk.exists());
+    rig.ctl.navigate(Route::Artist("acacia".into()));
+    rig.drain();
+    assert_eq!((rig.view().get_about().as_str(), rig.rows()), ("From the coast.", 1));
+    rig.ctl.ask_for_album_card(crate::asks::scene::mbid(9).as_str());
+    rig.drain();
+    assert_eq!(rig.asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+    // Back online for the same account under a NEW connection number (9): kept, rebound, and works.
+    crate::asks::scene::resume(9);
+    rig.ctl.set_offline_mode(false);
+    rig.ctl.requests_changed(crate::requests::Change::Redraw);
+    rig.drain();
+    assert!(rig.ctl.cache.borrow().contains_key(&key) && disk.exists());
+    assert_eq!(rig.ctl.page.borrow().request_connection, 9);
+    assert_eq!(rig.ctl.page.borrow().beyond.as_ref().map(|b| b.connection), Some(9));
+    rig.ctl.ask_for_album_card(crate::asks::scene::mbid(9).as_str());
+    rig.drain();
+    assert_eq!(rig.asked.load(std::sync::atomic::Ordering::SeqCst), 1, "request button works under the new connection");
+}
+
+/// OL2 guards: when Requests is switched off by the admin (or another account settles), kept artist
+/// pages are wiped from memory and disk and the open artist page has no "Not in your library" shelf.
+#[test]
+fn kept_artist_pages_are_wiped_when_requests_is_switched_off_or_another_account_settles() {
+    let rig = KeptArtistRig::open("kept-artist-guards");
+    let key = Route::Artist("acacia".into()).cache_key();
+    let disk = rig.ctl.pages_dir().unwrap().join(super::file_name(&key));
+    assert!(rig.ctl.cache.borrow().contains_key(&key) && disk.exists());
+    // Guard 1: admin switches Requests off (connection ends + Wipe).
+    crate::asks::scene::end(true);
+    rig.ctl.requests_changed(crate::requests::Change::Wipe);
+    rig.drain();
+    assert!(!rig.ctl.page.borrow().shelves.iter().any(|shelf| shelf.title == crate::pages::NOT_HERE), "no outside shelf after Requests off");
+    assert_eq!((rig.view().get_about().as_str(), rig.rows()), ("From the coast.", 1));
+    // Guard 2: across a start (`FirstSettled`), matching the remembered setting keeps the page,
+    // while differing from it wipes memory and disk.
+    let who = crate::asks::scene::who();
+    let folder = config::person_folder(&who.backend.to_hex(), who.account.get());
+    rig.ctl.settings.borrow_mut().requests_account = folder.clone();
+    assert!(rig.ctl.cache.borrow().contains_key(&key) && disk.exists());
+    rig.ctl.requests_changed(crate::requests::Change::FirstSettled(crate::requests::Settled {
+        backend: who.backend,
+        account: who.account,
+        on: true,
+    }));
+    rig.drain();
+    assert!(rig.ctl.cache.borrow().contains_key(&key) && disk.exists(), "same settled On across start keeps page");
+    // Now admin turned it off while app was closed: FirstSettled(off) vs remembered On -> wipes.
+    rig.ctl.navigate(Route::Home);
+    rig.drain();
+    rig.ctl.requests_changed(crate::requests::Change::FirstSettled(crate::requests::Settled {
+        backend: who.backend,
+        account: who.account,
+        on: false,
+    }));
+    rig.drain();
+    assert!(!rig.ctl.cache.borrow().contains_key(&key) && !disk.exists(), "flipped off across start wipes memory and disk");
+}
