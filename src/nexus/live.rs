@@ -1,7 +1,7 @@
 //! One worker per core-issued opening. It owns the only WebSocket and has no retry loop.
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex};
@@ -20,6 +20,7 @@ use tungstenite::protocol::{Message, WebSocketConfig};
 use tungstenite::{Error, HandshakeError};
 use zeroize::Zeroizing;
 
+use super::helpers::{self, Helpers, StartError};
 use super::{call, clock, own_program, signin, test_var};
 
 mod wait;
@@ -472,6 +473,10 @@ fn check_network(cancel: &Cancel, allowed: bool) -> io::Result<()> {
 }
 
 fn resolve(host: &str, port: u16, cancel: &Cancel, deadline: u64) -> io::Result<Vec<SocketAddr>> {
+    resolve_with(&helpers::HELPERS, host, port, cancel, deadline)
+}
+
+fn resolve_with(helpers: &Helpers, host: &str, port: u16, cancel: &Cancel, deadline: u64) -> io::Result<Vec<SocketAddr>> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
@@ -484,25 +489,39 @@ fn resolve(host: &str, port: u16, cancel: &Cancel, deadline: u64) -> io::Result<
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW, as with ordinary asks.
     }
     within(cancel, deadline)?;
-    let mut child = command.spawn()?;
-    let status = finish_lookup(&mut child, cancel, deadline)?;
+    let (number, _pid, stdout) = match helpers.start(
+        || within(cancel, deadline).is_ok(),
+        || command.spawn(),
+        |child| child.stdout.take(),
+    ) {
+        Ok(started) => started,
+        Err(StartError::Stopped) => {
+            within(cancel, deadline)?;
+            return Err(io::ErrorKind::ConnectionAborted.into());
+        }
+        Err(StartError::Spawn(error)) => return Err(error),
+    };
+    let status = finish_lookup(helpers, number, cancel, deadline)?;
     if !status.success() {
         return Err(io::ErrorKind::NotFound.into());
     }
     let mut text = String::new();
-    child.stdout.take().ok_or(io::ErrorKind::BrokenPipe)?.take(1024).read_to_string(&mut text)?;
+    stdout.take(1024).read_to_string(&mut text)?;
     Ok(text.lines().take(MAX_ADDRESSES).filter_map(|line| line.parse().ok()).collect())
 }
 
-fn finish_lookup(child: &mut Child, cancel: &Cancel, deadline: u64) -> io::Result<ExitStatus> {
+fn finish_lookup(helpers: &Helpers, number: u64, cancel: &Cancel, deadline: u64) -> io::Result<ExitStatus> {
     loop {
-        let result = within(cancel, deadline).and_then(|()| child.try_wait());
-        match result {
-            Ok(Some(status)) => return Ok(status),
-            Ok(None) => std::thread::sleep(POLL),
-            Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
+        if let Err(error) = within(cancel, deadline) {
+            helpers.kill(number);
+            return Err(error);
+        }
+        match helpers.try_wait(number) {
+            None => return Err(io::ErrorKind::ConnectionAborted.into()),
+            Some(Ok(Some(status))) => return Ok(status),
+            Some(Ok(None)) => std::thread::sleep(POLL),
+            Some(Err(error)) => {
+                helpers.kill(number);
                 return Err(error);
             }
         }
@@ -1164,5 +1183,16 @@ mod tests {
         assert_eq!(format!("{:?}", refusal(reply(401, REFUSAL_BYTES + 1), &mut wire)), "AnswerBody(0 bytes)");
         drop(peer);
         assert_eq!(format!("{:?}", refusal(reply(401, 4), &mut wire)), "AnswerBody(0 bytes)");
+    }
+
+    #[test]
+    fn resolve_refuses_without_spawning_once_helpers_are_closed() {
+        super::super::OWN.get_or_init(super::super::own_file);
+        let helpers = Helpers::new();
+        helpers.close();
+        let cancel = Cancel::new(|| true);
+        let error = resolve_with(&helpers, "example.invalid", 443, &cancel, now_ms() + 5_000).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted);
+        assert_eq!(helpers.running_count(), 0);
     }
 }
