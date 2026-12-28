@@ -890,7 +890,7 @@ impl Controller {
             Some(Go::Ask(id, what)) => self.send_press(context, number, id, what),
             Some(Go::Again(row)) => self.send_change(context, number, row, Change::Again),
             None if matches!(mark, Mark::Requested(_) | Mark::CannotAsk(_)) => self.navigate(Route::Requests),
-            None if mark == Mark::Here => self.already_here(&what),
+            None if mark == Mark::Here => self.already_here(&what, None),
             None => {}
         }
         self.asked_changed();
@@ -905,7 +905,7 @@ impl Controller {
                     Ok(row) => {
                         let outcome = ctl.asking.known.borrow_mut().pressed_row(number, id, row.clone(), ctl.asking_clock());
                         if row.state == State::Here {
-                            ctl.already_here(&row.what);
+                            ctl.already_here(&row.what, Some(&row));
                         } else {
                             ctl.keep_from(number, |kept, _| kept.asked(&row));
                             let note = match outcome {
@@ -928,10 +928,11 @@ impl Controller {
     }
 
     /// A press met something the library has: said, with where it is.
-    fn already_here(self: &Rc<Self>, what: &What) {
+    fn already_here(self: &Rc<Self>, what: &What, row: Option<&Row>) {
         let index = crate::search::current();
-        let on = what.own(&Here::of(index.as_deref())).and_then(|id| index.as_ref()?.song(&id).map(|song| song.album.clone()));
-        let playable = self.playable(what);
+        let own = Here::of(index.as_deref());
+        let on = what.own(&own).and_then(|id| index.as_ref()?.song(&id).map(|song| song.album.clone()));
+        let playable = self.playable(what) && row.is_none_or(|row| row.short_line(&own).is_none());
         self.note(Some(Note::already_here(what, on.as_deref(), playable)));
         if !playable { self.library_wanted(); }
     }

@@ -80,14 +80,23 @@ impl Row {
     /// still has fewer than `self.of` songs of it, says how many are on this PC so ordinary album
     /// Play stays withheld.
     pub fn short_line(&self, own: &dyn Own) -> Option<String> {
-        if self.state != State::Here || self.of == 0 {
+        if self.state != State::Here {
             return None;
         }
-        let What::Album(album) = &self.what else { return None };
-        let id = album.own(own)?;
-        let count = own.album_songs(&id)?;
-        (count < self.of).then(|| format!("{count} of {} songs on this PC", self.of))
+        album_short(&self.what, self.of, own)
     }
+}
+
+/// When `what` is an album whose expected total `of` is known (`> 0`) and `own` still has fewer
+/// than `of` songs of it, returns `"<count> of <of> songs on this PC"`.
+pub(super) fn album_short(what: &What, of: u32, own: &dyn Own) -> Option<String> {
+    if of == 0 {
+        return None;
+    }
+    let What::Album(album) = what else { return None };
+    let id = album.own(own)?;
+    let count = own.album_songs(&id)?;
+    (count < of).then(|| format!("{count} of {of} songs on this PC"))
 }
 
 /// The answer to a `find`.
