@@ -21,6 +21,11 @@
 //! **What could not be read is never taken for what is not there** ([`Trouble`]): a store
 //! that could not be asked is [`Trouble::Unreachable`]; bytes that are there and do not read
 //! are [`Trouble::Garbled`]. Absent is `Ok(None)` alone.
+//!
+//! **One wrong "not there" deletes nothing that is kept** (VAULT-RED): a write deletes only
+//! the parts of the record it replaced, which it read before it began, and never asks the
+//! store which parts are its own; a start deletes parts with no head only if the store's
+//! listing has no head either.
 
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -93,7 +98,7 @@ pub fn write(paths: &Paths, name: &str, value: &str) -> bool {
     if bytes.len() > RECORD_MAX || name.contains(PART) {
         return false;
     }
-    let before = generation_of(paths, name);
+    let before = parts_of(paths, name);
     if MARK.len() + WHOLE.len() + bytes.len() <= BLOB_MAX {
         let mut head = Zeroizing::new(Vec::with_capacity(BLOB_MAX));
         head.extend_from_slice(MARK);
@@ -103,7 +108,7 @@ pub fn write(paths: &Paths, name: &str, value: &str) -> bool {
             return false;
         }
     } else {
-        let generation = new_generation(before.as_deref());
+        let generation = new_generation(before.as_ref().map(|parts| parts.generation.as_str()));
         let chunks: Vec<&[u8]> = bytes.chunks(BLOB_MAX).collect();
         for (index, chunk) in chunks.iter().enumerate() {
             if !raw::put(paths, &part_name(name, &generation, index), chunk) {
@@ -120,8 +125,11 @@ pub fn write(paths: &Paths, name: &str, value: &str) -> bool {
             return false;
         }
     }
-    // The record before is replaced: its parts are no one's now.
-    sweep_name(paths, name);
+    // The record before is replaced: its parts are no one's now. (Those of one that could not
+    // be read just now go at the next start.)
+    if let Some(before) = before {
+        remove_parts(paths, name, &before.generation, before.count);
+    }
     true
 }
 
@@ -131,12 +139,19 @@ pub fn forget(paths: &Paths, name: &str) -> bool {
     if !raw::delete(paths, name) {
         return false;
     }
-    sweep_name(paths, name);
+    // Nothing of it is to stay: every part under the name goes, whoever's it was.
+    if let Ok(all) = raw::names(paths) {
+        let prefix = format!("{name}{PART}");
+        for part in all.iter().filter(|other| other.starts_with(&prefix)) {
+            let _ = raw::delete(paths, part);
+        }
+    }
     true
 }
 
 /// At a start: the parts that no head names (a write cut short, a delete that failed) are
-/// removed, for each of `names`. A head that could not be read keeps every part of its name.
+/// removed, for each of `names`. A head that could not be read, or that the store lists and
+/// then says is not there, keeps every part of its name.
 pub fn sweep(paths: &Paths, names: &[&str]) {
     for name in names {
         sweep_name(paths, name);
@@ -146,12 +161,17 @@ pub fn sweep(paths: &Paths, names: &[&str]) {
 fn sweep_name(paths: &Paths, name: &str) {
     let Ok(all) = raw::names(paths) else { return };
     let current = match ask(paths, name) {
+        Ok(None) if all.iter().any(|other| other == name) => return,
         Ok(None) => None,
-        Ok(Some(head)) => match Zeroizing::new(head).strip_prefix(MARK).and_then(|rest| rest.strip_prefix(PARTS)).map(Parts::read) {
-            Some(Ok(parts)) => Some(parts.generation),
-            Some(Err(_)) => return,
-            None => None,
-        },
+        Ok(Some(head)) => {
+            let head = Zeroizing::new(head);
+            let Some(rest) = head.strip_prefix(MARK) else { return };
+            match rest.strip_prefix(PARTS).map(Parts::read) {
+                Some(Ok(parts)) => Some(parts.generation),
+                None if rest.starts_with(WHOLE) => None,
+                _ => return,
+            }
+        }
         Err(()) => return,
     };
     let prefix = format!("{name}{PART}");
@@ -164,9 +184,10 @@ fn sweep_name(paths: &Paths, name: &str) {
     }
 }
 
-fn generation_of(paths: &Paths, name: &str) -> Option<String> {
+/// The parts the record under `name` is in, if it is in parts and its head could be read.
+fn parts_of(paths: &Paths, name: &str) -> Option<Parts> {
     let head = Zeroizing::new(ask(paths, name).ok()??);
-    Parts::read(head.strip_prefix(MARK)?.strip_prefix(PARTS)?).ok().map(|parts| parts.generation)
+    Parts::read(head.strip_prefix(MARK)?.strip_prefix(PARTS)?).ok()
 }
 
 /// What the store says is kept under `name` (a test may have it say "not there" once).
@@ -463,8 +484,8 @@ mod tests {
         (dir, paths)
     }
 
-    /// The names this test kept (on Windows the store is the user's own, shared by every test:
-    /// each test keeps names of its own, and the tests are run one at a time there).
+    /// The names this test kept (on Windows the store is the user's own, shared by every test,
+    /// and GitHub's Check runs the tests side by side there: each test keeps names of its own).
     fn mine(paths: &Paths, prefix: &str) -> Vec<String> {
         raw::names(paths).unwrap().into_iter().filter(|name| name.starts_with(prefix)).collect()
     }
