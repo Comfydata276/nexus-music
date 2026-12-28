@@ -167,6 +167,7 @@ pub struct Shell {
     response_backend: Option<HeaderValue>,
     /// Who may take a reserved slot (the backend's own; none in a shell without accounts).
     admit: Option<Arc<Admission>>,
+    writer_alive: Option<Arc<AtomicBool>>,
     asks: Option<Arc<crate::asks::Asks>>,
     live: Option<Arc<Live>>,
     request_answers: Semaphore,
@@ -225,6 +226,7 @@ impl Shell {
         let public_origin = public_origin.map(Arc::<str>::from);
         let router = crate::accounts::routes::router(base_router(hello, accounts.desk.diagnostics.clone()), accounts.clone(), public_origin.clone());
         let admit = accounts.admission.clone();
+        let writer_alive = Some(accounts.desk.alive_flag());
         let _ = admit.recap_allowance.set(recap_allowance);
         let asks = crate::asks::Asks::new(accounts.clone(), public_origin.clone());
         let (lyrics, quality) = read;
@@ -239,7 +241,7 @@ impl Shell {
         let router = crate::events::router(router, accounts, public_origin, data_budget, recap_allowance, live.as_ref().map(|live| &live.config));
         let router = asks.router(router);
         let shell = Self::with_proxy(proxy, router, routes);
-        Arc::new(Shell { response_backend: Some(backend_header(hello)), admit: Some(admit), asks: Some(asks), live, ..Arc::into_inner(shell).expect("made just now") })
+        Arc::new(Shell { response_backend: Some(backend_header(hello)), admit: Some(admit), writer_alive, asks: Some(asks), live, ..Arc::into_inner(shell).expect("made just now") })
     }
 
     /// With other routes (the tests add some): `routes` names each path `router` answers, and
@@ -250,7 +252,7 @@ impl Shell {
 
     /// As [`Shell::with_routes`], with the proxy at an address or by a name ([`Proxy`]).
     pub fn with_proxy(proxy: impl Into<Proxy>, router: Router, routes: Vec<Route>) -> Arc<Self> {
-        Arc::new(Shell { proxy: proxy.into(), router, routes, response_backend: None, admit: None, asks: None, live: None, request_answers: Semaphore::new(REQUEST_ANSWERS), queue_saves: Default::default(), open: AtomicUsize::new(0), serving: AtomicUsize::new(0), refused: Default::default() })
+        Arc::new(Shell { proxy: proxy.into(), router, routes, response_backend: None, admit: None, writer_alive: None, asks: None, live: None, request_answers: Semaphore::new(REQUEST_ANSWERS), queue_saves: Default::default(), open: AtomicUsize::new(0), serving: AtomicUsize::new(0), refused: Default::default() })
     }
 
     /// How many HTTP connections are open now, turned-away ones included.
@@ -418,6 +420,8 @@ pub async fn serve(listener: TcpListener, shell: Arc<Shell>, log: bool) {
             drop(stream);
             continue;
         }
+        let canonical = from.ip().to_canonical();
+        let local = canonical == IpAddr::V4(Ipv4Addr::LOCALHOST) || canonical == IpAddr::V6(Ipv6Addr::LOCALHOST);
         let (shell, slots) = (shell.clone(), slots.clone());
         tokio::spawn(async move {
             let peer = match known {
@@ -430,7 +434,7 @@ pub async fn serve(listener: TcpListener, shell: Arc<Shell>, log: bool) {
             }
             let _ = stream.set_nodelay(true);
             let open = Open::new(&shell);
-            connection(Guarded::new(stream, shell.clone()), peer, deadline, shell, slots, (roomed, open)).await;
+            connection(Guarded::new(stream, shell.clone()), peer, local, deadline, shell, slots, (roomed, open)).await;
         });
     }
 }
@@ -452,6 +456,7 @@ impl Slots {
 async fn connection(
     mut stream: Guarded,
     peer: Peer,
+    local: bool,
     deadline: tokio::time::Instant,
     shell: Arc<Shell>,
     slots: Slots,
@@ -492,6 +497,12 @@ async fn connection(
             }
         }
         Verdict::Serve(length) => {
+            // Local health check only: fail fast without taking a slot or waiting on the writer
+            // if the writing thread has stopped after a fault.
+            if local && head.target == proto::HELLO && shell.writer_alive.as_ref().is_some_and(|alive| !alive.load(Ordering::Acquire)) {
+                answer_bare(stream, StatusCode::SERVICE_UNAVAILABLE, false).await;
+                return;
+            }
             let opening = if let Some(live) = &shell.live && head.target == line::LIVE {
                 let Some(opening) = head::live_head(&head, live.config.jams.is_some()) else {
                     shell.count(Refusal::BadHead);
