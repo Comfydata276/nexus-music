@@ -1168,10 +1168,11 @@ fn kept_lyrics_stay_when_the_server_says_there_are_none() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// WIN-CREDITS item 8 (Jeremy's T06): changing songs resets the lyrics scroll position to the top
-/// at once (during an instrumental opening, for untimed lyrics, on manual/remote song changes, and
-/// when switching songs while away from Lyrics), while reopening Lyrics for the same song or
-/// seeking within it must not jump to the top.
+/// WIN-CREDITS item 8 (Jeremy's T06, O10 M1 + repeat-one): changing songs or starting the same
+/// song anew from 0.0 s (repeat-one) bumps `Lyrics.top_rev` at once (during an instrumental
+/// opening, for untimed lyrics, on manual/remote song changes, and when switching songs while away
+/// from Lyrics), while reopening Lyrics for the same song, seeking within it, mid-song reloads, or
+/// background lyrics refreshes leave `top_rev` unchanged.
 #[test]
 fn lyrics_scroll_resets_to_top_on_song_change_and_stays_on_same_song() {
     use crate::subsonic::fake;
@@ -1200,14 +1201,15 @@ fn lyrics_scroll_resets_to_top_on_song_change_and_stays_on_same_song() {
         ctl.nav.borrow_mut().history = vec![HistoryEntry { route, scroll: 0.0 }];
         ctl.nav.borrow_mut().index = 0;
     };
-    let switch_to = |id: &str| {
+    let switch_to_at = |id: &str, position: f64| {
         {
             let mut pb = ctl.playback.borrow_mut();
-            (pb.queue, pb.order, pb.cursor, pb.position) = (vec![timed_song(id)], vec![0], 0, 0.0);
+            (pb.queue, pb.order, pb.cursor, pb.position) = (vec![timed_song(id)], vec![0], 0, position);
         }
         ctl.track_changed();
         events.rest(&ctl);
     };
+    let switch_to = |id: &str| switch_to_at(id, 0.0);
 
     let page = ctl.ui.global::<ui::Lyrics>();
     open_route(Route::Lyrics);
@@ -1219,60 +1221,81 @@ fn lyrics_scroll_resets_to_top_on_song_change_and_stays_on_same_song() {
         assert!(page.get_lines().row_count() >= 2, "lyrics loaded for {id}");
     }
 
-    // 1. Scroll partway down timed-a: reopening Lyrics for the SAME song must not jump to the top.
-    page.set_scroll_y(-320.0);
+    // 1. Reopening Lyrics for the SAME song must not bump top_rev.
+    let rev = page.get_top_rev();
     open_route(Route::Home);
     open_route(Route::Lyrics);
     ctl.load_lyrics();
     events.rest(&ctl);
-    assert_eq!(page.get_scroll_y(), -320.0, "reopening lyrics of the same song must keep scroll position");
+    assert_eq!(page.get_top_rev(), rev, "reopening lyrics of the same song must not bump top_rev");
 
-    // 2. Seeking within the SAME song must not reset scroll_y to 0, while still following timed lines.
+    // 2. Seeking within the SAME song must not bump top_rev, while still following timed lines.
     ctl.seek_here(20.0);
     ctl.follow_lyrics(20.0);
-    assert_eq!(page.get_scroll_y(), -320.0, "seeking within the same song must not jump to the top");
+    assert_eq!(page.get_top_rev(), rev, "seeking within the same song must not bump top_rev");
     assert_eq!(page.get_active(), 0, "seeking into a timed line marks it active");
 
-    // 3. Changing to timed-b (instrumental opening before 18 s) resets scroll to top at once.
+    // 2b. Mid-song reload of the same song (e.g. after lost connection) must not bump top_rev.
+    switch_to_at("timed-a", 42.0);
+    assert_eq!(page.get_top_rev(), rev, "mid-song reload of same song must not bump top_rev");
+
+    // 3. Changing to timed-b (instrumental opening before 18 s) bumps top_rev at once.
     switch_to("timed-b");
-    assert_eq!(page.get_scroll_y(), 0.0, "song change to timed lyrics resets scroll to top immediately");
+    let rev = {
+        let now = page.get_top_rev();
+        assert!(now > rev, "song change to timed lyrics must bump top_rev immediately");
+        now
+    };
     assert_eq!(page.get_active(), -1, "no active line yet during instrumental opening");
     ctl.follow_lyrics(5.0);
-    assert_eq!(page.get_scroll_y(), 0.0, "scroll stays at top during instrumental opening");
+    assert_eq!(page.get_top_rev(), rev, "top_rev stays steady during instrumental opening");
     assert_eq!(page.get_active(), -1);
     ctl.follow_lyrics(18.5);
     assert_eq!(page.get_active(), 0, "timed lines are still followed once they begin");
 
-    // 4. Changing to untimed-c resets scroll to top at once and stays at top.
-    page.set_scroll_y(-240.0);
+    // 4. Changing to untimed-c bumps top_rev at once.
     switch_to("untimed-c");
-    assert_eq!(page.get_scroll_y(), 0.0, "song change to untimed lyrics resets scroll to top immediately");
+    let rev = {
+        let now = page.get_top_rev();
+        assert!(now > rev, "song change to untimed lyrics must bump top_rev immediately");
+        now
+    };
     assert!(!page.get_timed());
     ctl.follow_lyrics(10.0);
-    assert_eq!(page.get_scroll_y(), 0.0);
+    assert_eq!(page.get_top_rev(), rev);
 
-    // 5. Repeat-one: same song starting anew from 0.0 s (not a seek) resets scroll to top.
-    page.set_scroll_y(-210.0);
+    // 5. Repeat-one: same song starting anew from 0.0 s (not a seek) bumps top_rev.
     switch_to("untimed-c");
-    assert_eq!(page.get_scroll_y(), 0.0, "repeat-one fresh start of same song resets scroll to top");
+    let rev = {
+        let now = page.get_top_rev();
+        assert!(now > rev, "repeat-one fresh start of same song must bump top_rev");
+        now
+    };
 
-    // 6. Changing to a song with no kept lyrics yet resets scroll to top immediately.
-    page.set_scroll_y(-200.0);
+    // 6. Changing to a song with no kept lyrics yet bumps top_rev immediately, and the later
+    // server answer for that same song does not bump it again.
     switch_to("fresh-d");
-    assert_eq!(page.get_scroll_y(), 0.0, "song change to unkept lyrics resets scroll to top");
+    let rev = {
+        let now = page.get_top_rev();
+        assert!(now > rev, "song change to unkept lyrics must bump top_rev");
+        now
+    };
 
-    // 7. Changing away and back to the same song while off the Lyrics page still resets scroll.
-    page.set_scroll_y(-180.0);
+    // 7. Changing away and back to the same song while off the Lyrics page bumps top_rev.
     open_route(Route::Home);
     switch_to("timed-a");
     switch_to("fresh-d");
+    let rev = {
+        let now = page.get_top_rev();
+        assert!(now > rev, "song change while away from Lyrics must bump top_rev");
+        now
+    };
     open_route(Route::Lyrics);
     ctl.load_lyrics();
     events.rest(&ctl);
-    assert_eq!(page.get_scroll_y(), 0.0, "song change while away from Lyrics resets scroll");
+    assert_eq!(page.get_top_rev(), rev, "reopening after already reset does not double-bump");
 
-    // 8. Clearing playback resets scroll to top.
-    page.set_scroll_y(-150.0);
+    // 8. Clearing playback bumps top_rev.
     {
         let mut pb = ctl.playback.borrow_mut();
         pb.queue.clear();
@@ -1281,7 +1304,7 @@ fn lyrics_scroll_resets_to_top_on_song_change_and_stays_on_same_song() {
     }
     ctl.track_changed();
     events.rest(&ctl);
-    assert_eq!(page.get_scroll_y(), 0.0, "emptying playback resets lyrics scroll");
+    assert!(page.get_top_rev() > rev, "emptying playback bumps top_rev");
 
     events.finish();
     ctl.release_test_window();

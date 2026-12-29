@@ -910,7 +910,9 @@ export global Lyrics {
     in property <[LyricLine]> lines;
     in property <bool> timed;
     in property <int> active: -1;
-    in-out property <length> scroll-y;
+    // Incremented when the lyrics page must jump back to the top (song change or repeat-one
+    // fresh start). Unbound from ScrollView.content-y so Slint keeps the view clamped on resize.
+    in property <int> top-rev;
     // What to say when there are no lines to show, and a line of explanation beneath it.
     in property <string> status;
     in property <string> note;

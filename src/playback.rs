@@ -2735,15 +2735,19 @@ impl Controller {
         let entry = current.and_then(|_| pb.order.get(pb.cursor))
             .map(|&index| (self.queue_number.get(), index));
         let entry_changed = std::mem::replace(&mut pb.seek_entry, entry) != entry;
+        let position = pb.position;
         drop(pb);
         let song_changed = player.get_track_id().as_str() != current.map_or("", |song| song.id.as_str());
+        let fresh_start = !returning_from_link && current.is_some() && position == 0.0;
         if returning_from_link || entry_changed || song_changed {
             self.invalidate_seek_gesture();
         }
         if song_changed {
             // The bar's heart: the new song is read from the server for it (C65).
             self.bar_heart_soon();
-            self.ui.global::<ui::Lyrics>().set_scroll_y(0.0);
+        }
+        if song_changed || fresh_start {
+            self.reset_lyrics_scroll();
         }
         match current {
             Some(song) => {
@@ -3373,6 +3377,11 @@ impl Controller {
 
     // ---- lyrics --------------------------------------------------------------------------------
 
+    fn reset_lyrics_scroll(&self) {
+        let lyrics = self.ui.global::<ui::Lyrics>();
+        lyrics.set_top_rev(lyrics.get_top_rev().wrapping_add(1));
+    }
+
     pub fn load_lyrics(self: &Rc<Self>) {
         self.look_up_lyrics(0);
     }
@@ -3382,9 +3391,12 @@ impl Controller {
     fn look_up_lyrics(self: &Rc<Self>, again: u32) {
         let lyrics = self.ui.global::<ui::Lyrics>();
         let Some(song) = self.playback.borrow().current().cloned() else {
+            let had_song = !self.lyrics.borrow().song_id.is_empty();
             *self.lyrics.borrow_mut() = LyricsState::default();
             lyrics.set_lines(ModelRc::default());
-            lyrics.set_scroll_y(0.0);
+            if had_song {
+                self.reset_lyrics_scroll();
+            }
             lyrics.set_status("Play a song to see its lyrics".into());
             lyrics.set_note("".into());
             return;
@@ -3397,8 +3409,8 @@ impl Controller {
             state.song_id == song.id
         };
         *self.lyrics.borrow_mut() = LyricsState { song_id: song.id.clone(), again, ..Default::default() };
-        if !same_song {
-            lyrics.set_scroll_y(0.0);
+        if !same_song && self.ui.global::<ui::Player>().get_track_id().as_str() != song.id {
+            self.reset_lyrics_scroll();
         }
         // What's kept from the last time the server was asked shows at once.
         let dir = self.lyrics_dir();
