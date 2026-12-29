@@ -2590,3 +2590,41 @@ fn refused_rows_cannot_be_reopened_by_ask_or_ask_many_while_retryable_ones_still
     assert_eq!(salt_again.row, salt_before.row, "asked for again it is the same row");
     assert_eq!((salt_again.state, salt_again.why), (State::Asked, None));
 }
+
+#[test]
+fn a_refused_row_taken_off_the_list_can_be_asked_for_anew_as_a_new_row() {
+    let mut rig = Rig::new("refused-taken-off-anew");
+    let by_id = |rig: &Rig, id: asks::RowId| rig.mine(1).into_iter().find(|row| row.row == id).unwrap();
+
+    for (title, status, body, why) in [
+        ("Isobar", 422, "{\"error\":\"Which one?\"}", Why::Unclear),
+        ("Marsh Bell", 403, "{\"error\":\"Forbidden\"}", Why::NotAllowed),
+    ] {
+        rig.world().refuse.push(("/api/library/downloads/track", status, body));
+        let first = rig.ask(1, song(title));
+        rig.told();
+        let failed = by_id(&rig, first.row);
+        assert_eq!((failed.state, failed.why, failed.may_take_back), (State::Failed, Some(why), true));
+
+        // Taking it off the list makes no call to Aurral and moves the row to TakenBack.
+        rig.world().calls.clear();
+        let Answer::Row { row: taken_off } = rig.call(1, Call::TakeBack { row: first.row }) else {
+            panic!("expected Row from TakeBack");
+        };
+        assert_eq!((taken_off.row, taken_off.state, taken_off.why), (first.row, State::TakenBack, None));
+        assert!(rig.world().calls.is_empty(), "taking a refused row off the list must not call Aurral");
+
+        // Asking for the same song again makes a NEW row and tells Aurral of it.
+        let second = rig.ask(1, song(title));
+        assert_ne!(second.row, first.row, "asked after TakeBack it must be a new row");
+        assert_eq!((second.state, second.why), (State::Asked, None));
+        rig.told();
+        assert!(
+            rig.world().calls.iter().any(|(_, method, path)| *method == Method::POST && path.as_str() == "/api/library/downloads/track"),
+            "the new row must be told to Aurral",
+        );
+        let told = by_id(&rig, second.row);
+        assert_eq!((told.state, told.why), (State::Waiting, None));
+        assert_eq!(by_id(&rig, first.row).state, State::TakenBack);
+    }
+}
