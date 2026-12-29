@@ -717,8 +717,6 @@ pub struct Controller {
     pub grid_loading: Cell<bool>,
     /// Likes changed in this session, ahead of whatever cached responses still say.
     pub stars: RefCell<HashMap<String, bool>>,
-    /// Star ratings changed in this session, likewise.
-    pub ratings: RefCell<HashMap<String, u8>>,
     /// When the sleep timer will pause playback.
     pub sleep_at: Cell<Option<Instant>>,
     /// The sleep timer is set to pause when the current song ends.
@@ -960,7 +958,6 @@ impl Controller {
             grid_columns: Cell::new(5),
             grid_loading: Cell::new(false),
             stars: RefCell::default(),
-            ratings: RefCell::default(),
             sleep_at: Cell::new(None),
             sleep_after_song: Cell::new(false),
             menu: RefCell::default(),
