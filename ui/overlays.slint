@@ -231,8 +231,8 @@ export component MenuOverlay inherits Rectangle {
                                 root.pending-sub-id = "";
                                 root.pending-sub-row-y = -1px;
                             }
-                            close-sub.stop();
                             close-sub.start();
+                            close-sub.restart();
                         }
                     }
                     exited => {
