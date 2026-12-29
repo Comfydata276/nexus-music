@@ -770,3 +770,67 @@ fn playlist_hint_moment_ignores_hidden_offline_gone_and_backoff() {
     assert!(lists.ask("playlist:p2", Moment::Hint, 2_000, IN_VIEW).is_none());
     assert!(!lists.owed_now("playlist:p2"));
 }
+
+#[test]
+fn kept_sidebar_playlists_filters_deduplicates_and_normalizes() {
+    use crate::model::{Playlist, Song};
+
+    let secret = crate::link::text::base64(&[7u8; 32]);
+    let link_record = format!(r#"{{"nexus_music_link":1,"secret":"{secret}"}}"#);
+    let make = |id: &str, name: &str, comment: &str, songs: usize, age_ms: u64| KeptPlaylist {
+        playlist: Playlist {
+            id: id.into(),
+            name: name.into(),
+            comment: comment.into(),
+            song_count: 99,
+            cover_art: format!("pl-{id}"),
+            songs: vec![Song::default()],
+            ..Default::default()
+        },
+        songs,
+        age_ms,
+    };
+
+    let rows = kept_sidebar_playlists(vec![
+        make("", "No Id", "", 2, 100),
+        make("empty-name", "", "", 2, 100),
+        make("link-secret", "Hidden Link", &link_record, 1, 100),
+        make("b", "Older B", "", 1, 5_000),
+        make("b", "Newer B", "", 4, 1_000),
+        make("a", "Trip", "for the flight", 3, 2_000),
+    ]);
+
+    assert_eq!(rows.len(), 2);
+    assert_eq!((rows[0].id.as_str(), rows[0].name.as_str(), rows[0].song_count, rows[0].cover_art.as_str()), ("a", "Trip", 3, "pl-a"));
+    assert_eq!((rows[1].id.as_str(), rows[1].name.as_str(), rows[1].song_count, rows[1].cover_art.as_str()), ("b", "Newer B", 4, "pl-b"));
+    assert!(rows.iter().all(|p| p.songs.is_empty()), "sidebar entries hold metadata only");
+}
+
+#[test]
+fn sidebar_read_and_reading_prefix_track_server_answers_and_copy_generations() {
+    let mut lists = Lists::new();
+    assert!(!lists.sidebar_read());
+    let first = lists.ask(SIDEBAR, Moment::Forced, 1_000, IN_VIEW).unwrap();
+    lists.failed(SIDEBAR, first, 1_100);
+    assert!(!lists.sidebar_read(), "a failed read does not mark the side bar read");
+    let second = lists.ask(SIDEBAR, Moment::Forced, 2_000, IN_VIEW).unwrap();
+    assert!(lists.answered(SIDEBAR, second));
+    assert!(lists.sidebar_read());
+    lists.new_turn(2);
+    assert!(!lists.sidebar_read(), "a new account turn clears sidebar_read");
+
+    let copies = Copies::default();
+    let n = copies.hand("acct", "playlist:p1").unwrap();
+    copies.wrote("acct", "playlist:p1", n);
+    let other = copies.hand("other", "playlist:p9").unwrap();
+    copies.wrote("other", "playlist:p9", other);
+    let snap = copies.reading_prefix("acct", "playlist:");
+    assert_eq!(snap.get("playlist:p1").copied(), Some(n));
+    assert!(!snap.contains_key("playlist:p9"));
+    assert!(copies.read_fits("acct", "playlist:p1", snap["playlist:p1"]));
+    let newer = copies.hand("acct", "playlist:p1").unwrap();
+    copies.wrote("acct", "playlist:p1", newer);
+    assert!(!copies.read_fits("acct", "playlist:p1", snap["playlist:p1"]), "snapshot rejects copy written after scan began");
+    copies.retire("acct", "playlist:p1");
+    assert!(!copies.read_fits("acct", "playlist:p1", newer), "retired playlist never fits");
+}
