@@ -318,7 +318,7 @@ impl Controller {
     /// gone, or saying something else now): closed.
     pub(crate) fn close_stale_offline_menu(&self) {
         let menu = self.ui.global::<ui::Menu>();
-        let first = self.menu.borrow().root.first().map(|entry| entry.id.to_string()).unwrap_or_default();
+        let first = menu.get_entries().row_data(0).map(|entry| entry.id.to_string()).unwrap_or_default();
         if !menu.get_open() || !first.starts_with("offline-") {
             return;
         }
@@ -2916,7 +2916,7 @@ mod flow_tests {
         let _loop = crate::controller::test_loop::take();
         let folder = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-go-artist-sub")));
         let ctl = Controller::test_window(crate::config::Paths::in_dir(&folder));
-        let credit = |id: &str, name: &str| crate::subsonic::Credit { id: id.into(), name: name.into() };
+        let credit = |id: &str, name: &str| crate::subsonic::Credit { id: id.into(), name: name.into(), ..Default::default() };
         let artist_rows = || -> Vec<(String, String, bool)> {
             ctl.ui
                 .global::<ui::Menu>()
@@ -2980,7 +2980,7 @@ mod flow_tests {
             name: "Road".into(),
             ..Default::default()
         });
-        let credit = |id: &str, name: &str| crate::subsonic::Credit { id: id.into(), name: name.into() };
+        let credit = |id: &str, name: &str| crate::subsonic::Credit { id: id.into(), name: name.into(), ..Default::default() };
         let song = Song {
             id: "song:recording:one".into(),
             title: "Shade".into(),
