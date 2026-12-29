@@ -420,6 +420,7 @@ export component ArtistLinks inherits Rectangle {
         x: self.left;
         y: 0;
         width: !self.shown ? 0px
+            : !root.overflows ? self.own-w
             : self.eats-tail ? max(root.elide-min, self.own-w - root.elide-min)
             : min(self.own-w, self.avail);
         height: parent.height;
