@@ -1996,6 +1996,12 @@ impl Controller {
         player.set_repeat(full.map_or(0, |full| i32::from(full.repeat)));
         player.set_volume(volume.unwrap_or_else(|| full.map_or(0.0, |full| full.volume)) as f32);
         player.set_muted(facts.muted.unwrap_or(false));
+        let prev_lyrics_song = if was_steering {
+            self.link_host_song()
+        } else {
+            let id = player.get_track_id();
+            (!id.is_empty()).then(|| id.to_string())
+        };
         if track_changed {
             let song = match kept {
                 SummaryOverFull::Moved { row } => row.and_then(|row| full.and_then(|full| full.queue.get(row))).map(song_of),
@@ -2018,7 +2024,13 @@ impl Controller {
             player.set_duration(song.as_ref().map_or(0.0, |song| song.duration as f32));
             #[cfg(windows)]
             self.media_track(song.as_ref());
+        } else if summary.is_some() && !in_window && facts.song.is_some() {
+            let mut shown_song = self.link.shown_song.borrow_mut();
+            if shown_song.as_ref() != facts.song.as_ref() {
+                *shown_song = facts.song.clone();
+            }
         }
+        let lyrics_song_changed = prev_lyrics_song != self.link_host_song();
         if queue_changed {
             let (rows, queued) = full.map_or_else(|| (Vec::new(), 0), |full| (
                 full.queue.iter().map(|entry| self.link_track(&song_of(entry))).collect(),
@@ -2029,6 +2041,15 @@ impl Controller {
             self.show_queue(songs, rows, queued);
         }
         drop(shown);
+        if lyrics_song_changed {
+            self.reset_lyrics_scroll();
+        }
+        if (track_changed || lyrics_song_changed)
+            && matches!(self.current_route(), Some(crate::controller::Route::Lyrics | crate::controller::Route::NowPlaying))
+        {
+            self.load_lyrics();
+        }
+        self.follow_lyrics(position);
         if track_changed || list_changed {
             self.sync_playing();
         }
