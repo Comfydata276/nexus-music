@@ -5540,3 +5540,61 @@ fn offline_playlists_dl_guards_non_downloaded_deleted_and_removed_download() {
     rig.release_all("/rest/stream", Release::Close);
     rig.stop("/rest/stream");
 }
+
+/// OFFLINE-PLAYLISTS-ADD (O10 SHOULD 1): a `sync_collections` look asked while an own add is
+/// still on its way must not overwrite the kept copy with an answer lacking the added song,
+/// either while the add is still in flight or after `list_changed` settles it; a fresh look
+/// asked after the add has settled updates the kept copy as usual.
+#[test]
+fn offline_playlists_add_in_flight_edit_is_not_overwritten_by_collection_sync() {
+    let rig = Rig::new(&[], &["alder", "birch"]);
+    rig.open_read(Route::Playlist("p".into()), &["alder", "birch"]);
+    rig.open(Route::Home);
+    rig.ctl.keep_downloaded("p", true);
+
+    rig.ctl.list_changing("playlist:p");
+    rig.ctl.playlist_edited_here("p", ListEdit::Append(vec![song("cedar")]));
+    assert_eq!(rig.kept("playlist:p"), Some(ids(&["alder", "birch", "cedar"])));
+    rig.hold("/rest/stream", usize::MAX);
+
+    // Part A: collection sync asked and answered while the add is still in flight.
+    rig.hold("/rest/getPlaylist", 1);
+    rig.ctl.sync_collections();
+    let req = rig.held("/rest/getPlaylist");
+    rig.release(req, Release::Answer);
+    rig.settle();
+    rig.ctl.write_lists_now();
+    assert_eq!(
+        rig.kept("playlist:p"),
+        Some(ids(&["alder", "birch", "cedar"])),
+        "look answered while add is in flight must not overwrite kept copy"
+    );
+    assert_eq!(rig.on_disk("playlist:p"), Some(ids(&["alder", "birch", "cedar"])));
+
+    // Part B: collection sync asked while the add is in flight, answered after `list_changed`.
+    rig.hold("/rest/getPlaylist", 1);
+    rig.ctl.sync_collections();
+    let req2 = rig.held("/rest/getPlaylist");
+    rig.ctl.list_changed("playlist:p");
+    rig.release(req2, Release::Answer);
+    rig.settle();
+    rig.ctl.write_lists_now();
+    assert_eq!(
+        rig.kept("playlist:p"),
+        Some(ids(&["alder", "birch", "cedar"])),
+        "look asked before add settled must not overwrite kept copy after list_changed"
+    );
+    assert_eq!(rig.on_disk("playlist:p"), Some(ids(&["alder", "birch", "cedar"])));
+
+    // Guard: a fresh look asked after the add settled updates the kept copy.
+    rig.lib().playlist = ids(&["alder", "birch", "cedar", "elm"]);
+    rig.ctl.sync_collections();
+    rig.until("sync after settled add updates kept copy", |_| {
+        rig.kept("playlist:p") == Some(ids(&["alder", "birch", "cedar", "elm"]))
+    });
+    rig.ctl.write_lists_now();
+    assert_eq!(rig.on_disk("playlist:p"), Some(ids(&["alder", "birch", "cedar", "elm"])));
+
+    rig.release_all("/rest/stream", Release::Close);
+    rig.stop("/rest/stream");
+}
