@@ -2888,4 +2888,63 @@ mod flow_tests {
         drop(ctl);
         let _ = std::fs::remove_dir_all(&folder);
     }
+
+    /// WIN-MENUS item 3: opening Add to playlist, Go to artist (multiple performers) or a rule
+    /// mix choice keeps the parent menu entries intact and never shows a Back panel.
+    #[test]
+    fn submenus_keep_parent_entries_and_never_show_a_back_panel() {
+        let _loop = crate::controller::test_loop::take();
+        let folder = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-no-back-panel")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&folder));
+        ctl.playlists.borrow_mut().push(crate::subsonic::Playlist {
+            id: "pl1".into(),
+            name: "Road".into(),
+            ..Default::default()
+        });
+        let credit = |id: &str, name: &str| crate::subsonic::Credit { id: id.into(), name: name.into() };
+        let song = Song {
+            id: "song:recording:one".into(),
+            title: "Shade".into(),
+            artist: "Birch & Acacia".into(),
+            artists: vec![credit("birch", "Birch"), credit("acacia", "Acacia")],
+            album: "Rain".into(),
+            album_id: "alb1".into(),
+            size: 700,
+            duration: 240,
+            ..Default::default()
+        };
+        let parent_ids = || -> Vec<String> {
+            ctl.ui
+                .global::<ui::Menu>()
+                .get_entries()
+                .iter()
+                .filter(|entry| !entry.separator)
+                .map(|entry| entry.id.to_string())
+                .collect()
+        };
+
+        ctl.open_song_menu(song.clone(), 0., 0.);
+        let expected_song = parent_ids();
+        assert!(expected_song.iter().any(|id| id == "add-to") && expected_song.iter().any(|id| id == "go-artist"));
+
+        ctl.menu_activated("add-to");
+        assert_eq!(parent_ids(), expected_song, "opening Add to playlist must not replace the parent menu");
+        assert!(!parent_ids().iter().any(|id| id == "back"), "Back row must never appear");
+
+        ctl.menu_activated("go-artist");
+        assert_eq!(parent_ids(), expected_song, "opening Go to artist must not replace the parent menu");
+        assert!(!parent_ids().iter().any(|id| id == "back"), "Back row must never appear");
+
+        let rules = crate::mixes::Rules { id: 1, name: "Night".into(), ..Default::default() };
+        ctl.settings.borrow_mut().rule_mixes.push(rules);
+        ctl.mix_menu(Some(1), vec![song], "Night", 0., 0.);
+        let expected_mix = parent_ids();
+        ctl.menu_activated("rule:played");
+        assert_eq!(parent_ids(), expected_mix, "opening a rule-mix submenu must not replace the parent menu");
+        assert!(!parent_ids().iter().any(|id| id == "back"), "Back row must never appear");
+
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 }

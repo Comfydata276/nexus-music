@@ -206,6 +206,9 @@ mod outside_rows;
 mod held_keys;
 
 #[cfg(test)]
+mod submenus;
+
+#[cfg(test)]
 pub(crate) fn test_choice(recording: Option<nexus_core::nexus::events::recap::Recording>) -> nexus_core::nexus::client::RecapChoiceView {
     recap_choice::view(recording)
 }
