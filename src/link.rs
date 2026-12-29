@@ -6392,6 +6392,88 @@ mod tests {
         ctl.release_test_window();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// LYRICS-LATERS L3: when the PC has the phone's title (a words-only summary) without its song
+    /// id, the Lyrics page shows "Looking for lyrics…" rather than "Play a song to see its lyrics",
+    /// loads the real lyrics once the Full arrives, and still says "Play a song to see its lyrics"
+    /// when the phone has no song at all.
+    #[test]
+    fn l3_title_without_song_id_while_following_says_looking_for_lyrics() {
+        use crate::subsonic::{Client, fake};
+        use nexus_core::{link::{message::At, view::View}, nexus::{client::LineId, line::PlaceId}};
+        use slint::Model as _;
+
+        let events = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(config::temp_for(std::path::Path::new("nexus-lyrics-l3-title")));
+        let ctl = Controller::test_window(config::Paths::in_dir(&dir));
+        let address = fake::server(move |path, _, stream| {
+            if !path.contains("getLyricsBySongId") {
+                return fake::ok(stream, "");
+            }
+            let body = if path.contains("id=phone-a") {
+                r#""lyricsList":{"structuredLyrics":[{"synced":false,"line":[{"value":"Phone A line 1"}]}]}"#
+            } else if path.contains("id=phone-b") {
+                r#""lyricsList":{"structuredLyrics":[{"synced":false,"line":[{"value":"Phone B line 1"}]}]}"#
+            } else {
+                ""
+            };
+            fake::ok(stream, body);
+        });
+        ctl.set_test_client(Client::new(&address, "walker", "made-up"));
+
+        let peer = LivePeer {
+            line: LineId { account_generation: 1, line_generation: 1 },
+            device: DeviceId::new(2).unwrap(),
+            place: PlaceId::from_bytes([2; 16]),
+        };
+        let remote_view = |now: Option<Entry>, generation: u64| RemoteView {
+            peer,
+            against: Against { at: At { generation, minute: 0 }, queue_number: 1 },
+            can_set_volume: true, stale: false, confirmed_playing: now.is_some(), pending: false,
+            player: View {
+                full: Full { now, ..Full::default() },
+                playing: true, heard_ms: 0,
+            },
+        };
+        let entry = |id: &str| Entry { id: id.into(), title: id.into(), artist: "Wren".into(), duration: 200, ..Entry::default() };
+
+        let page = ctl.ui.global::<ui::Lyrics>();
+        let first_line = || page.get_lines().row_data(0).map(|row| row.text.to_string()).unwrap_or_default();
+
+        // 1. Following `phone-a` with Lyrics open.
+        ctl.navigate(crate::controller::Route::Lyrics);
+        ctl.set_link_steering(true);
+        ctl.show_link_rest(Some(remote_view(Some(entry("phone-a")), 1)), None, SummaryOverFull::Not, None, RemotePlayerFacts::default(), 0, true, false);
+        events.rest(&ctl);
+        assert_eq!(first_line(), "Phone A line 1");
+
+        // 2. Phone switches songs and drops out > 5 s: PC has title "Phone B" via summary, no song id.
+        let summary = SteeringSummary {
+            peer,
+            against: Against { at: At { generation: 2, minute: 0 }, queue_number: 1 },
+            title: "Phone B".into(),
+            artist: "Wren".into(),
+            playing: true,
+            entry: None,
+        };
+        ctl.show_link_rest(None, Some(summary), SummaryOverFull::Not, None, RemotePlayerFacts::default(), 6_000, true, true);
+        assert_eq!(page.get_lines().row_count(), 0, "old song words must clear");
+        assert_eq!(page.get_status().as_str(), "Looking for lyrics…", "a shown title without a song id must not say Play a song");
+        assert_eq!(page.get_note().as_str(), "");
+
+        // 3. Phone reconnects and Full arrives with `phone-b` id: real lyrics load.
+        ctl.show_link_rest(Some(remote_view(Some(entry("phone-b")), 3)), None, SummaryOverFull::Not, None, RemotePlayerFacts::default(), 7_000, true, true);
+        events.rest(&ctl);
+        assert_eq!(first_line(), "Phone B line 1");
+
+        // 4. Guard: phone clears its queue (no title, no song): says "Play a song to see its lyrics".
+        ctl.show_link_rest(Some(remote_view(None, 4)), None, SummaryOverFull::Not, None, RemotePlayerFacts::default(), 8_000, true, true);
+        assert_eq!(page.get_lines().row_count(), 0);
+        assert_eq!(page.get_status().as_str(), "Play a song to see its lyrics");
+
+        ctl.release_test_window();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// One-host mode's side of the player (design D2, 4.1 to 4.8; slice W20): what the player
