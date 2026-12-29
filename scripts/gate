@@ -207,11 +207,12 @@ if [ "${NEXUS_GATE_STAGE:-}" = turn ]; then
     mv -T -- "$receipt" "$run/previous.receipt" || exit 1
   fi
   # The memory cap, from what the machine has as the turn begins (the machine rule: under
-  # 8 GiB available, a 6 GiB cap and fewer jobs).
+  # 8 GiB available, a 6 GiB cap and fewer jobs). Kept as one variable so changing it is one word.
+  default_memory=8g
   avail_kib=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
   if [ -n "${NEXUS_GATE_MEMORY:-}" ]; then cap="$NEXUS_GATE_MEMORY"
   elif [ "${avail_kib:-0}" -lt $(( 8 * 1024 * 1024 )) ]; then cap=6g
-  else cap=8g; fi
+  else cap="$default_memory"; fi
   export NEXUS_MEMORY="$cap"
   echo "memory=$cap available=$(( ${avail_kib:-0} / 1024 / 1024 ))GiB" > "$run/memory"
   limit="${NEXUS_GATE_STEP_TIMEOUT:-3600}"
@@ -229,7 +230,7 @@ if [ "${NEXUS_GATE_STAGE:-}" = turn ]; then
     fi
     while [ "$1" != -- ]; do envs+=("$1"); shift; done; shift
     local t0=$SECONDS rc=0 peak="target/gate-peaks/${tag##*-}-$name.peak"
-    rm -f "$peak"
+    rm -f "$peak" "$peak.swap"
     env "${envs[@]}" "DX_DOCKER_ARGS=--name $tag-$name -e NEXUS_DX_PEAK=/work/$peak ${GATE_DX_EXTRA:-}" \
       timeout --kill-after=30 "$limit" "$@" > "$run/$name.log" 2>&1 || rc=$?
     if [ "$rc" -ne 0 ] && [ $(( SECONDS - t0 )) -ge "$limit" ]; then
@@ -239,6 +240,7 @@ if [ "${NEXUS_GATE_STAGE:-}" = turn ]; then
     fi
     printf '%s\t%s\t%s\n' "$name" "$rc" "$(( SECONDS - t0 ))" >> "$steps"
     [ -f "$peak" ] && cp "$peak" "$run/$name.peak"
+    [ -f "$peak.swap" ] && cp "$peak.swap" "$run/$name.swap.peak"
     return $rc
   }
   harness() { # <step name> <runs for each of two and three devices>
