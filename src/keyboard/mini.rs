@@ -66,6 +66,18 @@ fn mini_ctrl_key(mini: &ui::MiniPlayer, key: Key) {
     settle_mini(mini);
 }
 
+fn mini_repeat_key(mini: &ui::MiniPlayer, text: impl Into<slint::SharedString>) {
+    mini.window().dispatch_event(WindowEvent::KeyPressRepeated { text: text.into() });
+    settle_mini(mini);
+}
+
+fn mini_ctrl_repeat_key(mini: &ui::MiniPlayer, key: Key) {
+    mini.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Control.into() });
+    mini_repeat_key(mini, key);
+    mini.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Control.into() });
+    settle_mini(mini);
+}
+
 /// The Mini player button is present, clickable and clear of every neighbour in PlayerBar at
 /// 820x560 (minimum width), 943x600 (old threshold) and 1143x746, with Connect and Volume shown.
 #[test]
@@ -240,6 +252,67 @@ fn mini_player_shortcuts_work_on_open_without_stealing_main_window_typing() {
     assert_eq!(app.get_search_text().as_str(), "a b");
     assert_eq!(shown.plays.get(), 0);
     assert_eq!(toggles.get(), 3);
+
+    let _ = mini.hide();
+}
+
+/// HELD-KEY: repeated key events for Space, Ctrl+Right and Ctrl+Left in MiniPlayer do nothing,
+/// while fresh presses still fire toggle, next and previous.
+#[test]
+fn mini_player_ignores_repeated_shortcut_keys_and_keeps_fresh_presses() {
+    let _loop = crate::controller::test_loop::take();
+    let mini = ui::MiniPlayer::new().unwrap();
+    let (toggles, nexts, prevs) = (Rc::new(Cell::new(0_u32)), Rc::new(Cell::new(0_u32)), Rc::new(Cell::new(0_u32)));
+    let c = toggles.clone();
+    mini.on_toggle(move || c.set(c.get() + 1));
+    let c = nexts.clone();
+    mini.on_next(move || c.set(c.get() + 1));
+    let c = prevs.clone();
+    mini.on_previous(move || c.set(c.get() + 1));
+    mini.set_has_track(true);
+    mini.set_song("Hour One".into());
+    mini.set_artist("Slow Signal".into());
+    mini.window().set_size(slint::LogicalSize::new(380.0, 124.0));
+    mini.show().unwrap();
+    settle_mini(&mini);
+
+    // Repeated key events alone must do nothing.
+    mini_repeat_key(&mini, " ");
+    mini_ctrl_repeat_key(&mini, Key::RightArrow);
+    mini_ctrl_repeat_key(&mini, Key::LeftArrow);
+    assert_eq!(
+        (toggles.get(), nexts.get(), prevs.get()),
+        (0, 0, 0),
+        "repeated shortcut keys in MiniPlayer must do nothing",
+    );
+
+    // A held key (fresh press followed by repeats and release) fires once.
+    mini.window().dispatch_event(WindowEvent::KeyPressed { text: " ".into() });
+    mini.window().dispatch_event(WindowEvent::KeyPressRepeated { text: " ".into() });
+    mini.window().dispatch_event(WindowEvent::KeyPressRepeated { text: " ".into() });
+    mini.window().dispatch_event(WindowEvent::KeyReleased { text: " ".into() });
+    settle_mini(&mini);
+    assert_eq!(toggles.get(), 1, "held Space in MiniPlayer must toggle once");
+
+    for (key, count, label) in [
+        (Key::RightArrow, &nexts, "Ctrl+Right"),
+        (Key::LeftArrow, &prevs, "Ctrl+Left"),
+    ] {
+        mini.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Control.into() });
+        mini.window().dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+        mini.window().dispatch_event(WindowEvent::KeyPressRepeated { text: key.into() });
+        mini.window().dispatch_event(WindowEvent::KeyPressRepeated { text: key.into() });
+        mini.window().dispatch_event(WindowEvent::KeyReleased { text: key.into() });
+        mini.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Control.into() });
+        settle_mini(&mini);
+        assert_eq!(count.get(), 1, "held {label} in MiniPlayer must fire once");
+    }
+
+    // Fresh presses after release still work.
+    mini_key(&mini, " ");
+    mini_ctrl_key(&mini, Key::RightArrow);
+    mini_ctrl_key(&mini, Key::LeftArrow);
+    assert_eq!((toggles.get(), nexts.get(), prevs.get()), (2, 2, 2));
 
     let _ = mini.hide();
 }
