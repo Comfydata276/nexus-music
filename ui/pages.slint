@@ -877,6 +877,11 @@ component OutsideColumn inherits Rectangle {
             open := TouchArea {
                 mouse-cursor: pointer;
                 clicked => { View.card-activated(parent.item); }
+                pointer-event(event) => {
+                    if parent.item.id != "" && event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
+                        View.card-menu(parent.item, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                    }
+                }
             }
             Cover {
                 x: 6px;
