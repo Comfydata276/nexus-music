@@ -2692,4 +2692,97 @@ mod flow_tests {
         drop(ctl);
         let _ = std::fs::remove_dir_all(&folder);
     }
+
+    /// WIN-MENUS item 5: song, multi-select, queue, album, artist and playlist menus follow the
+    /// ruled Spotify-like order and separator groups.
+    #[test]
+    fn action_menus_follow_the_ruled_order_and_groups() {
+        let _loop = crate::controller::test_loop::take();
+        let folder = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-menu-order")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&folder));
+        let song = |id: &str, title: &str| Song {
+            id: id.into(),
+            title: title.into(),
+            artist: "Pine".into(),
+            artist_id: "art1".into(),
+            album: "Rain".into(),
+            album_id: "alb1".into(),
+            size: 700,
+            duration: 240,
+            ..Default::default()
+        };
+        let s1 = song("song:recording:one", "One");
+        let s2 = song("song:recording:two", "Two");
+        let shape = || -> Vec<String> {
+            ctl.ui
+                .global::<ui::Menu>()
+                .get_entries()
+                .iter()
+                .map(|entry| if entry.separator { "---".to_string() } else { entry.id.to_string() })
+                .collect()
+        };
+
+        // Single song on a playlist.
+        ctl.song_menu(s1.clone(), Some(("pl1".into(), (s1.id.clone(), 0))), None, 0., 0.);
+        assert_eq!(
+            shape(),
+            ["add-to", "star", "add-queue", "download", "---", "radio", "go-artist", "go-album", "details", "---", "remove-playlist"],
+        );
+        assert!(ctl.ui.global::<ui::Menu>().get_entries().row_data(0).unwrap().submenu);
+
+        // Single song in the queue.
+        {
+            let mut pb = ctl.playback.borrow_mut();
+            pb.queue = vec![s1.clone(), s2.clone()];
+            pb.order = vec![0, 1];
+            pb.cursor = 0;
+        }
+        ctl.open_queue_menu(0, 0., 0.);
+        assert_eq!(
+            shape(),
+            ["add-to", "star", "add-queue", "download", "---", "radio", "go-artist", "go-album", "details", "---", "remove-queue"],
+        );
+
+        // Multi-select songs on a playlist.
+        ctl.songs_menu(
+            vec![s1.clone(), s2.clone()],
+            Some(("pl1".into(), vec![(s1.id.clone(), 0), (s2.id.clone(), 1)])),
+            0.,
+            0.,
+        );
+        assert_eq!(shape(), ["add-to", "star-all", "add-queue", "download", "---", "remove-playlist"]);
+
+        // Album, artist, and playlist card menus.
+        ctl.open_card_menu(
+            &ui::Card { kind: ui::CardKind::Album, id: "alb1".into(), title: "Rain".into(), ..Default::default() },
+            0.,
+            0.,
+        );
+        assert_eq!(shape(), ["play", "add-to", "add-queue", "download"]);
+
+        ctl.open_card_menu(
+            &ui::Card { kind: ui::CardKind::Artist, id: "art1".into(), title: "Pine".into(), ..Default::default() },
+            0.,
+            0.,
+        );
+        assert_eq!(shape(), ["play", "add-queue"]);
+
+        ctl.open_card_menu(
+            &ui::Card { kind: ui::CardKind::Playlist, id: "pl1".into(), title: "Road".into(), ..Default::default() },
+            0.,
+            0.,
+        );
+        assert_eq!(shape(), ["play", "add-queue", "download", "---", "pin", "export", "rename", "delete"]);
+
+        ctl.open_card_menu(
+            &ui::Card { kind: ui::CardKind::Playlist, id: "flow:1".into(), title: "Flow".into(), ..Default::default() },
+            0.,
+            0.,
+        );
+        assert_eq!(shape(), ["play", "add-queue", "download", "---", "pin", "export"]);
+
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 }
