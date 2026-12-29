@@ -3409,7 +3409,12 @@ impl Controller {
             if had_song {
                 self.reset_lyrics_scroll();
             }
-            lyrics.set_status("Play a song to see its lyrics".into());
+            let status = if self.link_steering() && self.ui.global::<ui::Player>().get_has_track() {
+                "Looking for lyrics…"
+            } else {
+                "Play a song to see its lyrics"
+            };
+            lyrics.set_status(status.into());
             lyrics.set_note("".into());
             return;
         };
