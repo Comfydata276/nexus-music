@@ -869,7 +869,7 @@ impl Controller {
     }
 
     fn open_asked(self: &Rc<Self>, asked: &beyond::Asked) {
-        let here = self.asking.known.borrow().mark(&asked.what) == Mark::Here;
+        let here = self.asking.known.borrow().row(asked.row).is_some_and(|row| row.state == State::Here);
         if here && !self.playable(&asked.what) { self.library_wanted_for_missing(); }
         if let Some(route) = self.page_asked(asked) {
             self.opened_for(&route, &asked.what);
