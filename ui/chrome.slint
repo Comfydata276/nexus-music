@@ -2046,6 +2046,10 @@ export component PlayerBar inherits Rectangle {
     height: 84px;
 
     property <length> side: max(220px, self.width * 0.28);
+    // All six right-hand buttons plus the 60 px minimum volume slider need 264 px. Keeping the
+    // right column at least 264 px leaves the Mini player button reachable down to 820 px wide
+    // while keeping the left track column (`side`) and all widths >= 943 px unchanged.
+    property <length> right-side: max(264px, self.side);
     property <float> progress: Player.duration > 0 ? Player.position / Player.duration : 0;
 
     // What's playing.
@@ -2297,7 +2301,7 @@ export component PlayerBar inherits Rectangle {
         property <bool> can-toggle: self.can-transport;
         opacity: self.held || (Linked.stale && !Linked.awaiting-full) ? 0.5 : 1;
         x: 8px + root.side;
-        width: root.width - 2 * root.side - 20px;
+        width: root.width - root.side - root.right-side - 20px;
 
         VerticalLayout {
             alignment: center;
@@ -2457,7 +2461,7 @@ export component PlayerBar inherits Rectangle {
                 }
 
                 seek := Slider {
-                    width: clamp(root.width - 2 * root.side - 140px, 120px, 640px);
+                    width: clamp(root.width - root.side - root.right-side - 140px, 120px, 640px);
                     value: root.progress;
                     show-value: Linked.song-shown || seek.dragging;
                     enabled: !Linked.partial && Player.has-track && Player.duration > 0 && !Linked.stale && !transport.held;
@@ -2482,8 +2486,8 @@ export component PlayerBar inherits Rectangle {
 
     // Lyrics, queue and volume.
     Rectangle {
-        x: root.width - root.side - 12px;
-        width: root.side;
+        x: root.width - root.right-side - 12px;
+        width: root.right-side;
 
         HorizontalLayout {
             alignment: end;
@@ -2520,7 +2524,7 @@ export component PlayerBar inherits Rectangle {
                 }
             }
 
-            if root.side >= 264px: VerticalLayout {
+            VerticalLayout {
                 alignment: center;
                 IconButton {
                     keyboard: true;
@@ -2584,7 +2588,7 @@ export component PlayerBar inherits Rectangle {
             if Linked.can-set-volume: VerticalLayout {
                 alignment: center;
                 Slider {
-                    width: clamp(root.side - (Linked.has-connect ? 252px : 218px), 60px, 110px);
+                    width: clamp(root.right-side - (Linked.has-connect ? 252px : 218px), 60px, 110px);
                     value: Linked.slider-target >= 0 ? Linked.slider-target : Player.muted ? 0 : Player.volume;
                     enabled: !transport.held;
                     label: "Volume";
