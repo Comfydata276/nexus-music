@@ -2783,4 +2783,63 @@ mod flow_tests {
         drop(ctl);
         let _ = std::fs::remove_dir_all(&folder);
     }
+
+    /// WIN-MENUS item 4: Go to artist is always one row ("Go to artist"); direct for one
+    /// performer, submenu for several performers, and absent when no artist id is known.
+    #[test]
+    fn go_to_artist_is_direct_for_one_performer_and_submenu_for_several() {
+        let _loop = crate::controller::test_loop::take();
+        let folder = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-go-artist-sub")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&folder));
+        let credit = |id: &str, name: &str| crate::subsonic::Credit { id: id.into(), name: name.into() };
+        let artist_rows = || -> Vec<(String, String, bool)> {
+            ctl.ui
+                .global::<ui::Menu>()
+                .get_entries()
+                .iter()
+                .filter(|entry| entry.id.starts_with("go-artist"))
+                .map(|entry| (entry.id.to_string(), entry.label.to_string(), entry.submenu))
+                .collect()
+        };
+
+        // No artist id: no Go to artist row.
+        let none = Song { id: "s0".into(), title: "Drift".into(), ..Default::default() };
+        ctl.open_song_menu(none, 0., 0.);
+        assert!(artist_rows().is_empty());
+
+        // Single performer: one direct row (submenu == false), clicking opens their page.
+        let one = Song {
+            id: "s1".into(),
+            title: "Leaves".into(),
+            artist: "Birch".into(),
+            artists: vec![credit("birch", "Birch")],
+            ..Default::default()
+        };
+        ctl.open_song_menu(one, 0., 0.);
+        assert_eq!(artist_rows(), [("go-artist".into(), "Go to artist".into(), false)]);
+        ctl.menu_activated("go-artist");
+        assert_eq!(ctl.current_route(), Some(Route::Artist("birch".into())));
+
+        // Multiple performers: still ONE "Go to artist" row, marked as a submenu; activating it
+        // keeps the menu open rather than jumping straight to the first artist, and choosing one
+        // of the performers navigates to that performer.
+        let many = Song {
+            id: "s2".into(),
+            title: "Shade".into(),
+            artist: "Birch, Acacia & Cedar".into(),
+            artists: vec![credit("birch", "Birch"), credit("acacia", "Acacia"), credit("cedar", "Cedar")],
+            ..Default::default()
+        };
+        ctl.open_song_menu(many, 0., 0.);
+        assert_eq!(artist_rows(), [("go-artist".into(), "Go to artist".into(), true)]);
+        ctl.menu_activated("go-artist");
+        assert!(ctl.ui.global::<ui::Menu>().get_open(), "opening the artist submenu must keep the menu open");
+        assert_eq!(ctl.current_route(), Some(Route::Artist("birch".into())), "opening the submenu must not navigate");
+        ctl.menu_activated("go-artist:acacia");
+        assert_eq!(ctl.current_route(), Some(Route::Artist("acacia".into())));
+
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 }
