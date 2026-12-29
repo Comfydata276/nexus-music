@@ -598,15 +598,27 @@ export component MainWindow inherits Window {
                 Menu.move(-1);
                 return accept;
             }
+            if !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta {
+                if event.text == Key.RightArrow && Menu.cursor >= 0 && Menu.cursor-submenu {
+                    if !event.repeat { Menu.open-sub-from-keys(); }
+                    return accept;
+                }
+                if event.text == Key.LeftArrow && Menu.sub-open {
+                    if !event.repeat { Menu.close-sub(); }
+                    return accept;
+                }
+            }
             // (Space too once the keyboard is on an entry; before that it is the player's.)
-            if event.text == Key.Return || (event.text == " " && Menu.cursor >= 0) {
-                Menu.accept();
+            if event.text == Key.Return || (event.text == " " && (Menu.cursor >= 0 || Menu.sub-cursor >= 0)) {
+                if !event.repeat { Menu.accept(); }
                 return accept;
             }
             // Escape puts the menu away before a field or a panel behind it sees the key, and
             // no other key but the player's own reaches them (C102 fix round 1).
             if event.text == Key.Escape {
-                if !event.repeat { Menu.dismissed(); }
+                if !event.repeat {
+                    if Menu.sub-open { Menu.close-sub(); } else { Menu.dismissed(); }
+                }
                 return accept;
             }
             if !App.key-past-menu(event.text, event.modifiers.control, event.modifiers.alt) {

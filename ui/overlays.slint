@@ -11,19 +11,30 @@ component MenuRow inherits Rectangle {
     in property <MenuEntry> entry;
     // The keyboard is on this entry.
     in property <bool> focused;
-    callback activated;
+    // This row's submenu is open beside the parent menu.
+    in property <bool> active;
+    callback activated(row-y: length);
+    callback entered(row-y: length);
+    callback exited();
 
     height: 38px;
     border-radius: 4px;
-    background: touch.has-hover || self.focused ? Theme.press : transparent;
+    background: touch.has-hover || self.focused || self.active ? Theme.press : transparent;
 
     accessible-role: button;
     accessible-label: self.entry.label;
-    accessible-action-default => { root.activated(); }
+    accessible-action-default => { root.activated(root.absolute-position.y); }
 
     touch := TouchArea {
         mouse-cursor: pointer;
-        clicked => { root.activated(); }
+        clicked => { root.activated(root.absolute-position.y); }
+        changed has-hover => {
+            if self.has-hover {
+                root.entered(root.absolute-position.y);
+            } else {
+                root.exited();
+            }
+        }
     }
 
     HorizontalLayout {
@@ -36,7 +47,7 @@ component MenuRow inherits Rectangle {
             Icon {
                 source: root.entry.icon;
                 size: 16px;
-                tint: root.entry.danger ? Theme.danger : touch.has-hover || root.focused ? Theme.text : Theme.muted;
+                tint: root.entry.danger ? Theme.danger : touch.has-hover || root.focused || root.active ? Theme.text : Theme.muted;
             }
         }
 
@@ -54,7 +65,7 @@ component MenuRow inherits Rectangle {
             Icon {
                 source: Icons.play-fill;
                 size: 10px;
-                tint: touch.has-hover || root.focused ? Theme.text : Theme.muted;
+                tint: touch.has-hover || root.focused || root.active ? Theme.text : Theme.muted;
             }
         }
     }
@@ -63,11 +74,21 @@ component MenuRow inherits Rectangle {
 export component MenuOverlay inherits Rectangle {
     property <int> separators: 0;
     property <length> panel-height: min(panel-content.preferred-height, self.height - 16px);
+    property <bool> sub-hovered: false;
+    property <bool> owner-hovered: false;
     // A new set of entries starts with the keyboard on none of them, at the top.
     property <[MenuEntry]> shown: Menu.entries;
     changed shown => {
         Menu.cursor = -1;
         flick.content-y = 0;
+    }
+    property <bool> sub-up: Menu.sub-open;
+    changed sub-up => {
+        if !self.sub-up {
+            root.sub-hovered = false;
+            root.owner-hovered = false;
+            close-sub.running = false;
+        }
     }
     // Keep the entry the keyboard is on in view when the menu is taller than the window.
     property <length> cursor-y: Menu.cursor-y;
@@ -76,6 +97,18 @@ export component MenuOverlay inherits Rectangle {
             flick.content-y = -(self.cursor-y - 4px);
         } else if -flick.content-y + flick.height < self.cursor-y + 42px {
             flick.content-y = flick.height - self.cursor-y - 42px;
+        }
+    }
+
+    // Short grace while the pointer crosses from a parent row into its submenu panel.
+    close-sub := Timer {
+        interval: 220ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            if !root.sub-hovered && !root.owner-hovered && Menu.sub-cursor < 0 {
+                Menu.close-sub();
+            }
         }
     }
 
@@ -93,7 +126,7 @@ export component MenuOverlay inherits Rectangle {
         }
     }
 
-    Rectangle {
+    parent-panel := Rectangle {
         x: clamp(Menu.x, 8px, max(8px, root.width - self.width - 8px));
         y: clamp(Menu.y, 8px, max(8px, root.height - self.height - 8px));
         // As wide as its longest entry needs, within reason.
@@ -151,10 +184,117 @@ export component MenuOverlay inherits Rectangle {
                 if !entry.separator: MenuRow {
                     entry: entry;
                     focused: index == Menu.cursor;
-                    activated => { Menu.activated(entry.id); }
+                    active: Menu.sub-open && Menu.sub-owner == entry.id;
+                    activated(row-y) => {
+                        close-sub.running = false;
+                        if entry.submenu {
+                            Menu.open-sub(entry.id, row-y, false);
+                        } else {
+                            Menu.activated(entry.id);
+                        }
+                    }
+                    entered(row-y) => {
+                        close-sub.running = false;
+                        if entry.submenu {
+                            root.owner-hovered = true;
+                            Menu.open-sub(entry.id, row-y, false);
+                        } else {
+                            root.owner-hovered = false;
+                            if Menu.sub-open {
+                                Menu.close-sub();
+                            }
+                        }
+                    }
+                    exited => {
+                        if entry.submenu && Menu.sub-owner == entry.id {
+                            root.owner-hovered = false;
+                            close-sub.running = true;
+                        }
+                    }
                 }
             }
         }
+        }
+    }
+
+    if Menu.sub-open: sub-panel := Rectangle {
+        property <length> anchor-y: Menu.sub-row-y >= 0px ? Menu.sub-row-y : parent-panel.y + Menu.cursor-y + flick.content-y;
+        property <length> sub-height: min(sub-content.preferred-height, root.height - 16px);
+        property <string> owner: Menu.sub-owner;
+        changed owner => { sub-flick.content-y = 0; }
+        property <length> sub-cursor-y: Menu.sub-cursor-y;
+        changed sub-cursor-y => {
+            if -sub-flick.content-y > self.sub-cursor-y - 4px {
+                sub-flick.content-y = -(self.sub-cursor-y - 4px);
+            } else if -sub-flick.content-y + sub-flick.height < self.sub-cursor-y + 42px {
+                sub-flick.content-y = sub-flick.height - self.sub-cursor-y - 42px;
+            }
+        }
+
+        width: clamp(sub-content.preferred-width, 192px, 320px);
+        height: self.sub-height;
+        x: Menu.place-sub-x(parent-panel.x, parent-panel.width, self.width, root.width);
+        y: Menu.place-sub-y(self.anchor-y, self.height, root.height);
+        border-radius: 8px;
+        background: Theme.overlay;
+        border-width: 1px;
+        border-color: Theme.line;
+        drop-shadow-blur: 24px;
+        drop-shadow-offset-y: 8px;
+        drop-shadow-color: #000000a0;
+        clip: true;
+
+        TouchArea {
+            scroll-event => { return accept; }
+            changed has-hover => {
+                if self.has-hover {
+                    root.sub-hovered = true;
+                    close-sub.running = false;
+                } else {
+                    root.sub-hovered = false;
+                    close-sub.running = true;
+                }
+            }
+        }
+
+        sub-flick := Flickable {
+            width: parent.width;
+            height: parent.height;
+            content-width: self.width;
+            content-height: sub-content.preferred-height;
+
+            sub-content := VerticalLayout {
+                width: sub-flick.width;
+                padding: 4px;
+                alignment: start;
+
+                for entry[index] in Menu.sub-entries: VerticalLayout {
+                    if entry.separator: Rectangle {
+                        height: 9px;
+                        Rectangle {
+                            x: 8px;
+                            y: 4px;
+                            width: parent.width - 16px;
+                            height: 1px;
+                            background: Theme.line;
+                        }
+                    }
+
+                    if !entry.separator: MenuRow {
+                        entry: entry;
+                        focused: index == Menu.sub-cursor;
+                        activated => { Menu.activated(entry.id); }
+                        entered => {
+                            root.sub-hovered = true;
+                            close-sub.running = false;
+                        }
+                        exited => {
+                            root.sub-hovered = false;
+                            close-sub.running = true;
+                        }
+                    }
+                }
+            }
         }
     }
 }
