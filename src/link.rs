@@ -6286,6 +6286,81 @@ mod tests {
         ctl.release_test_window();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// LYRICS-LATERS L2: while following the phone on Repeat One, the same song wrapping from near
+    /// its end back to its start bumps `Lyrics.top_rev` so untimed lyrics return to the top;
+    /// ordinary backward seeks and wraps without Repeat One do not.
+    #[test]
+    fn l2_remote_repeat_one_wrap_resets_untimed_lyrics_to_top() {
+        use crate::subsonic::{Client, fake};
+        use nexus_core::{link::{message::At, view::View}, nexus::{client::LineId, line::PlaceId}};
+
+        let events = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(config::temp_for(std::path::Path::new("nexus-lyrics-l2-repeat")));
+        let ctl = Controller::test_window(config::Paths::in_dir(&dir));
+        let address = fake::server(move |path, _, stream| {
+            if !path.contains("getLyricsBySongId") {
+                return fake::ok(stream, "");
+            }
+            fake::ok(stream, r#""lyricsList":{"structuredLyrics":[{"synced":false,"line":[{"value":"Untimed line 1"},{"value":"Untimed line 2"}]}]}"#)
+        });
+        ctl.set_test_client(Client::new(&address, "walker", "made-up"));
+
+        let remote_view = |position: f64, repeat: u8, playing: bool, generation: u64| RemoteView {
+            peer: LivePeer {
+                line: LineId { account_generation: 1, line_generation: 1 },
+                device: DeviceId::new(2).unwrap(),
+                place: PlaceId::from_bytes([2; 16]),
+            },
+            against: Against { at: At { generation, minute: 0 }, queue_number: 1 },
+            can_set_volume: true, stale: false, confirmed_playing: playing, pending: false,
+            player: View {
+                full: Full {
+                    position,
+                    repeat,
+                    now: Some(Entry { id: "phone-u".into(), title: "Untimed".into(), artist: "Wren".into(), duration: 200, ..Entry::default() }),
+                    ..Full::default()
+                },
+                playing, heard_ms: 0,
+            },
+        };
+
+        let page = ctl.ui.global::<ui::Lyrics>();
+        ctl.navigate(crate::controller::Route::Lyrics);
+        ctl.set_link_steering(true);
+        ctl.show_link_rest(Some(remote_view(195.0, 2, true, 1)), None, SummaryOverFull::Not, None, RemotePlayerFacts::default(), 0, true, false);
+        events.rest(&ctl);
+        assert!(!page.get_timed());
+        let rev = page.get_top_rev();
+
+        // Guard 1: seeking backward to the middle while Repeat One is on does not reset scroll.
+        ctl.show_link_rest(Some(remote_view(40.0, 2, true, 2)), None, SummaryOverFull::Not, None, RemotePlayerFacts::default(), 0, true, true);
+        assert_eq!(page.get_top_rev(), rev, "backward seek to middle must not bump top_rev");
+
+        // Guard 2: seeking backward from the middle to near 0 s while Repeat One is on does not reset scroll.
+        ctl.show_link_rest(Some(remote_view(120.0, 2, true, 3)), None, SummaryOverFull::Not, None, RemotePlayerFacts::default(), 0, true, true);
+        ctl.show_link_rest(Some(remote_view(0.5, 2, true, 4)), None, SummaryOverFull::Not, None, RemotePlayerFacts::default(), 0, true, true);
+        assert_eq!(page.get_top_rev(), rev, "seek from middle to start must not bump top_rev");
+
+        // Guard 3: jumping from near end to start without Repeat One does not reset scroll.
+        ctl.show_link_rest(Some(remote_view(198.0, 0, true, 5)), None, SummaryOverFull::Not, None, RemotePlayerFacts::default(), 0, true, true);
+        ctl.show_link_rest(Some(remote_view(0.5, 0, true, 6)), None, SummaryOverFull::Not, None, RemotePlayerFacts::default(), 0, true, true);
+        assert_eq!(page.get_top_rev(), rev, "jump without Repeat One must not bump top_rev");
+
+        // L2: Repeat One wrap from near end (198 s) back to start (0.5 s) bumps top_rev once.
+        ctl.show_link_rest(Some(remote_view(198.0, 2, true, 7)), None, SummaryOverFull::Not, None, RemotePlayerFacts::default(), 0, true, true);
+        assert_eq!(page.get_top_rev(), rev);
+        ctl.show_link_rest(Some(remote_view(0.5, 2, true, 8)), None, SummaryOverFull::Not, None, RemotePlayerFacts::default(), 0, true, true);
+        let wrapped = page.get_top_rev();
+        assert!(wrapped > rev, "Repeat One wrap on followed phone must bump top_rev for untimed lyrics");
+
+        // Guard 4: next tick advancing forward from 0.5 s to 0.75 s does not double-bump.
+        ctl.show_link_rest(Some(remote_view(0.5, 2, true, 8)), None, SummaryOverFull::Not, None, RemotePlayerFacts::default(), 250, true, true);
+        assert_eq!(page.get_top_rev(), wrapped, "tick after wrap must not double-bump top_rev");
+
+        ctl.release_test_window();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// One-host mode's side of the player (design D2, 4.1 to 4.8; slice W20): what the player
