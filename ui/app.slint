@@ -606,7 +606,7 @@ export component MainWindow inherits Window {
             // Escape puts the menu away before a field or a panel behind it sees the key, and
             // no other key but the player's own reaches them (C102 fix round 1).
             if event.text == Key.Escape {
-                Menu.dismissed();
+                if !event.repeat { Menu.dismissed(); }
                 return accept;
             }
             if !App.key-past-menu(event.text, event.modifiers.control, event.modifiers.alt) {
@@ -634,7 +634,7 @@ export component MainWindow inherits Window {
         }
         key-pressed(event) => {
             if root.asked {
-                if event.text == Key.Escape && App.show-sign-in && !root.over { App.form-escape += 1; }
+                if event.text == Key.Escape && !event.repeat && App.show-sign-in && !root.over { App.form-escape += 1; }
                 return reject;
             }
             // A menu is up: the keys are its until it is put away, all but Escape and the
@@ -643,21 +643,25 @@ export component MainWindow inherits Window {
                 return accept;
             }
             if Linked.open && event.text == Key.Escape {
-                Linked.open = false;
-                // One-host mode: a row of Connect may have had the keyboard; take it back.
-                if Linked.one-host {
-                    root.take-keys();
+                if !event.repeat {
+                    Linked.open = false;
+                    // One-host mode: a row of Connect may have had the keyboard; take it back.
+                    if Linked.one-host {
+                        root.take-keys();
+                    }
                 }
                 return accept;
             }
             if root.jam-open && !Linked.open && !Menu.open && event.text == Key.Escape {
-                // One step at a time out of the Jams of before.
-                if Jam.past != 0 {
-                    Jam.past-back();
-                } else {
-                    Jam.open = false;
-                    // (As by its X.)
-                    if root.guest-panel && Guest.stage == 1 { Guest.leave(); }
+                if !event.repeat {
+                    // One step at a time out of the Jams of before.
+                    if Jam.past != 0 {
+                        Jam.past-back();
+                    } else {
+                        Jam.open = false;
+                        // (As by its X.)
+                        if root.guest-panel && Guest.stage == 1 { Guest.leave(); }
+                    }
                 }
                 return accept;
             }
@@ -718,16 +722,18 @@ export component MainWindow inherits Window {
                 return accept;
             }
             if (event.modifiers.control && event.text == "r") || event.text == Key.F5 {
-                App.refresh();
+                if !event.repeat { App.refresh(); }
                 return accept;
             }
             if event.text == Key.Escape {
-                if Menu.open {
-                    Menu.dismissed();
-                } else if View.selection-count > 0 {
-                    View.clear-selection();
-                } else {
-                    self.focus();
+                if !event.repeat {
+                    if Menu.open {
+                        Menu.dismissed();
+                    } else if View.selection-count > 0 {
+                        View.clear-selection();
+                    } else {
+                        self.focus();
+                    }
                 }
                 return accept;
             }
