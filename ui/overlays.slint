@@ -74,7 +74,10 @@ component MenuRow inherits Rectangle {
 export component MenuOverlay inherits Rectangle {
     property <int> separators: 0;
     property <length> panel-height: min(panel-content.preferred-height, self.height - 16px);
-    property <bool> sub-hovered: false;
+    // Which submenu row the pointer is over: >= 0 for a row index, -2 for the submenu panel's
+    // own background/padding, -1 for outside the submenu. Tracking the slot instead of a bool
+    // ensures an out-of-order exited after a wheel scroll cannot clear a newer row's hover.
+    property <int> sub-hover-slot: -1;
     property <bool> owner-hovered: false;
     // A new set of entries starts with the keyboard on none of them, at the top.
     property <[MenuEntry]> shown: Menu.entries;
@@ -85,9 +88,9 @@ export component MenuOverlay inherits Rectangle {
     property <bool> sub-up: Menu.sub-open;
     changed sub-up => {
         if !self.sub-up {
-            root.sub-hovered = false;
+            root.sub-hover-slot = -1;
             root.owner-hovered = false;
-            close-sub.running = false;
+            close-sub.stop();
         }
     }
     // Keep the entry the keyboard is on in view when the menu is taller than the window.
@@ -105,8 +108,8 @@ export component MenuOverlay inherits Rectangle {
         interval: 220ms;
         running: false;
         triggered => {
-            self.running = false;
-            if !root.sub-hovered && !root.owner-hovered && Menu.sub-cursor < 0 {
+            self.stop();
+            if root.sub-hover-slot == -1 && !root.owner-hovered && Menu.sub-cursor < 0 {
                 Menu.close-sub();
             }
         }
@@ -221,7 +224,10 @@ export component MenuOverlay inherits Rectangle {
         property <length> anchor-y: Menu.sub-row-y >= 0px ? Menu.sub-row-y : parent-panel.y + Menu.cursor-y + flick.content-y;
         property <length> sub-height: min(sub-content.preferred-height, root.height - 16px);
         property <string> owner: Menu.sub-owner;
-        changed owner => { sub-flick.content-y = 0; }
+        changed owner => {
+            sub-flick.content-y = 0;
+            root.sub-hover-slot = -1;
+        }
         property <length> sub-cursor-y: Menu.sub-cursor-y;
         changed sub-cursor-y => {
             if -sub-flick.content-y > self.sub-cursor-y - 4px {
@@ -248,11 +254,12 @@ export component MenuOverlay inherits Rectangle {
             scroll-event => { return accept; }
             changed has-hover => {
                 if self.has-hover {
-                    root.sub-hovered = true;
-                    close-sub.running = false;
-                } else {
-                    root.sub-hovered = false;
-                    close-sub.running = true;
+                    root.sub-hover-slot = -2;
+                    close-sub.stop();
+                } else if root.sub-hover-slot == -2 {
+                    root.sub-hover-slot = -1;
+                    close-sub.stop();
+                    close-sub.start();
                 }
             }
         }
@@ -285,12 +292,15 @@ export component MenuOverlay inherits Rectangle {
                         focused: index == Menu.sub-cursor;
                         activated => { Menu.activated(entry.id); }
                         entered => {
-                            root.sub-hovered = true;
-                            close-sub.running = false;
+                            root.sub-hover-slot = index;
+                            close-sub.stop();
                         }
                         exited => {
-                            root.sub-hovered = false;
-                            close-sub.running = true;
+                            if root.sub-hover-slot == index {
+                                root.sub-hover-slot = -1;
+                                close-sub.stop();
+                                close-sub.start();
+                            }
                         }
                     }
                 }
