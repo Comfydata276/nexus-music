@@ -166,13 +166,22 @@ impl Asks {
     /// Writes down what somebody asked for, before Aurral is told of any of it.
     async fn written(&self, person: &Person, ask: account::RequestId, what: Vec<What>) -> Result<(usize, Option<Kept>), Refusal> {
         let (account, device) = (person.account, person.device);
-        let (count, first, new, too_many) = self.write(move |tx, now| {
+        let (count, first, new, too_many, all_skipped) = self.write(move |tx, now| {
             let written = rows::write(tx, account, device, ask, &what, now)?;
             let first = written.first.map(|row| rows::one(tx, row)).transpose()?.flatten();
-            Ok(((written.count, first, written.new, written.too_many), written.new))
+            let all_skipped = written.skipped > 0 && written.skipped == what.len();
+            Ok(((written.count, first, written.new, written.too_many, all_skipped), written.new))
         }).await?;
         if new { self.shared.wake(); }
-        if count == 0 { return Err(if too_many { Refusal::TooManyOpen } else { Refusal::Busy }); }
+        if count == 0 {
+            return Err(if too_many {
+                Refusal::TooManyOpen
+            } else if all_skipped {
+                Refusal::NotNow
+            } else {
+                Refusal::Busy
+            });
+        }
         Ok((count, first))
     }
 
@@ -184,7 +193,7 @@ impl Asks {
 
     /// Asks for it again: the same row, told to Aurral once more.
     async fn again(&self, row: Kept) -> Result<Kept, Refusal> {
-        if !row.shown().may_try_again { return Err(Refusal::NotNow); }
+        if !row.may_try_again() { return Err(Refusal::NotNow); }
         self.shared.start_anew(row.row);
         let again = self.write(move |tx, now| {
             let (own, all) = rows::open_count(tx, row.account)?;

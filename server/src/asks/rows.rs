@@ -99,6 +99,10 @@ impl Kept {
     /// Whether a file may be held for it.
     pub(super) fn may_wait(&self) -> bool { self.under_way() || self.state.missing() }
 
+    /// Whether this row may be asked for again (`Call::Again`, `Ask`, `AskMany`): core's single
+    /// [`Row::retryable`] rule.
+    pub(super) fn may_try_again(&self) -> bool { self.shown().retryable() }
+
     /// As its owner is shown it.
     pub(super) fn shown(&self) -> Row {
         let (song, album) = match &self.what {
@@ -148,11 +152,14 @@ pub(super) struct Written {
     pub new: bool,
     /// Something was left out, as so many of this person's are on their way already.
     pub too_many: bool,
+    /// Left out because its existing failed row cannot be tried again.
+    pub skipped: usize,
 }
 
 /// Writes down what a person asked for, as far as there is room. The same press again gives the
-/// same rows, and what the person has open already is that row and not a second one. So is what
-/// failed before: it is asked for again.
+/// same rows, and what the person has open already is that row and not a second one. What failed
+/// for a retryable reason is asked for again; what cannot be tried again ([`Kept::may_try_again`])
+/// is left untouched and counted in `skipped`.
 pub(super) fn write(tx: &Transaction<'_>, account: u64, device: DeviceId, ask: RequestId, what: &[What], now: u64) -> Result<Written> {
     let there = many(tx, "WHERE account = ?1 AND (open = 1 OR state IN ('failed', 'part')) ORDER BY open DESC, id", [sql(account)?])?;
     let open = there.iter().filter(|row| row.state.open()).count();
@@ -160,20 +167,24 @@ pub(super) fn write(tx: &Transaction<'_>, account: u64, device: DeviceId, ask: R
     let mut own = OPEN_PER_PERSON.saturating_sub(open);
     let mut room = own.min(OPEN_MAX.saturating_sub(total as usize));
     let mut known = Known::default();
-    for row in there { known.add(row.row, row.what, row.state); }
+    for row in there {
+        let retryable = row.may_try_again();
+        known.add(row.row, row.what, row.state, retryable);
+    }
     let (device, ask, millis, now) = (sql(device.get())?, ask.get().to_be_bytes(), now, sql(now)?);
     let mut find = tx.prepare("SELECT id FROM requests WHERE account = ?1 AND device = ?2 AND ask = ?3 AND item = ?4")?;
     let mut add = tx.prepare(
         "INSERT INTO requests (account, device, ask, item, what, asked_ms, state, open, total, changed_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?6)")?;
-    let mut written = Written { count: 0, first: None, new: false, too_many: false };
+    let mut written = Written { count: 0, first: None, new: false, too_many: false, skipped: 0 };
     for (item, what) in what.iter().enumerate() {
         let before = find.query_row(params![sql(account)?, device, ask, item as i64], |row| unsigned(row, 0)).optional()?
-            .and_then(NonZeroU64::new).map(|row| (RowId(row), State::Asked)).or_else(|| known.row(what));
+            .and_then(NonZeroU64::new).map(|row| (RowId(row), State::Asked, true)).or_else(|| known.row(what));
         let row = match before {
-            Some((row, state)) if state.open() => row,
+            Some((row, state, _)) if state.open() => row,
+            Some((_, _, false)) => { written.skipped += 1; continue; }
             // The rest may still be there from before.
             Some(_) if room == 0 => { written.too_many |= own == 0; continue; }
-            Some((row, state)) => {
+            Some((row, state, true)) => {
                 if again(tx, row, state, millis)? {
                     (room, own) = (room - 1, own - 1);
                     written.new = true;
@@ -188,7 +199,7 @@ pub(super) fn write(tx: &Transaction<'_>, account: u64, device: DeviceId, ask: R
                 (room, own) = (room - 1, own - 1);
                 written.new = true;
                 let row = NonZeroU64::new(tx.last_insert_rowid() as u64).map(RowId).ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-                known.add(row, what.clone(), State::Asked);
+                known.add(row, what.clone(), State::Asked, false);
                 row
             }
         };
@@ -202,7 +213,7 @@ pub(super) fn write(tx: &Transaction<'_>, account: u64, device: DeviceId, ask: R
 /// each with each.
 #[derive(Default)]
 struct Known {
-    rows: Vec<(RowId, What, State)>,
+    rows: Vec<(RowId, What, State, bool)>,
     ids: HashMap<Mbid, Vec<usize>>,
     names: HashMap<(String, String), Vec<usize>>,
 }
@@ -214,17 +225,19 @@ impl Known {
 
     fn names(what: &What) -> (String, String) { (what.title().to_lowercase(), what.artist().to_lowercase()) }
 
-    fn add(&mut self, row: RowId, what: What, state: State) {
+    fn add(&mut self, row: RowId, what: What, state: State, retryable: bool) {
         let at = self.rows.len();
         if let Some(id) = Self::id(&what) { self.ids.entry(id.clone()).or_default().push(at); }
         self.names.entry(Self::names(&what)).or_default().push(at);
-        self.rows.push((row, what, state));
+        self.rows.push((row, what, state, retryable));
     }
 
-    fn row(&self, what: &What) -> Option<(RowId, State)> {
+    fn row(&self, what: &What) -> Option<(RowId, State, bool)> {
         let by_id = Self::id(what).and_then(|id| self.ids.get(id));
         let by_name = self.names.get(&Self::names(what));
-        by_id.into_iter().chain(by_name).flatten().map(|at| &self.rows[*at]).find(|(_, known, _)| known.same(what)).map(|(row, _, state)| (*row, *state))
+        by_id.into_iter().chain(by_name).flatten().map(|at| &self.rows[*at])
+            .find(|(_, known, _, _)| known.same(what))
+            .map(|(row, _, state, retryable)| (*row, *state, *retryable))
     }
 }
 
