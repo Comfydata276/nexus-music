@@ -2522,3 +2522,71 @@ fn a_broken_download_marked_unreachable_keeps_its_try_number_with_its_next_time(
     rig.told();
     assert_eq!(retry_for(&rig, "Isobar"), Some(json!({"number": 1, "of": 3, "next_ms": at2 + MINUTE})));
 }
+
+#[test]
+fn refused_rows_cannot_be_reopened_by_ask_or_ask_many_while_retryable_ones_still_are() {
+    let mut rig = Rig::new("server-refused-rows");
+    let row_of = |rig: &Rig, title: &str| {
+        rig.mine(1).into_iter().find(|row| row.what.title() == title).unwrap()
+    };
+
+    // 1. NotAllowed (403) and Unclear (422) rows cannot be asked again.
+    rig.world().refuse.push(("/api/library/downloads/track", 403, "{\"error\":\"Forbidden\"}"));
+    let isobar = rig.ask(1, song("Isobar"));
+    rig.told();
+    assert_eq!((row_of(&rig, "Isobar").state, row_of(&rig, "Isobar").why), (State::Failed, Some(Why::NotAllowed)));
+
+    rig.world().refuse.push(("/api/library/downloads/track", 422, "{\"error\":\"Which one?\"}"));
+    let marsh = rig.ask(1, song("Marsh Bell"));
+    rig.told();
+    assert_eq!((row_of(&rig, "Marsh Bell").state, row_of(&rig, "Marsh Bell").why), (State::Failed, Some(Why::Unclear)));
+
+    // 2. A NotFound row CAN still be asked again.
+    let low = rig.ask(1, song("Low Water"));
+    rig.told();
+    rig.world().set("Low Water", "failed");
+    rig.look();
+    assert_eq!((row_of(&rig, "Low Water").state, row_of(&rig, "Low Water").why), (State::Failed, Some(Why::NotFound)));
+
+    // Single Ask on NotAllowed or Unclear is refused with NotNow and leaves the row untouched.
+    rig.world().calls.clear();
+    let ask_id = |n: u64| account::RequestId::new(n).unwrap();
+    assert_eq!(rig.call(1, Call::Ask { request_id: ask_id(101), what: song("Isobar") }), Answer::Refused { reason: Refusal::NotNow });
+    assert_eq!(rig.call(1, Call::Ask { request_id: ask_id(102), what: song("Marsh Bell") }), Answer::Refused { reason: Refusal::NotNow });
+    rig.told();
+    assert!(rig.world().calls.is_empty());
+    assert_eq!((row_of(&rig, "Isobar").row, row_of(&rig, "Isobar").state, row_of(&rig, "Isobar").why), (isobar.row, State::Failed, Some(Why::NotAllowed)));
+    assert_eq!((row_of(&rig, "Marsh Bell").row, row_of(&rig, "Marsh Bell").state, row_of(&rig, "Marsh Bell").why), (marsh.row, State::Failed, Some(Why::Unclear)));
+
+    // All-skipped AskMany is refused with NotNow and leaves every row untouched.
+    assert_eq!(
+        rig.call(1, Call::AskMany { request_id: ask_id(103), what: vec![song("Isobar"), song("Marsh Bell")] }),
+        Answer::Refused { reason: Refusal::NotNow },
+    );
+    rig.told();
+    assert!(rig.world().calls.is_empty());
+
+    // Mixed AskMany skips non-retryable rows and counts only the rows really taken (retryable + new).
+    assert_eq!(
+        rig.call(1, Call::AskMany {
+            request_id: ask_id(104),
+            what: vec![song("Isobar"), song("Marsh Bell"), song("Low Water"), song("Salt Air")],
+        }),
+        Answer::Taken { count: 2 },
+    );
+    assert_eq!((row_of(&rig, "Isobar").state, row_of(&rig, "Isobar").why), (State::Failed, Some(Why::NotAllowed)));
+    assert_eq!((row_of(&rig, "Marsh Bell").state, row_of(&rig, "Marsh Bell").why), (State::Failed, Some(Why::Unclear)));
+    let low_reopened = row_of(&rig, "Low Water");
+    assert_eq!((low_reopened.row, low_reopened.state, low_reopened.why), (low.row, State::Asked, None), "retryable failed row reopened as the same row");
+    assert_eq!((row_of(&rig, "Salt Air").state, row_of(&rig, "Salt Air").why), (State::Asked, None));
+
+    // Guard: single Ask on a retryable Failed/NotFound row still reopens the same row.
+    rig.told();
+    rig.world().set("Salt Air", "failed");
+    rig.look();
+    let salt_before = row_of(&rig, "Salt Air");
+    assert_eq!((salt_before.state, salt_before.why), (State::Failed, Some(Why::NotFound)));
+    let salt_again = rig.ask(1, song("Salt Air"));
+    assert_eq!(salt_again.row, salt_before.row, "asked for again it is the same row");
+    assert_eq!((salt_again.state, salt_again.why), (State::Asked, None));
+}
