@@ -2371,7 +2371,9 @@ impl Controller {
                 self.submit(crate::offline::Pending::Played { id, at }, |_, _| {});
             }
         }
-        self.follow_lyrics(position);
+        if !self.link_steering() {
+            self.follow_lyrics(position);
+        }
         #[cfg(windows)]
         self.media_position(position);
     }
@@ -3377,9 +3379,19 @@ impl Controller {
 
     // ---- lyrics --------------------------------------------------------------------------------
 
-    fn reset_lyrics_scroll(&self) {
+    pub(crate) fn reset_lyrics_scroll(&self) {
         let lyrics = self.ui.global::<ui::Lyrics>();
         lyrics.set_top_rev(lyrics.get_top_rev().wrapping_add(1));
+    }
+
+    /// The song whose lyrics belong on screen: the followed host's song while following,
+    /// else this PC's own playing song.
+    fn lyrics_song_id(&self) -> Option<String> {
+        if self.link_steering() {
+            self.link_host_song()
+        } else {
+            self.playback.borrow().current().map(|song| song.id.clone()).filter(|id| !id.is_empty())
+        }
     }
 
     pub fn load_lyrics(self: &Rc<Self>) {
@@ -3390,7 +3402,7 @@ impl Controller {
     /// Then what stands there stays until there is an answer.
     fn look_up_lyrics(self: &Rc<Self>, again: u32) {
         let lyrics = self.ui.global::<ui::Lyrics>();
-        let Some(song) = self.playback.borrow().current().cloned() else {
+        let Some(song_id) = self.lyrics_song_id() else {
             let had_song = !self.lyrics.borrow().song_id.is_empty();
             *self.lyrics.borrow_mut() = LyricsState::default();
             lyrics.set_lines(ModelRc::default());
@@ -3403,18 +3415,18 @@ impl Controller {
         };
         let same_song = {
             let state = self.lyrics.borrow();
-            if state.song_id == song.id && !state.unasked {
+            if state.song_id == song_id && !state.unasked {
                 return;
             }
-            state.song_id == song.id
+            state.song_id == song_id
         };
-        *self.lyrics.borrow_mut() = LyricsState { song_id: song.id.clone(), again, ..Default::default() };
-        if !same_song && self.ui.global::<ui::Player>().get_track_id().as_str() != song.id {
+        *self.lyrics.borrow_mut() = LyricsState { song_id: song_id.clone(), again, ..Default::default() };
+        if !same_song && self.ui.global::<ui::Player>().get_track_id().as_str() != song_id {
             self.reset_lyrics_scroll();
         }
         // What's kept from the last time the server was asked shows at once.
         let dir = self.lyrics_dir();
-        let had = dir.as_ref().and_then(|dir| crate::lyrics::kept(dir, &song.id)).map(|kept| kept.lyrics);
+        let had = dir.as_ref().and_then(|dir| crate::lyrics::kept(dir, &song_id)).map(|kept| kept.lyrics);
         match &had {
             Some(kept) => self.show_lyrics(kept.clone()),
             None if again > 0 => {}
@@ -3425,11 +3437,11 @@ impl Controller {
             }
         }
         // The server is asked all the same: for a first look, or in case they've changed.
-        let id = song.id.clone();
+        let id = song_id.clone();
         self.request(
             move |client| crate::lyrics::ask(client, dir.as_deref(), &id),
             move |ctl, result| {
-                if ctl.lyrics.borrow().song_id != song.id {
+                if ctl.lyrics.borrow().song_id != song_id {
                     return;
                 }
                 match result {
@@ -3601,6 +3613,10 @@ impl Controller {
         lyrics.set_active(-1);
         lyrics.set_lines(ModelRc::new(VecModel::from(rows)));
         lyrics.set_status("".into());
+        let position = f64::from(self.ui.global::<ui::Player>().get_position());
+        if timed && position > 0.0 {
+            self.follow_lyrics(position);
+        }
     }
 
     /// `heading`: what is known (`NO_LYRICS`, `NO_LYRICS_HERE`). `note`: why there are none.
