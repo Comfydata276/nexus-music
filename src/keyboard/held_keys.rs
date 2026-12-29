@@ -69,6 +69,7 @@ fn main_window_guarded_shortcuts_ignore_repeats_and_keep_fresh_presses() {
     let player = ui.global::<ui::Player>();
     let view = ui.global::<ui::View>();
     let linked = ui.global::<ui::Linked>();
+    let jam = ui.global::<ui::Jam>();
     let menu = ui.global::<ui::Menu>();
 
     let nexts = Rc::new(Cell::new(0_u32));
@@ -77,6 +78,9 @@ fn main_window_guarded_shortcuts_ignore_repeats_and_keep_fresh_presses() {
     let connect_opened = Rc::new(Cell::new(0_u32));
     let navs = Rc::new(RefCell::new(Vec::<String>::new()));
     let backs = Rc::new(Cell::new(0_u32));
+    let refreshes = Rc::new(Cell::new(0_u32));
+    let menu_dismisses = Rc::new(Cell::new(0_u32));
+    let clears = Rc::new(Cell::new(0_u32));
     let queue_activates = Rc::new(Cell::new(0_u32));
     let page_activates = Rc::new(Cell::new(0_u32));
     let track_menus = Rc::new(Cell::new(0_u32));
@@ -93,6 +97,18 @@ fn main_window_guarded_shortcuts_ignore_repeats_and_keep_fresh_presses() {
     app.on_navigate(move |route| v.borrow_mut().push(route.to_string()));
     let c = backs.clone();
     app.on_go_back(move || c.set(c.get() + 1));
+    let c = refreshes.clone();
+    app.on_refresh(move || c.set(c.get() + 1));
+    let c = menu_dismisses.clone();
+    let weak = ui.as_weak();
+    menu.on_dismissed(move || {
+        c.set(c.get() + 1);
+        if let Some(ui) = weak.upgrade() {
+            ui.global::<ui::Menu>().set_open(false);
+        }
+    });
+    let c = clears.clone();
+    view.on_clear_selection(move || c.set(c.get() + 1));
     let c = queue_activates.clone();
     player.on_queue_activated(move |_| c.set(c.get() + 1));
     let c = page_activates.clone();
@@ -254,6 +270,59 @@ fn main_window_guarded_shortcuts_ignore_repeats_and_keep_fresh_presses() {
         (shown.plays.get(), nexts.get(), prevs.get()),
         (before.0 + 2, before.1 + 2, before.2 + 2),
     );
+
+    // 9. F5 and Ctrl+R (refresh).
+    menu.set_open(false);
+    ui.invoke_keys_to_window();
+    shown.settle();
+    repeat_only(&shown, &[], Key::F5);
+    repeat_only(&shown, &[Key::Control], "r");
+    assert_eq!(refreshes.get(), 0, "repeated F5 and Ctrl+R must do nothing");
+    hold(&shown, &[], Key::F5);
+    assert_eq!(refreshes.get(), 1, "held F5 must refresh once");
+    hold(&shown, &[Key::Control], "r");
+    assert_eq!(refreshes.get(), 2, "held Ctrl+R must refresh once");
+    press_only(&shown, &[], Key::F5);
+    press_only(&shown, &[Key::Control], "r");
+    assert_eq!(refreshes.get(), 4);
+
+    // 10. Escape in both capture-key-pressed (menu) and key-pressed (Connect, Jam, selection):
+    // a held Escape closes one thing, never cascading through the layers behind it.
+    menu.set_open(true);
+    linked.set_open(true);
+    jam.set_offered(true);
+    jam.set_open(true);
+    view.set_selection_count(2);
+    ui.invoke_keys_to_window();
+    shown.settle();
+
+    repeat_only(&shown, &[], Key::Escape);
+    assert!(
+        menu.get_open() && menu_dismisses.get() == 0 && linked.get_open() && jam.get_open() && clears.get() == 0,
+        "repeated Escape over an open menu must do nothing",
+    );
+
+    hold(&shown, &[], Key::Escape);
+    assert!(!menu.get_open() && menu_dismisses.get() == 1, "held Escape must close the menu once");
+    assert!(linked.get_open() && jam.get_open() && clears.get() == 0, "repeats after closing menu must not close Connect, Jam or selection");
+
+    repeat_only(&shown, &[], Key::Escape);
+    assert!(linked.get_open() && jam.get_open() && clears.get() == 0, "repeated Escape on Connect must do nothing");
+
+    hold(&shown, &[], Key::Escape);
+    assert!(!linked.get_open(), "held Escape must close Connect once");
+    assert!(jam.get_open() && clears.get() == 0, "repeats after closing Connect must not close Jam or selection");
+
+    hold(&shown, &[], Key::Escape);
+    assert!(!jam.get_open(), "held Escape must close Jam once");
+    assert_eq!(clears.get(), 0, "repeats after closing Jam must not clear selection");
+
+    repeat_only(&shown, &[], Key::Escape);
+    assert_eq!(clears.get(), 0, "repeated Escape on selection must do nothing");
+    hold(&shown, &[], Key::Escape);
+    assert_eq!(clears.get(), 1, "held Escape must clear selection once");
+    press_only(&shown, &[], Key::Escape);
+    assert_eq!(clears.get(), 2, "fresh Escape press must work again");
 }
 
 /// Guard: shortcuts meant to repeat (arrows in a list, Left/Right seek, Ctrl+Up volume, and Delete
