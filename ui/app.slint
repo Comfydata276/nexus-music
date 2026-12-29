@@ -140,15 +140,15 @@ export component MiniPlayer inherits Window {
     keys := FocusScope {
         key-pressed(event) => {
             if event.text == " " {
-                root.toggle();
+                if !event.repeat { root.toggle(); }
                 return accept;
             }
             if event.modifiers.control && event.text == Key.RightArrow {
-                root.next();
+                if !event.repeat { root.next(); }
                 return accept;
             }
             if event.modifiers.control && event.text == Key.LeftArrow {
-                root.previous();
+                if !event.repeat { root.previous(); }
                 return accept;
             }
             return reject;
