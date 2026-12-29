@@ -235,6 +235,12 @@ impl Lists {
         self.reads.get(key)?.read_at_ms.map(|read| now_ms.saturating_sub(read))
     }
 
+    /// Whether the server's list of playlists has been answered in this turn.
+    /// Kept pages shown before the server answers never set this (BA14).
+    pub fn sidebar_read(&self) -> bool {
+        self.reads.get(SIDEBAR).is_some_and(|reads| reads.taken > 0)
+    }
+
     /// Whether the last ask for `key` failed and there is nothing of it to show yet: say so
     /// (for the playlists, [`PLAYLISTS_NOT_READ`]) and not that it is empty. It is tried again by
     /// itself, so this holds until an answer is taken. While offline the app has its own words,
@@ -825,6 +831,16 @@ impl Copies {
         self.slots().get(&(owner.to_string(), key.to_string())).map_or(0, |slot| slot.newest)
     }
 
+    /// Snapshots the newest copy numbers for every list of `owner` whose key starts with `prefix`
+    /// before an off-thread read of those kept pages begins, for [`Copies::read_fits`].
+    pub fn reading_prefix(&self, owner: &str, prefix: &str) -> HashMap<String, u64> {
+        self.slots()
+            .iter()
+            .filter(|((of, key), _)| of == owner && key.starts_with(prefix))
+            .map(|((_, key), slot)| (key.clone(), slot.newest))
+            .collect()
+    }
+
     /// Whether a copy read from the disk, begun at `seen`, may be taken (kept in memory and
     /// drawn): nothing handed over or dropped since, every copy handed over already on the disk,
     /// and the list not retired. Else the disk may hold an older copy than the newest known.
@@ -952,6 +968,43 @@ pub fn retired_playlists<S: AsRef<str>>(before: &[S], now: &[S]) -> Vec<String> 
 /// bar is to follow it (B4).
 pub fn listing_differs(listed: Option<(&str, usize)>, read: (&str, usize)) -> bool {
     listed.is_some_and(|listed| listed != read)
+}
+
+/// A kept playlist page from disk, as the side bar considers it before the server's list is read.
+#[derive(Debug, Clone)]
+pub struct KeptPlaylist {
+    pub playlist: crate::model::Playlist,
+    /// How many songs the kept page itself holds.
+    pub songs: usize,
+    /// How old the file on disk is, in milliseconds (smaller is newer).
+    pub age_ms: u64,
+}
+
+/// Builds the side bar's preliminary list of playlists from kept pages on disk until the server's
+/// list is read (BA14): skips invalid entries and linking records, keeps the newest file per
+/// playlist id, sets `song_count` from the kept page's songs, clears `songs`, and orders by id.
+pub fn kept_sidebar_playlists(kept: Vec<KeptPlaylist>) -> Vec<crate::model::Playlist> {
+    let mut by_id: HashMap<String, (u64, crate::model::Playlist)> = HashMap::new();
+    for entry in kept {
+        let mut playlist = entry.playlist;
+        if playlist.id.is_empty() || playlist.name.is_empty() || !crate::playlists::page_may_be_kept(&playlist.comment) {
+            continue;
+        }
+        playlist.song_count = u32::try_from(entry.songs).unwrap_or(u32::MAX);
+        playlist.songs.clear();
+        match by_id.entry(playlist.id.clone()) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert((entry.age_ms, playlist));
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) if entry.age_ms < slot.get().0 => {
+                slot.insert((entry.age_ms, playlist));
+            }
+            _ => {}
+        }
+    }
+    let mut out: Vec<crate::model::Playlist> = by_id.into_values().map(|(_, playlist)| playlist).collect();
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
 }
 
 #[cfg(test)]
