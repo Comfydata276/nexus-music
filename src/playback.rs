@@ -3620,7 +3620,7 @@ impl Controller {
         }
     }
 
-    fn follow_lyrics(&self, position: f64) {
+    pub(crate) fn follow_lyrics(&self, position: f64) {
         let mut state = self.lyrics.borrow_mut();
         if state.times.is_empty() {
             return;
