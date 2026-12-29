@@ -1310,3 +1310,98 @@ fn lyrics_scroll_resets_to_top_on_song_change_and_stays_on_same_song() {
     ctl.release_test_window();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// LYRICS-LATERS L1: reopening Lyrics (or mounting LyricsPage mid-song) when timed lyrics are
+/// already loaded and `Lyrics.active` is already set must scroll the active line into view,
+/// without breaking Item 8's top-of-page reset on a song change.
+#[test]
+fn l1_reopening_lyrics_mid_song_scrolls_active_line_into_view() {
+    use slint::private_unstable_api::re_exports::{ComplexText, ItemRc, SimpleText, WindowInner};
+    use slint::{ComponentHandle, ModelRc, VecModel};
+    use std::time::{Duration, Instant};
+
+    fn line_y(win: &ui::MainWindow, wanted: &str) -> Option<f32> {
+        fn visit(item: &ItemRc, wanted: &str) -> Option<f32> {
+            let text = item.downcast::<ComplexText>().map(|t| t.as_pin_ref().text().to_string())
+                .or_else(|| item.downcast::<SimpleText>().map(|t| t.as_pin_ref().text().to_string()));
+            if text.as_deref() == Some(wanted) {
+                return Some(item.map_to_window(item.geometry().origin).y);
+            }
+            let mut child = item.first_child();
+            while let Some(at) = child {
+                if let Some(y) = visit(&at, wanted) {
+                    return Some(y);
+                }
+                child = at.next_sibling();
+            }
+            None
+        }
+        visit(&WindowInner::from_pub(win.window()).window_item_rc()?, wanted)
+    }
+
+    let _loop = test_loop::take();
+    let win = ui::MainWindow::new().unwrap();
+    win.window().set_size(slint::LogicalSize::new(1143.0, 746.0));
+    win.show().unwrap();
+    let app = win.global::<ui::App>();
+    app.set_signed_in(true);
+
+    let rows: Vec<ui::LyricLine> = (0..30)
+        .map(|i| ui::LyricLine { text: format!("Lyric line {i}").into(), time: i as f32 * 5.0 })
+        .collect();
+    let lyrics = win.global::<ui::Lyrics>();
+    lyrics.set_lines(ModelRc::new(VecModel::from(rows)));
+    lyrics.set_timed(true);
+    lyrics.set_active(20);
+
+    let pump_until_in_view = |wanted: &str| -> f32 {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut last = -1.0_f32;
+        while Instant::now() < deadline {
+            slint::platform::update_timers_and_animations();
+            let _ = win.window().take_snapshot().unwrap();
+            if let Some(y) = line_y(&win, wanted) {
+                last = y;
+                if (0.0..680.0).contains(&y) {
+                    return y;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        last
+    };
+
+    // 1. Open Lyrics while line 20 is already active (born active, as on a second opening):
+    // layout overflows the window, and the page must scroll line 20 into view.
+    app.set_page(ui::Page::Lyrics);
+    let _ = win.window().take_snapshot().unwrap();
+    let span = line_y(&win, "Lyric line 29").unwrap() - line_y(&win, "Lyric line 0").unwrap();
+    assert!(span > 746.0, "lyrics list must overflow the 746 px window (span={span})");
+    let y = pump_until_in_view("Lyric line 20");
+    assert!((0.0..680.0).contains(&y), "reopened Lyrics mid-song must scroll active line 20 into view (y={y})");
+
+    // 2. Item 8 guard: song change bumps top_rev and resets active to -1 -> back at the top.
+    lyrics.set_active(-1);
+    lyrics.set_top_rev(lyrics.get_top_rev().wrapping_add(1));
+    for _ in 0..4 {
+        slint::platform::update_timers_and_animations();
+        let _ = win.window().take_snapshot().unwrap();
+    }
+    let top_y = line_y(&win, "Lyric line 0").unwrap();
+    let low_y = line_y(&win, "Lyric line 20").unwrap();
+    assert!((0.0..200.0).contains(&top_y), "song change must return line 0 to top (y={top_y})");
+    assert!(low_y > 700.0, "song change must move line 20 back below view (y={low_y})");
+
+    // 3. Reopen Lyrics a second time for the same song (Home -> Lyrics with active 20): scrolls back into view.
+    app.set_page(ui::Page::Home);
+    for _ in 0..2 {
+        slint::platform::update_timers_and_animations();
+        let _ = win.window().take_snapshot().unwrap();
+    }
+    lyrics.set_active(20);
+    app.set_page(ui::Page::Lyrics);
+    let y2 = pump_until_in_view("Lyric line 20");
+    assert!((0.0..680.0).contains(&y2), "second reopen of Lyrics mid-song must scroll active line 20 into view (y={y2})");
+
+    win.hide().unwrap();
+}
