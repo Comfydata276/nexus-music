@@ -2051,10 +2051,18 @@ export component LyricsPage inherits Rectangle {
         }
     }
 
-    if Lyrics.lines.length > 0: Rectangle {
+    if Lyrics.lines.length > 0: body := Rectangle {
         property <int> top-rev: Lyrics.top-rev;
         changed top-rev => {
             scroll.content-y = 0px;
+        }
+        // Let rows exist before `changed follow` runs, so reopening Lyrics or Now Playing
+        // mid-song scrolls to the already-active line (O10 L1).
+        property <bool> ready;
+        Timer {
+            interval: 50ms;
+            running: !body.ready;
+            triggered => { body.ready = true; }
         }
 
         scroll := ScrollView {
@@ -2079,10 +2087,11 @@ export component LyricsPage inherits Rectangle {
 
                 for line[index] in Lyrics.lines: Rectangle {
                     property <bool> active: Lyrics.timed && index == Lyrics.active;
+                    property <bool> follow: body.ready && self.active;
                     property <bool> past: Lyrics.timed && index < Lyrics.active;
                     height: label.preferred-height;
-                    changed active => {
-                        if self.active {
+                    changed follow => {
+                        if self.follow {
                             anchor.ensure-visible(ScrollBehavior.smooth);
                         }
                     }
