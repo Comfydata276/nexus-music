@@ -62,13 +62,54 @@ impl Target {
     }
 }
 
+const MENU_EDGE: f32 = 8.0;
+const SUBMENU_OVERLAP: f32 = 2.0;
+const MENU_PAD: f32 = 4.0;
+
+/// Places a submenu horizontally beside its parent panel: right of the parent when it fits inside
+/// `win_w`, flipped to the left when it does not, and always clamped inside the window margins.
+pub(crate) fn place_submenu_x(parent_x: f32, parent_w: f32, sub_w: f32, win_w: f32) -> f32 {
+    let right = parent_x + parent_w - SUBMENU_OVERLAP;
+    let left = parent_x - sub_w + SUBMENU_OVERLAP;
+    let max_x = (win_w - sub_w - MENU_EDGE).max(MENU_EDGE);
+    if right + sub_w <= win_w - MENU_EDGE {
+        right.clamp(MENU_EDGE, max_x)
+    } else if left >= MENU_EDGE {
+        left.clamp(MENU_EDGE, max_x)
+    } else {
+        let room_right = win_w - MENU_EDGE - right;
+        let room_left = (parent_x + SUBMENU_OVERLAP) - MENU_EDGE;
+        (if room_right >= room_left { right } else { left }).clamp(MENU_EDGE, max_x)
+    }
+}
+
+/// Places a submenu vertically aligned with its parent row (`row_y`), shifting up when it would
+/// pass the bottom of `win_h` and always staying inside the window margins.
+pub(crate) fn place_submenu_y(row_y: f32, sub_h: f32, win_h: f32) -> f32 {
+    let max_y = (win_h - sub_h - MENU_EDGE).max(MENU_EDGE);
+    (row_y - MENU_PAD).clamp(MENU_EDGE, max_y)
+}
+
+#[cfg(test)]
+pub(crate) fn place_submenu(
+    parent_x: f32,
+    parent_w: f32,
+    row_y: f32,
+    sub_w: f32,
+    sub_h: f32,
+    win_w: f32,
+    win_h: f32,
+) -> (f32, f32) {
+    (
+        place_submenu_x(parent_x, parent_w, sub_w, win_w),
+        place_submenu_y(row_y, sub_h, win_h),
+    )
+}
+
 #[derive(Default)]
 pub struct MenuState {
     target: Target,
     december: bool,
-    /// The top-level entries, to return to from the playlist picker.
-    root: Vec<ui::MenuEntry>,
-    title: String,
 }
 
 pub enum PromptAction {
@@ -150,13 +191,15 @@ impl Controller {
         self.link_queue_menu(false);
         let menu = self.ui.global::<ui::Menu>();
         menu.set_title(title.into());
-        menu.set_entries(ModelRc::new(VecModel::from(entries.clone())));
+        menu.set_entries(ModelRc::new(VecModel::from(entries)));
         menu.set_x(x);
         menu.set_y(y);
         // A menu opens with no entry under the keyboard, whatever the last one left.
         menu.set_cursor(-1);
+        menu.set_cursor_submenu(false);
+        self.close_submenu();
         menu.set_open(true);
-        *self.menu.borrow_mut() = MenuState { target, root: entries, title: title.to_string(), december: false };
+        *self.menu.borrow_mut() = MenuState { target, december: false };
     }
 
     /// The offline chip's menu, with the phone's words: with Offline mode on, turn it off or
@@ -185,7 +228,70 @@ impl Controller {
     }
 
     pub(crate) fn close_menu(&self) {
+        self.close_submenu();
         self.ui.global::<ui::Menu>().set_open(false);
+    }
+
+    pub(crate) fn close_submenu(&self) {
+        let menu = self.ui.global::<ui::Menu>();
+        menu.set_sub_open(false);
+        menu.set_sub_owner("".into());
+        menu.set_sub_row_y(-1.0);
+        menu.set_sub_entries(ModelRc::default());
+        menu.set_sub_cursor(-1);
+        menu.set_sub_cursor_y(0.0);
+    }
+
+    pub(crate) fn open_submenu(&self, id: &str, row_y: f32, keyboard: bool) {
+        let Some(entries) = self.submenu_entries(id) else {
+            self.close_submenu();
+            return;
+        };
+        let menu = self.ui.global::<ui::Menu>();
+        menu.set_sub_owner(id.into());
+        menu.set_sub_row_y(row_y);
+        menu.set_sub_entries(ModelRc::new(VecModel::from(entries.clone())));
+        if keyboard {
+            if let Some(first) = entries.iter().position(|entry| !entry.separator) {
+                let above: f32 = entries[..first].iter().map(|entry| if entry.separator { 9.0 } else { 38.0 }).sum();
+                menu.set_sub_cursor(first as i32);
+                menu.set_sub_cursor_y(4.0 + above);
+            } else {
+                menu.set_sub_cursor(-1);
+                menu.set_sub_cursor_y(0.0);
+            }
+        } else {
+            menu.set_sub_cursor(-1);
+            menu.set_sub_cursor_y(0.0);
+        }
+        menu.set_sub_open(true);
+    }
+
+    fn open_submenu_from_keys(&self) {
+        let menu = self.ui.global::<ui::Menu>();
+        let chosen = usize::try_from(menu.get_cursor()).ok().and_then(|at| menu.get_entries().row_data(at));
+        if let Some(entry) = chosen.filter(|entry| entry.submenu && !entry.separator) {
+            self.open_submenu(&entry.id, -1.0, true);
+        }
+    }
+
+    fn accept_menu(self: &Rc<Self>) {
+        let menu = self.ui.global::<ui::Menu>();
+        if menu.get_sub_open() && menu.get_sub_cursor() >= 0 {
+            let chosen = usize::try_from(menu.get_sub_cursor()).ok().and_then(|at| menu.get_sub_entries().row_data(at));
+            if let Some(entry) = chosen.filter(|entry| !entry.separator) {
+                self.menu_activated(&entry.id);
+            }
+            return;
+        }
+        let chosen = usize::try_from(menu.get_cursor()).ok().and_then(|at| menu.get_entries().row_data(at));
+        if let Some(entry) = chosen.filter(|entry| !entry.separator) {
+            if entry.submenu {
+                self.open_submenu(&entry.id, -1.0, true);
+            } else {
+                self.menu_activated(&entry.id);
+            }
+        }
     }
 
     /// The playlist `id` is gone from the server: a prompt or menu open on it ends, asking
@@ -281,6 +387,27 @@ impl Controller {
     /// An arrow key in a menu: moves to the next entry that way, round the ends.
     fn move_menu_cursor(&self, delta: i32) {
         let menu = self.ui.global::<ui::Menu>();
+        if menu.get_sub_open() && menu.get_sub_cursor() >= 0 {
+            let entries: Vec<ui::MenuEntry> = menu.get_sub_entries().iter().collect();
+            let count = entries.len() as i32;
+            if !entries.iter().any(|entry| !entry.separator) {
+                return;
+            }
+            let mut at = menu.get_sub_cursor();
+            loop {
+                at = (at + delta.signum()).rem_euclid(count);
+                if !entries[at as usize].separator {
+                    break;
+                }
+            }
+            let above: f32 = entries[..at as usize].iter().map(|entry| if entry.separator { 9.0 } else { 38.0 }).sum();
+            menu.set_sub_cursor(at);
+            menu.set_sub_cursor_y(4.0 + above);
+            return;
+        }
+        if menu.get_sub_open() {
+            self.close_submenu();
+        }
         let entries: Vec<ui::MenuEntry> = menu.get_entries().iter().collect();
         let count = entries.len() as i32;
         if !entries.iter().any(|entry| !entry.separator) {
@@ -296,6 +423,7 @@ impl Controller {
         }
         let above: f32 = entries[..at as usize].iter().map(|entry| if entry.separator { 9.0 } else { 38.0 }).sum();
         menu.set_cursor(at);
+        menu.set_cursor_submenu(entries[at as usize].submenu);
         menu.set_cursor_y(4.0 + if menu.get_title().is_empty() { 0.0 } else { 34.0 } + above);
     }
 
@@ -651,35 +779,6 @@ impl Controller {
             }
             _ => None,
         }
-    }
-
-    fn show_artist_picker(&self) {
-        let Some(entries) = self.submenu_entries("go-artist") else { return };
-        let icons = self.ui.global::<ui::Icons>();
-        let mut list = vec![self.entry("back", "Back", icons.get_chevron_left()), self.separator()];
-        list.extend(entries);
-        let menu = self.ui.global::<ui::Menu>();
-        menu.set_title("Go to artist".into());
-        menu.set_entries(ModelRc::new(VecModel::from(list)));
-    }
-
-    fn show_playlist_picker(&self) {
-        let icons = self.ui.global::<ui::Icons>();
-        let mut entries = vec![
-            self.entry("back", "Back", icons.get_chevron_left()),
-            self.entry("pl-new", "New playlist", icons.get_plus()),
-        ];
-        let playlists = self.playlists.borrow();
-        let open = || playlists.iter().filter(|playlist| !nexus_core::playlists::read_only(&playlist.id));
-        if open().next().is_some() {
-            entries.push(self.separator());
-        }
-        for playlist in open() {
-            entries.push(self.entry(&format!("pl:{}", playlist.id), &playlist.name, icons.get_list_music()));
-        }
-        let menu = self.ui.global::<ui::Menu>();
-        menu.set_title("Add to playlist".into());
-        menu.set_entries(ModelRc::new(VecModel::from(entries)));
     }
 
     /// Fetches the songs a menu target stands for, then continues on the UI thread.
@@ -1098,15 +1197,8 @@ impl Controller {
                 );
             }
             rule if rule.starts_with("rule") => return self.rule_chosen(rule),
-            "add-to" => return self.show_playlist_picker(),
-            "go-artist" if self.submenu_entries("go-artist").is_some() => return self.show_artist_picker(),
-            "back" => {
-                let state = self.menu.borrow();
-                let menu = self.ui.global::<ui::Menu>();
-                menu.set_title(state.title.as_str().into());
-                menu.set_entries(ModelRc::new(VecModel::from(state.root.clone())));
-                return;
-            }
+            "add-to" => return self.open_submenu("add-to", -1.0, true),
+            "go-artist" if self.submenu_entries("go-artist").is_some() => return self.open_submenu("go-artist", -1.0, true),
             _ => {}
         }
         self.close_menu();
@@ -1315,7 +1407,6 @@ impl Controller {
 
     /// Something was chosen from a rule mix's menu.
     fn rule_chosen(self: &Rc<Self>, id: &str) {
-        use crate::mixes::{ADDED, ORDERS, PLAYED, SIZES};
         let Some(rule) = self.menu_rule.get() else { return self.close_menu() };
         let Some(rules) = self.settings.borrow().rule_mixes.iter().find(|rules| rules.id == rule).cloned() else {
             return self.close_menu();
@@ -1331,28 +1422,13 @@ impl Controller {
                 _ => rules.size = value,
             });
         }
-        // A list of choices takes the menu's place, with the one in force ticked.
-        let list = |title: &str, field: &str, current: u8, names: Vec<String>| {
-            let icons = self.ui.global::<ui::Icons>();
-            let mut entries = vec![self.entry("back", "Back", icons.get_chevron_left()), self.separator()];
-            for (index, name) in names.iter().enumerate() {
-                let icon = if index == current as usize { icons.get_check() } else { slint::Image::default() };
-                entries.push(self.entry(&format!("rule-set:{field}:{index}"), name, icon));
-            }
-            let menu = self.ui.global::<ui::Menu>();
-            menu.set_title(title.into());
-            menu.set_entries(ModelRc::new(VecModel::from(entries)));
-        };
         let ask = |field: &'static str, title: &str, message: &str, now: String| {
             self.close_menu();
             *self.prompt.borrow_mut() = Some(PromptAction::RuleText { rule, field });
             self.open_prompt(title, message, "Set", Some(&now), false);
         };
         match id {
-            "rule:played" => list("Last played", "played", rules.played, PLAYED.iter().map(|choice| choice.0.to_string()).collect()),
-            "rule:added" => list("Added to the library", "added", rules.added, ADDED.iter().map(|choice| choice.0.to_string()).collect()),
-            "rule:order" => list("Order", "order", rules.order, ORDERS.iter().map(|order| order.to_string()).collect()),
-            "rule:size" => list("Length", "size", rules.size, SIZES.iter().map(|size| format!("{size} songs")).collect()),
+            "rule:played" | "rule:added" | "rule:order" | "rule:size" => self.open_submenu(id, -1.0, true),
             "rule:liked" => {
                 self.close_menu();
                 self.change_rule(rule, |rules| rules.liked = !rules.liked);
@@ -2167,14 +2243,17 @@ impl Controller {
         menu.on_move(|delta| {
             with(|ctl| ctl.move_menu_cursor(delta));
         });
+        menu.on_open_sub(|id, row_y, keyboard| {
+            with(|ctl| ctl.open_submenu(&id, row_y, keyboard));
+        });
+        menu.on_open_sub_from_keys(|| {
+            with(|ctl| ctl.open_submenu_from_keys());
+        });
+        menu.on_close_sub(|| {
+            with(|ctl| ctl.close_submenu());
+        });
         menu.on_accept(|| {
-            with(|ctl| {
-                let menu = ctl.ui.global::<ui::Menu>();
-                let chosen = usize::try_from(menu.get_cursor()).ok().and_then(|at| menu.get_entries().row_data(at));
-                if let Some(entry) = chosen.filter(|entry| !entry.separator) {
-                    ctl.menu_activated(&entry.id);
-                }
-            });
+            with(|ctl| ctl.accept_menu());
         });
         let prompt = self.ui.global::<ui::Prompt>();
         prompt.on_confirmed(|text| {
@@ -2946,5 +3025,29 @@ mod flow_tests {
         ctl.release_test_window();
         drop(ctl);
         let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// WIN-MENUS item 3: pure Rust submenu placement helper keeps the second panel beside its
+    /// parent and inside 820x560 and 1143x746, flipping left or shifting up near window edges.
+    #[test]
+    fn submenu_placement_fits_beside_parent_and_flips_or_shifts_at_820x560_and_1143x746() {
+        // 1143x746: room on the right -> opens right with 2 px overlap, aligned with row.
+        assert_eq!(place_submenu(300.0, 220.0, 180.0, 210.0, 160.0, 1143.0, 746.0), (518.0, 176.0));
+        // 1143x746: near right edge -> flips left of parent with 2 px overlap.
+        assert_eq!(place_submenu(900.0, 220.0, 180.0, 210.0, 160.0, 1143.0, 746.0), (692.0, 176.0));
+
+        // 820x560: room on the right -> opens right.
+        assert_eq!(place_submenu(120.0, 220.0, 140.0, 210.0, 160.0, 820.0, 560.0), (338.0, 136.0));
+        // 820x560: near right edge -> flips left of parent and stays inside margins.
+        assert_eq!(place_submenu(580.0, 220.0, 140.0, 210.0, 160.0, 820.0, 560.0), (372.0, 136.0));
+        // 820x560: near bottom -> shifts up so bottom stays 8 px clear of the edge.
+        assert_eq!(place_submenu(120.0, 220.0, 460.0, 210.0, 200.0, 820.0, 560.0), (338.0, 352.0));
+        // 820x560: tall scrollable playlist submenu -> clamped to top margin 8 px.
+        assert_eq!(place_submenu(120.0, 220.0, 400.0, 210.0, 544.0, 820.0, 560.0), (338.0, 8.0));
+
+        // Narrow window where neither full side fits -> still clamped strictly inside margins.
+        let (x, y) = place_submenu(180.0, 320.0, 100.0, 320.0, 160.0, 600.0, 560.0);
+        assert!(x >= 8.0 && x + 320.0 <= 592.0, "x out of bounds: {x}");
+        assert!(y >= 8.0 && y + 160.0 <= 552.0, "y out of bounds: {y}");
     }
 }

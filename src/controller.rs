@@ -889,6 +889,11 @@ impl Controller {
     pub(crate) fn assemble(ui: ui::MainWindow, paths: Paths) -> Self {
         // Files flushed on this thread are counted and, with NEXUS_TRACE, printed.
         config::mark_window_thread();
+        {
+            let menu = ui.global::<ui::Menu>();
+            menu.on_place_sub_x(crate::actions::place_submenu_x);
+            menu.on_place_sub_y(crate::actions::place_submenu_y);
+        }
         let (mut settings, startup_note) = Settings::load_checked(&paths.settings);
         settings.settle_channel(crate::update::built_as_beta());
         settings.settle_update(crate::version::VERSION);

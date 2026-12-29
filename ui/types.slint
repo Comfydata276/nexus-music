@@ -844,8 +844,22 @@ export global Menu {
     // The entry the keyboard is on (-1 for none) and how far down the menu it is.
     in-out property <int> cursor: -1;
     in property <length> cursor-y;
+    // Whether the keyboard cursor is on a row that opens a submenu.
+    in property <bool> cursor-submenu;
+    // The submenu panel opened beside the parent menu, if any.
+    in property <bool> sub-open;
+    in property <string> sub-owner;
+    in property <length> sub-row-y: -1px;
+    in property <[MenuEntry]> sub-entries;
+    in-out property <int> sub-cursor: -1;
+    in property <length> sub-cursor-y;
+    pure callback place-sub-x(parent-x: length, parent-w: length, sub-w: length, win-w: length) -> length;
+    pure callback place-sub-y(row-y: length, sub-h: length, win-h: length) -> length;
     callback move(delta: int);
     callback accept();
+    callback open-sub(id: string, row-y: length, keyboard: bool);
+    callback open-sub-from-keys();
+    callback close-sub();
     callback activated(id: string);
     callback dismissed();
 }

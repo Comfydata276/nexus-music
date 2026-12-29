@@ -2,14 +2,16 @@
 //! stay inside 820x560 and 1143x746 (flipping left or shifting up when needed), close on moving
 //! to another parent row or Left / Escape, and never show a Back panel.
 
-use slint::ComponentHandle;
-use slint::platform::WindowEvent;
+use slint::{ComponentHandle, Model};
+use slint::platform::{Key, WindowEvent};
 use slint::private_unstable_api::re_exports::{
     AccessibleStringProperty, ItemRc, LogicalRect, WindowInner,
 };
 
 use super::tests::Shown;
+use crate::controller::Route;
 use crate::subsonic::{Credit, Playlist, Song};
+use crate::ui;
 
 fn find_rect(item: &ItemRc, label: &str) -> Option<LogicalRect> {
     if !item.is_visible() {
@@ -103,4 +105,128 @@ fn hovering_a_submenu_row_opens_submenu_beside_parent_at_820x560() {
             "submenu row fell outside 820x560: {rect:?}",
         );
     }
+}
+
+/// Near the right and bottom edges at 820x560 and 1143x746, submenus flip to the left of the
+/// parent and shift up inside the window; hovering a non-submenu parent row closes the submenu;
+/// clicking a submenu row keeps both panels open and clicking a performer navigates.
+#[test]
+fn submenu_flips_left_shifts_up_and_closes_on_hovering_another_row() {
+    let _loop = crate::controller::test_loop::take();
+    for (width, height, open_x, open_y) in [(820.0_f32, 560.0_f32, 640.0_f32, 420.0_f32), (1143.0, 746.0, 980.0, 600.0)] {
+        let shown = Shown::new(&format!("submenu-flip-{}", width as u32), width, height);
+        shown.ctl.wire_actions();
+        shown.ctl.playlists.borrow_mut().push(Playlist {
+            id: "pl1".into(),
+            name: "Road".into(),
+            ..Default::default()
+        });
+        shown.ctl.open_song_menu(multi_artist_song(), open_x, open_y);
+        shown.settle();
+
+        let go_artist = label_rect(&shown, "Go to artist").expect("Go to artist row missing");
+        move_to(&shown, go_artist.center().x, go_artist.center().y);
+
+        let birch = label_rect(&shown, "Birch").expect("Birch missing from Go to artist submenu");
+        let acacia = label_rect(&shown, "Acacia").expect("Acacia missing from Go to artist submenu");
+        assert!(
+            birch.origin.x + birch.size.width <= go_artist.origin.x + 12.0,
+            "{width}x{height}: submenu did not flip left of parent: parent={go_artist:?} sub={birch:?}",
+        );
+        for rect in [birch, acacia] {
+            assert!(
+                rect.origin.x >= 0.0
+                    && rect.origin.x + rect.size.width <= width
+                    && rect.origin.y >= 0.0
+                    && rect.origin.y + rect.size.height <= height,
+                "{width}x{height}: submenu row outside window: {rect:?}",
+            );
+        }
+
+        // Hovering another (non-submenu) row of the parent closes the submenu.
+        let add_queue = label_rect(&shown, "Add to queue").expect("Add to queue row missing");
+        move_to(&shown, add_queue.center().x, add_queue.center().y);
+        let menu = shown.ctl.ui.global::<ui::Menu>();
+        assert!(menu.get_open(), "parent menu must stay open");
+        assert!(!menu.get_sub_open(), "hovering a non-submenu parent row must close the submenu");
+        assert!(label_rect(&shown, "Birch").is_none());
+
+        // Clicking a submenu row opens it beside the parent (no Back panel) and clicking a
+        // performer navigates and closes both panels.
+        shown.click(go_artist.center().x, go_artist.center().y);
+        assert!(menu.get_open() && menu.get_sub_open());
+        assert!(label_rect(&shown, "Go to artist").is_some());
+        assert!(label_rect(&shown, "Back").is_none());
+        let acacia = label_rect(&shown, "Acacia").expect("Acacia missing after clicking Go to artist");
+        shown.click(acacia.center().x, acacia.center().y);
+        assert_eq!(shown.ctl.current_route(), Some(Route::Artist("acacia".into())));
+        assert!(!menu.get_open() && !menu.get_sub_open());
+    }
+}
+
+/// Keyboard navigation in submenus: Right/Return opens the submenu, Down/Up walk inside it, Left
+/// or a single Escape closes only the submenu (held Escape still closes one layer per press), and
+/// a second Escape closes the parent menu.
+#[test]
+fn submenu_keyboard_right_left_arrows_return_and_escape_work_without_repeat() {
+    let _loop = crate::controller::test_loop::take();
+    let shown = Shown::new("submenu-keys", 1143.0, 746.0);
+    shown.ctl.wire_actions();
+    shown.ctl.playlists.borrow_mut().push(Playlist {
+        id: "pl1".into(),
+        name: "Road".into(),
+        ..Default::default()
+    });
+    shown.ctl.open_song_menu(multi_artist_song(), 200.0, 120.0);
+    shown.ctl.ui.invoke_keys_to_window();
+    shown.settle();
+
+    let menu = shown.ctl.ui.global::<ui::Menu>();
+    shown.key(Key::DownArrow);
+    assert_eq!(menu.get_cursor(), 0, "first Down must land on Add to playlist");
+    assert!(menu.get_cursor_submenu());
+
+    // Right opens Add to playlist submenu with focus on New playlist (0); Down skips separator to Road (2).
+    shown.key(Key::RightArrow);
+    assert!(menu.get_sub_open() && menu.get_sub_owner() == "add-to" && menu.get_sub_cursor() == 0);
+    shown.key(Key::DownArrow);
+    assert_eq!(menu.get_sub_cursor(), 2);
+    assert_eq!(menu.get_sub_entries().row_data(2).unwrap().id.as_str(), "pl:pl1");
+
+    // Left closes only the submenu, leaving the parent open on Add to playlist.
+    shown.key(Key::LeftArrow);
+    assert!(menu.get_open() && !menu.get_sub_open() && menu.get_cursor() == 0);
+
+    // Held Escape closes only the submenu (repeats do not close the parent); a second fresh Escape
+    // closes the parent.
+    shown.key(Key::RightArrow);
+    assert!(menu.get_sub_open());
+    shown.ctl.ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Escape.into() });
+    shown.ctl.ui.window().dispatch_event(WindowEvent::KeyPressRepeated { text: Key::Escape.into() });
+    shown.ctl.ui.window().dispatch_event(WindowEvent::KeyPressRepeated { text: Key::Escape.into() });
+    shown.ctl.ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Escape.into() });
+    shown.settle();
+    assert!(menu.get_open() && !menu.get_sub_open(), "held Escape must close only the submenu");
+    shown.key(Key::Escape);
+    assert!(!menu.get_open(), "second Escape must close the parent menu");
+
+    // Return opens Go to artist submenu and Return on Acacia navigates to Acacia.
+    shown.ctl.open_song_menu(multi_artist_song(), 200.0, 120.0);
+    shown.ctl.ui.invoke_keys_to_window();
+    shown.settle();
+    for _ in 0..10 {
+        shown.key(Key::DownArrow);
+        let at = usize::try_from(menu.get_cursor()).unwrap();
+        if menu.get_entries().row_data(at).unwrap().id == "go-artist" {
+            break;
+        }
+    }
+    assert!(menu.get_cursor_submenu());
+    shown.key(Key::Return);
+    assert!(menu.get_sub_open() && menu.get_sub_owner() == "go-artist" && menu.get_sub_cursor() == 0);
+    shown.key(Key::DownArrow);
+    assert_eq!(menu.get_sub_cursor(), 1);
+    shown.key(Key::Return);
+    assert_eq!(shown.ctl.current_route(), Some(Route::Artist("acacia".into())));
+    assert!(!menu.get_open() && !menu.get_sub_open());
 }
