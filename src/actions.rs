@@ -2680,4 +2680,86 @@ mod flow_tests {
         drop(ctl);
         let _ = std::fs::remove_dir_all(&folder);
     }
+
+    /// WIN-MENUS item 6: Rate and stars are absent from song menus, song details, and rule-mix
+    /// menus, while Liked songs stay and stored rating fields remain untouched.
+    #[test]
+    fn rate_and_stars_are_absent_from_menus_details_and_mix_rules() {
+        let _loop = crate::controller::test_loop::take();
+        let folder = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-no-rate")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&folder));
+        let entries = || -> Vec<(String, String)> {
+            ctl.ui
+                .global::<ui::Menu>()
+                .get_entries()
+                .iter()
+                .filter(|entry| !entry.separator)
+                .map(|entry| (entry.id.to_string(), entry.label.to_string()))
+                .collect()
+        };
+
+        let unrated = Song {
+            id: "song:recording:unrated".into(),
+            title: "Glass".into(),
+            artist: "Pine".into(),
+            artist_id: "art1".into(),
+            album: "Rain".into(),
+            album_id: "alb1".into(),
+            size: 700,
+            duration: 240,
+            ..Default::default()
+        };
+        let rated = Song { id: "song:recording:rated".into(), user_rating: 4, ..unrated.clone() };
+
+        for (kind, song) in [("unrated", &unrated), ("rated", &rated)] {
+            ctl.open_song_menu(song.clone(), 0., 0.);
+            let list = entries();
+            assert!(
+                !list.iter().any(|(id, label)| id == "rate" || label.contains("Rate") || label.contains("star")),
+                "{kind}: Rate must be removed from song menu: {list:?}",
+            );
+            assert!(
+                list.iter().any(|(id, label)| id == "star" && label == "Add to Liked songs"),
+                "{kind}: Liked songs must stay: {list:?}",
+            );
+        }
+
+        // Activating "rate" or "rate:4" does nothing.
+        ctl.toast("");
+        ctl.open_song_menu(unrated.clone(), 0., 0.);
+        ctl.menu_activated("rate");
+        assert_ne!(ctl.ui.global::<ui::Menu>().get_title().as_str(), "Rate");
+        ctl.open_song_menu(unrated.clone(), 0., 0.);
+        ctl.menu_activated("rate:4");
+        assert_eq!(ctl.rating_of(&unrated), 0);
+        assert_eq!(ctl.ui.global::<ui::Toast>().get_text().as_str(), "");
+
+        // Song details omit "Your rating" even when a stored rating exists on the song.
+        ctl.open_song_menu(rated.clone(), 0., 0.);
+        ctl.menu_activated("details");
+        let details = ctl.ui.global::<ui::Prompt>().get_message().to_string();
+        assert!(
+            !details.contains("Your rating") && !details.contains("4 stars"),
+            "song details must not show ratings: {details}",
+        );
+        ctl.dismiss_prompt();
+
+        // Rule mix menu omits "Rating:", while keeping the stored rating field untouched.
+        let rules = crate::mixes::Rules { id: 1, name: "Night".into(), rating: 3, ..Default::default() };
+        ctl.settings.borrow_mut().rule_mixes.push(rules);
+        ctl.mix_menu(Some(1), vec![rated.clone()], "Night", 0., 0.);
+        let mix_list = entries();
+        assert!(
+            !mix_list.iter().any(|(id, label)| id == "rule:rating" || label.starts_with("Rating:")),
+            "mix menu must not offer Rating rule: {mix_list:?}",
+        );
+        for kept in ["rule:genre", "rule:liked", "rule:years", "rule:played", "rule:added", "rule:order", "rule:size", "rule:rename", "rule:delete"] {
+            assert!(mix_list.iter().any(|(id, _)| id == kept), "mix menu missing {kept}: {mix_list:?}");
+        }
+        assert_eq!(ctl.settings.borrow().rule_mixes[0].rating, 3, "stored mix rating must stay untouched");
+
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 }
