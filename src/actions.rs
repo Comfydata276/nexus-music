@@ -355,15 +355,12 @@ impl Controller {
         });
         entries.push(self.separator());
         entries.push(self.entry("radio", "Start radio from this song", icons.get_radio()));
-        // Everyone credited, each with a way to their page; or the one artist, if that's
-        // all the server names.
+        // One "Go to artist" row: direct for one performer, submenu when several are credited.
         let credited: Vec<&crate::subsonic::Credit> = song.artists.iter().filter(|credit| !credit.id.is_empty()).collect();
-        if credited.len() > 1 {
-            for credit in credited {
-                entries.push(self.entry(&format!("go-artist:{}", credit.id), &format!("Go to {}", credit.name), icons.get_user_round()));
-            }
-        } else if !song.artist_link().is_empty() {
-            entries.push(self.entry("go-artist", "Go to artist", icons.get_user_round()));
+        if credited.len() > 1 || !song.artist_link().is_empty() {
+            let mut artist = self.entry("go-artist", "Go to artist", icons.get_user_round());
+            artist.submenu = credited.len() > 1;
+            entries.push(artist);
         }
         if !song.album_id.is_empty() {
             entries.push(self.entry("go-album", "Go to album", icons.get_disc_album()));
@@ -616,6 +613,60 @@ impl Controller {
         // The menu opens above the button it belongs to.
         let height = entries.len() as f32 * 36.0 + 40.0;
         self.open_menu(Target::None, "Pause music after", entries, x, y - height);
+    }
+
+    /// The entries for a parent row's submenu, if that row opens one (never contains a Back row).
+    pub(crate) fn submenu_entries(&self, id: &str) -> Option<Vec<ui::MenuEntry>> {
+        let icons = self.ui.global::<ui::Icons>();
+        match id {
+            "go-artist" => {
+                let state = self.menu.borrow();
+                let Target::Song { song, .. } = &state.target else { return None };
+                let credited: Vec<ui::MenuEntry> = song.artists.iter()
+                    .filter(|credit| !credit.id.is_empty())
+                    .map(|credit| self.entry(&format!("go-artist:{}", credit.id), &credit.name, icons.get_user_round()))
+                    .collect();
+                (credited.len() > 1).then_some(credited)
+            }
+            "add-to" => {
+                let mut entries = vec![self.entry("pl-new", "New playlist", icons.get_plus())];
+                let playlists = self.playlists.borrow();
+                let open = || playlists.iter().filter(|playlist| !nexus_core::playlists::read_only(&playlist.id));
+                if open().next().is_some() {
+                    entries.push(self.separator());
+                }
+                for playlist in open() {
+                    entries.push(self.entry(&format!("pl:{}", playlist.id), &playlist.name, icons.get_list_music()));
+                }
+                Some(entries)
+            }
+            "rule:played" | "rule:added" | "rule:order" | "rule:size" => {
+                use crate::mixes::{ADDED, ORDERS, PLAYED, SIZES};
+                let rule = self.menu_rule.get()?;
+                let rules = self.settings.borrow().rule_mixes.iter().find(|rules| rules.id == rule).cloned()?;
+                let (field, current, names): (&str, u8, Vec<String>) = match id {
+                    "rule:played" => ("played", rules.played, PLAYED.iter().map(|choice| choice.0.to_string()).collect()),
+                    "rule:added" => ("added", rules.added, ADDED.iter().map(|choice| choice.0.to_string()).collect()),
+                    "rule:order" => ("order", rules.order, ORDERS.iter().map(|order| order.to_string()).collect()),
+                    _ => ("size", rules.size, SIZES.iter().map(|size| format!("{size} songs")).collect()),
+                };
+                Some(names.iter().enumerate().map(|(index, name)| {
+                    let icon = if index == current as usize { icons.get_check() } else { slint::Image::default() };
+                    self.entry(&format!("rule-set:{field}:{index}"), name, icon)
+                }).collect())
+            }
+            _ => None,
+        }
+    }
+
+    fn show_artist_picker(&self) {
+        let Some(entries) = self.submenu_entries("go-artist") else { return };
+        let icons = self.ui.global::<ui::Icons>();
+        let mut list = vec![self.entry("back", "Back", icons.get_chevron_left()), self.separator()];
+        list.extend(entries);
+        let menu = self.ui.global::<ui::Menu>();
+        menu.set_title("Go to artist".into());
+        menu.set_entries(ModelRc::new(VecModel::from(list)));
     }
 
     fn show_playlist_picker(&self) {
@@ -1054,6 +1105,7 @@ impl Controller {
             }
             rule if rule.starts_with("rule") => return self.rule_chosen(rule),
             "add-to" => return self.show_playlist_picker(),
+            "go-artist" if self.submenu_entries("go-artist").is_some() => return self.show_artist_picker(),
             "back" => {
                 let state = self.menu.borrow();
                 let menu = self.ui.global::<ui::Menu>();
