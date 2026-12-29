@@ -57,8 +57,8 @@ fn multi_artist_song() -> Song {
         title: "Shade".into(),
         artist: "Birch & Acacia".into(),
         artists: vec![
-            Credit { id: "birch".into(), name: "Birch".into() },
-            Credit { id: "acacia".into(), name: "Acacia".into() },
+            Credit { id: "birch".into(), name: "Birch".into(), ..Default::default() },
+            Credit { id: "acacia".into(), name: "Acacia".into(), ..Default::default() },
         ],
         album: "Rain".into(),
         album_id: "alb1".into(),
