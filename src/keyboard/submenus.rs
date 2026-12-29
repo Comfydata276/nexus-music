@@ -406,3 +406,64 @@ fn slow_diagonal_stroke_across_two_sibling_rows_restarts_grace_and_keeps_submenu
     shown.settle();
     assert!(menu.get_open() && !menu.get_sub_open(), "resting past 220 ms on a sibling row must close the submenu");
 }
+
+/// WIN-MENUS WM-3c: moving up from "Add to playlist" across the menu's title and the page above
+/// into an upward-opening playlist submenu must keep the submenu open past 220 ms, while resting
+/// on another menu row ("Add to queue") still closes it.
+#[test]
+fn moving_up_over_title_and_page_to_an_upward_submenu_keeps_it_open() {
+    let clock = crate::controller::test_loop::take();
+    let shown = Shown::new("submenu-up-wm3c", 1143.0, 746.0);
+    shown.ctl.wire_actions();
+    for i in 1..=30 {
+        shown.ctl.playlists.borrow_mut().push(Playlist {
+            id: format!("pl{i}"),
+            name: format!("List {i}"),
+            ..Default::default()
+        });
+    }
+    shown.ctl.open_song_menu(multi_artist_song(), 380.0, 394.0);
+    shown.settle();
+
+    let add_row = label_rect(&shown, "Add to playlist").expect("Add to playlist row missing");
+    let queue_row = label_rect(&shown, "Add to queue").expect("Add to queue row missing");
+    let title_y = add_row.origin.y - 17.0;
+    let above_menu_y = (add_row.origin.y - 60.0).max(20.0);
+    clock.hold_clock();
+
+    move_to(&shown, add_row.center().x, add_row.center().y);
+    let upper_playlist = label_rect(&shown, "List 2").expect("List 2 missing in Add to playlist submenu");
+    assert!(
+        upper_playlist.origin.y < add_row.origin.y,
+        "expected submenu to open upwards above Add to playlist: add={add_row:?} list2={upper_playlist:?}",
+    );
+
+    // Move up onto the menu's title, wait 150 ms, then onto the page above the menu and left of
+    // the submenu, wait 150 ms (300 ms total > 220 ms): submenu must stay open.
+    move_to(&shown, add_row.center().x, title_y);
+    clock.pass(150);
+    shown.settle();
+    move_to(&shown, add_row.center().x, above_menu_y);
+    clock.pass(150);
+    shown.settle();
+
+    let menu = shown.ctl.ui.global::<ui::Menu>();
+    assert!(
+        menu.get_open() && menu.get_sub_open() && menu.get_sub_owner() == "add-to",
+        "moving up across the menu title and page into an upward submenu must keep it open",
+    );
+
+    move_to(&shown, upper_playlist.center().x, upper_playlist.center().y);
+    clock.pass(280);
+    shown.settle();
+    assert!(
+        menu.get_open() && menu.get_sub_open() && menu.get_sub_owner() == "add-to",
+        "arriving on a playlist above Add to playlist must keep the submenu open",
+    );
+
+    // Control: resting on another row of the parent menu still closes the submenu.
+    move_to(&shown, queue_row.center().x, queue_row.center().y);
+    clock.pass(280);
+    shown.settle();
+    assert!(menu.get_open() && !menu.get_sub_open(), "resting on Add to queue must still close the submenu");
+}
