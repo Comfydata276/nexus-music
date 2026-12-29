@@ -1167,3 +1167,118 @@ fn kept_lyrics_stay_when_the_server_says_there_are_none() {
     ctl.release_test_window();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// WIN-CREDITS item 8 (Jeremy's T06): changing songs resets the lyrics scroll position to the top
+/// at once (during an instrumental opening, for untimed lyrics, on manual/remote song changes, and
+/// when switching songs while away from Lyrics), while reopening Lyrics for the same song or
+/// seeking within it must not jump to the top.
+#[test]
+fn lyrics_scroll_resets_to_top_on_song_change_and_stays_on_same_song() {
+    use crate::subsonic::fake;
+    let events = test_loop::take();
+    let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-lyrics-scroll-reset")));
+    let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+    let address = fake::server(move |path, _, stream| {
+        if !path.contains("getLyricsBySongId") {
+            return fake::ok(stream, "");
+        }
+        let body = if path.contains("id=timed-a") {
+            r#""lyricsList":{"structuredLyrics":[{"synced":true,"line":[{"start":15000,"value":"First line of A"},{"start":30000,"value":"Second line of A"}]}]}"#
+        } else if path.contains("id=timed-b") {
+            r#""lyricsList":{"structuredLyrics":[{"synced":true,"line":[{"start":18000,"value":"Opening line of B"},{"start":36000,"value":"Second line of B"}]}]}"#
+        } else if path.contains("id=untimed-c") {
+            r#""lyricsList":{"structuredLyrics":[{"synced":false,"line":[{"value":"Untimed line one"},{"value":"Untimed line two"}]}]}"#
+        } else {
+            r#""lyricsList":{"structuredLyrics":[{"synced":false,"line":[{"value":"Fresh song line"}]}]}"#
+        };
+        fake::ok(stream, body);
+    });
+    ctl.set_test_client(crate::subsonic::Client::new(&address, "walker", "made-up"));
+
+    let timed_song = |id: &str| Song { duration: 180, ..song(id) };
+    let open_route = |route: Route| {
+        ctl.nav.borrow_mut().history = vec![HistoryEntry { route, scroll: 0.0 }];
+        ctl.nav.borrow_mut().index = 0;
+    };
+    let switch_to = |id: &str| {
+        {
+            let mut pb = ctl.playback.borrow_mut();
+            (pb.queue, pb.order, pb.cursor, pb.position) = (vec![timed_song(id)], vec![0], 0, 0.0);
+        }
+        ctl.track_changed();
+        events.rest(&ctl);
+    };
+
+    let page = ctl.ui.global::<ui::Lyrics>();
+    open_route(Route::Lyrics);
+
+    // Prime kept lyrics for timed-a, timed-b, and untimed-c (the common prefetched case where
+    // Lyrics.lines stays non-empty across a song change).
+    for id in ["timed-b", "untimed-c", "timed-a"] {
+        switch_to(id);
+        assert!(page.get_lines().row_count() >= 2, "lyrics loaded for {id}");
+    }
+
+    // 1. Scroll partway down timed-a: reopening Lyrics for the SAME song must not jump to the top.
+    page.set_scroll_y(-320.0);
+    open_route(Route::Home);
+    open_route(Route::Lyrics);
+    ctl.load_lyrics();
+    events.rest(&ctl);
+    assert_eq!(page.get_scroll_y(), -320.0, "reopening lyrics of the same song must keep scroll position");
+
+    // 2. Seeking within the SAME song must not reset scroll_y to 0, while still following timed lines.
+    ctl.seek_here(20.0);
+    ctl.follow_lyrics(20.0);
+    assert_eq!(page.get_scroll_y(), -320.0, "seeking within the same song must not jump to the top");
+    assert_eq!(page.get_active(), 0, "seeking into a timed line marks it active");
+
+    // 3. Changing to timed-b (instrumental opening before 18 s) resets scroll to top at once.
+    switch_to("timed-b");
+    assert_eq!(page.get_scroll_y(), 0.0, "song change to timed lyrics resets scroll to top immediately");
+    assert_eq!(page.get_active(), -1, "no active line yet during instrumental opening");
+    ctl.follow_lyrics(5.0);
+    assert_eq!(page.get_scroll_y(), 0.0, "scroll stays at top during instrumental opening");
+    assert_eq!(page.get_active(), -1);
+    ctl.follow_lyrics(18.5);
+    assert_eq!(page.get_active(), 0, "timed lines are still followed once they begin");
+
+    // 4. Changing to untimed-c resets scroll to top at once and stays at top.
+    page.set_scroll_y(-240.0);
+    switch_to("untimed-c");
+    assert_eq!(page.get_scroll_y(), 0.0, "song change to untimed lyrics resets scroll to top immediately");
+    assert!(!page.get_timed());
+    ctl.follow_lyrics(10.0);
+    assert_eq!(page.get_scroll_y(), 0.0);
+
+    // 5. Changing to a song with no kept lyrics yet resets scroll to top immediately.
+    page.set_scroll_y(-200.0);
+    switch_to("fresh-d");
+    assert_eq!(page.get_scroll_y(), 0.0, "song change to unkept lyrics resets scroll to top");
+
+    // 6. Changing away and back to the same song while off the Lyrics page still resets scroll.
+    page.set_scroll_y(-180.0);
+    open_route(Route::Home);
+    switch_to("timed-a");
+    switch_to("fresh-d");
+    open_route(Route::Lyrics);
+    ctl.load_lyrics();
+    events.rest(&ctl);
+    assert_eq!(page.get_scroll_y(), 0.0, "song change while away from Lyrics resets scroll");
+
+    // 7. Clearing playback resets scroll to top.
+    page.set_scroll_y(-150.0);
+    {
+        let mut pb = ctl.playback.borrow_mut();
+        pb.queue.clear();
+        pb.order.clear();
+        pb.cursor = 0;
+    }
+    ctl.track_changed();
+    events.rest(&ctl);
+    assert_eq!(page.get_scroll_y(), 0.0, "emptying playback resets lyrics scroll");
+
+    events.finish();
+    ctl.release_test_window();
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -2055,6 +2055,7 @@ export component LyricsPage inherits Rectangle {
         scroll := ScrollView {
             vertical-scrollbar-policy: always-off;
             horizontal-scrollbar-policy: always-off;
+            content-y <=> Lyrics.scroll-y;
 
             VerticalLayout {
                 width: scroll.visible-width;
