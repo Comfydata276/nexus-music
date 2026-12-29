@@ -1043,9 +1043,7 @@ fn a_playlist_with_a_missing_song_played_from_its_menu_keeps_places_and_dates() 
 fn a_rating_follows_the_recording() {
     let rig = Rig::new(&[], &[]);
     let (one, other) = (song("album-song:12:recording:9b1c"), song("album-song:40:recording:9b1c"));
-    rig.ctl.open_menu(Target::Song { song: one.clone(), playlist: None, upcoming: None, opened_on: None }, "", Vec::new(), 0., 0.);
-    rig.ctl.menu_activated("rate:4");
-    rig.settle();
+    rig.ctl.ratings.borrow_mut().insert(crate::ids::recording(&one.id).into_owned(), 4);
     assert_eq!((rig.ctl.rating_of(&one), rig.ctl.rating_of(&other), rig.ctl.rating_of(&song("song:recording:9b1c"))), (4, 4, 4));
     assert_eq!(rig.ctl.rating_of(&song("song:recording:77aa")), 0);
 }

@@ -346,15 +346,6 @@ impl Controller {
             } else {
                 self.entry("star", "Add to Liked songs", icons.get_heart())
             });
-            let rating = self.rating_of(&song);
-            let label = match rating {
-                0 => "Rate".to_string(),
-                1 => "Rated 1 star".to_string(),
-                n => format!("Rated {n} stars"),
-            };
-            let mut rate = self.entry("rate", &label, icons.get_star());
-            rate.submenu = true;
-            entries.push(rate);
         }
         let downloading = self.downloads.borrow().to_come(&song.id);
         entries.push(if self.downloads.borrow().has(&song.id) {
@@ -602,44 +593,6 @@ impl Controller {
             _ => String::new(),
         };
         self.collection_menu(target, &title, x, y);
-    }
-
-    fn show_rating_picker(&self) {
-        let icons = self.ui.global::<ui::Icons>();
-        let current = match &self.menu.borrow().target {
-            Target::Song { song, .. } => self.rating_of(song),
-            _ => 0,
-        };
-        let tick = |on: bool| if on { icons.get_check() } else { slint::Image::default() };
-        let mut entries = vec![self.entry("back", "Back", icons.get_chevron_left()), self.separator()];
-        for stars in (1..=5u8).rev() {
-            let label = if stars == 1 { "1 star".to_string() } else { format!("{stars} stars") };
-            entries.push(self.entry(&format!("rate:{stars}"), &label, tick(stars == current)));
-        }
-        entries.push(self.separator());
-        entries.push(self.entry("rate:0", "No rating", tick(current == 0)));
-        let menu = self.ui.global::<ui::Menu>();
-        menu.set_title("Rate".into());
-        menu.set_entries(ModelRc::new(VecModel::from(entries)));
-    }
-
-    /// Saves a song's rating on the server; 0 clears it.
-    fn rate_song(self: &Rc<Self>, song: &Song, rating: u8) {
-        if !crate::ids::may_like_or_add(song) {
-            return self.toast(crate::ids::NOT_YOURS);
-        }
-        let previous = self.rating_of(song);
-        let undo = crate::ids::recording(&song.id).into_owned();
-        self.ratings.borrow_mut().insert(undo.clone(), rating);
-        self.toast(match rating {
-            0 => "Rating removed".to_string(),
-            1 => "Rated 1 star".to_string(),
-            n => format!("Rated {n} stars"),
-        });
-        self.submit(crate::offline::Pending::Rating { id: song.id.clone(), rating }, move |ctl, reason| {
-            ctl.ratings.borrow_mut().insert(undo, previous);
-            ctl.toast(format!("Couldn't save the rating. {reason}"));
-        });
     }
 
     pub fn open_sleep_menu(&self, x: f32, y: f32) {
@@ -1073,14 +1026,6 @@ impl Controller {
             }
             return self.set_sleep(if choice == "end" { None } else { Some(choice.parse().unwrap_or(0)) });
         }
-        if let Some(rating) = id.strip_prefix("rate:").and_then(|r| r.parse::<u8>().ok()) {
-            self.close_menu();
-            let target = std::mem::take(&mut self.menu.borrow_mut().target);
-            if let Target::Song { song, .. } = target {
-                self.rate_song(&song, rating);
-            }
-            return;
-        }
         if let Some(device) = id.strip_prefix("device:") {
             self.close_menu();
             return self.choose_device(device.parse().ok());
@@ -1111,7 +1056,6 @@ impl Controller {
             }
             rule if rule.starts_with("rule") => return self.rule_chosen(rule),
             "add-to" => return self.show_playlist_picker(),
-            "rate" => return self.show_rating_picker(),
             "back" => {
                 let state = self.menu.borrow();
                 let menu = self.ui.global::<ui::Menu>();
@@ -1302,18 +1246,12 @@ impl Controller {
                 (0, to) => format!("up to {to}"),
                 (from, to) => format!("{from} to {to}"),
             };
-            let stars = match rules.rating {
-                0 => "any".to_string(),
-                5 => "5 stars".to_string(),
-                n => format!("{n} or more"),
-            };
             let mut choice = |id: &str, label: String, submenu: bool| {
                 let mut entry = self.entry(id, &label, slint::Image::default());
                 entry.submenu = submenu;
                 entries.push(entry);
             };
             choice("rule:genre", format!("Genre: {}", if rules.genre.trim().is_empty() { "any" } else { rules.genre.trim() }), false);
-            choice("rule:rating", format!("Rating: {stars}"), true);
             choice("rule:liked", format!("Liked songs only: {}", if rules.liked { "yes" } else { "no" }), false);
             choice("rule:years", format!("Years: {years}"), false);
             choice("rule:played", format!("Last played: {}", PLAYED[pick(rules.played, PLAYED.len())].0.to_lowercase()), true);
@@ -1343,7 +1281,6 @@ impl Controller {
             let value: u8 = value.parse().unwrap_or(0);
             self.close_menu();
             return self.change_rule(rule, |rules| match field {
-                "rating" => rules.rating = value,
                 "played" => rules.played = value,
                 "added" => rules.added = value,
                 "order" => rules.order = value,
@@ -1368,7 +1305,6 @@ impl Controller {
             self.open_prompt(title, message, "Set", Some(&now), false);
         };
         match id {
-            "rule:rating" => list("Rating", "rating", rules.rating, ["Any", "1 star or more", "2 or more", "3 or more", "4 or more", "5 stars"].map(String::from).to_vec()),
             "rule:played" => list("Last played", "played", rules.played, PLAYED.iter().map(|choice| choice.0.to_string()).collect()),
             "rule:added" => list("Added to the library", "added", rules.added, ADDED.iter().map(|choice| choice.0.to_string()).collect()),
             "rule:order" => list("Order", "order", rules.order, ORDERS.iter().map(|order| order.to_string()).collect()),
@@ -1502,11 +1438,6 @@ impl Controller {
             0 => "never".into(),
             1 => format!("once, on {}", date(&song.played)),
             n => format!("{n} times, last on {}", date(&song.played)),
-        });
-        line("Your rating", match self.rating_of(song) {
-            0 => String::new(),
-            1 => "1 star".into(),
-            n => format!("{n} stars"),
         });
         line("Added to the library", date(&song.created));
         if let Some((kind, kbps)) = self.downloads.borrow().saved_as(song) {
@@ -2435,7 +2366,7 @@ mod flow_tests {
         assert!(["add-queue", "download", "details"].iter().all(|id| menu.iter().any(|there| there == id)), "{menu:?}");
         assert!(!menu.iter().any(|id| barred.contains(&id.as_str())), "{menu:?}");
         ctl.open_song_menu(own.clone(), 0., 0.);
-        assert!(["add-to", "star", "rate"].iter().all(|id| offered().iter().any(|there| there == id)));
+        assert!(["add-to", "star"].iter().all(|id| offered().iter().any(|there| there == id)));
         ctl.songs_menu(vec![flow.clone(), flow.clone()], None, 0., 0.);
         assert!(!offered().iter().any(|id| barred.contains(&id.as_str())));
 
@@ -2463,7 +2394,6 @@ mod flow_tests {
             press();
             assert_eq!(said(), crate::ids::NOT_YOURS);
         }
-        ctl.rate_song(&flow, 5);
         assert!(!ctl.is_starred(&flow) && ctl.rating_of(&flow) == 0 && !ctl.ui.global::<ui::Prompt>().get_open());
         assert!(!asked.lock().unwrap().iter().any(|path| path.contains("laylist")), "{asked:?}");
 
