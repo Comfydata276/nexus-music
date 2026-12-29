@@ -2049,7 +2049,9 @@ impl Controller {
         {
             self.load_lyrics();
         }
-        self.follow_lyrics(position);
+        if !lyrics_song_changed {
+            self.follow_lyrics(position);
+        }
         if track_changed || list_changed {
             self.sync_playing();
         }
