@@ -2839,3 +2839,113 @@ fn arrival_read_guards_keep_copy_hit_spacing_and_scanning_first() {
     events.finish();
     crate::search::set_current(None);
 }
+
+/// ARRIVAL-READ bound (holding test): when an arrived song never appears in this PC's copy (e.g.
+/// stored under another id on the server), the library is read once, the song is told without
+/// Play, and two presses on the row after it read nothing more.
+#[test]
+fn an_arrival_that_never_comes_into_the_copy_reads_once_and_presses_read_no_more() {
+    use nexus_core::library::Stamp;
+    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    let events = test_loop::take();
+    let page = Page::new("nexus-asks-arrival-read-bound");
+    let ctl = &page.ctl;
+    let make_song = |n: u64, title: &str| crate::subsonic::Song {
+        id: format!("song:recording:{}", scene::mbid(n).as_str()),
+        title: title.into(),
+        artist: "Brindle Hollow".into(),
+        album: "Cartography of Rain".into(),
+        album_id: "own".into(),
+        size: 1,
+        ..Default::default()
+    };
+
+    let old_song = make_song(99, "Old Song");
+    let changed = Arc::new(AtomicU64::new(1_000));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let server_songs = Arc::new(Mutex::new(vec![old_song.clone()]));
+    let (served_changed, served_reads, served_songs) = (changed.clone(), reads.clone(), server_songs.clone());
+    let address = crate::subsonic::fake::server(move |target, _, stream| {
+        if target.starts_with("/rest/getScanStatus") {
+            let count = served_songs.lock().unwrap().len();
+            crate::subsonic::fake::ok(stream, &format!(r#""scanStatus":{{"scanning":false,"count":{count}}}"#));
+        } else if target.starts_with("/rest/getIndexes") {
+            let ms = served_changed.load(Ordering::Relaxed);
+            crate::subsonic::fake::ok(stream, &format!(r#""indexes":{{"ignoredArticles":"The","lastModified":{ms}}}"#));
+        } else if target.starts_with("/rest/search3") {
+            let first = target.contains("&songOffset=0");
+            if first {
+                served_reads.fetch_add(1, Ordering::Relaxed);
+            }
+            let list = if first { served_songs.lock().unwrap().clone() } else { Vec::new() };
+            crate::subsonic::fake::ok(
+                stream,
+                &format!(r#""searchResult3":{{"song":{}}}"#, serde_json::to_string(&list).unwrap()),
+            );
+        } else {
+            crate::subsonic::fake::ok(stream, "");
+        }
+    });
+    ctl.set_test_client(crate::subsonic::Client::new(&address, "walker", "made-up"));
+    let _scene = scene::server(|call| match call {
+        Call::Mine { .. } => Answer::Mine { rows: Vec::new(), more: false },
+        other => panic!("{other:?}"),
+    });
+    ctl.asking_changed();
+
+    crate::search::set_current(Some(crate::search::Index::new(crate::search::Library {
+        songs: vec![old_song],
+        stamp: Stamp { count: 1, changed_ms: 1_000 },
+        fetched: chrono::Utc::now().timestamp(),
+        ..Default::default()
+    })));
+
+    let mut s1 = song(1, "Song 1");
+    s1.album_id = None;
+    let row_coming = scene::row(1, What::Song(s1.clone()), State::Coming);
+    let row_here = scene::row(1, What::Song(s1), State::Here);
+
+    page.read(vec![row_coming]);
+    ctl.look_for_arrivals(false);
+    page.leave();
+
+    // Server updates lastModified with same count, but the song is under another id and title so
+    // it never matches Song 1 in this PC's copy.
+    *server_songs.lock().unwrap() = vec![make_song(88, "Another Song")];
+    changed.store(2_000, Ordering::Relaxed);
+
+    page.read(vec![row_here.clone()]);
+    ctl.look_for_arrivals(false);
+    events.rest(ctl);
+    page.settle();
+
+    assert_eq!(reads.load(Ordering::Relaxed), 1, "an arrival never in the copy must read the library once");
+    assert_eq!(
+        page.note(),
+        ("“Song 1” is in your library.".into(), String::new()),
+        "an arrival never in the copy must be told without Play",
+    );
+
+    // Two presses on the arrived row after the read must read nothing more.
+    ctl.nav.borrow_mut().history[0].route = Route::Requests;
+    ctl.ui.global::<ui::App>().set_route("requests".into());
+    ctl.ui.global::<ui::App>().set_page(Route::Requests.page());
+    ctl.draw_requests();
+    page.settle();
+    assert_eq!(ctl.asked_row(0).unwrap().row, row_here.row);
+    assert!(!ctl.playable(&row_here.what));
+
+    for _ in 0..2 {
+        ctl.open_request_row(0);
+        events.rest(ctl);
+        page.settle();
+    }
+
+    assert_eq!(reads.load(Ordering::Relaxed), 1, "two presses after the read must read nothing more");
+    assert!(!ctl.playable(&row_here.what));
+
+    events.finish();
+    crate::search::set_current(None);
+}
