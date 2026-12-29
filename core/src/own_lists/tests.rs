@@ -834,3 +834,54 @@ fn sidebar_read_and_reading_prefix_track_server_answers_and_copy_generations() {
     copies.retire("acct", "playlist:p1");
     assert!(!copies.read_fits("acct", "playlist:p1", newer), "retired playlist never fits");
 }
+
+#[test]
+fn mark_and_may_keep_guard_outside_reads_against_own_edits_and_fences() {
+    let mut lists = Lists::new();
+    let clean = lists.mark();
+    assert!(lists.may_keep(L, clean), "clean list allows keeping");
+    assert!(!lists.sidebar_read(), "may_keep never marks sidebar read");
+    assert!(lists.age_ms(L, 1_000).is_none(), "may_keep never records a reading age");
+
+    // In-flight edit begun before the mark: refused both while changing and once settled.
+    lists.changing(L);
+    let during_edit = lists.mark();
+    assert!(!lists.may_keep(L, during_edit), "in-flight change refuses keeping");
+    lists.changed(L);
+    assert_eq!(lists.in_flight(L), 0);
+    assert!(!lists.may_keep(L, during_edit), "change settled after mark still refuses keeping");
+
+    // A mark taken after the edit settled is accepted again.
+    let after_edit = lists.mark();
+    assert!(lists.may_keep(L, after_edit));
+
+    // In-flight edit begun after the mark is also refused while in flight and once settled.
+    lists.changing(L);
+    assert!(!lists.may_keep(L, after_edit));
+    lists.changed(L);
+    assert!(!lists.may_keep(L, after_edit));
+
+    // Outdated (fence) after the mark refuses keeping; a fresh mark afterwards succeeds.
+    let before_outdated = lists.mark();
+    lists.outdated(L, 5_000);
+    assert!(!lists.may_keep(L, before_outdated));
+    assert!(lists.may_keep(L, lists.mark()));
+
+    // Offline mode switched on after the mark refuses keeping; a mark taken after back online succeeds.
+    let before_offline = lists.mark();
+    lists.offline(true);
+    assert!(!lists.may_keep(L, before_offline));
+    lists.offline(false);
+    assert!(!lists.may_keep(L, before_offline));
+    assert!(lists.may_keep(L, lists.mark()));
+
+    // Deleted list refuses keeping even for a fresh mark.
+    lists.deleted(L);
+    assert!(!lists.may_keep(L, lists.mark()));
+
+    // Account turn change refuses marks from the prior turn.
+    let prev_turn = lists.mark();
+    lists.new_turn(2);
+    assert!(!lists.may_keep("playlist:other", prev_turn));
+    assert!(lists.may_keep("playlist:other", lists.mark()));
+}

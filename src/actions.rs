@@ -792,10 +792,11 @@ impl Controller {
                     Found(crate::subsonic::Playlist),
                     Away(crate::subsonic::ApiError, bool),
                 }
-                let asked = std::time::Instant::now();
                 let key = format!("playlist:{id}");
                 let offline_key = key.clone();
                 let ask = move |ctl: &Rc<Controller>, fallback: bool, then: Then, otherwise: Otherwise| {
+                    let asked = std::time::Instant::now();
+                    let mark = ctl.list_mark();
                     ctl.request(
                         move |client| match client.playlist(&id) {
                             Ok(playlist) => Ok(PlaylistSongs::Found(playlist)),
@@ -807,7 +808,7 @@ impl Controller {
                         move |ctl, result| match result {
                             Ok(PlaylistSongs::Found(playlist)) => {
                                 let songs = playlist.songs.clone();
-                                ctl.keep_downloaded_playlist(playlist, asked);
+                                ctl.keep_downloaded_playlist(playlist, asked, mark);
                                 finish(ctl, Ok(songs), then, otherwise);
                             }
                             Ok(PlaylistSongs::Away(err, busy)) => ctl.with_kept_list(&key, move |ctl, kept| {

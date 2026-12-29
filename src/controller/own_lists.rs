@@ -1492,13 +1492,19 @@ impl Controller {
         self.write_kept(owner, dir, key, number);
     }
 
+    /// Takes a mark of the current own-list turn and order before an outside read starts.
+    pub(crate) fn list_mark(&self) -> rule::Mark {
+        self.own_lists.lists.borrow().mark()
+    }
+
     /// Keeps the page of a playlist fetched for downloading (`with_songs_of` or `read_collections`),
     /// so an offline or unreachable start finds it in the side bar and opens it from disk even if
     /// the playlist was never opened on this PC. Does nothing if the playlist is no longer kept
-    /// downloaded, was deleted, or has a newer local edit or copy in memory.
-    pub(crate) fn keep_downloaded_playlist(&self, playlist: Playlist, asked: Instant) {
+    /// downloaded, was deleted, has an own change in flight or settled/fenced since `mark`, or has
+    /// a newer local edit or copy in memory.
+    pub(crate) fn keep_downloaded_playlist(&self, playlist: Playlist, asked: Instant, mark: rule::Mark) {
         let key = format!("playlist:{}", playlist.id);
-        if self.list_is_gone(&key)
+        if !self.own_lists.lists.borrow().may_keep(&key, mark)
             || !self.downloads.borrow().keeps_collection(&playlist.id)
             || self.own_lists.named.borrow().get(&playlist.id).is_some_and(|&at| at > asked)
             || self.cache.borrow().get(&key).is_some_and(|(at, _)| *at > asked)
