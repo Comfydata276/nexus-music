@@ -543,6 +543,10 @@ impl Downloads {
         self.entries.len()
     }
 
+    pub(crate) fn keeps_collection(&self, id: &str) -> bool {
+        self.collections.iter().any(|kept| kept == id)
+    }
+
     pub fn pending_count(&self) -> usize {
         self.jobs.len() + self.held.len()
     }
@@ -1281,14 +1285,26 @@ impl Controller {
         if collections.is_empty() {
             self.let_go();
         }
+        let asked = std::time::Instant::now();
         for id in collections {
             let (list, pass) = (id.clone(), pass.clone());
             self.request(
                 move |client| {
-                    if id == "liked" { client.starred().map(|found| found.songs) } else { client.playlist(&id).map(|p| p.songs) }
+                    if id == "liked" {
+                        client.starred().map(|found| (None, found.songs))
+                    } else {
+                        client.playlist(&id).map(|p| {
+                            let songs = p.songs.clone();
+                            (Some(p), songs)
+                        })
+                    }
                 },
                 move |ctl, result| {
                     if !ctl.downloads.borrow().collections.contains(&list) { return; }
+                    if let Ok((Some(playlist), _)) = &result {
+                        ctl.keep_downloaded_playlist(playlist.clone(), asked);
+                    }
+                    let result = result.map(|(_, songs)| songs);
                     // An older reply may still supply new songs, but cannot retire a later cancellation.
                     let current = Arc::ptr_eq(&pass, &ctl.downloads.borrow().collection_pass);
                     if current {
