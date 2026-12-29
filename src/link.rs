@@ -6389,6 +6389,12 @@ mod tests {
         ctl.show_link_rest(Some(remote_view(0.5, 2, true, 8)), None, SummaryOverFull::Not, None, RemotePlayerFacts::default(), 250, true, true);
         assert_eq!(page.get_top_rev(), wrapped, "tick after wrap must not double-bump top_rev");
 
+        // O10 S1: a slow line or 5 s routine look may first see the new round around 6 s.
+        ctl.show_link_rest(Some(remote_view(198.0, 2, true, 9)), None, SummaryOverFull::Not, None, RemotePlayerFacts::default(), 0, true, true);
+        assert_eq!(page.get_top_rev(), wrapped);
+        ctl.show_link_rest(Some(remote_view(6.0, 2, true, 10)), None, SummaryOverFull::Not, None, RemotePlayerFacts::default(), 0, true, true);
+        assert!(page.get_top_rev() > wrapped, "Repeat One wrap first seen at 6 s on a slow line must bump top_rev");
+
         ctl.release_test_window();
         let _ = std::fs::remove_dir_all(&dir);
     }
