@@ -2415,3 +2415,181 @@ fn repeated_press_returning_here_withholds_play_while_local_album_is_short() {
     events.finish();
     crate::search::set_current(None);
 }
+
+/// REQ-HEART-WIN (RH-1): a song is already in this PC's copy of the library, a heart moves the
+/// server's `lastModified` with the same recording count, and the request then arrives as Here.
+/// The post-arrival library look must count as refreshed for arrivals and announce the song.
+#[test]
+fn heart_moving_server_time_does_not_hold_back_arrived_song_toast() {
+    use nexus_core::library::Stamp;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let events = test_loop::take();
+    let page = Page::new("nexus-asks-req-heart-song");
+    let ctl = &page.ctl;
+    let changed = Arc::new(AtomicU64::new(1_000));
+    let served_changed = changed.clone();
+    let address = crate::subsonic::fake::server(move |target, _, stream| {
+        if target.starts_with("/rest/getScanStatus") {
+            crate::subsonic::fake::ok(stream, r#""scanStatus":{"scanning":false,"count":1}"#);
+        } else if target.starts_with("/rest/getIndexes") {
+            let ms = served_changed.load(Ordering::Relaxed);
+            crate::subsonic::fake::ok(stream, &format!(r#""indexes":{{"ignoredArticles":"The","lastModified":{ms}}}"#));
+        } else {
+            crate::subsonic::fake::ok(stream, "");
+        }
+    });
+    ctl.set_test_client(crate::subsonic::Client::new(&address, "walker", "made-up"));
+    let _scene = scene::server(|call| match call {
+        Call::Mine { .. } => Answer::Mine { rows: Vec::new(), more: false },
+        other => panic!("{other:?}"),
+    });
+    ctl.asking_changed();
+
+    let asked_song = song(1, "Song 1");
+    let local_song = crate::subsonic::Song {
+        id: format!("song:recording:{}", asked_song.recording_id.as_ref().unwrap().as_str()),
+        title: "Song 1".into(),
+        artist: "Brindle Hollow".into(),
+        album: "Cartography of Rain".into(),
+        album_id: "own".into(),
+        size: 1,
+        ..Default::default()
+    };
+    crate::search::set_current(Some(crate::search::Index::new(crate::search::Library {
+        songs: vec![local_song],
+        stamp: Stamp { count: 1, changed_ms: 1_000 },
+        fetched: chrono::Utc::now().timestamp(),
+        ..Default::default()
+    })));
+
+    page.read(vec![asked(1, State::Coming)]);
+    ctl.look_for_arrivals(false);
+    page.leave();
+
+    // A heart moves the server's lastModified while the recording count stays 1.
+    changed.store(2_000, Ordering::Relaxed);
+
+    // The song arrives as Here; the look must announce it at once instead of stalling on Unsure.
+    page.read(vec![asked(1, State::Here)]);
+    ctl.look_for_arrivals(false);
+    events.rest(ctl);
+    page.settle();
+
+    assert_eq!(
+        page.note(),
+        ("“Song 1” is in your library.".into(), "Play".into()),
+        "heart moving server time must not hold back the arrival sentence"
+    );
+
+    events.finish();
+    crate::search::set_current(None);
+}
+
+/// REQ-HEART-WIN (RH-2): an album's songs are already in this PC's copy of the library, a heart
+/// moves the server's `lastModified` with the same recording count, and the request arrives as
+/// Here. Play must not be held behind "Updating your library" for 60 s; while the server is
+/// actively scanning, Play still stays held until the scan finishes.
+#[test]
+fn heart_moving_server_time_does_not_hold_back_arrived_album_play() {
+    use nexus_core::library::Stamp;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    let events = test_loop::take();
+    let page = Page::new("nexus-asks-req-heart-album");
+    let ctl = &page.ctl;
+    let changed = Arc::new(AtomicU64::new(1_000));
+    let scanning = Arc::new(AtomicBool::new(false));
+    let (served_changed, served_scanning) = (changed.clone(), scanning.clone());
+    let address = crate::subsonic::fake::server(move |target, _, stream| {
+        if target.starts_with("/rest/getScanStatus") {
+            let scan = served_scanning.load(Ordering::Relaxed);
+            crate::subsonic::fake::ok(stream, &format!(r#""scanStatus":{{"scanning":{scan},"count":6}}"#));
+        } else if target.starts_with("/rest/getIndexes") {
+            let ms = served_changed.load(Ordering::Relaxed);
+            crate::subsonic::fake::ok(stream, &format!(r#""indexes":{{"ignoredArticles":"The","lastModified":{ms}}}"#));
+        } else {
+            crate::subsonic::fake::ok(stream, "");
+        }
+    });
+    ctl.set_test_client(crate::subsonic::Client::new(&address, "walker", "made-up"));
+    let _scene = scene::server(|call| match call {
+        Call::Mine { .. } => Answer::Mine { rows: Vec::new(), more: false },
+        other => panic!("{other:?}"),
+    });
+    ctl.asking_changed();
+
+    let album_id = |n: u64| format!("album:release-group:{}", scene::mbid(n).as_str());
+    let mut songs = Vec::new();
+    let mut albums = Vec::new();
+    for &(id_num, title) in &[(100u64, "Cartography of Rain"), (101u64, "Marsh Bell")] {
+        let own = album_id(id_num);
+        albums.push(crate::pages::CardData { kind: Kind::Album, id: own.clone(), title: title.into(), ..Default::default() });
+        for n in 1..=3u32 {
+            songs.push(crate::subsonic::Song {
+                id: format!("song:recording:{}", scene::mbid(id_num * 100 + n as u64).as_str()),
+                title: format!("{title} {n}"),
+                album_id: own.clone(),
+                track: n,
+                ..Default::default()
+            });
+        }
+    }
+    crate::search::set_current(Some(crate::search::Index::new(crate::search::Library {
+        songs,
+        albums,
+        stamp: Stamp { count: 6, changed_ms: 1_000 },
+        fetched: chrono::Utc::now().timestamp(),
+        ..Default::default()
+    })));
+
+    // Album 100: all 3 songs are in the copy, heart moves server time to 2_000 (count still 6).
+    let what = What::Album(scene::album(100, "Cartography of Rain").album);
+    page.read(vec![Row { here: 0, of: 3, ..scene::row(1, what.clone(), State::Coming) }]);
+    ctl.look_for_arrivals(false);
+    changed.store(2_000, Ordering::Relaxed);
+    page.read(vec![Row { here: 3, of: 3, ..scene::row(1, what.clone(), State::Here) }]);
+    ctl.look_for_arrivals(false);
+    events.rest(ctl);
+    page.settle();
+
+    let row = ctl.tracks_model.row_data(0).unwrap();
+    assert_eq!(
+        (row.standing.as_str(), row.may_play),
+        ("In your library", true),
+        "album Play must not be held behind Updating your library when only server time moved"
+    );
+    assert!(ctl.playable(&what));
+    assert_eq!(page.note(), ("“Cartography of Rain” is in your library.".into(), "Play".into()));
+
+    // Guard: while the server is scanning, Play still stays held until scanning ends.
+    ctl.toast("");
+    let what2 = What::Album(scene::album(101, "Marsh Bell").album);
+    page.read(vec![Row { here: 0, of: 3, ..scene::row(2, what2.clone(), State::Coming) }]);
+    ctl.look_for_arrivals(false);
+    scanning.store(true, Ordering::Relaxed);
+    changed.store(3_000, Ordering::Relaxed);
+    page.read(vec![Row { here: 3, of: 3, ..scene::row(2, what2.clone(), State::Here) }]);
+    ctl.look_for_arrivals(false);
+    events.rest(ctl);
+    page.settle();
+
+    let row = ctl.tracks_model.row_data(0).unwrap();
+    assert_eq!((row.standing.as_str(), row.may_play), ("Updating your library", false), "scanning must still hold Play");
+    assert_eq!(page.note(), (String::new(), String::new()));
+
+    // Once scanning finishes (still with moved server time and same count), the next look unlocks Play.
+    scanning.store(false, Ordering::Relaxed);
+    ctl.load_library();
+    events.rest(ctl);
+    page.settle();
+
+    let row = ctl.tracks_model.row_data(0).unwrap();
+    assert_eq!((row.standing.as_str(), row.may_play), ("In your library", true));
+    assert_eq!(page.note(), ("“Marsh Bell” is in your library.".into(), "Play".into()));
+
+    events.finish();
+    crate::search::set_current(None);
+}
