@@ -1035,9 +1035,12 @@ pub fn playlist_meta(songs: &[Song]) -> String {
 }
 
 fn playlist(client: &Client, id: &str) -> ApiResult<PageData> {
-    let mut playlist = client.playlist(id)?;
+    Ok(playlist_page(client.playlist(id)?))
+}
+
+pub(crate) fn playlist_page(mut playlist: Playlist) -> PageData {
     let songs = std::mem::take(&mut playlist.songs);
-    Ok(PageData {
+    PageData {
         label: "Playlist".into(),
         title: playlist.name.clone(),
         subtitle: playlist.owner.clone(),
@@ -1057,7 +1060,7 @@ fn playlist(client: &Client, id: &str) -> ApiResult<PageData> {
         songs,
         playlist: Some(playlist),
         ..Default::default()
-    })
+    }
 }
 
 /// How many songs are suggested for a playlist.

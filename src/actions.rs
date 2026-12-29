@@ -789,22 +789,27 @@ impl Controller {
             }
             Target::Playlist { id, .. } => {
                 enum PlaylistSongs {
-                    Found(Vec<Song>),
+                    Found(crate::subsonic::Playlist),
                     Away(crate::subsonic::ApiError, bool),
                 }
+                let asked = std::time::Instant::now();
                 let key = format!("playlist:{id}");
                 let offline_key = key.clone();
                 let ask = move |ctl: &Rc<Controller>, fallback: bool, then: Then, otherwise: Otherwise| {
                     ctl.request(
                         move |client| match client.playlist(&id) {
-                            Ok(playlist) => Ok(PlaylistSongs::Found(playlist.songs)),
+                            Ok(playlist) => Ok(PlaylistSongs::Found(playlist)),
                             Err(err @ (crate::subsonic::ApiError::Network(_) | crate::subsonic::ApiError::Gateway(_))) if fallback => {
                                 Ok(PlaylistSongs::Away(err, client.busy_for().is_some()))
                             }
                             Err(err) => Err(err),
                         },
                         move |ctl, result| match result {
-                            Ok(PlaylistSongs::Found(songs)) => finish(ctl, Ok(songs), then, otherwise),
+                            Ok(PlaylistSongs::Found(playlist)) => {
+                                let songs = playlist.songs.clone();
+                                ctl.keep_downloaded_playlist(playlist, asked);
+                                finish(ctl, Ok(songs), then, otherwise);
+                            }
                             Ok(PlaylistSongs::Away(err, busy)) => ctl.with_kept_list(&key, move |ctl, kept| {
                                 if let Some(page) = kept {
                                     if !busy && !ctl.settings.borrow().offline {

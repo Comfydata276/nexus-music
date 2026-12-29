@@ -1483,6 +1483,39 @@ impl Controller {
         self.write_kept(owner, dir, key, number);
     }
 
+    /// Keeps the page of a playlist fetched for downloading (`with_songs_of` or `read_collections`),
+    /// so an offline or unreachable start finds it in the side bar and opens it from disk even if
+    /// the playlist was never opened on this PC. Does nothing if the playlist is no longer kept
+    /// downloaded, was deleted, or has a newer local edit or copy in memory.
+    pub(crate) fn keep_downloaded_playlist(&self, playlist: Playlist, asked: Instant) {
+        let key = format!("playlist:{}", playlist.id);
+        if self.list_is_gone(&key)
+            || !self.downloads.borrow().keeps_collection(&playlist.id)
+            || self.own_lists.named.borrow().get(&playlist.id).is_some_and(|&at| at > asked)
+            || self.cache.borrow().get(&key).is_some_and(|(at, _)| *at > asked)
+            || self.own_lists.cold.borrow().get(&key).is_some_and(|cold| !cold.edits.is_empty())
+        {
+            return;
+        }
+        let mut page = crate::pages::playlist_page(playlist);
+        if let Some((_, kept)) = self.cache.borrow().get(&key) {
+            keep_extras(&mut page, kept);
+        }
+        let unchanged = self.cache.borrow_mut().get_mut(&key).is_some_and(|(at, kept)| {
+            let same = *kept == page;
+            if same {
+                *at = Instant::now();
+            }
+            same
+        });
+        if unchanged {
+            self.playlist_picture(&key, true);
+        } else {
+            self.keep_list(&key, &page);
+            self.observe_playlist(&page);
+        }
+    }
+
     /// As `keep_list`, with `spare`, a copy of the list as the server sent it made away from
     /// this thread (B6), kept in place of a copy made here; the presses not yet on the server
     /// are put over it as they were over `page`.
