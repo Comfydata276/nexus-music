@@ -556,14 +556,6 @@ fn not_here(page: &PageData, song: &Song) -> bool {
     crate::ids::not_in_library(song) || page.looked_up && song.id.is_empty()
 }
 
-/// The line under the title of a song that isn't in the library.
-fn not_in_library_by(song: &Song) -> SharedString {
-    match song.artist_label() {
-        "" => crate::ids::NOT_IN_LIBRARY.into(),
-        artist => slint::format!("{} · {artist}", crate::ids::NOT_IN_LIBRARY),
-    }
-}
-
 /// Whether two songs draw the same song row: all of them that `Controller::track_row` and
 /// `track_row_at` show (the rest of a song is not drawn in its row).
 fn same_row(a: &Song, b: &Song) -> bool {
@@ -571,6 +563,7 @@ fn same_row(a: &Song, b: &Song) -> bool {
         && a.title == b.title
         && a.artist_label() == b.artist_label()
         && a.artist_link() == b.artist_link()
+        && a.artists == b.artists
         && a.album == b.album
         && a.album_id == b.album_id
         && a.cover_art == b.cover_art
@@ -4514,24 +4507,27 @@ impl Controller {
         if self.page.borrow().offers != data.offers || data.offers.is_empty() {
             let offers = data.offers
                 .iter()
-                .map(|offer| ui::Offer {
-                    album: offer.album.as_str().into(),
-                    album_title: offer.album_title.as_str().into(),
-                    title: offer.title.as_str().into(),
-                    artist: offer.artist.as_str().into(),
-                    artists: ModelRc::default(),
-                    artist_id: offer.artist_id.as_str().into(),
-                    artist_name: offer.artist_name.as_str().into(),
-                    about: offer.about.as_str().into(),
-                    cover: offer.cover.as_str().into(),
-                    duration: if offer.seconds > 0 { clock(offer.seconds).into() } else { "".into() },
-                    requested: offer.requested,
-                    song: offer.song.as_str().into(),
-                    mark: crate::pages::beyond::button(offer.mark),
-                    number: offer.number.as_str().into(),
-                    marked: offer.marked,
-                    may_sample: self.clip_of(offer).0,
-                    sample: self.clip_of(offer).1,
+                .map(|offer| {
+                    let (artist, parts) = crate::artists::split_label(&offer.artist, &offer.artists, &offer.artist_id);
+                    ui::Offer {
+                        album: offer.album.as_str().into(),
+                        album_title: offer.album_title.as_str().into(),
+                        title: offer.title.as_str().into(),
+                        artist: artist.into(),
+                        artists: crate::artists::to_ui_parts(&parts),
+                        artist_id: offer.artist_id.as_str().into(),
+                        artist_name: offer.artist_name.as_str().into(),
+                        about: offer.about.as_str().into(),
+                        cover: offer.cover.as_str().into(),
+                        duration: if offer.seconds > 0 { clock(offer.seconds).into() } else { "".into() },
+                        requested: offer.requested,
+                        song: offer.song.as_str().into(),
+                        mark: crate::pages::beyond::button(offer.mark),
+                        number: offer.number.as_str().into(),
+                        marked: offer.marked,
+                        may_sample: self.clip_of(offer).0,
+                        sample: self.clip_of(offer).1,
+                    }
                 })
                 .collect::<Vec<_>>();
             if !anchored || !update_slots(&view.get_offers(), &offers) {
@@ -5288,7 +5284,10 @@ impl Controller {
         let song = &data.songs[i];
         let mut row = self.track_row(song);
         if not_here(data, song) {
-            (row.artist, row.unavailable) = (not_in_library_by(song), true);
+            let (artist, parts) = crate::artists::for_missing_song(song, crate::ids::NOT_IN_LIBRARY);
+            row.artist = artist.into();
+            row.artists = crate::artists::to_ui_parts(&parts);
+            row.unavailable = true;
         }
         if let Some(line) = data.lyric_matches.get(&song.id) {
             row.lyric_match = true;
@@ -5316,14 +5315,18 @@ impl Controller {
     pub fn track_row(&self, song: &Song) -> ui::Track {
         // Said before the artist, so that no width cuts it off.
         let missing = crate::ids::not_in_library(song);
-        let artist = if missing { not_in_library_by(song) } else { song.artist_label().into() };
+        let (artist, parts) = if missing {
+            crate::artists::for_missing_song(song, crate::ids::NOT_IN_LIBRARY)
+        } else {
+            crate::artists::for_song(song)
+        };
         ui::Track {
             lyric_match: false,
             lyric_line: SharedString::default(),
             id: song.id.as_str().into(),
             title: song.title.as_str().into(),
-            artist,
-            artists: ModelRc::default(),
+            artist: artist.into(),
+            artists: crate::artists::to_ui_parts(&parts),
             artist_id: song.artist_link().into(),
             album: song.album.as_str().into(),
             album_id: song.album_id.as_str().into(),

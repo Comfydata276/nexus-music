@@ -21,18 +21,225 @@ pub struct ArtistSegment {
     pub name: String,
 }
 
-/// Splits `label` into display text and segments for `credits` (stub for red-first test commit).
-pub fn split_label(label: &str, _credits: &[Credit], fallback_id: &str) -> (String, Vec<ArtistSegment>) {
-    if label.is_empty() {
-        return (String::new(), Vec::new());
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric()
+}
+
+fn same_fold(a: &str, b: &str) -> bool {
+    a.chars().flat_map(char::to_lowercase).eq(b.chars().flat_map(char::to_lowercase))
+}
+
+/// If `haystack[start..]` begins with a case-insensitive match for `needle` respecting word
+/// boundaries at both ends when `needle` starts/ends with an alphanumeric char, returns the
+/// exclusive byte end offset in `haystack` without slicing through lowercase-expanded bytes.
+fn match_at(haystack: &str, start: usize, needle: &str) -> Option<usize> {
+    let mut needle_chars = needle.chars();
+    let first_n = needle_chars.next()?;
+    let last_n = needle_chars.next_back().unwrap_or(first_n);
+    if is_word_char(first_n)
+        && let Some(prev) = haystack[..start].chars().next_back()
+        && is_word_char(prev)
+    {
+        return None;
     }
+
+    let mut n_low = needle.chars().flat_map(char::to_lowercase);
+    let mut h_iter = haystack[start..].char_indices();
+    let mut matched_end = start;
+    let mut pending_h: Option<std::char::ToLowercase> = None;
+
+    for want in &mut n_low {
+        let got = loop {
+            if let Some(iter) = pending_h.as_mut()
+                && let Some(ch) = iter.next()
+            {
+                break ch;
+            }
+            let (rel, h_ch) = h_iter.next()?;
+            matched_end = start + rel + h_ch.len_utf8();
+            pending_h = Some(h_ch.to_lowercase());
+        };
+        if got != want {
+            return None;
+        }
+    }
+    if let Some(iter) = pending_h.as_mut()
+        && iter.next().is_some()
+    {
+        return None;
+    }
+
+    if is_word_char(last_n)
+        && let Some(next) = haystack[matched_end..].chars().next()
+        && is_word_char(next)
+    {
+        return None;
+    }
+    Some(matched_end)
+}
+
+fn find_credit_span(
+    haystack: &str,
+    from: usize,
+    needle: &str,
+    occupied: &[(usize, usize)],
+) -> Option<(usize, usize)> {
+    for (rel, _) in haystack[from..].char_indices() {
+        let start = from + rel;
+        if let Some(end) = match_at(haystack, start, needle)
+            && !occupied.iter().any(|&(s, e)| start < e && end > s)
+        {
+            return Some((start, end));
+        }
+    }
+    None
+}
+
+/// Splits `label` into display text and clickable artist segments for `credits`.
+///
+/// When every credited performer appears in `label` (first tried sequentially, then out-of-order
+/// longest-name-first), the server's exact joining text (" & ", " feat. ", ", ", etc.) is kept
+/// untouched as plain text between clickable artist links. When multiple performers are credited
+/// and `label` omits some of them, falls back to listing the credited performers parted by `", "`.
+pub fn split_label(label: &str, credits: &[Credit], fallback_id: &str) -> (String, Vec<ArtistSegment>) {
+    let mut unique: Vec<(&str, &str)> = Vec::with_capacity(credits.len());
+    for credit in credits {
+        let name = credit.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let id = credit.id.as_str();
+        if let Some(existing) = unique.iter_mut().find(|(prev_id, prev_name)| {
+            (!id.is_empty() && *prev_id == id) || same_fold(prev_name, name)
+        }) {
+            if existing.0.is_empty() && !id.is_empty() {
+                existing.0 = id;
+            }
+            continue;
+        }
+        unique.push((id, name));
+    }
+
+    if unique.is_empty() {
+        if label.is_empty() {
+            return (String::new(), Vec::new());
+        }
+        return (
+            label.to_string(),
+            vec![ArtistSegment {
+                before: String::new(),
+                text: label.to_string(),
+                id: fallback_id.to_string(),
+                name: label.to_string(),
+            }],
+        );
+    }
+
+    // Pass 1: sequential match in credit order.
+    let mut cursor = 0;
+    let mut spans: Vec<(usize, usize, &str, &str)> = Vec::with_capacity(unique.len());
+    let mut all_found = !label.is_empty();
+    if all_found {
+        for &(id, name) in &unique {
+            if let Some((start, end)) = find_credit_span(label, cursor, name, &[]) {
+                spans.push((start, end, id, name));
+                cursor = end;
+            } else {
+                all_found = false;
+                break;
+            }
+        }
+    }
+
+    // Pass 2: out-of-order fallback, longest name first so shorter names never steal a prefix.
+    if !all_found && !label.is_empty() && unique.len() > 1 {
+        spans.clear();
+        let mut order: Vec<usize> = (0..unique.len()).collect();
+        order.sort_by(|&a, &b| {
+            unique[b].1.chars().count().cmp(&unique[a].1.chars().count()).then_with(|| a.cmp(&b))
+        });
+        let mut occupied: Vec<(usize, usize)> = Vec::with_capacity(unique.len());
+        all_found = true;
+        for idx in order {
+            let (id, name) = unique[idx];
+            if let Some((start, end)) = find_credit_span(label, 0, name, &occupied) {
+                occupied.push((start, end));
+                spans.push((start, end, id, name));
+            } else {
+                all_found = false;
+                break;
+            }
+        }
+        if all_found {
+            spans.sort_by_key(|&(start, _, _, _)| start);
+        }
+    }
+
+    if all_found && !spans.is_empty() {
+        let mut parts = Vec::with_capacity(spans.len() * 2 + 1);
+        let mut pos = 0;
+        for (start, end, id, name) in spans {
+            if start > pos {
+                parts.push(ArtistSegment {
+                    before: label[..pos].to_string(),
+                    text: label[pos..start].to_string(),
+                    id: String::new(),
+                    name: String::new(),
+                });
+            }
+            parts.push(ArtistSegment {
+                before: label[..start].to_string(),
+                text: label[start..end].to_string(),
+                id: id.to_string(),
+                name: name.to_string(),
+            });
+            pos = end;
+        }
+        if pos < label.len() {
+            parts.push(ArtistSegment {
+                before: label[..pos].to_string(),
+                text: label[pos..].to_string(),
+                id: String::new(),
+                name: String::new(),
+            });
+        }
+        return (label.to_string(), parts);
+    }
+
+    if unique.len() > 1 {
+        let mut display = String::new();
+        let mut parts = Vec::with_capacity(unique.len() * 2);
+        for (i, &(id, name)) in unique.iter().enumerate() {
+            if i > 0 {
+                parts.push(ArtistSegment {
+                    before: display.clone(),
+                    text: ", ".to_string(),
+                    id: String::new(),
+                    name: String::new(),
+                });
+                display.push_str(", ");
+            }
+            parts.push(ArtistSegment {
+                before: display.clone(),
+                text: name.to_string(),
+                id: id.to_string(),
+                name: name.to_string(),
+            });
+            display.push_str(name);
+        }
+        return (display, parts);
+    }
+
+    let (id, name) = unique[0];
+    let link_id = if id.is_empty() { fallback_id } else { id };
+    let display = if label.is_empty() { name } else { label };
     (
-        label.to_string(),
+        display.to_string(),
         vec![ArtistSegment {
             before: String::new(),
-            text: label.to_string(),
-            id: fallback_id.to_string(),
-            name: label.to_string(),
+            text: display.to_string(),
+            id: link_id.to_string(),
+            name: name.to_string(),
         }],
     )
 }

@@ -9,7 +9,7 @@ import { RecapChoice } from "recap.slint";
 import { Jam, Keeps } from "jam.slint";
 import { Icons } from "icons.slint";
 import { App, Held, PasswordMatch, View, HabitChart, Player, Linked, Lyrics, Settings, Covers, Card, CardKind, Shelf, HeldFile, Deciding, Offer, Offered, Page, QualityOption, ThemeOption, Track, DeviceRow, Menu } from "types.slint";
-import { Icon, IconButton, PlayButton, TextButton, LinkText, Cover, Field, PasswordConfirmation, Toggle, ChipRow, Segmented, Select, Slider, MediaCard, TrackRow, PageStatus, HoverIntent, SkeletonRows, ScrollThumb, ChoiceKeys, FocusRing } from "widgets.slint";
+import { Icon, IconButton, PlayButton, TextButton, LinkText, ArtistLinks, Cover, Field, PasswordConfirmation, Toggle, ChipRow, Segmented, Select, Slider, MediaCard, TrackRow, PageStatus, HoverIntent, SkeletonRows, ScrollThumb, ChoiceKeys, FocusRing } from "widgets.slint";
 
 // Cover, title and summary at the top of an album, playlist or artist.
 component Hero inherits Rectangle {
@@ -664,12 +664,12 @@ component OfferRow inherits Rectangle {
                 accessible-role: none;
             }
 
-            LinkText {
+            ArtistLinks {
                 text: root.offer.artist;
-                enabled: root.offer.artist-id != "";
-                clicked => {
-                    View.card-activated({ kind: root.own ? CardKind.artist : CardKind.outside-artist, id: root.offer.artist-id, title: root.offer.artist-name });
-                }
+                parts: root.offer.artists;
+                fallback-id: root.offer.artist-id;
+                fallback-name: root.offer.artist-name;
+                kind: root.own ? CardKind.artist : CardKind.outside-artist;
             }
         }
 
@@ -2179,13 +2179,11 @@ export component NowPlayingPage inherits Rectangle {
                 overflow: elide;
             }
 
-            LinkText {
+            ArtistLinks {
                 text: Player.track.artist;
+                parts: Player.track.artists;
+                fallback-id: Player.track.artist-id;
                 font-size: 17px;
-                enabled: Player.track.artist-id != "";
-                clicked => {
-                    View.card-activated({ kind: CardKind.artist, id: Player.track.artist-id, title: Player.track.artist });
-                }
             }
 
             LinkText {

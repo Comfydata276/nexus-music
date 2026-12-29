@@ -8,7 +8,7 @@ use nexus_core::library::{SearchCopy, Waits};
 use serde::{Deserialize, Serialize};
 
 use crate::controller::{Route, count, length};
-use crate::subsonic::{Album, AlbumList, ApiResult, Artist, Client, Playlist, Song};
+use crate::subsonic::{Album, AlbumList, ApiResult, Artist, Client, Credit, Playlist, Song};
 use crate::ui;
 
 mod stats;
@@ -160,6 +160,9 @@ pub struct OfferData {
     pub album_title: String,
     pub title: String,
     pub artist: String,
+    /// Performers credited on library songs shown as playlist recommendations (not persisted).
+    #[serde(skip)]
+    pub artists: Vec<Credit>,
     /// The first artist credited: MusicBrainz's name for them, and what they're called.
     pub artist_id: String,
     pub artist_name: String,
@@ -1131,6 +1134,7 @@ fn playlist_extras(client: &Client, page: &PageData) -> Option<PageData> {
             album_title: song.album.clone(),
             title: song.title.clone(),
             artist: song.artist_label().to_string(),
+            artists: song.artists.clone(),
             artist_id: song.artist_link().to_string(),
             artist_name: song.artist.clone(),
             year: String::new(),
