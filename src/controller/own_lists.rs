@@ -1160,8 +1160,17 @@ impl Controller {
                 self.page_away.replace(away.into());
                 view.set_error(self.unreached(away).into());
             }
-            // (One is on its way: its answer is drawn when it is in.)
-            None => {}
+            // (One is on its way, or the kept copy is still fresh: if it is a downloaded flow
+            // whose songs have left the queue since that reading, check the kept lists now.)
+            None => {
+                let fresh = drawn && !self.is_offline()
+                    && self.own_lists.lists.borrow().age_ms(&key, self.list_now_ms()).is_some_and(|age| age < rule::FRESH_MS);
+                if fresh && let Some(id) = key.strip_prefix("playlist:")
+                    && let Some((_, page)) = self.kept_list(&key)
+                {
+                    self.flow_page_read(id, &page.songs);
+                }
+            }
         }
         self.arm_list_check();
     }
