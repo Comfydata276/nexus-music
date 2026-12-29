@@ -2310,7 +2310,7 @@ fn remote_repeat_one_wrapped(
         && playing
         && duration > 0.0
         && prev_position >= (duration - 12.0).max(duration * 0.75)
-        && position <= (duration * 0.25).min(3.0)
+        && position <= (duration * 0.25).min(8.0)
         && position < prev_position
 }
 
