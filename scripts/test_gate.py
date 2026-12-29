@@ -1017,6 +1017,12 @@ class DxSwapLimit(unittest.TestCase):
         self.assertIn("/sys/fs/cgroup/memory.swap.peak", inside)
         self.assertIn("${NEXUS_DX_PEAK}.swap", inside)
 
+    def test_inside_script_writes_memory_events_when_present(self):
+        argv = self.run_dx()
+        inside = argv[argv.index("-c") + 1]
+        self.assertIn("/sys/fs/cgroup/memory.events", inside)
+        self.assertIn("${NEXUS_DX_PEAK}.events", inside)
+
 
 class GateSwapPeak(Gate):
     """DX-SWAP-LIMIT: scripts/gate copies memory.swap.peak and shows both peaks in summary and receipt."""
@@ -1112,6 +1118,117 @@ class GateSwapPeak(Gate):
         self.assertIn("peak 2.0 GiB, swap 0 MiB", r["step.named"])
         self.assertIn("peak 2.0 GiB", r["step.workspace"])
         self.assertNotIn("swap", r["step.workspace"])
+
+    def test_oom_kill_marks_step_failed_even_on_exit_101_named_test_or_exit_0(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = os.path.join(tmp, "run")
+            receipts = os.path.join(tmp, "receipts")
+            os.makedirs(run)
+            commit = "b" * 40
+            self.write(os.path.join(run, "commit"), commit + "\n")
+            self.write(os.path.join(run, "meta"), "mode=full\nbranch=t3/aur-dx-swap\nslice=dx-swap\ntree=t\ngate=g\n")
+            self.write(os.path.join(run, "waited"), "1\n")
+            self.write(os.path.join(run, "memory"), "memory=8g available=16GiB\n")
+            self.write(os.path.join(run, "server.decision"), "suite=run\nbase=none\nwhy=test\ndecided_ms=5\n")
+            self.write(os.path.join(run, "steps.tsv"),
+                       "locked\t0\t2\nworkspace\t101\t9\nserver\t101\t4\nmsvc\t0\t5\nharness\t0\t7\nrelease\t0\t1\n")
+            self.write(os.path.join(run, "locked.log"),
+                       "borrow-audit: no cell of the controller is borrowed twice at once\n"
+                       "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.27s\n")
+            self.write(os.path.join(run, "workspace.log"),
+                       "test asks::tests::blamed_child ... FAILED\n"
+                       "test result: FAILED. 9 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.0s\n")
+            self.write(os.path.join(run, "server.log"),
+                       "error: could not compile `nexus-server`\n")
+            self.write(os.path.join(run, "msvc.log"),
+                       "    Finished `release` profile [optimized] target(s) in 5.00s\n")
+            self.write(os.path.join(run, "harness.runs"), "10\n")
+            self.write(os.path.join(run, "harness.log"),
+                       "    Finished `harness` profile [optimized] target(s) in 1.00s\n"
+                       "the live device at random: 20 runs of 300 steps, no failure\n"
+                       "with devices that sleep: 10 more, no failure\n"
+                       "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.00s\n")
+            self.write(os.path.join(run, "release.log"), "Ran 50 tests in 1.0s\n\nOK\n")
+
+            # locked: exit 0 but 2 oom_kills -> must be FAILED, never pass.
+            self.write(os.path.join(run, "locked.events"), "low 0\nhigh 0\nmax 5\noom 2\noom_kill 2\n")
+            # workspace: exit 101 with named test + 1 oom_kill -> failed.txt must mention OOM too.
+            self.write(os.path.join(run, "workspace.peak"), f"{8 * 2**30}\n")
+            self.write(os.path.join(run, "workspace.swap.peak"), "0\n")
+            self.write(os.path.join(run, "workspace.events"), "oom 1\noom_kill 1\n")
+            # server: exit 101 with 1 oom_kill.
+            self.write(os.path.join(run, "server.events"), "oom 1\noom_kill 1\n")
+            # msvc: exit 0 with oom_kill 0 -> passes cleanly, receipt records 0.
+            self.write(os.path.join(run, "msvc.events"), "oom 0\noom_kill 0\n")
+            # harness: no .events file (kernel without memory.events) -> passes cleanly, no oom_kills key.
+
+            p = subprocess.run(
+                [sys.executable, "-I", os.path.join(HERE, "gate_results.py"), "verdict", run, "0", "30", receipts],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+            self.assertTrue(p.stdout.startswith("GATE FAILED"), p.stdout)
+            self.assertRegex(p.stdout, r"\n  locked +FAILED .*2 processes killed at the memory limit \(8g\)\n")
+            self.assertRegex(p.stdout, r"\n  workspace +FAILED .*1 process killed at the memory limit \(8g\)\n")
+            self.assertRegex(p.stdout, r"\n  server +FAILED .*1 process killed at the memory limit \(8g\)\n")
+            self.assertRegex(p.stdout, r"\n  msvc +passed ")
+            self.assertNotIn("msvc       FAILED", p.stdout)
+
+            with open(os.path.join(run, "failed.txt")) as f:
+                failed_txt = f.read()
+            self.assertIn("locked: 2 processes killed at the memory limit (8g)", failed_txt)
+            self.assertIn("workspace: 1 process killed at the memory limit (8g)", failed_txt)
+            self.assertIn("workspace: asks::tests::blamed_child", failed_txt)
+            self.assertIn("server: 1 process killed at the memory limit (8g)", failed_txt)
+
+            with open(os.path.join(receipts, f"{commit}.windows.full")) as f:
+                r = dict(l.rstrip("\n").split("=", 1) for l in f if "=" in l)
+            self.assertEqual(r["verdict"], "FAIL")
+            self.assertEqual(r["step.locked.oom_kills"], "2")
+            self.assertIn("2 processes killed at the memory limit (8g)", r["step.locked"])
+            self.assertEqual(r["step.workspace.oom_kills"], "1")
+            self.assertIn("1 process killed at the memory limit (8g)", r["step.workspace"])
+            self.assertEqual(r["step.msvc.oom_kills"], "0")
+            self.assertNotIn("killed at the memory limit", r["step.msvc"])
+            self.assertNotIn("step.harness.oom_kills", r)
+            self.assertEqual(r["oom_kills.server"], "1")
+            self.assertIn("1 process killed at the memory limit (8g)", r["peak.server"])
+            self.assertEqual(
+                {k for k in r if k.startswith("server.")},
+                {"server.suite", "server.passed", "server.failed", "server.ignored", "server.seconds", "server.base"},
+            )
+
+    def test_gate_copies_memory_events_and_fails_on_oom_kill(self):
+        dx_path = os.path.join(self.tree, "scripts", "dx")
+        with open(dx_path) as f:
+            dx_body = f.read()
+        hook = (
+            'peak_rel=$(sed -n \'s/.*NEXUS_DX_PEAK=\\/work\\/\\([^ ]*\\).*/\\1/p\' <<<"${DX_DOCKER_ARGS:-}")\n'
+            'if [ -n "$peak_rel" ]; then\n'
+            '  mkdir -p "$(dirname "$peak_rel")"\n'
+            '  echo 8589934592 > "$peak_rel"\n'
+            '  echo 0 > "$peak_rel.swap"\n'
+            '  if [ "$step" = workspace ]; then printf "oom 1\\noom_kill 1\\n" > "$peak_rel.events";\n'
+            '  else printf "oom 0\\noom_kill 0\\n" > "$peak_rel.events"; fi\n'
+            'fi\n'
+        )
+        self.write(dx_path, dx_body.replace('how="$(scenario "$step")"; how="${how:-pass}"\n',
+                                            'how="$(scenario "$step")"; how="${how:-pass}"\n' + hook, 1))
+        git = ["git", "-C", self.tree, "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        subprocess.run(git + ["add", "scripts/dx"], check=True)
+        subprocess.run(git + ["commit", "-qm", "write memory.events in stand-in dx"], check=True)
+        self.commit = subprocess.run(["git", "-C", self.tree, "rev-parse", "HEAD"], check=True,
+                                     capture_output=True, text=True).stdout.strip()
+
+        rc, out, err = self.gate("--round", "a")
+        self.assertFailedNotPassed(rc, out, receipt_mode="round")
+        self.assertRegex(out, r"\n  named +passed .*peak 8\.0 GiB, swap 0 MiB\n")
+        self.assertRegex(out, r"\n  workspace +FAILED .*1 process killed at the memory limit \(8g\)\n")
+        r = self.receipt("round")
+        self.assertEqual(r["step.named.oom_kills"], "0")
+        self.assertEqual(r["step.workspace.oom_kills"], "1")
+        with open(os.path.join(r["run"], "failed.txt")) as f:
+            self.assertIn("workspace: 1 process killed at the memory limit (8g)", f.read())
 
 
 @unittest.skipUnless(shutil.which("systemd-run") and subprocess.run(
