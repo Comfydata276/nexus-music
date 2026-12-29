@@ -28,7 +28,7 @@ component MenuRow inherits Rectangle {
 
     HorizontalLayout {
         padding-left: 12px;
-        padding-right: 10px;
+        padding-right: 12px;
         spacing: 12px;
 
         VerticalLayout {
@@ -52,8 +52,9 @@ component MenuRow inherits Rectangle {
         if root.entry.submenu: VerticalLayout {
             alignment: center;
             Icon {
-                source: Icons.chevron-right;
-                size: 16px;
+                source: Icons.play-fill;
+                size: 10px;
+                tint: touch.has-hover || root.focused ? Theme.text : Theme.muted;
             }
         }
     }
@@ -96,7 +97,7 @@ export component MenuOverlay inherits Rectangle {
         x: clamp(Menu.x, 8px, max(8px, root.width - self.width - 8px));
         y: clamp(Menu.y, 8px, max(8px, root.height - self.height - 8px));
         // As wide as its longest entry needs, within reason.
-        width: clamp(panel-content.preferred-width, 168px, 320px);
+        width: clamp(panel-content.preferred-width, 192px, 320px);
         height: root.panel-height;
         border-radius: 8px;
         background: Theme.overlay;
@@ -139,6 +140,9 @@ export component MenuOverlay inherits Rectangle {
                 if entry.separator: Rectangle {
                     height: 9px;
                     Rectangle {
+                        x: 8px;
+                        y: 4px;
+                        width: parent.width - 16px;
                         height: 1px;
                         background: Theme.line;
                     }

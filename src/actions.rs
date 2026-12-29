@@ -333,10 +333,7 @@ impl Controller {
             }
             return;
         }
-        let mut entries = vec![
-            self.entry("add-queue", "Add to queue", icons.get_list_end()),
-            self.separator(),
-        ];
+        let mut entries = Vec::new();
         if crate::ids::may_like_or_add(&song) {
             let mut add = self.entry("add-to", "Add to playlist", icons.get_list_plus());
             add.submenu = true;
@@ -347,6 +344,7 @@ impl Controller {
                 self.entry("star", "Add to Liked songs", icons.get_heart())
             });
         }
+        entries.push(self.entry("add-queue", "Add to queue", icons.get_list_end()));
         let downloading = self.downloads.borrow().to_come(&song.id);
         entries.push(if self.downloads.borrow().has(&song.id) {
             self.entry("remove-download", "Remove download", icons.get_circle_arrow_down())
@@ -356,9 +354,7 @@ impl Controller {
             self.entry("download", "Download", icons.get_download())
         });
         entries.push(self.separator());
-        if !song.album_id.is_empty() {
-            entries.push(self.entry("go-album", "Go to album", icons.get_disc_album()));
-        }
+        entries.push(self.entry("radio", "Start radio from this song", icons.get_radio()));
         // Everyone credited, each with a way to their page; or the one artist, if that's
         // all the server names.
         let credited: Vec<&crate::subsonic::Credit> = song.artists.iter().filter(|credit| !credit.id.is_empty()).collect();
@@ -369,15 +365,18 @@ impl Controller {
         } else if !song.artist_link().is_empty() {
             entries.push(self.entry("go-artist", "Go to artist", icons.get_user_round()));
         }
-        entries.push(self.entry("details", "Song details", icons.get_info()));
-        entries.push(self.entry("radio", "Start radio from this song", icons.get_radio()));
-        if playlist.is_some() {
-            entries.push(self.separator());
-            entries.push(self.entry("remove-playlist", "Remove from this playlist", icons.get_trash_2()));
+        if !song.album_id.is_empty() {
+            entries.push(self.entry("go-album", "Go to album", icons.get_disc_album()));
         }
-        if upcoming.is_some() {
+        entries.push(self.entry("details", "Song details", icons.get_info()));
+        if playlist.is_some() || upcoming.is_some() {
             entries.push(self.separator());
-            entries.push(self.entry("remove-queue", "Remove from queue", icons.get_x()));
+            if playlist.is_some() {
+                entries.push(self.entry("remove-playlist", "Remove from this playlist", icons.get_trash_2()));
+            }
+            if upcoming.is_some() {
+                entries.push(self.entry("remove-queue", "Remove from queue", icons.get_x()));
+            }
         }
         let title = song.title.clone();
         self.open_menu(Target::Song { song, playlist, upcoming, opened_on }, &title, entries, x, y);
@@ -391,10 +390,7 @@ impl Controller {
     /// The menu for several selected songs.
     fn songs_menu(&self, songs: Vec<Song>, playlist: Option<(String, Vec<(String, usize)>)>, x: f32, y: f32) {
         let icons = self.ui.global::<ui::Icons>();
-        let mut entries = vec![
-            self.entry("add-queue", "Add to queue", icons.get_list_end()),
-            self.separator(),
-        ];
+        let mut entries = Vec::new();
         // Both pass over the songs they aren't for, and are offered while there is one they are for.
         let mut may = songs.iter().filter(|song| crate::ids::may_like_or_add(song)).peekable();
         if may.peek().is_some() {
@@ -408,6 +404,7 @@ impl Controller {
                 self.entry("star-all", "Add to Liked songs", icons.get_heart())
             });
         }
+        entries.push(self.entry("add-queue", "Add to queue", icons.get_list_end()));
         // Offer whichever of these applies to at least one of the songs.
         let (saved, unsaved) = {
             let downloads = self.downloads.borrow();
@@ -517,30 +514,29 @@ impl Controller {
 
     fn collection_menu(&self, target: Target, title: &str, x: f32, y: f32) {
         let icons = self.ui.global::<ui::Icons>();
-        let mut entries = vec![
-            self.entry("play", "Play", icons.get_play_fill()),
-            self.entry("add-queue", "Add to queue", icons.get_list_end()),
-        ];
+        let mut entries = vec![self.entry("play", "Play", icons.get_play_fill())];
         match &target {
             Target::Album { id, .. } => {
-                entries.push(self.separator());
                 let mut add = self.entry("add-to", "Add to playlist", icons.get_list_plus());
                 add.submenu = true;
                 entries.push(add);
+                entries.push(self.entry("add-queue", "Add to queue", icons.get_list_end()));
                 entries.push(self.entry("download", "Download", icons.get_download()));
                 // (Nothing is asked of the server until it is pressed.)
                 if crate::ids::release_group(id).is_some() && crate::requests::current().is_some() {
+                    entries.push(self.separator());
                     entries.push(self.entry("find-rest", "Find the rest of this album", icons.get_search()));
                 }
             }
             Target::Playlist { id, .. } => {
+                entries.push(self.entry("add-queue", "Add to queue", icons.get_list_end()));
+                entries.push(self.entry("download", "Download", icons.get_download()));
                 entries.push(self.separator());
                 entries.push(if self.settings.borrow().pinned_playlists.contains(id) {
                     self.entry("unpin", "Unpin", icons.get_pin())
                 } else {
                     self.entry("pin", "Pin to top", icons.get_pin())
                 });
-                entries.push(self.entry("download", "Download", icons.get_download()));
                 entries.push(self.entry("export", "Export as CSV", icons.get_file_down()));
                 // (One Aurral makes is Aurral's to change.)
                 if !nexus_core::playlists::read_only(id) {
@@ -550,7 +546,9 @@ impl Controller {
                     entries.push(delete);
                 }
             }
-            _ => {}
+            _ => {
+                entries.push(self.entry("add-queue", "Add to queue", icons.get_list_end()));
+            }
         }
         self.open_menu(target, title, entries, x, y);
     }
