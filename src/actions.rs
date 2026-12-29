@@ -334,7 +334,6 @@ impl Controller {
             return;
         }
         let mut entries = vec![
-            self.entry("play-next", "Play next", icons.get_list_start()),
             self.entry("add-queue", "Add to queue", icons.get_list_end()),
             self.separator(),
         ];
@@ -402,7 +401,6 @@ impl Controller {
     fn songs_menu(&self, songs: Vec<Song>, playlist: Option<(String, Vec<(String, usize)>)>, x: f32, y: f32) {
         let icons = self.ui.global::<ui::Icons>();
         let mut entries = vec![
-            self.entry("play-next", "Play next", icons.get_list_start()),
             self.entry("add-queue", "Add to queue", icons.get_list_end()),
             self.separator(),
         ];
@@ -530,7 +528,6 @@ impl Controller {
         let icons = self.ui.global::<ui::Icons>();
         let mut entries = vec![
             self.entry("play", "Play", icons.get_play_fill()),
-            self.entry("play-next", "Play next", icons.get_list_start()),
             self.entry("add-queue", "Add to queue", icons.get_list_end()),
         ];
         match &target {
@@ -1137,19 +1134,6 @@ impl Controller {
         };
         match (id, &target) {
             ("play", _) => self.play_target(target, name),
-            ("play-next", _) => {
-                let choice = self.link_choice();
-                self.with_songs_or(
-                    target,
-                    move |ctl, songs| {
-                        if ctl.link_choice_done(choice) && !ctl.link_add(&songs, true) {
-                            ctl.enqueue(songs, true);
-                            ctl.toast("Playing next");
-                        }
-                    },
-                    move |ctl| { ctl.link_choice_done(choice); },
-                )
-            }
             ("add-queue", _) => {
                 let choice = self.link_choice();
                 self.with_songs_or(
@@ -2448,7 +2432,7 @@ mod flow_tests {
 
         ctl.open_song_menu(flow.clone(), 0., 0.);
         let menu = offered();
-        assert!(["play-next", "add-queue", "download", "details"].iter().all(|id| menu.iter().any(|there| there == id)), "{menu:?}");
+        assert!(["add-queue", "download", "details"].iter().all(|id| menu.iter().any(|there| there == id)), "{menu:?}");
         assert!(!menu.iter().any(|id| barred.contains(&id.as_str())), "{menu:?}");
         ctl.open_song_menu(own.clone(), 0., 0.);
         assert!(["add-to", "star", "rate"].iter().all(|id| offered().iter().any(|there| there == id)));
@@ -2534,14 +2518,12 @@ mod flow_tests {
         let missing = "The server couldn't find that item.";
         press("art-cedar", "play", &|| !queue().is_empty() || said() == missing);
         assert_eq!(queue(), ["s-1", "s-2"], "{}", said());
-        for (entry, words, songs) in [("play-next", "Playing next", 4), ("add-queue", "Added to queue", 6)] {
-            press("art-cedar", entry, &|| said() == words || said() == missing);
-            assert_eq!((said().as_str(), queue().len()), (words, songs));
-        }
+        press("art-cedar", "add-queue", &|| said() == "Added to queue" || said() == missing);
+        assert_eq!((said().as_str(), queue().len()), ("Added to queue", 4));
         assert!(!queue().iter().any(|id| id == "s-3"));
-        for entry in ["play", "play-next", "add-queue"] {
+        for entry in ["play", "add-queue"] {
             press("art-juniper", entry, &|| said() == missing);
-            assert_eq!(queue().len(), 6);
+            assert_eq!(queue().len(), 4);
         }
         crate::search::set_current(None);
         ctl.release_test_window();
