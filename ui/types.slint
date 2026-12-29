@@ -8,6 +8,13 @@ export enum CardKind { album, artist, playlist, genre, mix, request, outside-art
 // it is being asked for; opens Requests; tries again; or opens the library's own.
 export enum Offered { free, asking, requested, again, here, cannot-ask }
 
+export struct ArtistPart {
+    before: string,
+    text: string,
+    id: string,
+    name: string,
+}
+
 export struct Track {
     lyric-match: bool,
     lyric-line: string,
@@ -15,6 +22,7 @@ export struct Track {
     title: string,
     artist: string,
     artist-id: string,
+    artists: [ArtistPart],
     album: string,
     album-id: string,
     cover: string,
@@ -95,6 +103,7 @@ export struct Offer {
     // The first artist credited, by MusicBrainz's name for them, and what they're called.
     artist-id: string,
     artist-name: string,
+    artists: [ArtistPart],
     // What to say about where it's from, e.g. "…Something to Be • 2005".
     about: string,
     cover: string,

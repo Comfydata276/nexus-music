@@ -3,6 +3,7 @@
 
 mod actions;
 mod app_nexus_calls;
+mod artists;
 mod asks;
 mod added;
 mod audio;
