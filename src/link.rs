@@ -6130,6 +6130,132 @@ mod tests {
             ctl.release_test_window();
         });
     }
+
+    /// LYRICS-FOLLOW: while this PC follows the phone, Lyrics and Now Playing show the phone's
+    /// song's lyrics (not this PC's own last song), bump `top_rev` on song changes, follow the
+    /// shown remote position, show the ordinary empty state when the song has no lyrics, and
+    /// restore this PC's own song's lyrics on hand-back.
+    #[test]
+    fn lyrics_follow_the_shown_phone_song_and_return_to_local_on_handback() {
+        use crate::subsonic::{Client, Song, fake};
+        use nexus_core::{link::{message::At, view::View}, nexus::{client::LineId, line::PlaceId}};
+        use slint::Model as _;
+
+        let events = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(config::temp_for(std::path::Path::new("nexus-lyrics-follow")));
+        let ctl = Controller::test_window(config::Paths::in_dir(&dir));
+        let address = fake::server(move |path, _, stream| {
+            if !path.contains("getLyricsBySongId") {
+                return fake::ok(stream, "");
+            }
+            let body = if path.contains("id=local-a") {
+                r#""lyricsList":{"structuredLyrics":[{"synced":true,"line":[{"start":10000,"value":"Local A line 1"},{"start":25000,"value":"Local A line 2"}]}]}"#
+            } else if path.contains("id=phone-b") {
+                r#""lyricsList":{"structuredLyrics":[{"synced":true,"line":[{"start":12000,"value":"Phone B line 1"},{"start":30000,"value":"Phone B line 2"}]}]}"#
+            } else if path.contains("id=phone-c") {
+                r#""lyricsList":{"structuredLyrics":[{"synced":false,"line":[{"value":"Phone C untimed line"}]}]}"#
+            } else {
+                ""
+            };
+            fake::ok(stream, body);
+        });
+        ctl.set_test_client(Client::new(&address, "walker", "made-up"));
+
+        let remote_view = |id: &str, position: f64, generation: u64| RemoteView {
+            peer: LivePeer {
+                line: LineId { account_generation: 1, line_generation: 1 },
+                device: DeviceId::new(2).unwrap(),
+                place: PlaceId::from_bytes([2; 16]),
+            },
+            against: Against { at: At { generation, minute: 0 }, queue_number: 1 },
+            can_set_volume: true, stale: false, confirmed_playing: true, pending: false,
+            player: View {
+                full: Full {
+                    position,
+                    now: Some(Entry { id: id.into(), title: id.into(), artist: "Wren".into(), duration: 200, ..Entry::default() }),
+                    ..Full::default()
+                },
+                playing: true, heard_ms: 0,
+            },
+        };
+        let page = ctl.ui.global::<ui::Lyrics>();
+        let first_line = || page.get_lines().row_data(0).map(|row| row.text.to_string()).unwrap_or_default();
+
+        // 1. Local song `local-a` is playing at 15 s with Lyrics open.
+        {
+            let mut pb = ctl.playback.borrow_mut();
+            pb.queue = vec![Song { id: "local-a".into(), title: "Local A".into(), artist: "Wren".into(), duration: 200, ..Default::default() }];
+            pb.order = vec![0];
+            pb.cursor = 0;
+            pb.position = 15.0;
+        }
+        ctl.track_changed();
+        ctl.navigate(crate::controller::Route::Lyrics);
+        events.rest(&ctl);
+        assert_eq!(first_line(), "Local A line 1");
+        let rev = page.get_top_rev();
+
+        // 2. PC starts following the phone on `phone-b` at 15 s: lyrics switch to `phone-b`,
+        // `top_rev` bumps, and timed line 0 (12 s) is active.
+        ctl.set_link_steering(true);
+        ctl.show_link_rest(Some(remote_view("phone-b", 15.0, 1)), None, SummaryOverFull::Not, None, RemotePlayerFacts::default(), 0, true, false);
+        events.rest(&ctl);
+        assert_eq!(first_line(), "Phone B line 1", "followed phone song's lyrics must replace local song's");
+        let rev = {
+            let now = page.get_top_rev();
+            assert!(now > rev, "switching to a different followed song must bump top_rev");
+            now
+        };
+        assert_eq!(page.get_active(), 0, "timed lyrics must follow the shown remote position");
+
+        // 3. Same followed song advances to 35 s: `top_rev` stays put and active line moves to 1.
+        ctl.show_link_rest(Some(remote_view("phone-b", 15.0, 1)), None, SummaryOverFull::Not, None, RemotePlayerFacts::default(), 20_000, true, true);
+        assert_eq!(page.get_top_rev(), rev, "advancing position on same followed song must not bump top_rev");
+        assert_eq!(page.get_active(), 1, "active lyric line must advance with the phone's position");
+
+        // 4. Phone changes to untimed `phone-c`: lyrics update and `top_rev` bumps.
+        ctl.show_link_rest(Some(remote_view("phone-c", 0.0, 2)), None, SummaryOverFull::Not, None, RemotePlayerFacts::default(), 21_000, true, true);
+        events.rest(&ctl);
+        assert_eq!(first_line(), "Phone C untimed line");
+        assert!(!page.get_timed());
+        let rev = {
+            let now = page.get_top_rev();
+            assert!(now > rev, "changing followed song must bump top_rev");
+            now
+        };
+
+        // 5. Phone changes to `phone-none` (no lyrics on server): ordinary empty state, never old words.
+        ctl.show_link_rest(Some(remote_view("phone-none", 0.0, 3)), None, SummaryOverFull::Not, None, RemotePlayerFacts::default(), 22_000, true, true);
+        events.rest(&ctl);
+        assert_eq!(page.get_lines().row_count(), 0, "song without lyrics must never show previous song's words");
+        assert_eq!(page.get_status().as_str(), "No lyrics for this song");
+        let rev = {
+            let now = page.get_top_rev();
+            assert!(now > rev, "changing to a song without lyrics must bump top_rev");
+            now
+        };
+
+        // 6. Hand-back to local PC: lyrics return to this PC's own `local-a` and bump `top_rev`.
+        ctl.set_link_steering(false);
+        ctl.show_link_rest(None, None, SummaryOverFull::Not, None, RemotePlayerFacts::default(), 23_000, false, true);
+        events.rest(&ctl);
+        assert_eq!(first_line(), "Local A line 1", "hand-back must restore this PC's own song lyrics");
+        assert!(page.get_top_rev() > rev, "hand-back to a different local song must bump top_rev");
+        assert_eq!(page.get_active(), 0, "local song's active line must match local position");
+
+        // 7. Navigating to Lyrics while already following (opened from another page) loads the phone's song.
+        ctl.navigate(crate::controller::Route::Settings);
+        ctl.set_link_steering(true);
+        ctl.show_link_rest(Some(remote_view("phone-b", 15.0, 4)), None, SummaryOverFull::Not, None, RemotePlayerFacts::default(), 0, true, false);
+        ctl.navigate(crate::controller::Route::Lyrics);
+        events.rest(&ctl);
+        assert_eq!(first_line(), "Phone B line 1", "opening Lyrics while already following must load phone's song");
+        assert_eq!(page.get_active(), 0);
+
+        events.finish();
+        ctl.release_test_window();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// One-host mode's side of the player (design D2, 4.1 to 4.8; slice W20): what the player
