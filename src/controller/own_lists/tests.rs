@@ -5221,8 +5221,11 @@ fn ba14_unreachable_start_keeps_note_and_retries_without_counting_kept_as_read()
     assert_eq!(says(), "Your playlists could not be read. Trying again.");
 
     // Automatic first-tries retry still fires (to_show was not set for SIDEBAR) and replaces the list.
+    // (`test_loop` runs no Slint timers, so fire `own_lists.timer` via `own_list_tick()` after the backoff.)
+    assert!(rig.ctl.own_lists.timer.running(), "list check timer is armed for first-tries retry");
     rig.lib().name = "Back Online".into();
     rig.later(2_500);
+    rig.ctl.own_list_tick();
     rig.until("server retry replaces kept list", |ctl| {
         ctl.playlists.borrow().iter().any(|p| p.id == "p" && p.name == "Back Online")
     });
@@ -5255,6 +5258,9 @@ fn ba14_server_first_answer_replaces_kept_playlists_whole() {
         lib.second_playlist = Some(("Harbour".into(), ids(&["dogwood"])));
     }
     rig.ctl.set_offline_mode(false);
+    // `lists_offline(false)` arms `own_lists.timer` (250 ms in the real app); `test_loop` runs no Slint timers.
+    assert!(rig.ctl.own_lists.timer.running(), "list check timer is armed after Offline mode goes off");
+    rig.ctl.own_list_tick();
     rig.until("server list replaces kept list whole", |ctl| {
         let playlists = ctl.playlists.borrow();
         playlists.len() == 2
