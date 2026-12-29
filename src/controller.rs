@@ -7280,14 +7280,16 @@ mod artist_links {
         ctl.sync_queue();
         assert_eq!(ctl.queue_model.iter().map(|row| row.artist_id.to_string()).collect::<Vec<_>>(), ["birch", "acacia"]);
 
-        // The menu: one artist, or each by name.
+        // The menu: one "Go to artist" row (submenu for several performers, direct for one).
         let ways = |song: &Song| {
             ctl.open_song_menu(song.clone(), 0., 0.);
-            ctl.ui.global::<ui::Menu>().get_entries().iter().filter(|entry| entry.id.starts_with("go-artist")).map(|entry| format!("{} {}", entry.id, entry.label)).collect::<Vec<_>>()
+            ctl.ui.global::<ui::Menu>().get_entries().iter().filter(|entry| entry.id.starts_with("go-artist")).map(|entry| (format!("{} {}", entry.id, entry.label), entry.submenu)).collect::<Vec<_>>()
         };
-        assert_eq!(ways(&two), ["go-artist:birch Go to Birch", "go-artist:acacia Go to Acacia"]);
-        assert_eq!(ways(&Song { artist_id: String::new(), ..one.clone() }), ["go-artist Go to artist"]);
-        assert_eq!(ways(&one), ["go-artist Go to artist"]);
+        assert_eq!(ways(&two), [("go-artist Go to artist".into(), true)]);
+        let sub: Vec<String> = ctl.submenu_entries("go-artist").unwrap().into_iter().map(|entry| format!("{} {}", entry.id, entry.label)).collect();
+        assert_eq!(sub, ["go-artist:birch Birch", "go-artist:acacia Acacia"]);
+        assert_eq!(ways(&Song { artist_id: String::new(), ..one.clone() }), [("go-artist Go to artist".into(), false)]);
+        assert_eq!(ways(&one), [("go-artist Go to artist".into(), false)]);
         ctl.menu_activated("go-artist");
         assert_eq!(ctl.current_route(), Some(Route::Artist("acacia".into())));
 
