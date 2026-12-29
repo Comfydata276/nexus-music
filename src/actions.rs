@@ -2617,4 +2617,85 @@ mod flow_tests {
         drop(ctl);
         let _ = std::fs::remove_dir_all(&folder);
     }
+
+    /// WIN-MENUS item 7: Play next is absent from every app menu (song, multi-select, queue,
+    /// album, artist, playlist) while Add to queue remains.
+    #[test]
+    fn play_next_is_absent_from_all_app_menus() {
+        let _loop = crate::controller::test_loop::take();
+        let folder = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-no-play-next")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&folder));
+        let song = |id: &str, title: &str| Song {
+            id: id.into(),
+            title: title.into(),
+            artist: "Pine".into(),
+            artist_id: "art1".into(),
+            album: "Rain".into(),
+            album_id: "alb1".into(),
+            size: 700,
+            duration: 240,
+            ..Default::default()
+        };
+        let s1 = song("song:recording:one", "One");
+        let s2 = song("song:recording:two", "Two");
+        let entries = || -> Vec<(String, String)> {
+            ctl.ui
+                .global::<ui::Menu>()
+                .get_entries()
+                .iter()
+                .filter(|entry| !entry.separator)
+                .map(|entry| (entry.id.to_string(), entry.label.to_string()))
+                .collect()
+        };
+        let check = |kind: &str| {
+            let list = entries();
+            assert!(
+                !list.iter().any(|(id, label)| id == "play-next" || label == "Play next"),
+                "{kind}: Play next must be removed: {list:?}",
+            );
+            assert!(
+                list.iter().any(|(id, label)| id == "add-queue" && label == "Add to queue"),
+                "{kind}: Add to queue must stay: {list:?}",
+            );
+        };
+
+        ctl.open_song_menu(s1.clone(), 0., 0.);
+        check("song");
+
+        ctl.songs_menu(vec![s1.clone(), s2.clone()], None, 0., 0.);
+        check("songs");
+
+        {
+            let mut pb = ctl.playback.borrow_mut();
+            pb.queue = vec![s1.clone(), s2.clone()];
+            pb.order = vec![0, 1];
+            pb.cursor = 0;
+        }
+        ctl.open_queue_menu(0, 0., 0.);
+        check("queue");
+
+        for (kind, name) in [
+            (ui::CardKind::Album, "album"),
+            (ui::CardKind::Artist, "artist"),
+            (ui::CardKind::Playlist, "playlist"),
+        ] {
+            ctl.open_card_menu(
+                &ui::Card { kind, id: format!("{name}-1").into(), title: name.into(), ..Default::default() },
+                0.,
+                0.,
+            );
+            check(name);
+        }
+
+        // Activating "play-next" directly does nothing.
+        ctl.toast("");
+        ctl.open_song_menu(s1.clone(), 0., 0.);
+        ctl.menu_activated("play-next");
+        assert_eq!(ctl.playback.borrow().queue.len(), 2);
+        assert_eq!(ctl.ui.global::<ui::Toast>().get_text().as_str(), "");
+
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 }
