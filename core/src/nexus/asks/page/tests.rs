@@ -172,3 +172,45 @@ fn an_empty_page_says_no_requests_to_show() {
     assert_eq!(known(vec![row(1, State::TakenBack)]).page(DAY, false).words, expected, "only row taken off");
     assert_eq!(known(vec![row(1, State::Here)]).page(DAY + ARRIVED_SHOWN_MS + 1, false).words, expected, "only row aged past 14 days");
 }
+
+#[test]
+fn short_album_lines_name_this_phone_or_this_pc() {
+    use crate::link::words::Here;
+
+    struct AlbumCopy(u32);
+    impl Own for AlbumCopy {
+        fn song(&self, _: &str) -> Option<String> { None }
+        fn named(&self, _: &str, _: &str) -> Vec<String> { Vec::new() }
+        fn album(&self, _: &str) -> bool { self.0 > 0 }
+        fn album_songs(&self, _: &str) -> Option<u32> { Some(self.0) }
+    }
+
+    let mbid = |n: u64| Mbid::new(&format!("a5000000-0000-4000-a000-{n:012}")).unwrap();
+    let album = What::Album(Album {
+        album_id: mbid(100), artist_id: mbid(1),
+        title: Text::new("Cartography of Rain").unwrap(), artist: Text::new("Saffron Pylon").unwrap(),
+    });
+    let arrived = Row { what: album.clone(), here: 12, of: 12, ..row(1, State::Here) };
+    let known = known(vec![arrived.clone()]);
+
+    for (count, pc, phone) in [
+        (4, "4 of 12 songs on this PC", "4 of 12 songs on this phone"),
+        (11, "11 of 12 songs on this PC", "11 of 12 songs on this phone"),
+    ] {
+        let copy = AlbumCopy(count);
+        let phone_row = &known.page_in(DAY, false, &copy, Here::Phone).sections[0].rows[0];
+        assert_eq!((phone_row.line.as_str(), phone_row.here), (phone, false));
+        assert_eq!(known.album_short_line(&album, &copy, Here::Phone).as_deref(), Some(phone));
+        assert_eq!(arrived.short_line(&copy, Here::Phone).as_deref(), Some(phone));
+
+        let pc_row = &known.page_in(DAY, false, &copy, Here::Pc).sections[0].rows[0];
+        assert_eq!((pc_row.line.as_str(), pc_row.here), (pc, false));
+        assert_eq!(known.album_short_line(&album, &copy, Here::Pc).as_deref(), Some(pc));
+        assert_eq!(arrived.short_line(&copy, Here::Pc).as_deref(), Some(pc));
+    }
+
+    let full = AlbumCopy(12);
+    let phone_full = &known.page_in(DAY, false, &full, Here::Phone).sections[0].rows[0];
+    assert_eq!((phone_full.line.as_str(), phone_full.here), ("In your library", true));
+    assert_eq!(known.album_short_line(&album, &full, Here::Phone), None);
+}

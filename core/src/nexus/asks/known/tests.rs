@@ -751,3 +751,33 @@ fn pressed_here_album_records_expected_total_for_short_check() {
     assert_eq!(known.pressed_row(ON, request(3), here_0, 300), Pressed::Here);
     assert_eq!(known.album_short_line(&unknown_total, &AlbumCopy(4)), None);
 }
+
+#[test]
+fn already_here_short_album_line_names_this_phone_or_this_pc() {
+    use crate::link::words::Here;
+
+    struct AlbumCopy(u32);
+    impl Own for AlbumCopy {
+        fn song(&self, _: &str) -> Option<String> { None }
+        fn named(&self, _: &str, _: &str) -> Vec<String> { Vec::new() }
+        fn album(&self, _: &str) -> bool { self.0 > 0 }
+        fn album_songs(&self, _: &str) -> Option<u32> { Some(self.0) }
+    }
+
+    let tides = What::Album(Album {
+        album_id: mbid(100),
+        artist_id: mbid(1),
+        title: text("Tides"),
+        artist: text("Saffron Pylon"),
+    });
+    let mut known = known(Vec::new());
+    assert!(known.press(tides.clone(), request(1)).is_some());
+    let here_12 = Row { what: tides.clone(), here: 12, of: 12, ..row(10, State::Here) };
+    assert_eq!(known.pressed_row(ON, request(1), here_12, 200), Pressed::Here);
+
+    assert_eq!(known.album_short_line(&tides, &AlbumCopy(4), Here::Phone).as_deref(), Some("4 of 12 songs on this phone"));
+    assert_eq!(known.album_short_line(&tides, &AlbumCopy(11), Here::Phone).as_deref(), Some("11 of 12 songs on this phone"));
+    assert_eq!(known.album_short_line(&tides, &AlbumCopy(4), Here::Pc).as_deref(), Some("4 of 12 songs on this PC"));
+    assert_eq!(known.album_short_line(&tides, &AlbumCopy(11), Here::Pc).as_deref(), Some("11 of 12 songs on this PC"));
+    assert_eq!(known.album_short_line(&tides, &AlbumCopy(12), Here::Phone), None);
+}
