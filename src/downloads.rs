@@ -1286,6 +1286,7 @@ impl Controller {
             self.let_go();
         }
         let asked = std::time::Instant::now();
+        let mark = self.list_mark();
         for id in collections {
             let (list, pass) = (id.clone(), pass.clone());
             self.request(
@@ -1302,7 +1303,7 @@ impl Controller {
                 move |ctl, result| {
                     if !ctl.downloads.borrow().collections.contains(&list) { return; }
                     if let Ok((Some(playlist), _)) = &result {
-                        ctl.keep_downloaded_playlist(playlist.clone(), asked);
+                        ctl.keep_downloaded_playlist(playlist.clone(), asked, mark);
                     }
                     let result = result.map(|(_, songs)| songs);
                     // An older reply may still supply new songs, but cannot retire a later cancellation.

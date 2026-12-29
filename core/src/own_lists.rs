@@ -121,6 +121,15 @@ impl Ticket {
     }
 }
 
+/// A point in the account's own-list order, taken when an outside read (such as a download
+/// sync) starts: [`Lists::may_keep`] accepts its answer only if no own change to the list is
+/// still on its way and nothing has settled, fenced, or turned the account since.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mark {
+    turn: u64,
+    serial: u64,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Out {
     ticket: Ticket,
@@ -529,6 +538,29 @@ impl Lists {
     /// Own changes to `key` still on their way.
     pub fn in_flight(&self, key: &str) -> u32 {
         self.reads.get(key).map_or(0, |reads| reads.changing)
+    }
+
+    /// Takes a mark of the current account turn and order before an outside read starts
+    /// (for [`Lists::may_keep`]).
+    pub fn mark(&self) -> Mark {
+        Mark { turn: self.turn, serial: self.serial }
+    }
+
+    /// Whether an answer from an outside read begun at `mark` may be kept as `key`'s copy:
+    /// same account turn, the list is not gone, no own change to it is still on its way, and
+    /// nothing has settled, outdated it, or switched Offline mode on since `mark`.
+    /// Never alters `Lists`'s reading state.
+    pub fn may_keep(&self, key: &str, mark: Mark) -> bool {
+        if mark.turn != self.turn || self.offline_fence > mark.serial {
+            return false;
+        }
+        let Some(reads) = self.reads.get(key) else {
+            return true;
+        };
+        !reads.gone
+            && reads.changing == 0
+            && reads.settled <= mark.serial
+            && reads.fence <= mark.serial
     }
 
     /// When the app is next to check whether `key` is due ([`Moment::Tick`]), if at all: never
