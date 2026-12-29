@@ -2593,3 +2593,249 @@ fn heart_moving_server_time_does_not_hold_back_arrived_album_play() {
     events.finish();
     crate::search::set_current(None);
 }
+
+/// ARRIVAL-READ: a requested song arrives while the server swapped one song for another (same
+/// recording count, moved `lastModified`), so this PC's copy lacks it. The arrival look reads the
+/// library once and offers Play immediately instead of leaving the song without Play until the
+/// hour; pressing an unplayable arrived row does the same.
+#[test]
+fn swapped_song_arrival_reads_library_once_and_offers_play() {
+    use nexus_core::library::Stamp;
+    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    let events = test_loop::take();
+    let page = Page::new("nexus-asks-arrival-read-swap");
+    let ctl = &page.ctl;
+    let make_song = |n: u64, title: &str| crate::subsonic::Song {
+        id: format!("song:recording:{}", scene::mbid(n).as_str()),
+        title: title.into(),
+        artist: "Brindle Hollow".into(),
+        album: "Cartography of Rain".into(),
+        album_id: "own".into(),
+        size: 1,
+        ..Default::default()
+    };
+
+    let old_song = make_song(99, "Old Song");
+    let changed = Arc::new(AtomicU64::new(1_000));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let server_songs = Arc::new(Mutex::new(vec![old_song.clone()]));
+    let (served_changed, served_reads, served_songs) = (changed.clone(), reads.clone(), server_songs.clone());
+    let address = crate::subsonic::fake::server(move |target, _, stream| {
+        if target.starts_with("/rest/getScanStatus") {
+            let count = served_songs.lock().unwrap().len();
+            crate::subsonic::fake::ok(stream, &format!(r#""scanStatus":{{"scanning":false,"count":{count}}}"#));
+        } else if target.starts_with("/rest/getIndexes") {
+            let ms = served_changed.load(Ordering::Relaxed);
+            crate::subsonic::fake::ok(stream, &format!(r#""indexes":{{"ignoredArticles":"The","lastModified":{ms}}}"#));
+        } else if target.starts_with("/rest/search3") {
+            let first = target.contains("&songOffset=0");
+            if first {
+                served_reads.fetch_add(1, Ordering::Relaxed);
+            }
+            let list = if first { served_songs.lock().unwrap().clone() } else { Vec::new() };
+            crate::subsonic::fake::ok(
+                stream,
+                &format!(r#""searchResult3":{{"song":{}}}"#, serde_json::to_string(&list).unwrap()),
+            );
+        } else {
+            crate::subsonic::fake::ok(stream, "");
+        }
+    });
+    ctl.set_test_client(crate::subsonic::Client::new(&address, "walker", "made-up"));
+    let _scene = scene::server(|call| match call {
+        Call::Mine { .. } => Answer::Mine { rows: Vec::new(), more: false },
+        other => panic!("{other:?}"),
+    });
+    ctl.asking_changed();
+
+    crate::search::set_current(Some(crate::search::Index::new(crate::search::Library {
+        songs: vec![old_song],
+        stamp: Stamp { count: 1, changed_ms: 1_000 },
+        fetched: chrono::Utc::now().timestamp(),
+        ..Default::default()
+    })));
+
+    page.read(vec![asked(1, State::Coming)]);
+    ctl.look_for_arrivals(false);
+    page.leave();
+
+    // Server swaps Old Song for Song 1: same recording count (1), moved lastModified.
+    *server_songs.lock().unwrap() = vec![make_song(1, "Song 1")];
+    changed.store(2_000, Ordering::Relaxed);
+
+    page.read(vec![asked(1, State::Here)]);
+    ctl.look_for_arrivals(false);
+    events.rest(ctl);
+    page.settle();
+
+    assert_eq!(reads.load(Ordering::Relaxed), 1, "missing arrival with moved time must read the library once");
+    assert_eq!(
+        page.note(),
+        ("“Song 1” is in your library.".into(), "Play".into()),
+        "Play must be offered after one read, not left out until the hour",
+    );
+
+    // Pressing an arrived row that this PC's copy still lacks (same count, moved time) also reads
+    // the library at once and makes it playable.
+    ctl.nav.borrow_mut().history[0].route = Route::Requests;
+    ctl.ui.global::<ui::App>().set_route("requests".into());
+    ctl.ui.global::<ui::App>().set_page(Route::Requests.page());
+    let mut s10 = song(10, "Song 10");
+    s10.album_id = None;
+    let row10 = scene::row(10, What::Song(s10), State::Here);
+    *server_songs.lock().unwrap() = vec![make_song(10, "Song 10")];
+    changed.store(3_000, Ordering::Relaxed);
+    page.read(vec![row10.clone(), asked(1, State::Here)]);
+    assert_eq!(ctl.asked_row(0).unwrap().row, row10.row);
+    assert!(!ctl.playable(&row10.what));
+
+    ctl.open_request_row(0);
+    events.rest(ctl);
+    page.settle();
+
+    assert_eq!(reads.load(Ordering::Relaxed), 2, "pressing an unplayable arrived row must read the library");
+    assert!(ctl.playable(&row10.what), "pressed arrived row must become playable after the read");
+
+    events.finish();
+    crate::search::set_current(None);
+}
+
+/// ARRIVAL-READ guards: when the copy already has what arrived, no extra read happens; the
+/// five-minute spacing of ordinary reads is kept; and `scanning` still comes first.
+#[test]
+fn arrival_read_guards_keep_copy_hit_spacing_and_scanning_first() {
+    use nexus_core::library::Stamp;
+    use std::sync::{Arc, Mutex};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+    let events = test_loop::take();
+    let page = Page::new("nexus-asks-arrival-read-guards");
+    let ctl = &page.ctl;
+    let make_song = |n: u64, title: &str| crate::subsonic::Song {
+        id: format!("song:recording:{}", scene::mbid(n).as_str()),
+        title: title.into(),
+        artist: "Brindle Hollow".into(),
+        album: "Cartography of Rain".into(),
+        album_id: "own".into(),
+        size: 1,
+        ..Default::default()
+    };
+
+    let initial = vec![make_song(2, "Song 2"), make_song(98, "Old A"), make_song(99, "Old B")];
+    let changed = Arc::new(AtomicU64::new(1_000));
+    let scanning = Arc::new(AtomicBool::new(false));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let server_songs = Arc::new(Mutex::new(initial.clone()));
+    let (served_changed, served_scanning, served_reads, served_songs) =
+        (changed.clone(), scanning.clone(), reads.clone(), server_songs.clone());
+    let address = crate::subsonic::fake::server(move |target, _, stream| {
+        if target.starts_with("/rest/getScanStatus") {
+            let count = served_songs.lock().unwrap().len();
+            let scan = served_scanning.load(Ordering::Relaxed);
+            crate::subsonic::fake::ok(stream, &format!(r#""scanStatus":{{"scanning":{scan},"count":{count}}}"#));
+        } else if target.starts_with("/rest/getIndexes") {
+            let ms = served_changed.load(Ordering::Relaxed);
+            crate::subsonic::fake::ok(stream, &format!(r#""indexes":{{"ignoredArticles":"The","lastModified":{ms}}}"#));
+        } else if target.starts_with("/rest/search3") {
+            let first = target.contains("&songOffset=0");
+            if first {
+                served_reads.fetch_add(1, Ordering::Relaxed);
+            }
+            let list = if first { served_songs.lock().unwrap().clone() } else { Vec::new() };
+            crate::subsonic::fake::ok(
+                stream,
+                &format!(r#""searchResult3":{{"song":{}}}"#, serde_json::to_string(&list).unwrap()),
+            );
+        } else {
+            crate::subsonic::fake::ok(stream, "");
+        }
+    });
+    ctl.set_test_client(crate::subsonic::Client::new(&address, "walker", "made-up"));
+    let _scene = scene::server(|call| match call {
+        Call::Mine { .. } => Answer::Mine { rows: Vec::new(), more: false },
+        other => panic!("{other:?}"),
+    });
+    ctl.asking_changed();
+
+    crate::search::set_current(Some(crate::search::Index::new(crate::search::Library {
+        songs: initial,
+        stamp: Stamp { count: 3, changed_ms: 1_000 },
+        fetched: chrono::Utc::now().timestamp(),
+        ..Default::default()
+    })));
+
+    // 1. Copy already has Song 2: moved time with same count announces Play with ZERO library reads.
+    page.read(vec![asked(2, State::Coming)]);
+    ctl.look_for_arrivals(false);
+    page.leave();
+    changed.store(2_000, Ordering::Relaxed);
+    page.read(vec![asked(2, State::Here)]);
+    ctl.look_for_arrivals(false);
+    events.rest(ctl);
+    page.settle();
+
+    assert_eq!(reads.load(Ordering::Relaxed), 0, "copy already has Song 2: must not trigger a read");
+    assert_eq!(page.note(), ("“Song 2” is in your library.".into(), "Play".into()));
+
+    // 2. Five-minute spacing of ordinary reads is preserved when Song 3 arrives missing from copy.
+    ctl.toast("");
+    *server_songs.lock().unwrap() = vec![make_song(2, "Song 2"), make_song(3, "Song 3"), make_song(99, "Old B")];
+    changed.store(3_000, Ordering::Relaxed);
+    let mut spacing = crate::search::Reads::default();
+    let now = super::clock();
+    spacing.looked(now.saturating_sub(1_000), false);
+    spacing.looked(now, true);
+    assert!(spacing.wait(now).is_some());
+    ctl.library_reads.set(spacing);
+
+    page.read(vec![asked(3, State::Coming), asked(2, State::Here)]);
+    ctl.look_for_arrivals(false);
+    page.read(vec![asked(3, State::Here), asked(2, State::Here)]);
+    ctl.look_for_arrivals(false);
+    events.rest(ctl);
+    page.settle();
+
+    assert_eq!(reads.load(Ordering::Relaxed), 0, "ordinary arrival must respect five-minute spacing");
+    assert!(ctl.library_later.running(), "deferred read must be scheduled for after the five-minute gap");
+    ctl.library_later.stop();
+    assert_eq!(page.note(), (String::new(), String::new()), "must wait for the deferred read");
+
+    // Once the five-minute spacing has passed, the read runs once and offers Play.
+    ctl.load_library_at(super::clock() + 5 * 60 * 1_000 + 1);
+    events.rest(ctl);
+    page.settle();
+
+    assert_eq!(reads.load(Ordering::Relaxed), 1, "deferred read must fetch once spacing ends");
+    assert_eq!(page.note(), ("“Song 3” is in your library.".into(), "Play".into()));
+
+    // 3. Scanning still comes first, even when an arrival is missing from the copy.
+    ctl.toast("");
+    ctl.library_reads.set(crate::search::Reads::default());
+    *server_songs.lock().unwrap() = vec![make_song(2, "Song 2"), make_song(3, "Song 3"), make_song(4, "Song 4")];
+    changed.store(4_000, Ordering::Relaxed);
+    scanning.store(true, Ordering::Relaxed);
+
+    page.read(vec![asked(4, State::Coming), asked(3, State::Here), asked(2, State::Here)]);
+    ctl.look_for_arrivals(false);
+    page.read(vec![asked(4, State::Here), asked(3, State::Here), asked(2, State::Here)]);
+    ctl.look_for_arrivals(false);
+    events.rest(ctl);
+    page.settle();
+
+    assert_eq!(reads.load(Ordering::Relaxed), 1, "scanning must not read the library");
+    assert_eq!(page.note(), (String::new(), String::new()), "scanning must keep Play held");
+
+    // Once scanning finishes, the pending arrival triggers one read and offers Play.
+    scanning.store(false, Ordering::Relaxed);
+    ctl.load_library();
+    events.rest(ctl);
+    page.settle();
+
+    assert_eq!(reads.load(Ordering::Relaxed), 2, "post-scan look must fetch the missing arrival once");
+    assert_eq!(page.note(), ("“Song 4” is in your library.".into(), "Play".into()));
+
+    events.finish();
+    crate::search::set_current(None);
+}
