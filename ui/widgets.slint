@@ -3,7 +3,7 @@
 import { Spinner } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Icons } from "icons.slint";
-import { App, Held, PasswordMatch, Covers, Card, CardKind, Track, Player, View, Drag, Menu, Offered } from "types.slint";
+import { App, Held, PasswordMatch, Covers, Card, CardKind, Track, ArtistPart, Player, View, Drag, Menu, Offered } from "types.slint";
 
 // The keyboard for a choice of one from several (W30): Tab reaches the group once; Left or Up
 // and Right or Down move the choice one way or the other and apply it as a click does; Home
@@ -348,6 +348,141 @@ export component LinkText inherits Rectangle {
         enabled: root.enabled;
         mouse-cursor: root.enabled ? pointer : default;
         clicked => { root.clicked(); }
+    }
+}
+
+// One or more artist links on a single line, with plain joining text (" & ", " feat. ", ", ")
+// between them (WIN-CREDITS item 1). Single-artist songs pass an empty `parts` list and take
+// the ordinary LinkText path; compound lines place each segment at its exact measured prefix x
+// so nothing shrinks proportionally, elide cleanly at the right edge, and underline only the
+// hovered artist name.
+export component ArtistLinks inherits Rectangle {
+    in property <string> text;
+    in property <[ArtistPart]> parts;
+    in property <string> fallback-id;
+    in property <string> fallback-name;
+    in property <CardKind> kind: CardKind.artist;
+    in property <brush> ink: Theme.muted;
+    in property <length> font-size: 13px;
+    in property <int> font-weight: 400;
+
+    property <bool> multi: self.parts.length > 0;
+    property <length> elide-min: ellipsis-measure.preferred-width;
+    property <bool> overflows: whole-measure.preferred-width > self.width;
+
+    height: whole-measure.preferred-height;
+    preferred-width: whole-measure.preferred-width;
+    min-width: 0px;
+    horizontal-stretch: 0;
+    clip: self.multi;
+
+    whole-measure := Text {
+        visible: false;
+        accessible-role: none;
+        text: root.text;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+    }
+
+    ellipsis-measure := Text {
+        visible: false;
+        accessible-role: none;
+        text: "…";
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+    }
+
+    if !root.multi: LinkText {
+        x: 0;
+        width: parent.width;
+        text: root.text;
+        ink: root.ink;
+        font-size: root.font-size;
+        font-weight: root.font-weight;
+        enabled: root.fallback-id != "";
+        clicked => {
+            View.card-activated({
+                kind: root.kind,
+                id: root.fallback-id,
+                title: root.fallback-name != "" ? root.fallback-name : root.text,
+            });
+        }
+    }
+
+    for part[idx] in root.parts: seg := Rectangle {
+        property <length> left: prefix.preferred-width;
+        property <length> own-w: seg-measure.preferred-width;
+        property <length> avail: max(0px, root.width - self.left);
+        property <bool> last: idx == root.parts.length - 1;
+        property <bool> shown: self.avail >= root.elide-min || (self.avail > 0px && !root.overflows);
+        property <bool> eats-tail: root.overflows && !self.last && self.avail > self.own-w && (self.avail - self.own-w) < root.elide-min;
+
+        x: self.left;
+        y: 0;
+        width: !self.shown ? 0px
+            : self.eats-tail ? max(root.elide-min, self.own-w - root.elide-min)
+            : min(self.own-w, self.avail);
+        height: parent.height;
+        visible: self.shown;
+
+        prefix := Text {
+            visible: false;
+            accessible-role: none;
+            text: part.before;
+            font-size: root.font-size;
+            font-weight: root.font-weight;
+        }
+
+        seg-measure := Text {
+            visible: false;
+            accessible-role: none;
+            text: part.text;
+            font-size: root.font-size;
+            font-weight: root.font-weight;
+        }
+
+        label := Text {
+            x: 0;
+            width: parent.width;
+            height: parent.height;
+            text: seg.eats-tail && seg.own-w <= root.elide-min ? "…" : part.text;
+            accessible-role: none;
+            color: link-touch.has-hover && part.id != "" ? Theme.text : root.ink;
+            font-size: root.font-size;
+            font-weight: root.font-weight;
+            overflow: elide;
+        }
+
+        if link-touch.has-hover && part.id != "" && seg.shown: Rectangle {
+            x: 0;
+            y: parent.height - 1px;
+            width: parent.width;
+            height: 1px;
+            background: Theme.text;
+        }
+
+        if part.id != "" && seg.shown: Rectangle {
+            x: 0;
+            y: 0;
+            width: parent.width;
+            height: parent.height;
+            accessible-role: button;
+            accessible-label: part.name;
+            accessible-action-default => {
+                View.card-activated({ kind: root.kind, id: part.id, title: part.name });
+            }
+        }
+
+        link-touch := TouchArea {
+            x: 0;
+            width: parent.width;
+            height: parent.height;
+            enabled: part.id != "" && seg.shown;
+            mouse-cursor: part.id != "" ? pointer : default;
+            clicked => {
+                View.card-activated({ kind: root.kind, id: part.id, title: part.name });
+            }
+        }
     }
 }
 
@@ -1739,12 +1874,10 @@ export component TrackRow inherits Rectangle {
                         }
                     }
 
-                    LinkText {
+                    ArtistLinks {
                         text: root.track.artist;
-                        enabled: root.track.artist-id != "";
-                        clicked => {
-                            View.card-activated({ kind: CardKind.artist, id: root.track.artist-id, title: root.track.artist });
-                        }
+                        parts: root.track.artists;
+                        fallback-id: root.track.artist-id;
                     }
                     if root.track.lyric-match: Text {
                         text: "Lyrics match";

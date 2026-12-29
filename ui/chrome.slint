@@ -6,7 +6,7 @@ import { Icons } from "icons.slint";
 import { App, Player, Linked, HostDevice, Settings, View, Menu, CardKind, PlaylistRef, Page, Track, Drag, Search, Suggestion } from "types.slint";
 import { Jam, JamDoor } from "jam.slint";
 import { Guest } from "guest-types.slint";
-import { Icon, IconButton, Cover, Slider, LinkText, PlayButton, HoverIntent, ScrollThumb, Reorder, TextButton, FocusRing } from "widgets.slint";
+import { Icon, IconButton, Cover, Slider, LinkText, ArtistLinks, PlayButton, HoverIntent, ScrollThumb, Reorder, TextButton, FocusRing } from "widgets.slint";
 
 // Rows stop `gutter` short of a list's right edge, leaving the scrollbar a lane of its own.
 // The lists run `reach` into the panel's padding so that lane sits at the panel's edge.
@@ -1024,13 +1024,11 @@ component QueueRow inherits Rectangle {
                         }
                     }
 
-                    LinkText {
+                    ArtistLinks {
                         text: root.track.artist;
+                        parts: root.track.artists;
+                        fallback-id: root.track.artist-id;
                         font-size: 13px;
-                        enabled: root.track.artist-id != "";
-                        clicked => {
-                            View.card-activated({ kind: CardKind.artist, id: root.track.artist-id, title: root.track.artist });
-                        }
                     }
 
                 }
@@ -2163,13 +2161,11 @@ export component PlayerBar inherits Rectangle {
                     }
                 }
 
-                now-artist := LinkText {
+                now-artist := ArtistLinks {
                     text: Player.track.artist;
+                    parts: Player.track.artists;
+                    fallback-id: Player.track.artist-id;
                     font-size: 12px;
-                    enabled: Player.track.artist-id != "";
-                    clicked => {
-                        View.card-activated({ kind: CardKind.artist, id: Player.track.artist-id, title: Player.track.artist });
-                    }
                 }
 
                 now-format := Text {
