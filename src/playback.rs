@@ -2743,6 +2743,7 @@ impl Controller {
         if song_changed {
             // The bar's heart: the new song is read from the server for it (C65).
             self.bar_heart_soon();
+            self.ui.global::<ui::Lyrics>().set_scroll_y(0.0);
         }
         match current {
             Some(song) => {
@@ -3383,14 +3384,22 @@ impl Controller {
         let Some(song) = self.playback.borrow().current().cloned() else {
             *self.lyrics.borrow_mut() = LyricsState::default();
             lyrics.set_lines(ModelRc::default());
+            lyrics.set_scroll_y(0.0);
             lyrics.set_status("Play a song to see its lyrics".into());
             lyrics.set_note("".into());
             return;
         };
-        if matches!(&*self.lyrics.borrow(), LyricsState { song_id, unasked: false, .. } if *song_id == song.id) {
-            return;
-        }
+        let same_song = {
+            let state = self.lyrics.borrow();
+            if state.song_id == song.id && !state.unasked {
+                return;
+            }
+            state.song_id == song.id
+        };
         *self.lyrics.borrow_mut() = LyricsState { song_id: song.id.clone(), again, ..Default::default() };
+        if !same_song {
+            lyrics.set_scroll_y(0.0);
+        }
         // What's kept from the last time the server was asked shows at once.
         let dir = self.lyrics_dir();
         let had = dir.as_ref().and_then(|dir| crate::lyrics::kept(dir, &song.id)).map(|kept| kept.lyrics);
