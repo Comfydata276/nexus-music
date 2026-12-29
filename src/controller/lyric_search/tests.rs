@@ -1251,12 +1251,17 @@ fn lyrics_scroll_resets_to_top_on_song_change_and_stays_on_same_song() {
     ctl.follow_lyrics(10.0);
     assert_eq!(page.get_scroll_y(), 0.0);
 
-    // 5. Changing to a song with no kept lyrics yet resets scroll to top immediately.
+    // 5. Repeat-one: same song starting anew from 0.0 s (not a seek) resets scroll to top.
+    page.set_scroll_y(-210.0);
+    switch_to("untimed-c");
+    assert_eq!(page.get_scroll_y(), 0.0, "repeat-one fresh start of same song resets scroll to top");
+
+    // 6. Changing to a song with no kept lyrics yet resets scroll to top immediately.
     page.set_scroll_y(-200.0);
     switch_to("fresh-d");
     assert_eq!(page.get_scroll_y(), 0.0, "song change to unkept lyrics resets scroll to top");
 
-    // 6. Changing away and back to the same song while off the Lyrics page still resets scroll.
+    // 7. Changing away and back to the same song while off the Lyrics page still resets scroll.
     page.set_scroll_y(-180.0);
     open_route(Route::Home);
     switch_to("timed-a");
@@ -1266,7 +1271,7 @@ fn lyrics_scroll_resets_to_top_on_song_change_and_stays_on_same_song() {
     events.rest(&ctl);
     assert_eq!(page.get_scroll_y(), 0.0, "song change while away from Lyrics resets scroll");
 
-    // 7. Clearing playback resets scroll to top.
+    // 8. Clearing playback resets scroll to top.
     page.set_scroll_y(-150.0);
     {
         let mut pb = ctl.playback.borrow_mut();
