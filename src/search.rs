@@ -140,6 +140,10 @@ pub enum Looked {
     Unsure,
     /// The same, as the server is going through its files.
     Scanning,
+    /// The copy in use has the same recording count as the server, though `lastModified` moved
+    /// within the hour (e.g. a heart): counts as refreshed for Requests arrivals, not as an exact
+    /// match for downloads or library spacing.
+    SameCount,
     /// The copy in use is as the server has it.
     Same,
     /// A new copy, and whether it is known to be as the server has it.
@@ -204,7 +208,7 @@ pub fn renew(client: &Client, current: Option<&Library>, anew: bool, later: bool
         // (A change can wait for its hour, and the copy is in use until then.)
         Look::Same if current.is_some_and(|library| library.stamp == stamp) => Looked::Same,
         Look::Wait => Looked::Scanning,
-        Look::Same => Looked::Unsure,
+        Look::Same => Looked::SameCount,
     }
 }
 
@@ -558,6 +562,34 @@ mod tests {
         assert!(renewed(&client, Some(&library)).is_none());
         library.fetched -= nexus_core::library::SETTLE_S;
         assert_eq!(renewed(&client, Some(&library)).expect("fetched again").stamp, Stamp { count: 700, changed_ms: 9 });
+    }
+
+    /// REQ-HEART-WIN: a heart moves `lastModified` with the same recording count within the hour,
+    /// producing `Looked::SameCount` (distinct from `Same` and `Unsure`), while `wrong`,
+    /// `scanning`, server failures, and the 1-hour settle bound keep their existing outcomes.
+    #[test]
+    fn a_heart_moving_time_with_same_count_returns_same_count() {
+        let (client, shelf) = library_server(5, |_, _| {});
+        let mut library = renewed(&client, None).expect("fetched");
+        assert!(matches!(renew(&client, Some(&library), false, false, false), Looked::Same));
+
+        // Heart moves lastModified alone within the hour: SameCount (not Unsure, not Same).
+        shelf.lock().unwrap().changed = 2;
+        assert!(matches!(renew(&client, Some(&library), false, false, false), Looked::SameCount));
+        // `wrong` still fetches on time-only change (downloads/lost-song rule unchanged).
+        assert!(matches!(renew(&client, Some(&library), false, false, true), Looked::New(..)));
+
+        // Scanning and server failures never count as SameCount.
+        shelf.lock().unwrap().scanning = true;
+        assert!(matches!(renew(&client, Some(&library), false, false, false), Looked::Scanning));
+        shelf.lock().unwrap().scanning = false;
+        shelf.lock().unwrap().silent = true;
+        assert!(matches!(renew(&client, Some(&library), false, false, false), Looked::Unsure));
+        shelf.lock().unwrap().silent = false;
+
+        // Past the 1-hour settle window, a time-only change still fetches anew.
+        library.fetched -= nexus_core::library::SETTLE_S;
+        assert!(matches!(renew(&client, Some(&library), false, false, false), Looked::New(..)));
     }
 
     #[test]

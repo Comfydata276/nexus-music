@@ -2981,16 +2981,19 @@ impl Controller {
             let put_off = matches!(looked, crate::search::Looked::Later);
             // What was found out of it, if anything: whether it was read.
             let read = match &looked {
-                crate::search::Looked::Unsure | crate::search::Looked::Scanning | crate::search::Looked::Later => None,
+                crate::search::Looked::Unsure | crate::search::Looked::SameCount | crate::search::Looked::Scanning | crate::search::Looked::Later => None,
                 crate::search::Looked::Same => Some(false),
                 crate::search::Looked::New(..) => Some(true),
             };
-            // Whole, and as the server has it now.
+            // Whole, and as the server has it now (downloads go by the exact stamp including time).
             let current = match &looked {
-                crate::search::Looked::Unsure | crate::search::Looked::Scanning | crate::search::Looked::Later => false,
+                crate::search::Looked::Unsure | crate::search::Looked::SameCount | crate::search::Looked::Scanning | crate::search::Looked::Later => false,
                 crate::search::Looked::Same => true,
                 crate::search::Looked::New(_, whole) => *whole,
             };
+            // For Requests arrivals: same recording count within the hour counts as refreshed,
+            // because hearting any song moves `lastModified` alone (REQ-HEART-WIN).
+            let refreshed = current || matches!(looked, crate::search::Looked::SameCount);
             let why = if matches!(looked, crate::search::Looked::Scanning) { Missing::Scanning } else { Missing::Failed };
             if let crate::search::Looked::New(library, _) = looked {
                 library.save(&file);
@@ -3039,7 +3042,7 @@ impl Controller {
                     return;
                 }
                 // Has anything that was asked for turned up?
-                ctl.library_looked_after(library_gen, current);
+                ctl.library_looked_after(library_gen, refreshed);
                 if rerun_for_arrival { ctl.library_wanted(); }
             });
         });
