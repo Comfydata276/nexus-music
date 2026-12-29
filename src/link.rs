@@ -6217,7 +6217,8 @@ mod tests {
         let rev = page.get_top_rev();
 
         // 2. PC starts following the phone on `phone-b` at 15 s: lyrics switch to `phone-b`,
-        // `top_rev` bumps, and timed line 0 (12 s) is active.
+        // `top_rev` bumps, rows start inactive (`-1`) so Slint's `changed active` scrolls on
+        // the next paint, and the next paint lights timed line 0 (12 s).
         ctl.set_link_steering(true);
         ctl.show_link_rest(Some(remote_view("phone-b", 15.0, 1)), None, SummaryOverFull::Not, None, RemotePlayerFacts::default(), 0, true, false);
         events.rest(&ctl);
@@ -6227,7 +6228,9 @@ mod tests {
             assert!(now > rev, "switching to a different followed song must bump top_rev");
             now
         };
-        assert_eq!(page.get_active(), 0, "timed lyrics must follow the shown remote position");
+        assert_eq!(page.get_active(), -1, "new lyrics rows must start inactive so the next paint triggers scroll");
+        ctl.show_link_rest(Some(remote_view("phone-b", 15.0, 1)), None, SummaryOverFull::Not, None, RemotePlayerFacts::default(), 0, true, true);
+        assert_eq!(page.get_active(), 0, "timed lyrics must follow the shown remote position on the next paint");
 
         // 3. Same followed song advances to 35 s: `top_rev` stays put and active line moves to 1.
         ctl.show_link_rest(Some(remote_view("phone-b", 15.0, 1)), None, SummaryOverFull::Not, None, RemotePlayerFacts::default(), 20_000, true, true);
@@ -6262,15 +6265,20 @@ mod tests {
         events.rest(&ctl);
         assert_eq!(first_line(), "Local A line 1", "hand-back must restore this PC's own song lyrics");
         assert!(page.get_top_rev() > rev, "hand-back to a different local song must bump top_rev");
+        assert_eq!(page.get_active(), -1, "restored local lyrics rows start inactive until the next tick");
+        ctl.follow_lyrics(15.0);
         assert_eq!(page.get_active(), 0, "local song's active line must match local position");
 
-        // 7. Navigating to Lyrics while already following (opened from another page) loads the phone's song.
+        // 7. Navigating to Lyrics while already following (opened from another page) loads the
+        // phone's song with active `-1` until the next paint (O10 M1: lets `changed active` scroll).
         ctl.navigate(crate::controller::Route::Settings);
         ctl.set_link_steering(true);
         ctl.show_link_rest(Some(remote_view("phone-b", 15.0, 4)), None, SummaryOverFull::Not, None, RemotePlayerFacts::default(), 0, true, false);
         ctl.navigate(crate::controller::Route::Lyrics);
         events.rest(&ctl);
         assert_eq!(first_line(), "Phone B line 1", "opening Lyrics while already following must load phone's song");
+        assert_eq!(page.get_active(), -1, "opening Lyrics mid-song must not pre-light active before rows exist");
+        ctl.show_link_rest(Some(remote_view("phone-b", 15.0, 4)), None, SummaryOverFull::Not, None, RemotePlayerFacts::default(), 0, true, true);
         assert_eq!(page.get_active(), 0);
 
         events.finish();
