@@ -989,6 +989,7 @@ impl Controller {
         if playlists.is_empty() {
             return;
         }
+        self.covers.playlists_listed(self, &playlists);
         for playlist in &playlists {
             let key = format!("playlist:{}", playlist.id);
             if !self.cache.borrow().contains_key(&key)
