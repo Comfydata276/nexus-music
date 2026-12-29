@@ -143,12 +143,16 @@ fn submenu_flips_left_shifts_up_and_closes_on_hovering_another_row() {
             );
         }
 
-        // Hovering another (non-submenu) row of the parent closes the submenu.
+        // Hovering another (non-submenu) row of the parent closes the submenu after the grace.
         let add_queue = label_rect(&shown, "Add to queue").expect("Add to queue row missing");
         move_to(&shown, add_queue.center().x, add_queue.center().y);
         let menu = shown.ctl.ui.global::<ui::Menu>();
         assert!(menu.get_open(), "parent menu must stay open");
-        assert!(!menu.get_sub_open(), "hovering a non-submenu parent row must close the submenu");
+        assert!(menu.get_sub_open(), "submenu must stay open during the crossing grace");
+        std::thread::sleep(std::time::Duration::from_millis(280));
+        shown.settle();
+        assert!(menu.get_open(), "parent menu must stay open");
+        assert!(!menu.get_sub_open(), "resting on a non-submenu parent row must close the submenu after grace");
         assert!(label_rect(&shown, "Birch").is_none());
 
         // Clicking a submenu row opens it beside the parent (no Back panel) and clicking a
@@ -275,4 +279,69 @@ fn scrolling_a_long_playlist_submenu_keeps_it_open() {
         "playlist submenu must have scrolled: before={before_y}, after={}",
         after.origin.y,
     );
+}
+
+/// WIN-MENUS M2: a diagonal move across a sibling parent row ("Add to Liked songs") into the
+/// submenu keeps it open; returning to the owner row keeps it open; resting on another submenu
+/// row switches after the grace; leaving that sibling row to empty space closes instead of
+/// switching.
+#[test]
+fn diagonal_move_across_sibling_parent_row_keeps_submenu_open_and_resting_switches_or_closes() {
+    let _loop = crate::controller::test_loop::take();
+    let shown = Shown::new("submenu-diagonal-m2", 1143.0, 746.0);
+    shown.ctl.wire_actions();
+    for i in 1..=5 {
+        shown.ctl.playlists.borrow_mut().push(Playlist {
+            id: format!("pl{i}"),
+            name: format!("List {i}"),
+            ..Default::default()
+        });
+    }
+    shown.ctl.open_song_menu(multi_artist_song(), 140.0, 120.0);
+    shown.settle();
+
+    let add_row = label_rect(&shown, "Add to playlist").expect("Add to playlist row missing");
+    let like_row = label_rect(&shown, "Add to Liked songs").expect("Add to Liked songs row missing");
+    let go_artist = label_rect(&shown, "Go to artist").expect("Go to artist row missing");
+    move_to(&shown, add_row.center().x, add_row.center().y);
+    let list2 = label_rect(&shown, "List 2").expect("List 2 missing in Add to playlist submenu");
+
+    // Diagonal cross: owner -> sibling plain row -> third submenu row without pausing.
+    move_to(&shown, like_row.center().x, like_row.center().y);
+    move_to(&shown, list2.center().x, list2.center().y);
+    std::thread::sleep(std::time::Duration::from_millis(280));
+    shown.settle();
+
+    let menu = shown.ctl.ui.global::<ui::Menu>();
+    assert!(
+        menu.get_open() && menu.get_sub_open() && menu.get_sub_owner() == "add-to",
+        "diagonal move across Add to Liked songs into the submenu must keep it open",
+    );
+
+    // Moving back onto the owner row keeps the submenu open past the grace.
+    move_to(&shown, add_row.center().x, add_row.center().y);
+    std::thread::sleep(std::time::Duration::from_millis(280));
+    shown.settle();
+    assert!(
+        menu.get_open() && menu.get_sub_open() && menu.get_sub_owner() == "add-to",
+        "returning from the submenu onto its owner row must keep it open",
+    );
+
+    // Crossing onto another submenu row waits for the grace, then switches when resting there.
+    move_to(&shown, go_artist.center().x, go_artist.center().y);
+    assert_eq!(menu.get_sub_owner().as_str(), "add-to", "crossing another submenu row must not switch at once");
+    std::thread::sleep(std::time::Duration::from_millis(280));
+    shown.settle();
+    assert!(
+        menu.get_open() && menu.get_sub_open() && menu.get_sub_owner() == "go-artist",
+        "resting on Go to artist must switch to its submenu after the grace",
+    );
+    assert!(label_rect(&shown, "Birch").is_some());
+
+    // Brushing a sibling submenu row and leaving into empty space closes rather than opening it.
+    move_to(&shown, add_row.center().x, add_row.center().y);
+    move_to(&shown, 10.0, 10.0);
+    std::thread::sleep(std::time::Duration::from_millis(280));
+    shown.settle();
+    assert!(menu.get_open() && !menu.get_sub_open(), "leaving a brushed sibling submenu row must close, not switch");
 }
