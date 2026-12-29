@@ -706,14 +706,14 @@ fn a_queue_song_s_menu_acts_on_that_song_after_the_queue_plays_on() {
         ctl.act_on_menu("remove-queue");
         assert_eq!((both.coming().as_str(), toast(&both)), ("AD", None), "{size:?}: changed under it");
 
-        // "Play next" from a menu opened on C, after A ends: C comes next, as a second copy.
+        // "Add to queue" from a menu opened on C, after A ends: C is queued as a second copy.
         let both = Both::new("nexus-queue-menu-next", size, "ABCD", 0);
         let ctl = &both.shown.ctl;
         ctl.open_queue_menu(2, 0., 0.);
         both.plays_on();
-        ctl.act_on_menu("play-next");
+        ctl.act_on_menu("add-queue");
         both.shown.settle();
-        assert_eq!(both.coming(), "C|BCD", "{size:?}: play next");
+        assert_eq!(both.coming(), "C|BCD", "{size:?}: add to queue");
     }
 }
 

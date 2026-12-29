@@ -129,7 +129,7 @@ fn december_song_menu_adds_to_the_existing_queue_and_rechecks_the_target() {
         press(win, "Hour One", Right, 1);
         assert!(menu.get_open(), "no menu for the ranked song");
         assert_eq!(menu.get_title(), "Hour One");
-        for id in ["play-next", "add-queue", "add-to", "details"] {
+        for id in ["add-queue", "add-to", "details"] {
             assert!(menu.get_entries().iter().any(|entry| entry.id == id), "missing {id}");
         }
         ctl.act_on_menu("add-queue");

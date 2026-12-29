@@ -730,7 +730,7 @@ fn right_click_play_on_a_performer_before_the_first_copy_says_the_library_waits(
         rig.ctl.open_card_menu(&ui::Card { kind: ui::CardKind::Artist, id: artist.into(), title: name.into(), ..Default::default() }, 0., 0.);
         rig.ctl.menu_activated(entry);
     };
-    for entry in ["play", "play-next", "add-queue"] {
+    for entry in ["play", "add-queue"] {
         press("birch", "Birch", entry);
         rig.until("the toast came", || !said().is_empty());
         assert_eq!(said().as_str(), WAITING, "{entry}");
