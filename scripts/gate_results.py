@@ -65,6 +65,20 @@ def step_peaks(run, name):
     return ", ".join(parts)
 
 
+def oom_kills(path):
+    """Returns cgroup v2 `oom_kill` count from memory.events, or None if the file is absent/unreadable."""
+    for line in read(path).splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] == "oom_kill" and parts[1].isdigit():
+            return int(parts[1])
+    return None
+
+
+def oom_phrase(kills, cap):
+    noun = "process" if kills == 1 else "processes"
+    return f"{kills} {noun} killed at the memory limit" + (f" ({cap})" if cap else "")
+
+
 def test_counts(log):
     """Sums of every libtest 'test result' line, the names of failed tests, and whether any
     result line said FAILED."""
@@ -228,6 +242,8 @@ def verdict(run, turn_rc, seconds, receipts):
     expected = FULL if mode == "full" else ROUND if mode == "round" else []
     ok = bool(expected) and mode in ("full", "round")
     lines, receipt, failures, named = [], [], [], []
+    memory = read(os.path.join(run, "memory")).strip()
+    cap = memory.split(" ")[0].split("=")[-1] if memory else ""
     decision = dict(l.split("=", 1) for l in read(os.path.join(run, "server.decision")).splitlines() if "=" in l)
     for name in expected:
         if name == "server" and name not in by_name and decision.get("suite") == "not-needed":
@@ -246,12 +262,23 @@ def verdict(run, turn_rc, seconds, receipts):
             continue
         _, rc, secs = by_name[name]
         result, detail, notes, names = judge(name, rc, secs, run, meta)
+        kills = oom_kills(os.path.join(run, f"{name}.events"))
+        oom_text = oom_phrase(kills, cap) if kills else ""
+        if oom_text:
+            result = "FAILED"
+            notes.insert(0, f"{oom_text}: out of memory")
         if result != "passed":
             ok = False
-            failures += [f"{name}: {n}" for n in names] or [f"{name}: exit {rc}; {'; '.join(notes) or 'see ' + name + '.log'}"]
-            named += names
+            if oom_text:
+                failures.append(f"{name}: {oom_text}: out of memory")
+            if names:
+                failures += [f"{name}: {n}" for n in names]
+                named += names
+            elif not oom_text:
+                failures.append(f"{name}: exit {rc}; {'; '.join(notes) or 'see ' + name + '.log'}")
         peak = step_peaks(run, name)
-        lines.append(f"  {name:<10} {result:<6} {minutes(secs):>6}   {detail:<44} {peak}".rstrip())
+        summary_tail = "; ".join(p for p in (peak, oom_text) if p)
+        lines.append(f"  {name:<10} {result:<6} {minutes(secs):>6}   {detail:<44} {summary_tail}".rstrip())
         for n in notes:
             lines.append(f"  {'':<10} {n}")
         if name == "server":
@@ -259,8 +286,10 @@ def verdict(run, turn_rc, seconds, receipts):
             receipt += ["server.suite=ran", f"server.passed={passed}", f"server.failed={failed}",
                         f"server.ignored={ignored}", f"server.seconds={secs}",
                         f"server.base={decision.get('base') or 'none'}"]
-            if peak:
-                receipt.append(f"peak.server={peak}")
+            if summary_tail:
+                receipt.append(f"peak.server={summary_tail}")
+            if kills is not None:
+                receipt.append(f"oom_kills.server={kills}")
             lines.append(f"  {'':<10} {decision.get('why', 'no decision recorded')}")
             continue
         receipt.append(
@@ -268,6 +297,8 @@ def verdict(run, turn_rc, seconds, receipts):
             f"{' (' + '; '.join(notes) + ')' if notes else ''}"
             f"{' ' + peak if peak else ''}"
         )
+        if kills is not None:
+            receipt.append(f"step.{name}.oom_kills={kills}")
     if turn_rc not in (0,) and ok:
         ok = False
         lines.append(f"  the build turn ended with exit {turn_rc}: see gate.log")
@@ -278,7 +309,6 @@ def verdict(run, turn_rc, seconds, receipts):
     with open(os.path.join(run, "failed.txt"), "w", encoding="utf-8") as f:
         f.write("\n".join(failures) + ("\n" if failures else ""))
     waited = read(os.path.join(run, "waited")).strip() or "?"
-    memory = read(os.path.join(run, "memory")).strip()
     out = [f"GATE {word}  {head}"] + lines
     if changed:
         out.append(f"  VOID: {changed}")

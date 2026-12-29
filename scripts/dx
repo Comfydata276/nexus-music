@@ -7,9 +7,10 @@
 # --memory-swap equal to --memory so a build container cannot swap to disk. Cargo runs about one
 # job per 2 GiB of the container's own memory.max limit (CARGO_BUILD_JOBS, worked out inside the
 # container, so a --memory in DX_DOCKER_ARGS counts too and --memory-swap never changes the job
-# count), never more jobs than processors. A build under the cap then slows down instead of being
-# killed. NEXUS_MEMORY or CARGO_BUILD_JOBS given by hand wins; so does a --memory or --memory-swap
-# in DX_DOCKER_ARGS (a --memory in DX_DOCKER_ARGS without --memory-swap gets a matching swap cap).
+# count), never more jobs than processors. Without swap, a build past the cap is killed by the
+# kernel instead of swapping to disk, and memory.events records any oom_kill. NEXUS_MEMORY or
+# CARGO_BUILD_JOBS given by hand wins; so does a --memory or --memory-swap in DX_DOCKER_ARGS
+# (a --memory in DX_DOCKER_ARGS without --memory-swap gets a matching swap cap).
 #
 # Compile cache (R6): when the image has sccache, rustc goes through it, with ONE cache folder
 # shared by every tree, ~/.cache/nexus-music-android/sccache, at most SCCACHE_CACHE_SIZE (15G,
@@ -82,6 +83,7 @@ if [ -n "${NEXUS_DX_PEAK:-}" ]; then
   if mkdir -p "$(dirname "$NEXUS_DX_PEAK")"; then
     cat /sys/fs/cgroup/memory.peak > "$NEXUS_DX_PEAK" 2>/dev/null || true
     [ -r /sys/fs/cgroup/memory.swap.peak ] && cat /sys/fs/cgroup/memory.swap.peak > "${NEXUS_DX_PEAK}.swap" 2>/dev/null || true
+    [ -r /sys/fs/cgroup/memory.events ] && cat /sys/fs/cgroup/memory.events > "${NEXUS_DX_PEAK}.events" 2>/dev/null || true
   fi
   exit $rc
 fi

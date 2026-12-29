@@ -230,7 +230,7 @@ if [ "${NEXUS_GATE_STAGE:-}" = turn ]; then
     fi
     while [ "$1" != -- ]; do envs+=("$1"); shift; done; shift
     local t0=$SECONDS rc=0 peak="target/gate-peaks/${tag##*-}-$name.peak"
-    rm -f "$peak" "$peak.swap"
+    rm -f "$peak" "$peak.swap" "$peak.events"
     env "${envs[@]}" "DX_DOCKER_ARGS=--name $tag-$name -e NEXUS_DX_PEAK=/work/$peak ${GATE_DX_EXTRA:-}" \
       timeout --kill-after=30 "$limit" "$@" > "$run/$name.log" 2>&1 || rc=$?
     if [ "$rc" -ne 0 ] && [ $(( SECONDS - t0 )) -ge "$limit" ]; then
@@ -241,6 +241,7 @@ if [ "${NEXUS_GATE_STAGE:-}" = turn ]; then
     printf '%s\t%s\t%s\n' "$name" "$rc" "$(( SECONDS - t0 ))" >> "$steps"
     [ -f "$peak" ] && cp "$peak" "$run/$name.peak"
     [ -f "$peak.swap" ] && cp "$peak.swap" "$run/$name.swap.peak"
+    [ -f "$peak.events" ] && cp "$peak.events" "$run/$name.events"
     return $rc
   }
   harness() { # <step name> <runs for each of two and three devices>
