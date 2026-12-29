@@ -5142,3 +5142,175 @@ fn a_kept_playlist_that_is_as_its_copy_said_is_fetched_once_that_is_known() {
     rig.open(Route::Playlist("p".into()));
     rig.until("its song is on its way", |ctl| ctl.downloads.borrow().to_come("alder"));
 }
+
+/// BA14 (OFFLINE-PLAYLISTS): starting in Offline mode fills the side bar (and search) from kept
+/// playlist pages on disk without asking the server, without counting the side bar as read or
+/// writing/deleting anything, and clicking the playlist opens its kept songs with no `getPlaylist`.
+#[test]
+fn ba14_offline_start_fills_sidebar_from_kept_pages_without_asking_server() {
+    use std::sync::atomic::Ordering;
+
+    let mut rig = Rig::new(&[], &["alder", "birch"]);
+    let route = Route::Playlist("p".into());
+    rig.open_read(route.clone(), &["alder", "birch"]);
+    rig.until("kept playlist on disk", |_| rig.on_disk("playlist:p").is_some());
+    rig.ctl.set_offline_mode(true);
+    let get_playlists_before = rig.asked("/rest/getPlaylists");
+    let get_playlist_before = rig.asked("/rest/getPlaylist");
+
+    rig.restart();
+    assert!(rig.ctl.settings.borrow().offline);
+    rig.ctl.client().unwrap().set_offline(true);
+    rig.ctl.sync_offline();
+    rig.ctl.reload_playlists();
+
+    rig.until("kept playlist fills side bar offline", |ctl| {
+        ctl.playlists.borrow().iter().any(|p| p.id == "p" && p.name == "Porch" && p.song_count == 2)
+    });
+    rig.settle();
+
+    let app = rig.ctl.ui.global::<ui::App>();
+    assert_eq!(app.get_playlists().row_count(), 1);
+    let row = app.get_playlists().row_data(0).unwrap();
+    assert_eq!((row.id.as_str(), row.name.as_str(), row.subtitle.as_str()), ("p", "Porch", "2 songs"));
+    assert_eq!(app.get_playlists_note().as_str(), "Offline mode is on", "side bar still says why");
+    assert!(!rig.ctl.own_lists.lists.borrow().sidebar_read(), "kept pages never count as read from the server");
+    assert_eq!(rig.ctl.own_lists.disk_writes.load(Ordering::Relaxed), 0, "nothing written on kept pages' word");
+    assert_eq!(rig.asked("/rest/getPlaylists"), get_playlists_before, "no getPlaylists asked while offline");
+    assert!(crate::search::playlists_matching("Porch").iter().any(|card| card.id == "p"), "search finds kept playlists offline");
+
+    // Opening the playlist from the side bar draws from the kept copy with no getPlaylist asked.
+    let view = rig.ctl.ui.global::<ui::View>();
+    rig.open(route);
+    assert!(!view.get_loading(), "opens drawn at once");
+    assert_eq!(rig.shown(), ids(&["alder", "birch"]));
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getPlaylist"), get_playlist_before, "no getPlaylist asked offline");
+}
+
+/// BA14 (OFFLINE-PLAYLISTS, Condition 2 & c89): when the server cannot be reached at start, kept
+/// playlists fill the side bar without being counted as read, the side bar still says why, nothing
+/// is written or deleted, and the automatic retry still runs and replaces the list once online.
+#[test]
+fn ba14_unreachable_start_keeps_note_and_retries_without_counting_kept_as_read() {
+    use std::sync::atomic::Ordering;
+
+    let mut rig = Rig::new(&[], &["alder", "birch"]);
+    rig.open_read(Route::Playlist("p".into()), &["alder", "birch"]);
+    rig.until("kept playlist on disk", |_| rig.on_disk("playlist:p").is_some());
+
+    rig.hold("/rest/getPlaylists", 1);
+    rig.restart();
+    rig.ctl.reload_playlists();
+    let first = rig.held("/rest/getPlaylists");
+    rig.release(first, Release::Garbage);
+
+    let says = || rig.ctl.ui.global::<ui::App>().get_playlists_note().to_string();
+    rig.until("kept playlist shown and failure noted", |ctl| {
+        ctl.playlists.borrow().iter().any(|p| p.id == "p" && p.name == "Porch")
+            && says() == "Your playlists could not be read. Trying again."
+    });
+    assert!(!rig.ctl.own_lists.lists.borrow().sidebar_read(), "kept pages never count as read");
+    assert_eq!(rig.ctl.own_lists.disk_writes.load(Ordering::Relaxed), 0, "nothing written on kept pages' word");
+    assert!(rig.on_disk("playlist:p").is_some(), "kept copy not deleted");
+
+    // While server is unreachable, the side bar note reflects the chip (c89).
+    rig.ctl.set_unreachable(true);
+    assert_eq!(says(), "Can't reach your server");
+    rig.ctl.set_unreachable(false);
+    assert_eq!(says(), "Your playlists could not be read. Trying again.");
+
+    // Automatic first-tries retry still fires (to_show was not set for SIDEBAR) and replaces the list.
+    rig.lib().name = "Back Online".into();
+    rig.later(2_500);
+    rig.until("server retry replaces kept list", |ctl| {
+        ctl.playlists.borrow().iter().any(|p| p.id == "p" && p.name == "Back Online")
+    });
+    assert!(rig.ctl.own_lists.lists.borrow().sidebar_read());
+    assert_eq!(says(), "Playlists you create show up here.");
+}
+
+/// BA14 (OFFLINE-PLAYLISTS, Condition 3): when Offline mode is switched off after an offline start
+/// with kept playlists, the server's first answer replaces the side bar whole.
+#[test]
+fn ba14_server_first_answer_replaces_kept_playlists_whole() {
+    let mut rig = Rig::new(&[], &["alder", "birch"]);
+    rig.open_read(Route::Playlist("p".into()), &["alder", "birch"]);
+    rig.until("kept playlist on disk", |_| rig.on_disk("playlist:p").is_some());
+    rig.ctl.set_offline_mode(true);
+
+    rig.restart();
+    rig.ctl.client().unwrap().set_offline(true);
+    rig.ctl.sync_offline();
+    rig.ctl.reload_playlists();
+    rig.until("kept playlist in side bar offline", |ctl| {
+        ctl.playlists.borrow().iter().any(|p| p.id == "p" && p.name == "Porch")
+    });
+
+    // Server changed while offline: renamed "p" with a new song and added "q".
+    {
+        let mut lib = rig.lib();
+        lib.name = "After Trip".into();
+        lib.playlist = ids(&["alder", "birch", "cedar"]);
+        lib.second_playlist = Some(("Harbour".into(), ids(&["dogwood"])));
+    }
+    rig.ctl.set_offline_mode(false);
+    rig.until("server list replaces kept list whole", |ctl| {
+        let playlists = ctl.playlists.borrow();
+        playlists.len() == 2
+            && playlists.iter().any(|p| p.id == "p" && p.name == "After Trip" && p.song_count == 3)
+            && playlists.iter().any(|p| p.id == "q" && p.name == "Harbour" && p.song_count == 1)
+    });
+    assert!(rig.ctl.own_lists.lists.borrow().sidebar_read());
+    assert_eq!(rig.ctl.ui.global::<ui::App>().get_playlists_note().as_str(), "Playlists you create show up here.");
+}
+
+/// BA14 (OFFLINE-PLAYLISTS, Conditions 1 & 3): reading kept playlist pages runs off the window's
+/// thread (`own_lists.disk`), and if the server's list arrives first, a slower disk scan never
+/// overwrites it.
+#[test]
+fn ba14_off_thread_disk_scan_never_overwrites_earlier_server_list() {
+    let mut rig = Rig::new(&[], &["alder", "birch"]);
+    rig.open_read(Route::Playlist("p".into()), &["alder", "birch"]);
+    rig.until("kept playlist on disk", |_| rig.on_disk("playlist:p").is_some());
+    rig.restart();
+    rig.settle();
+
+    // Condition 1: holding the disk thread holds kept-playlist loading until released (off UI thread).
+    rig.ctl.playlists.borrow_mut().clear();
+    rig.ctl.cache.borrow_mut().clear();
+    rig.ctl.turn.set(rig.ctl.turn.get().wrapping_add(1));
+    rig.ctl.new_list_turn();
+    rig.ctl.settings.borrow_mut().offline = true;
+    rig.ctl.client().unwrap().set_offline(true);
+    rig.ctl.sync_offline();
+    let gate = rig.hold_disk();
+    rig.ctl.preload_lists();
+    rig.settle();
+    assert!(rig.ctl.playlists.borrow().is_empty(), "kept playlist scan must run off the window's thread");
+    drop(gate);
+    rig.until("kept playlist arrives once disk thread runs", |ctl| {
+        ctl.playlists.borrow().iter().any(|p| p.id == "p" && p.name == "Porch")
+    });
+
+    // Condition 3: server answers while disk scan is held; releasing disk never overwrites server list.
+    rig.ctl.playlists.borrow_mut().clear();
+    rig.ctl.cache.borrow_mut().clear();
+    rig.ctl.turn.set(rig.ctl.turn.get().wrapping_add(1));
+    rig.ctl.new_list_turn();
+    rig.ctl.settings.borrow_mut().offline = false;
+    rig.ctl.client().unwrap().set_offline(false);
+    rig.ctl.sync_offline();
+    rig.lib().name = "From Server".into();
+    let gate = rig.hold_disk();
+    rig.ctl.preload_lists();
+    rig.ctl.reload_playlists();
+    rig.until("server list arrives while disk is held", |ctl| {
+        ctl.playlists.borrow().iter().any(|p| p.id == "p" && p.name == "From Server")
+    });
+    drop(gate);
+    rig.settle();
+    let playlists = rig.ctl.playlists.borrow();
+    assert_eq!(playlists.len(), 1);
+    assert_eq!((playlists[0].id.as_str(), playlists[0].name.as_str()), ("p", "From Server"), "late disk scan must not overwrite server list");
+}
