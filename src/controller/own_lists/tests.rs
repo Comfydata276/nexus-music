@@ -5372,3 +5372,171 @@ fn ba14_offline_start_draws_kept_playlist_picture_from_cached_song_covers() {
     let pixel = drawn.unwrap().as_slice()[0];
     assert_eq!([pixel.r, pixel.g, pixel.b], [200, 40, 40]);
 }
+
+/// OFFLINE-PLAYLISTS-DL: a playlist downloaded from its right-click menu without ever opening it
+/// keeps its page on disk (even while songs are still queued/downloading), so an offline start
+/// lists it in the side bar and opens it from disk with no server calls.
+#[test]
+fn offline_playlists_dl_right_click_download_without_opening_lists_and_opens_offline() {
+    use std::sync::atomic::Ordering;
+
+    let mut rig = Rig::new(&[], &["alder", "birch"]);
+    rig.hold("/rest/stream", usize::MAX);
+    rig.ctl.open_card_menu(
+        &ui::Card { kind: ui::CardKind::Playlist, id: "p".into(), title: "Porch".into(), ..Default::default() },
+        0.0,
+        0.0,
+    );
+    rig.ctl.menu_activated("download");
+    rig.until("download queued", |ctl| ctl.downloads.borrow().to_come("alder"));
+    rig.ctl.write_lists_now();
+    assert_eq!(
+        rig.on_disk("playlist:p"),
+        Some(ids(&["alder", "birch"])),
+        "right-click download of a never-opened playlist must keep its page on disk"
+    );
+
+    rig.release_all("/rest/stream", Release::Close);
+    rig.stop("/rest/stream");
+    rig.ctl.set_offline_mode(true);
+    let get_playlists_before = rig.asked("/rest/getPlaylists");
+    let get_playlist_before = rig.asked("/rest/getPlaylist");
+
+    rig.restart();
+    assert!(rig.ctl.settings.borrow().offline);
+    rig.ctl.client().unwrap().set_offline(true);
+    rig.ctl.sync_offline();
+    rig.ctl.reload_playlists();
+
+    rig.until("downloaded playlist fills side bar offline", |ctl| {
+        ctl.playlists.borrow().iter().any(|p| p.id == "p" && p.name == "Porch" && p.song_count == 2)
+    });
+    rig.settle();
+
+    let app = rig.ctl.ui.global::<ui::App>();
+    assert_eq!(app.get_playlists().row_count(), 1);
+    let row = app.get_playlists().row_data(0).unwrap();
+    assert_eq!((row.id.as_str(), row.name.as_str(), row.subtitle.as_str()), ("p", "Porch", "2 songs"));
+    assert_eq!(app.get_playlists_note().as_str(), "Offline mode is on");
+    assert!(!rig.ctl.own_lists.lists.borrow().sidebar_read(), "kept page never counts as read");
+    assert_eq!(rig.ctl.own_lists.disk_writes.load(Ordering::Relaxed), 0, "nothing written on kept pages' word");
+    assert_eq!(rig.asked("/rest/getPlaylists"), get_playlists_before, "no getPlaylists asked offline");
+
+    let view = rig.ctl.ui.global::<ui::View>();
+    rig.open(Route::Playlist("p".into()));
+    assert!(!view.get_loading(), "opens from kept copy at once");
+    assert_eq!(rig.shown(), ids(&["alder", "birch"]));
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getPlaylist"), get_playlist_before, "no getPlaylist asked offline");
+}
+
+/// OFFLINE-PLAYLISTS-DL: `sync_collections` keeps and refreshes the page of a downloaded playlist
+/// that was never opened, so an unreachable start lists its latest songs, and the server's first
+/// answer replaces the kept list whole (retiring a deleted playlist).
+#[test]
+fn offline_playlists_dl_sync_collections_keeps_and_updates_page_for_unreachable_start() {
+    let mut rig = Rig::new(&[], &["alder", "birch"]);
+    rig.hold("/rest/stream", usize::MAX);
+    rig.ctl.keep_downloaded("p", true);
+    rig.ctl.sync_collections();
+    rig.until("sync_collections queued songs", |ctl| ctl.downloads.borrow().to_come("alder"));
+    rig.ctl.write_lists_now();
+    assert_eq!(
+        rig.on_disk("playlist:p"),
+        Some(ids(&["alder", "birch"])),
+        "sync_collections must keep a downloaded playlist's page"
+    );
+
+    {
+        let mut lib = rig.lib();
+        lib.name = "Road Trip".into();
+        lib.playlist = ids(&["alder", "birch", "cedar"]);
+    }
+    rig.ctl.sync_collections();
+    rig.until("sync_collections queued added song", |ctl| ctl.downloads.borrow().to_come("cedar"));
+    rig.ctl.write_lists_now();
+    assert_eq!(
+        rig.on_disk("playlist:p"),
+        Some(ids(&["alder", "birch", "cedar"])),
+        "sync_collections must refresh the kept page when songs are added on the server"
+    );
+
+    rig.release_all("/rest/stream", Release::Close);
+    rig.stop("/rest/stream");
+    rig.hold("/rest/getPlaylists", 1);
+    rig.restart();
+    rig.ctl.reload_playlists();
+    let first = rig.held("/rest/getPlaylists");
+    rig.release(first, Release::Garbage);
+
+    let says = || rig.ctl.ui.global::<ui::App>().get_playlists_note().to_string();
+    rig.until("downloaded playlist shown when server unreachable", |ctl| {
+        ctl.playlists.borrow().iter().any(|p| p.id == "p" && p.name == "Road Trip" && p.song_count == 3)
+            && says() == "Your playlists could not be read. Trying again."
+    });
+    assert!(!rig.ctl.own_lists.lists.borrow().sidebar_read());
+    rig.open(Route::Playlist("p".into()));
+    assert_eq!(rig.shown(), ids(&["alder", "birch", "cedar"]));
+
+    // Condition 3: once the server answers and the playlist was deleted, the server's list
+    // replaces the kept row whole and retires its kept page.
+    rig.lib().deleted = true;
+    rig.later(2_500);
+    rig.ctl.own_list_tick();
+    rig.until("server list retires deleted playlist", |ctl| {
+        ctl.own_lists.lists.borrow().sidebar_read() && ctl.playlists.borrow().is_empty()
+    });
+    rig.ctl.write_lists_now();
+    assert!(rig.on_disk("playlist:p").is_none(), "deleted playlist's kept page is retired");
+}
+
+/// OFFLINE-PLAYLISTS-DL guards: a non-downloaded playlist menu action does not keep a page, a
+/// stale collection sync never resurrects a deleted playlist, and turning off a playlist's
+/// download keeps its page (matching an opened playlist).
+#[test]
+fn offline_playlists_dl_guards_non_downloaded_deleted_and_removed_download() {
+    let rig = Rig::new(&[], &["alder", "birch"]);
+    rig.lib().second_playlist = Some(("Harbour".into(), ids(&["cedar"])));
+
+    // Guard 1: a menu action that does not download "p" does not keep its page.
+    rig.ctl.open_card_menu(
+        &ui::Card { kind: ui::CardKind::Playlist, id: "p".into(), title: "Porch".into(), ..Default::default() },
+        0.0,
+        0.0,
+    );
+    rig.ctl.menu_activated("pl-new");
+    rig.until("playlist read for menu action", |_| rig.asked("/rest/getPlaylist") == 1);
+    rig.settle();
+    rig.ctl.write_lists_now();
+    assert!(rig.on_disk("playlist:p").is_none(), "non-downloaded menu action must not create a kept page");
+
+    // Guard 2: a collection sync that finishes after the playlist was deleted must not keep it.
+    rig.hold("/rest/getPlaylist", 1);
+    rig.ctl.keep_downloaded("p", true);
+    rig.ctl.sync_collections();
+    let req = rig.held("/rest/getPlaylist");
+    rig.ctl.list_deleted("playlist:p");
+    rig.release(req, Release::Answer);
+    rig.settle();
+    rig.ctl.write_lists_now();
+    assert!(rig.on_disk("playlist:p").is_none(), "late collection sync must not resurrect a deleted playlist");
+    assert!(rig.kept("playlist:p").is_none());
+
+    // Guard 3: taking a playlist's download off leaves its kept page as an opened playlist's does.
+    rig.hold("/rest/stream", usize::MAX);
+    rig.ctl.open_card_menu(
+        &ui::Card { kind: ui::CardKind::Playlist, id: "q".into(), title: "Harbour".into(), ..Default::default() },
+        0.0,
+        0.0,
+    );
+    rig.ctl.menu_activated("download");
+    rig.until("second playlist download queued", |ctl| ctl.downloads.borrow().to_come("cedar"));
+    rig.ctl.write_lists_now();
+    assert_eq!(rig.on_disk("playlist:q"), Some(ids(&["cedar"])));
+    rig.ctl.keep_downloaded("q", false);
+    rig.settle();
+    rig.ctl.write_lists_now();
+    assert_eq!(rig.on_disk("playlist:q"), Some(ids(&["cedar"])), "taking download off leaves kept page");
+    rig.release_all("/rest/stream", Release::Close);
+    rig.stop("/rest/stream");
+}
