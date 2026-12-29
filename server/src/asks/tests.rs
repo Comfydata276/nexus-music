@@ -763,10 +763,9 @@ fn what_aurral_never_took_up_is_not_looked_for_and_goes_after_30_days() {
     rig.bench.advance(DAY);
     assert_eq!(rig.look(), Pace::Never);
     assert!(rig.world().calls.is_empty());
-    let first = rig.mine(1).remove(0);
-    assert_eq!(rig.ask(1, song("Isobar")).row, first.row, "asked for again it is the same row");
-    rig.world().refuse.push(("/api/library/downloads/track", 422, "{\"error\":\"Which one?\"}"));
-    rig.told();
+    let again = Call::Ask { request_id: account::RequestId::new(20).unwrap(), what: song("Isobar") };
+    assert_eq!(rig.call(1, again), Answer::Refused { reason: Refusal::NotNow });
+    assert_eq!(rig.state(1), (State::Failed, Some(Why::Unclear)));
     rig.bench.advance(31 * DAY);
     rig.bench.runtime.block_on(rig.asks.look(true));
     assert!(rig.mine(1).is_empty());
