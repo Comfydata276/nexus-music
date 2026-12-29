@@ -105,19 +105,19 @@ fn an_arrived_album_waits_for_library_refresh_before_play() {
     let pre = known.library_started();
     let next = look(&mut known);
     known.took(next, vec![Row { what: album.clone(), here: 12, of: 12, ..row(1, State::Here) }], false, 1_000);
-    let page = known.page_in(DAY, false, &AlbumCopy(4));
+    let page = known.page_in(DAY, false, &AlbumCopy(4), Here::Pc);
     let shown = &page.sections[0].rows[0];
     assert_eq!(shown.line, "Updating your library");
     assert!(!shown.here, "album Play is held until the post-arrival library refresh finishes");
 
     // Pre-arrival refresh finishing does not release Play.
     assert!(!known.library_read(pre, &AlbumCopy(4), 1_500));
-    assert!(!known.page_in(DAY, false, &AlbumCopy(4)).sections[0].rows[0].here);
+    assert!(!known.page_in(DAY, false, &AlbumCopy(4), Here::Pc).sections[0].rows[0].here);
 
     // First post-arrival refresh already has all 12 songs: releases immediately.
     let first = known.library_started();
     assert!(!known.library_read(first, &AlbumCopy(12), 2_000));
-    let shown = &known.page_in(DAY, false, &AlbumCopy(12)).sections[0].rows[0];
+    let shown = &known.page_in(DAY, false, &AlbumCopy(12), Here::Pc).sections[0].rows[0];
     assert_eq!((shown.line.as_str(), shown.here), ("In your library", true));
 
     // Two unchanged post-arrival refreshes still short (4 of 12): automatic checking stops,
@@ -127,18 +127,18 @@ fn an_arrived_album_waits_for_library_refresh_before_play() {
     short.took(next, vec![Row { what: album.clone(), here: 12, of: 12, ..row(2, State::Here) }], false, 1_000);
     let r1 = short.library_started();
     assert!(short.library_read(r1, &AlbumCopy(4), 2_000));
-    let shown = &short.page_in(DAY, false, &AlbumCopy(4)).sections[0].rows[0];
+    let shown = &short.page_in(DAY, false, &AlbumCopy(4), Here::Pc).sections[0].rows[0];
     assert_eq!((shown.line.as_str(), shown.here), ("Updating your library", false));
     let r2 = short.library_started();
     assert!(!short.library_read(r2, &AlbumCopy(4), 3_000), "automatic checking stops after 2 refreshes");
-    let shown = &short.page_in(DAY, false, &AlbumCopy(4)).sections[0].rows[0];
+    let shown = &short.page_in(DAY, false, &AlbumCopy(4), Here::Pc).sections[0].rows[0];
     assert_eq!((shown.line.as_str(), shown.here), ("4 of 12 songs on this PC", false), "must not release Play while still short");
-    assert_eq!(short.album_short_line(&album, &AlbumCopy(4)).as_deref(), Some("4 of 12 songs on this PC"));
-    let shown = &short.page_in(DAY, false, &AlbumCopy(12)).sections[0].rows[0];
+    assert_eq!(short.album_short_line(&album, &AlbumCopy(4), Here::Pc).as_deref(), Some("4 of 12 songs on this PC"));
+    let shown = &short.page_in(DAY, false, &AlbumCopy(12), Here::Pc).sections[0].rows[0];
     assert_eq!((shown.line.as_str(), shown.here), ("In your library", true), "later library update with all 12 unlocks Play");
 
     // Same for 11 of 12 after 2 refreshes: says "11 of 12 songs on this PC" and keeps here = false.
-    let shown = &short.page_in(DAY, false, &AlbumCopy(11)).sections[0].rows[0];
+    let shown = &short.page_in(DAY, false, &AlbumCopy(11), Here::Pc).sections[0].rows[0];
     assert_eq!((shown.line.as_str(), shown.here), ("11 of 12 songs on this PC", false));
 
     // Bounded wait 2: hard time limit (ALBUM_WAIT_MS) ends automatic checking, but keeps Play
@@ -147,21 +147,21 @@ fn an_arrived_album_waits_for_library_refresh_before_play() {
     let next = look(&mut stalled);
     stalled.took(next, vec![Row { what: album.clone(), here: 12, of: 12, ..row(3, State::Here) }], false, 1_000);
     assert!(!stalled.expire_album_waits(1_000 + ALBUM_WAIT_MS - 1));
-    let shown = &stalled.page_in(DAY, false, &AlbumCopy(4)).sections[0].rows[0];
+    let shown = &stalled.page_in(DAY, false, &AlbumCopy(4), Here::Pc).sections[0].rows[0];
     assert_eq!((shown.line.as_str(), shown.here), ("Updating your library", false));
     assert!(stalled.expire_album_waits(1_000 + ALBUM_WAIT_MS));
-    let shown = &stalled.page_in(DAY, false, &AlbumCopy(4)).sections[0].rows[0];
+    let shown = &stalled.page_in(DAY, false, &AlbumCopy(4), Here::Pc).sections[0].rows[0];
     assert_eq!((shown.line.as_str(), shown.here), ("4 of 12 songs on this PC", false), "timeout must not release Play while short");
 
     // Unknown track total (of == 0): still held until post-arrival refresh completes, then released.
     let mut unknown = self::known(vec![Row { what: album.clone(), here: 4, of: 0, ..row(4, State::Coming) }]);
     let next = look(&mut unknown);
     unknown.took(next, vec![Row { what: album, here: 0, of: 0, ..row(4, State::Here) }], false, 1_000);
-    let shown = &unknown.page_in(DAY, false, &AlbumCopy(4)).sections[0].rows[0];
+    let shown = &unknown.page_in(DAY, false, &AlbumCopy(4), Here::Pc).sections[0].rows[0];
     assert_eq!((shown.line.as_str(), shown.here), ("Updating your library", false));
     let r = unknown.library_started();
     assert!(!unknown.library_read(r, &AlbumCopy(4), 2_000));
-    let shown = &unknown.page_in(DAY, false, &AlbumCopy(4)).sections[0].rows[0];
+    let shown = &unknown.page_in(DAY, false, &AlbumCopy(4), Here::Pc).sections[0].rows[0];
     assert_eq!((shown.line.as_str(), shown.here), ("In your library", true));
 }
 
@@ -175,8 +175,6 @@ fn an_empty_page_says_no_requests_to_show() {
 
 #[test]
 fn short_album_lines_name_this_phone_or_this_pc() {
-    use crate::link::words::Here;
-
     struct AlbumCopy(u32);
     impl Own for AlbumCopy {
         fn song(&self, _: &str) -> Option<String> { None }

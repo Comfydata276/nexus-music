@@ -2,7 +2,7 @@
 //! each of it is said to stand.
 
 use super::said::counted;
-use super::{Album, FoundAlbum, FoundArtist, FoundSong, Mark, Refusal, Row, Song, State, Trouble, What};
+use super::{Album, FoundAlbum, FoundArtist, FoundSong, Here, Mark, Refusal, Row, Song, State, Trouble, What};
 use serde::Serialize;
 
 const REQUEST: &str = "Request a song or a whole album.";
@@ -77,26 +77,26 @@ impl Row {
     }
 
     /// When this is an arrived album whose expected total is known (`self.of > 0`) and `own`
-    /// still has fewer than `self.of` songs of it, says how many are on this PC so ordinary album
+    /// still has fewer than `self.of` songs of it, says how many are on `here` so ordinary album
     /// Play stays withheld.
-    pub fn short_line(&self, own: &dyn Own) -> Option<String> {
+    pub fn short_line(&self, own: &dyn Own, here: Here) -> Option<String> {
         if self.state != State::Here {
             return None;
         }
-        album_short(&self.what, self.of, own)
+        album_short(&self.what, self.of, own, here)
     }
 }
 
 /// When `what` is an album whose expected total `of` is known (`> 0`) and `own` still has fewer
-/// than `of` songs of it, returns `"<count> of <of> songs on this PC"`.
-pub(super) fn album_short(what: &What, of: u32, own: &dyn Own) -> Option<String> {
+/// than `of` songs of it, returns `"<count> of <of> songs on this PC"` or `"… on this phone"`.
+pub(super) fn album_short(what: &What, of: u32, own: &dyn Own, here: Here) -> Option<String> {
     if of == 0 {
         return None;
     }
     let What::Album(album) = what else { return None };
     let id = album.own(own)?;
     let count = own.album_songs(&id)?;
-    (count < of).then(|| format!("{count} of {of} songs on this PC"))
+    (count < of).then(|| format!("{count} of {of} songs on {}", here.this_lower()))
 }
 
 /// The answer to a `find`.

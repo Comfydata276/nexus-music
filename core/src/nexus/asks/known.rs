@@ -7,7 +7,7 @@
 //! what to send, when to look again, and what is shown meanwhile. (`now_ms` is the time of day.)
 
 use super::many::Many;
-use super::{FoundAlbum, FoundSong, Own, Refusal, Row, RowId, Song, State, Trouble, What};
+use super::{FoundAlbum, FoundSong, Here, Own, Refusal, Row, RowId, Song, State, Trouble, What};
 use crate::nexus::account::RequestId;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -359,14 +359,14 @@ impl Known {
 
     /// When the newest row (or an already-here press reply before `Mine`) for `what` is an arrived
     /// album whose known total is still short in `own`, returns the status line (for example
-    /// `"4 of 12 songs on this PC"`).
-    pub fn album_short_line(&self, what: &What, own: &dyn Own) -> Option<String> {
+    /// `"4 of 12 songs on this PC"` or `"4 of 12 songs on this phone"`).
+    pub fn album_short_line(&self, what: &What, own: &dyn Own, here: Here) -> Option<String> {
         self.rows.values().rev()
             .find(|held| held.row.what.same(what))
-            .and_then(|held| held.row.short_line(own))
+            .and_then(|held| held.row.short_line(own, here))
             .or_else(|| self.had.iter().rev()
                 .find(|(had, _)| had.same(what))
-                .and_then(|(had, of)| super::found::album_short(had, *of, own)))
+                .and_then(|(had, of)| super::found::album_short(had, *of, own, here)))
     }
 
     /// Ends any album wait that has hit the [`ALBUM_WAIT_MS`] deadline. True: at least one ended.

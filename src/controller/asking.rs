@@ -521,7 +521,7 @@ impl Controller {
         let index = crate::search::current();
         let own = Here::of(index.as_deref());
         let known = self.asking.known.borrow();
-        beyond::requests(&known.page_in(day_ms(), self.asking.all_arrived.get(), &own), known.connection(), index.as_deref(), self.asking.listed.get())
+        beyond::requests(&known.page_in(day_ms(), self.asking.all_arrived.get(), &own, asks::Here::Pc), known.connection(), index.as_deref(), self.asking.listed.get())
     }
 
     pub(super) fn draw_requests(self: &Rc<Self>) {
@@ -946,7 +946,7 @@ impl Controller {
         let index = crate::search::current();
         let own = Here::of(index.as_deref());
         let on = what.own(&own).and_then(|id| index.as_ref()?.song(&id).map(|song| song.album.clone()));
-        let playable = self.playable(what) && row.is_none_or(|row| row.short_line(&own).is_none());
+        let playable = self.playable(what) && row.is_none_or(|row| row.short_line(&own, asks::Here::Pc).is_none());
         self.note(Some(Note::already_here(what, on.as_deref(), playable)));
         if !playable { self.library_wanted(); }
     }
@@ -1239,7 +1239,7 @@ impl Controller {
         let own = Here::of(index.as_deref());
         let (updating, short) = {
             let known = self.asking.known.borrow();
-            (known.album_updating_what(what), known.album_short_line(what, &own).is_some())
+            (known.album_updating_what(what), known.album_short_line(what, &own, asks::Here::Pc).is_some())
         };
         !updating && !short && !self.library_ids(what).is_empty()
     }
@@ -1259,7 +1259,7 @@ impl Controller {
             let index = crate::search::current();
             let own = Here::of(index.as_deref());
             let known = self.asking.known.borrow();
-            (known.album_updating_what(what), known.album_short_line(what, &own))
+            (known.album_updating_what(what), known.album_short_line(what, &own, asks::Here::Pc))
         };
         if updating {
             self.toast(asks::UPDATING_LIBRARY);

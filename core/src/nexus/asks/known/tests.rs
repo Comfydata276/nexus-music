@@ -741,21 +741,19 @@ fn pressed_here_album_records_expected_total_for_short_check() {
     assert_eq!(known.pressed_row(ON, request(1), here_12, 200), Pressed::Here);
 
     // Local copy still has only 4 of 12 songs: must report short so Play is not offered.
-    assert_eq!(known.album_short_line(&tides, &AlbumCopy(4)).as_deref(), Some("4 of 12 songs on this PC"));
+    assert_eq!(known.album_short_line(&tides, &AlbumCopy(4), Here::Pc).as_deref(), Some("4 of 12 songs on this PC"));
     // Once all 12 songs are in the local copy, no shortage remains.
-    assert_eq!(known.album_short_line(&tides, &AlbumCopy(12)), None);
+    assert_eq!(known.album_short_line(&tides, &AlbumCopy(12), Here::Pc), None);
 
     // Control: unknown total (of=0) has no known shortage to enforce.
     assert!(known.press(unknown_total.clone(), request(3)).is_some());
     let here_0 = Row { what: unknown_total.clone(), here: 0, of: 0, ..row(11, State::Here) };
     assert_eq!(known.pressed_row(ON, request(3), here_0, 300), Pressed::Here);
-    assert_eq!(known.album_short_line(&unknown_total, &AlbumCopy(4)), None);
+    assert_eq!(known.album_short_line(&unknown_total, &AlbumCopy(4), Here::Pc), None);
 }
 
 #[test]
 fn already_here_short_album_line_names_this_phone_or_this_pc() {
-    use crate::link::words::Here;
-
     struct AlbumCopy(u32);
     impl Own for AlbumCopy {
         fn song(&self, _: &str) -> Option<String> { None }

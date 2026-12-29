@@ -428,7 +428,7 @@ fn a_short_arrived_album_withholds_play_but_keeps_own_album_link() {
     });
     let arrived = Row { here: 12, of: 12, ..row(1, What::Album(album_of(101, "Lanterns").album), State::Here) };
     let known = known(vec![arrived]);
-    let page = requests(&known.page_in(2_000, false, &Here::of(Some(&library))), ON, Some(&library), None);
+    let page = requests(&known.page_in(2_000, false, &Here::of(Some(&library)), nexus_core::nexus::asks::Here::Pc), ON, Some(&library), None);
     assert_eq!(page.song_notes, ["4 of 12 songs on this PC"]);
     assert_eq!(page.asked[0].own.as_deref(), Some(album_id.as_str()));
     assert!(!page.asked[0].may_play);
