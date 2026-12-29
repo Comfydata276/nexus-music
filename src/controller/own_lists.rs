@@ -80,6 +80,8 @@ pub struct OwnLists {
     /// Wakes for the side bar's owed reading once the back-off allows (R2), and when.
     sidebar_wake: slint::Timer,
     sidebar_wake_ms: std::cell::Cell<Option<u64>>,
+    /// True once `playlists_arrived` has replaced the side bar from the server in this turn.
+    pub(super) sidebar_listed: std::cell::Cell<bool>,
     /// The reads of copies on disk under way, by list.
     cold: RefCell<HashMap<String, Cold>>,
     /// Callers waiting on a read in `cold` (for example a playlist menu action), by list.
@@ -221,6 +223,7 @@ impl Default for OwnLists {
             hearts_timer: slint::Timer::default(),
             sidebar_wake: slint::Timer::default(),
             sidebar_wake_ms: Default::default(),
+            sidebar_listed: std::cell::Cell::new(false),
             cold: RefCell::default(),
             cold_waiters: RefCell::default(),
             edit_limits: RefCell::default(),
@@ -367,6 +370,7 @@ impl Controller {
         self.own_lists.timer.stop();
         self.own_lists.sidebar_wake.stop();
         self.own_lists.sidebar_wake_ms.set(None);
+        self.own_lists.sidebar_listed.set(false);
         // (A read of the last account's copies still under way is not taken: `turn`.)
         self.own_lists.cold.borrow_mut().clear();
         self.own_lists.cold_waiters.borrow_mut().clear();
@@ -624,7 +628,7 @@ impl Controller {
     pub(crate) fn sync_playlists_note(&self) {
         let (read, failed) = {
             let lists = self.own_lists.lists.borrow();
-            (lists.age_ms(SIDEBAR, 0).is_some(), lists.could_not_be_read(SIDEBAR))
+            (lists.sidebar_read(), lists.could_not_be_read(SIDEBAR))
         };
         let note = match () {
             () if read => "Playlists you create show up here.",
@@ -632,7 +636,9 @@ impl Controller {
             () if failed => rule::PLAYLISTS_NOT_READ,
             () => "",
         };
-        self.ui.global::<ui::App>().set_playlists_note(note.into());
+        let app = self.ui.global::<ui::App>();
+        app.set_playlists_note(note.into());
+        app.set_playlists_read(read);
     }
 
     /// An own change to the playlists (a rename, a new one, a deletion, songs added) is on its
@@ -908,12 +914,93 @@ impl Controller {
         }
     }
 
-    /// Liked songs' copy on disk, read into memory as an account is entered: opening it then
-    /// shows it at once.
+    /// Liked songs' copy on disk, and kept playlist pages for the side bar until the server's
+    /// list is read, read into memory off the window's thread as an account is entered.
     pub(crate) fn preload_lists(&self) {
         if self.kept_list(LIKED).is_none() {
             self.read_kept(LIKED, None);
         }
+        self.preload_kept_playlists();
+    }
+
+    /// Reads kept playlist pages from disk off the window's thread so the side bar can list them
+    /// at an offline or unreachable start until the server's list arrives (BA14).
+    fn preload_kept_playlists(&self) {
+        let Some((owner, dir)) = self.list_owner() else { return };
+        let turn = self.turn.get();
+        let seen = self.own_lists.copies.reading_prefix(&owner, "playlist:");
+        self.own_lists.disk.spawn(move || {
+            let mut kept = Vec::new();
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let name = name.to_string_lossy();
+                    if !name.starts_with("playlist_") || !name.ends_with(".json") {
+                        continue;
+                    }
+                    if let Some((age, page)) = read_page(&entry.path())
+                        && page.playlist.is_some()
+                    {
+                        kept.push((age, page));
+                    }
+                }
+            }
+            post(move |ctl| ctl.kept_playlists_read(turn, &owner, &seen, kept));
+        });
+    }
+
+    /// Fills the side bar from kept playlist pages read at start, only while the server's list
+    /// has not been read yet. Never marks the side bar as read, never deletes or writes, and
+    /// lets the server's first answer replace the whole list (BA14).
+    fn kept_playlists_read(
+        self: &Rc<Self>,
+        turn: u64,
+        owner: &str,
+        seen: &HashMap<String, u64>,
+        kept: Vec<(Duration, PageData)>,
+    ) {
+        if self.turn.get() != turn || self.list_owner().is_none_or(|(now, _)| now != owner) {
+            return;
+        }
+        if self.own_lists.lists.borrow().sidebar_read() || self.own_lists.sidebar_listed.get() {
+            return;
+        }
+        let mut by_id: HashMap<String, (Duration, PageData)> = HashMap::new();
+        let mut rows = Vec::new();
+        for (age, page) in kept {
+            let Some(playlist) = page.playlist.clone() else { continue };
+            let key = format!("playlist:{}", playlist.id);
+            if self.own_lists.lists.borrow().is_gone(&key) {
+                continue;
+            }
+            let seen_key = seen.get(&key).copied().unwrap_or(0);
+            if !self.own_lists.copies.read_fits(owner, &key, seen_key) {
+                continue;
+            }
+            let age_ms = u64::try_from(age.as_millis()).unwrap_or(u64::MAX);
+            rows.push(rule::KeptPlaylist { playlist: playlist.clone(), songs: page.songs.len(), age_ms });
+            match by_id.entry(playlist.id) {
+                std::collections::hash_map::Entry::Vacant(slot) => { slot.insert((age, page)); }
+                std::collections::hash_map::Entry::Occupied(mut slot) if age < slot.get().0 => { slot.insert((age, page)); }
+                _ => {}
+            }
+        }
+        let playlists = rule::kept_sidebar_playlists(rows);
+        if playlists.is_empty() {
+            return;
+        }
+        for playlist in &playlists {
+            let key = format!("playlist:{}", playlist.id);
+            if !self.cache.borrow().contains_key(&key)
+                && !self.own_lists.cold.borrow().contains_key(&key)
+                && let Some((age, page)) = by_id.remove(&playlist.id)
+            {
+                self.remember(&key, Instant::now().checked_sub(age).unwrap_or_else(Instant::now), page);
+                self.playlist_picture(&key, false);
+            }
+        }
+        *self.playlists.borrow_mut() = playlists;
+        self.show_playlists();
     }
 
     /// The playlists' copies on disk, read into memory as the side bar lists them: opening one

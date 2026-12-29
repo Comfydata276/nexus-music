@@ -390,7 +390,7 @@ export component Sidebar inherits Rectangle {
                         }
                     }
 
-                    if App.playlists.length == 0: HorizontalLayout {
+                    if (App.playlists.length == 0 || !App.playlists-read) && App.playlists-note != "": HorizontalLayout {
                         padding-left: 12px;
                         padding-right: 12px;
                         Text {
