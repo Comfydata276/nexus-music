@@ -915,6 +915,205 @@ exit $rc
         self.assertIn("s2 (gate, windows): GATE FAILED", lines[3])
 
 
+class DxSwapLimit(unittest.TestCase):
+    """DX-SWAP-LIMIT: scripts/dx caps swap equal to memory by default and for DX_DOCKER_ARGS --memory."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="dx-swap-test-")
+        self.bin = os.path.join(self.tmp, "bin")
+        self.home = os.path.join(self.tmp, "home")
+        os.makedirs(self.bin)
+        os.makedirs(self.home)
+        docker = os.path.join(self.bin, "docker")
+        Gate.write(docker, "#!/usr/bin/env bash\nprintf '%s\\0' \"$@\"\n")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def run_dx(self, **extra):
+        env = {
+            "PATH": self.bin + ":" + os.environ["PATH"],
+            "HOME": self.home,
+            "NEXUS_DEV_CACHE": os.path.join(self.tmp, "cache"),
+            "NEXUS_SCCACHE": "0",
+            "LANG": "C.UTF-8",
+        }
+        env.update(extra)
+        p = subprocess.run(
+            ["bash", os.path.join(HERE, "dx"), "true"],
+            cwd=os.path.dirname(HERE),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        return p.stdout.split("\0")[:-1]
+
+    @staticmethod
+    def flag_values(argv, flag):
+        """All values passed for `--flag val` or `--flag=val` before the image/command."""
+        out = []
+        i = 0
+        while i < len(argv):
+            a = argv[i]
+            if a == flag and i + 1 < len(argv):
+                out.append(argv[i + 1])
+                i += 2
+                continue
+            if a.startswith(flag + "="):
+                out.append(a.split("=", 1)[1])
+            i += 1
+        return out
+
+    def test_default_sets_memory_and_equal_memory_swap(self):
+        for env, want in (({}, "8g"), ({"NEXUS_MEMORY": "6g"}, "6g"), ({"NEXUS_MEMORY": "10g"}, "10g")):
+            with self.subTest(want=want):
+                argv = self.run_dx(**env)
+                self.assertEqual(self.flag_values(argv, "--memory"), [want], argv)
+                self.assertEqual(self.flag_values(argv, "--memory-swap"), [want], argv)
+
+    def test_dx_docker_args_memory_gets_matching_memory_swap_for_every_form(self):
+        cases = [
+            ("--memory 4g", "4g"),
+            ("--memory=4g", "4g"),
+            ("-m 4g", "4g"),
+            ("-m4g", "4g"),
+            ("-m=4g", "4g"),
+            ("--name gate-step --memory 6144m -e FOO=1", "6144m"),
+            ("--memory 6g --memory=4g", "4g"),
+        ]
+        for extra, want in cases:
+            with self.subTest(extra=extra):
+                argv = self.run_dx(DX_DOCKER_ARGS=extra)
+                self.assertNotIn("8g", self.flag_values(argv, "--memory"), argv)
+                self.assertEqual(self.flag_values(argv, "--memory-swap"), [want], argv)
+
+        # Unrelated --memory-* flags do not suppress the default --memory / --memory-swap pair.
+        for extra in ("--memory-swappiness=0", "--memory-reservation 4g"):
+            with self.subTest(extra=extra):
+                argv = self.run_dx(DX_DOCKER_ARGS=extra)
+                self.assertEqual(self.flag_values(argv, "--memory"), ["8g"], argv)
+                self.assertEqual(self.flag_values(argv, "--memory-swap"), ["8g"], argv)
+
+    def test_dx_docker_args_with_explicit_memory_swap_is_left_alone(self):
+        for extra, want_mem, want_swap in (
+            ("--memory 4g --memory-swap 6g", ["4g"], ["6g"]),
+            ("--memory=4g --memory-swap=6g", ["4g"], ["6g"]),
+            ("-m4g --memory-swap=8g", [], ["8g"]),
+            ("--memory-swap 12g", ["8g"], ["12g"]),
+            ("--memory-swap=12g", ["8g"], ["12g"]),
+        ):
+            with self.subTest(extra=extra):
+                argv = self.run_dx(DX_DOCKER_ARGS=extra)
+                self.assertEqual(self.flag_values(argv, "--memory"), want_mem, argv)
+                self.assertEqual(self.flag_values(argv, "--memory-swap"), want_swap, argv)
+
+    def test_inside_script_keeps_jobs_from_memory_max_and_writes_swap_peak_when_present(self):
+        argv = self.run_dx()
+        inside = argv[argv.index("-c") + 1]
+        self.assertIn("/sys/fs/cgroup/memory.max", inside)
+        self.assertNotIn("memory.swap.max", inside)
+        self.assertIn("/sys/fs/cgroup/memory.swap.peak", inside)
+        self.assertIn("${NEXUS_DX_PEAK}.swap", inside)
+
+
+class GateSwapPeak(Gate):
+    """DX-SWAP-LIMIT: scripts/gate copies memory.swap.peak and shows both peaks in summary and receipt."""
+
+    def test_verdict_and_receipt_show_memory_and_swap_peaks_when_present(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = os.path.join(tmp, "run")
+            receipts = os.path.join(tmp, "receipts")
+            os.makedirs(run)
+            commit = "a" * 40
+            self.write(os.path.join(run, "commit"), commit + "\n")
+            self.write(os.path.join(run, "meta"), "mode=full\nbranch=t3/aur-dx-swap\nslice=dx-swap\ntree=t\ngate=g\n")
+            self.write(os.path.join(run, "waited"), "1\n")
+            self.write(os.path.join(run, "memory"), "memory=8g available=16GiB\n")
+            self.write(os.path.join(run, "server.decision"), "suite=run\nbase=none\nwhy=test\ndecided_ms=5\n")
+            self.write(os.path.join(run, "steps.tsv"),
+                       "locked\t0\t2\nworkspace\t0\t9\nserver\t0\t4\nmsvc\t0\t5\nharness\t0\t7\nrelease\t0\t1\n")
+            self.write(os.path.join(run, "locked.log"),
+                       "borrow-audit: no cell of the controller is borrowed twice at once\n"
+                       "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.27s\n")
+            self.write(os.path.join(run, "workspace.log"),
+                       "test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.0s\n")
+            self.write(os.path.join(run, "server.log"),
+                       "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.0s\n")
+            self.write(os.path.join(run, "msvc.log"),
+                       "    Finished `release` profile [optimized] target(s) in 5.00s\n")
+            self.write(os.path.join(run, "harness.runs"), "10\n")
+            self.write(os.path.join(run, "harness.log"),
+                       "    Finished `harness` profile [optimized] target(s) in 1.00s\n"
+                       "the live device at random: 20 runs of 300 steps, no failure\n"
+                       "with devices that sleep: 10 more, no failure\n"
+                       "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.00s\n")
+            self.write(os.path.join(run, "release.log"), "Ran 50 tests in 1.0s\n\nOK\n")
+
+            # workspace: 3.2 GiB RAM peak + 0 swap; msvc: 1.5 GiB RAM + 50 MiB swap;
+            # harness: 2.0 GiB RAM only (no swap file); server: 1.0 GiB RAM + 0 swap.
+            self.write(os.path.join(run, "workspace.peak"), f"{int(3.2 * 2**30)}\n")
+            self.write(os.path.join(run, "workspace.swap.peak"), "0\n")
+            self.write(os.path.join(run, "msvc.peak"), f"{int(1.5 * 2**30)}\n")
+            self.write(os.path.join(run, "msvc.swap.peak"), f"{50 * 2**20}\n")
+            self.write(os.path.join(run, "harness.peak"), f"{2 * 2**30}\n")
+            self.write(os.path.join(run, "server.peak"), f"{1 * 2**30}\n")
+            self.write(os.path.join(run, "server.swap.peak"), "0\n")
+
+            p = subprocess.run(
+                [sys.executable, "-I", os.path.join(HERE, "gate_results.py"), "verdict", run, "0", "30", receipts],
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertRegex(p.stdout, r"\n  workspace +passed .*peak 3\.2 GiB, swap 0 MiB\n")
+            self.assertRegex(p.stdout, r"\n  msvc +passed .*peak 1\.5 GiB, swap 50\.0 MiB\n")
+            self.assertRegex(p.stdout, r"\n  harness +passed .*peak 2\.0 GiB\n")
+            self.assertRegex(p.stdout, r"\n  server +passed .*peak 1\.0 GiB, swap 0 MiB\n")
+
+            with open(os.path.join(receipts, f"{commit}.windows.full")) as f:
+                r = dict(l.rstrip("\n").split("=", 1) for l in f if "=" in l)
+            self.assertIn("peak 3.2 GiB, swap 0 MiB", r["step.workspace"])
+            self.assertIn("peak 1.5 GiB, swap 50.0 MiB", r["step.msvc"])
+            self.assertIn("peak 2.0 GiB", r["step.harness"])
+            self.assertNotIn("swap", r["step.harness"])
+            self.assertEqual(r["peak.server"], "peak 1.0 GiB, swap 0 MiB")
+            self.assertEqual(
+                {k for k in r if k.startswith("server.")},
+                {"server.suite", "server.passed", "server.failed", "server.ignored", "server.seconds", "server.base"},
+            )
+
+    def test_gate_copies_swap_peak_beside_memory_peak(self):
+        # Stand-in dx writes peak + swap peak for `named`, and only peak for `workspace`.
+        dx_path = os.path.join(self.tree, "scripts", "dx")
+        with open(dx_path) as f:
+            dx_body = f.read()
+        hook = (
+            'peak_rel=$(sed -n \'s/.*NEXUS_DX_PEAK=\\/work\\/\\([^ ]*\\).*/\\1/p\' <<<"${DX_DOCKER_ARGS:-}")\n'
+            'if [ -n "$peak_rel" ]; then\n'
+            '  mkdir -p "$(dirname "$peak_rel")"\n'
+            '  echo 2147483648 > "$peak_rel"\n'
+            '  [ "$step" = named ] && echo 0 > "$peak_rel.swap"\n'
+            'fi\n'
+        )
+        self.write(dx_path, dx_body.replace('how="$(scenario "$step")"; how="${how:-pass}"\n',
+                                            'how="$(scenario "$step")"; how="${how:-pass}"\n' + hook, 1))
+        git = ["git", "-C", self.tree, "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        subprocess.run(git + ["add", "scripts/dx"], check=True)
+        subprocess.run(git + ["commit", "-qm", "write peaks in stand-in dx"], check=True)
+        self.commit = subprocess.run(["git", "-C", self.tree, "rev-parse", "HEAD"], check=True,
+                                     capture_output=True, text=True).stdout.strip()
+
+        rc, out, err = self.gate("--round", "a")
+        self.assertEqual(rc, 0, out + err)
+        self.assertRegex(out, r"\n  named +passed .*peak 2\.0 GiB, swap 0 MiB\n")
+        self.assertRegex(out, r"\n  workspace +passed .*peak 2\.0 GiB\n")
+        r = self.receipt("round")
+        self.assertIn("peak 2.0 GiB, swap 0 MiB", r["step.named"])
+        self.assertIn("peak 2.0 GiB", r["step.workspace"])
+        self.assertNotIn("swap", r["step.workspace"])
+
+
 @unittest.skipUnless(shutil.which("systemd-run") and subprocess.run(
     ["systemctl", "--user", "show-environment"], capture_output=True).returncode == 0, "no user systemd here")
 class InASystemdUnit(Gate):
