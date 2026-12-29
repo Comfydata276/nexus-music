@@ -168,6 +168,15 @@ fn mini_player_button_is_reachable_and_clear_in_player_bar_from_820_up() {
             assert!(a_right <= b_left, "{width}x{height}: {:?} ({a_right}) overlaps {:?} ({b_left})", pair[0].0, pair[1].0);
         }
 
+        // Transport stays horizontally centred at (width - 4) / 2 at every width (so Play and Next
+        // never shift sideways as the window narrows).
+        let play_center = transport[2].1.center().x;
+        let expected_center = (width - 4.0) / 2.0;
+        assert!(
+            (play_center - expected_center).abs() <= 1.0,
+            "{width}x{height}: Play center ({play_center}) drifted from bar center ({expected_center})",
+        );
+
         // Clicking the Mini player button opens the mini player.
         let mini_btn = right.iter().find(|(label, _)| *label == "Mini player").unwrap().1.center();
         shown.click(mini_btn.x, mini_btn.y);
