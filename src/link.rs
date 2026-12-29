@@ -1983,6 +1983,7 @@ impl Controller {
                 ))
             }
         };
+        let prev_position = f64::from(player.get_position());
         self.link.window_clock.borrow_mut().drew(position, now_ms);
         let full = view.map(|view| &view.full);
         self.link.tray_playing.set(Some(playing));
@@ -2031,6 +2032,15 @@ impl Controller {
             }
         }
         let lyrics_song_changed = prev_lyrics_song != self.link_host_song();
+        let repeat_wrapped = remote_repeat_one_wrapped(
+            was_steering,
+            !lyrics_song_changed,
+            full.map_or(0, |full| full.repeat),
+            playing,
+            full.and_then(|full| full.now.as_ref()).map_or(0.0, |entry| f64::from(entry.duration)),
+            prev_position,
+            position,
+        );
         if queue_changed {
             let (rows, queued) = full.map_or_else(|| (Vec::new(), 0), |full| (
                 full.queue.iter().map(|entry| self.link_track(&song_of(entry))).collect(),
@@ -2041,7 +2051,7 @@ impl Controller {
             self.show_queue(songs, rows, queued);
         }
         drop(shown);
-        if lyrics_song_changed {
+        if lyrics_song_changed || repeat_wrapped {
             self.reset_lyrics_scroll();
         }
         if (track_changed || lyrics_song_changed)
@@ -2281,6 +2291,27 @@ fn seek_entry<'a>(view: Option<&'a RemoteView>, summary: Option<&SteeringSummary
 
 fn summary_track(summary: Option<&SteeringSummary>) -> Option<(&str, &str)> {
     summary.map(|summary| (summary.title.as_str(), summary.artist.as_str()))
+}
+
+/// Whether a followed host on Repeat One wrapped the same song from near its end back to its
+/// start, so untimed lyrics return to the top as in local playback (O10 L2).
+fn remote_repeat_one_wrapped(
+    was_steering: bool,
+    same_song: bool,
+    repeat: u8,
+    playing: bool,
+    duration: f64,
+    prev_position: f64,
+    position: f64,
+) -> bool {
+    was_steering
+        && same_song
+        && repeat == 2
+        && playing
+        && duration > 0.0
+        && prev_position >= (duration - 12.0).max(duration * 0.75)
+        && position <= (duration * 0.25).min(3.0)
+        && position < prev_position
 }
 
 fn report_full_times(name: &str, times: &VecDeque<SteeringFullDelay>) -> String {
