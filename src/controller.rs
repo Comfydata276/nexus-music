@@ -105,11 +105,11 @@ pub fn post(f: impl FnOnce(&Rc<Controller>) + Send + 'static) {
 /// test process, so every such test shares this one, and they run one at a time.
 #[cfg(test)]
 pub(crate) mod test_loop {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-    use std::sync::{Mutex, MutexGuard};
+    use std::sync::{Mutex, MutexGuard, OnceLock};
     use std::time::{Duration, Instant};
 
     pub(crate) type Job = Box<dyn FnOnce() + Send>;
@@ -170,6 +170,11 @@ pub(crate) mod test_loop {
     static CURRENT: Mutex<Option<Sender<Job>>> = Mutex::new(None);
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     static PROXY_GIVEN: AtomicBool = AtomicBool::new(false);
+    static STARTED: OnceLock<Instant> = OnceLock::new();
+    thread_local! {
+        /// The window's time while a test holds it: it moves only by `pass`, however slow the machine draws.
+        static HELD: Cell<Option<Duration>> = const { Cell::new(None) };
+    }
 
     struct Platform;
 
@@ -177,6 +182,10 @@ pub(crate) mod test_loop {
         fn create_window_adapter(&self) -> Result<Rc<dyn slint::platform::WindowAdapter>, slint::platform::PlatformError> {
             use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
             Ok(MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer))
+        }
+
+        fn duration_since_start(&self) -> Duration {
+            HELD.get().unwrap_or_else(|| STARTED.get_or_init(Instant::now).elapsed())
         }
 
         fn new_event_loop_proxy(&self) -> Option<Box<dyn slint::platform::EventLoopProxy>> {
@@ -211,6 +220,18 @@ pub(crate) mod test_loop {
     }
 
     impl Loop {
+        /// Holds the window's clock still while drawing so slow rendering cannot eat a timer's
+        /// grace; advance it only with `pass`.
+        pub(crate) fn hold_clock(&self) {
+            HELD.set(Some(STARTED.get_or_init(Instant::now).elapsed()));
+        }
+
+        /// Advances a held window clock by `ms` milliseconds.
+        pub(crate) fn pass(&self, ms: u64) {
+            let now = HELD.get().expect("hold_clock first");
+            HELD.set(Some(now + Duration::from_millis(ms)));
+        }
+
         // Keep the first receiver as a witness to what arrived after its window left.
         pub(super) fn next_window(&mut self) -> Receiver<Job> {
             std::mem::replace(&mut self.jobs, install())
@@ -265,6 +286,7 @@ pub(crate) mod test_loop {
 
     pub(crate) fn take() -> Loop {
         let turn = ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        HELD.set(None);
         slint::platform::set_platform(Box::new(Platform)).unwrap();
         Loop { jobs: install(), _turn: turn }
     }

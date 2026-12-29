@@ -346,12 +346,12 @@ fn diagonal_move_across_sibling_parent_row_keeps_submenu_open_and_resting_switch
     assert!(menu.get_open() && !menu.get_sub_open(), "leaving a brushed sibling submenu row must close, not switch");
 }
 
-/// WIN-MENUS M2 (round 2): a slower diagonal stroke across two sibling parent rows (> 220 ms
-/// total, < 220 ms per row) restarts the grace timer on each row crossed so the submenu is still
-/// open when the pointer arrives.
+/// WIN-MENUS M2 (round 2): a slower diagonal stroke across two sibling parent rows (270 ms total,
+/// 135 ms per row) restarts the 220 ms grace timer on each row crossed so the submenu is still
+/// open when the pointer arrives, while resting on a sibling row closes it after 220 ms.
 #[test]
 fn slow_diagonal_stroke_across_two_sibling_rows_restarts_grace_and_keeps_submenu_open() {
-    let _loop = crate::controller::test_loop::take();
+    let clock = crate::controller::test_loop::take();
     let shown = Shown::new("submenu-slow-diagonal-m2", 1143.0, 746.0);
     shown.ctl.wire_actions();
     for i in 1..=5 {
@@ -367,22 +367,40 @@ fn slow_diagonal_stroke_across_two_sibling_rows_restarts_grace_and_keeps_submenu
     let add_row = label_rect(&shown, "Add to playlist").expect("Add to playlist row missing");
     let like_row = label_rect(&shown, "Add to Liked songs").expect("Add to Liked songs row missing");
     let queue_row = label_rect(&shown, "Add to queue").expect("Add to queue row missing");
+    clock.hold_clock();
+
     move_to(&shown, add_row.center().x, add_row.center().y);
     let list2 = label_rect(&shown, "List 2").expect("List 2 missing in Add to playlist submenu");
 
     move_to(&shown, like_row.center().x, like_row.center().y);
-    std::thread::sleep(std::time::Duration::from_millis(135));
+    clock.pass(135);
     shown.settle();
     move_to(&shown, queue_row.center().x, queue_row.center().y);
-    std::thread::sleep(std::time::Duration::from_millis(135));
-    shown.settle();
-    move_to(&shown, list2.center().x, list2.center().y);
-    std::thread::sleep(std::time::Duration::from_millis(280));
+    clock.pass(135);
     shown.settle();
 
+    // 270 ms have passed since leaving "Add to playlist", so without `restart()` the 220 ms grace
+    // has already expired here; with `restart()` only 135 ms have passed since entering "Add to queue".
     let menu = shown.ctl.ui.global::<ui::Menu>();
+    assert!(
+        menu.get_open() && menu.get_sub_open() && menu.get_sub_owner() == "add-to",
+        "submenu must still be open 270 ms across two sibling rows (135 ms each)",
+    );
+
+    move_to(&shown, list2.center().x, list2.center().y);
+    clock.pass(280);
+    shown.settle();
     assert!(
         menu.get_open() && menu.get_sub_open() && menu.get_sub_owner() == "add-to",
         "slow diagonal stroke across two sibling rows must restart the grace and keep submenu open",
     );
+
+    // Control: resting on a sibling row stays open at 200 ms and closes once past 220 ms.
+    move_to(&shown, queue_row.center().x, queue_row.center().y);
+    clock.pass(200);
+    shown.settle();
+    assert!(menu.get_open() && menu.get_sub_open(), "submenu must stay open at 200 ms on a sibling row");
+    clock.pass(40);
+    shown.settle();
+    assert!(menu.get_open() && !menu.get_sub_open(), "resting past 220 ms on a sibling row must close the submenu");
 }
