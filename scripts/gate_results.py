@@ -47,6 +47,24 @@ def gib(path):
         return ""
 
 
+def swap_gib(path):
+    try:
+        raw = int(read(path).strip())
+    except ValueError:
+        return ""
+    if raw == 0:
+        return "swap 0 MiB"
+    if raw < 2**30:
+        return f"swap {max(raw / 2**20, 0.1):.1f} MiB"
+    return f"swap {raw / 2**30:.1f} GiB"
+
+
+def step_peaks(run, name):
+    parts = [p for p in (gib(os.path.join(run, f"{name}.peak")),
+                         swap_gib(os.path.join(run, f"{name}.swap.peak"))) if p]
+    return ", ".join(parts)
+
+
 def test_counts(log):
     """Sums of every libtest 'test result' line, the names of failed tests, and whether any
     result line said FAILED."""
@@ -232,7 +250,7 @@ def verdict(run, turn_rc, seconds, receipts):
             ok = False
             failures += [f"{name}: {n}" for n in names] or [f"{name}: exit {rc}; {'; '.join(notes) or 'see ' + name + '.log'}"]
             named += names
-        peak = gib(os.path.join(run, f"{name}.peak"))
+        peak = step_peaks(run, name)
         lines.append(f"  {name:<10} {result:<6} {minutes(secs):>6}   {detail:<44} {peak}".rstrip())
         for n in notes:
             lines.append(f"  {'':<10} {n}")
@@ -241,9 +259,15 @@ def verdict(run, turn_rc, seconds, receipts):
             receipt += ["server.suite=ran", f"server.passed={passed}", f"server.failed={failed}",
                         f"server.ignored={ignored}", f"server.seconds={secs}",
                         f"server.base={decision.get('base') or 'none'}"]
+            if peak:
+                receipt.append(f"peak.server={peak}")
             lines.append(f"  {'':<10} {decision.get('why', 'no decision recorded')}")
             continue
-        receipt.append(f"step.{name}={result} {secs}s {detail}{' (' + '; '.join(notes) + ')' if notes else ''}")
+        receipt.append(
+            f"step.{name}={result} {secs}s {detail}"
+            f"{' (' + '; '.join(notes) + ')' if notes else ''}"
+            f"{' ' + peak if peak else ''}"
+        )
     if turn_rc not in (0,) and ok:
         ok = False
         lines.append(f"  the build turn ended with exit {turn_rc}: see gate.log")

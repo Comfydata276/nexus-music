@@ -2,12 +2,14 @@
 # Run a command inside the nexus-music-dev container as the current user.
 # Build the image first:  docker build -f docker/dev.Dockerfile -t nexus-music-dev docker
 #
-# Memory (pipeline review R7): the container is capped at NEXUS_MEMORY, 8g unless told (the
-# machine's working figure beside two phone emulators and a phone test run), and cargo runs
-# about one job per 2 GiB of the container's own limit (CARGO_BUILD_JOBS, worked out inside
-# the container, so a --memory in DX_DOCKER_ARGS counts too), never more jobs than processors.
-# A build under the cap then slows down instead of being killed. NEXUS_MEMORY or
-# CARGO_BUILD_JOBS given by hand wins; so does a --memory in DX_DOCKER_ARGS.
+# Memory (pipeline review R7; DX-SWAP-LIMIT): the container is capped at NEXUS_MEMORY, 8g unless
+# told (the machine's working figure beside two phone emulators and a phone test run), with
+# --memory-swap equal to --memory so a build container cannot swap to disk. Cargo runs about one
+# job per 2 GiB of the container's own memory.max limit (CARGO_BUILD_JOBS, worked out inside the
+# container, so a --memory in DX_DOCKER_ARGS counts too and --memory-swap never changes the job
+# count), never more jobs than processors. A build under the cap then slows down instead of being
+# killed. NEXUS_MEMORY or CARGO_BUILD_JOBS given by hand wins; so does a --memory or --memory-swap
+# in DX_DOCKER_ARGS (a --memory in DX_DOCKER_ARGS without --memory-swap gets a matching swap cap).
 #
 # Compile cache (R6): when the image has sccache, rustc goes through it, with ONE cache folder
 # shared by every tree, ~/.cache/nexus-music-android/sccache, at most SCCACHE_CACHE_SIZE (15G,
@@ -22,11 +24,35 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 cache="${NEXUS_DEV_CACHE:-$HOME/.cache/nexus-music-dev}"
 mkdir -p "$cache/registry" "$cache/git" "$cache/home"
 
-memory=(--memory "${NEXUS_MEMORY:-8g}")
-[[ "${NEXUS_MEMORY:-8g}" =~ ^[0-9]+[bkmgBKMG]?$ ]] || { echo "scripts/dx: NEXUS_MEMORY is a docker size such as 8g or 6144m, not '${NEXUS_MEMORY}'" >&2; exit 2; }
+mem="${NEXUS_MEMORY:-8g}"
+[[ "$mem" =~ ^[0-9]+[bkmgBKMG]?$ ]] || { echo "scripts/dx: NEXUS_MEMORY is a docker size such as 8g or 6144m, not '${NEXUS_MEMORY}'" >&2; exit 2; }
+given_mem=""
+has_mem=0
+has_swap=0
+want_mem=0
 for arg in ${DX_DOCKER_ARGS:-}; do
-  case "$arg" in --memory|--memory=*|-m|-m*) memory=() ;; esac
+  if [ "$want_mem" = 1 ]; then
+    given_mem="$arg"
+    want_mem=0
+    continue
+  fi
+  case "$arg" in
+    --memory|-m) has_mem=1; want_mem=1 ;;
+    --memory=*) has_mem=1; given_mem="${arg#--memory=}" ;;
+    -m=*) has_mem=1; given_mem="${arg#-m=}" ;;
+    -m*) has_mem=1; given_mem="${arg#-m}" ;;
+    --memory-swap|--memory-swap=*) has_swap=1 ;;
+  esac
 done
+memory=()
+[ "$has_mem" = 0 ] && memory+=(--memory "$mem")
+if [ "$has_swap" = 0 ]; then
+  if [ "$has_mem" = 0 ]; then
+    memory+=(--memory-swap "$mem")
+  elif [ -n "$given_mem" ]; then
+    memory+=(--memory-swap "$given_mem")
+  fi
+fi
 jobs=()
 [ -n "${CARGO_BUILD_JOBS:-}" ] && jobs=(-e "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS")
 
@@ -53,7 +79,10 @@ if [ "${NEXUS_SCCACHE:-}" = 1 ] && command -v sccache >/dev/null && [ -w /sccach
 fi
 if [ -n "${NEXUS_DX_PEAK:-}" ]; then
   "$@"; rc=$?
-  mkdir -p "$(dirname "$NEXUS_DX_PEAK")" && cat /sys/fs/cgroup/memory.peak > "$NEXUS_DX_PEAK" 2>/dev/null
+  if mkdir -p "$(dirname "$NEXUS_DX_PEAK")"; then
+    cat /sys/fs/cgroup/memory.peak > "$NEXUS_DX_PEAK" 2>/dev/null || true
+    [ -r /sys/fs/cgroup/memory.swap.peak ] && cat /sys/fs/cgroup/memory.swap.peak > "${NEXUS_DX_PEAK}.swap" 2>/dev/null || true
+  fi
   exit $rc
 fi
 exec "$@"'
