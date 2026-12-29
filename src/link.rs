@@ -6283,7 +6283,6 @@ mod tests {
         ctl.show_link_rest(Some(remote_view("phone-b", 15.0, 4)), None, SummaryOverFull::Not, None, RemotePlayerFacts::default(), 0, true, true);
         assert_eq!(page.get_active(), 0);
 
-        events.finish();
         ctl.release_test_window();
         let _ = std::fs::remove_dir_all(&dir);
     }
