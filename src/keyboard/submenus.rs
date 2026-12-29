@@ -230,3 +230,49 @@ fn submenu_keyboard_right_left_arrows_return_and_escape_work_without_repeat() {
     assert_eq!(shown.ctl.current_route(), Some(Route::Artist("acacia".into())));
     assert!(!menu.get_open() && !menu.get_sub_open());
 }
+
+/// WIN-MENUS M1: wheel scrolling in a long playlist submenu at 820x560 must move the list and
+/// keep the submenu open past the 220 ms grace even when the pointer stays still.
+#[test]
+fn scrolling_a_long_playlist_submenu_keeps_it_open() {
+    let _loop = crate::controller::test_loop::take();
+    let shown = Shown::new("submenu-scroll-m1", 820.0, 560.0);
+    shown.ctl.wire_actions();
+    for i in 1..=30 {
+        shown.ctl.playlists.borrow_mut().push(Playlist {
+            id: format!("pl{i}"),
+            name: format!("List {i}"),
+            ..Default::default()
+        });
+    }
+    shown.ctl.open_song_menu(multi_artist_song(), 140.0, 120.0);
+    shown.settle();
+
+    let add_row = label_rect(&shown, "Add to playlist").expect("Add to playlist row missing");
+    move_to(&shown, add_row.center().x, add_row.center().y);
+
+    let target = label_rect(&shown, "List 5").expect("List 5 missing in playlist submenu");
+    let before_y = target.origin.y;
+    move_to(&shown, target.center().x, target.center().y);
+
+    shown.ctl.ui.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: slint::LogicalPosition::new(target.center().x, target.center().y),
+        delta_x: 0.0,
+        delta_y: -60.0,
+    });
+    shown.settle();
+    std::thread::sleep(std::time::Duration::from_millis(280));
+    shown.settle();
+
+    let menu = shown.ctl.ui.global::<ui::Menu>();
+    assert!(
+        menu.get_open() && menu.get_sub_open(),
+        "wheel scrolling in a long playlist submenu must keep it open",
+    );
+    let after = label_rect(&shown, "List 5").expect("List 5 missing after scrolling");
+    assert!(
+        after.origin.y < before_y - 20.0,
+        "playlist submenu must have scrolled: before={before_y}, after={}",
+        after.origin.y,
+    );
+}
