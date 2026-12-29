@@ -79,6 +79,10 @@ export component MenuOverlay inherits Rectangle {
     // ensures an out-of-order exited after a wheel scroll cannot clear a newer row's hover.
     property <int> sub-hover-slot: -1;
     property <bool> owner-hovered: false;
+    // While a submenu is open, what a hovered sibling parent row wants once the grace runs out:
+    // "" to close, or another submenu row's id (with its row-y) to switch to it.
+    property <string> pending-sub-id: "";
+    property <length> pending-sub-row-y: -1px;
     // A new set of entries starts with the keyboard on none of them, at the top.
     property <[MenuEntry]> shown: Menu.entries;
     changed shown => {
@@ -90,6 +94,8 @@ export component MenuOverlay inherits Rectangle {
         if !self.sub-up {
             root.sub-hover-slot = -1;
             root.owner-hovered = false;
+            root.pending-sub-id = "";
+            root.pending-sub-row-y = -1px;
             close-sub.stop();
         }
     }
@@ -103,14 +109,22 @@ export component MenuOverlay inherits Rectangle {
         }
     }
 
-    // Short grace while the pointer crosses from a parent row into its submenu panel.
+    // Short grace while the pointer crosses from a parent row (or slantwise across sibling rows)
+    // into its submenu panel.
     close-sub := Timer {
         interval: 220ms;
         running: false;
         triggered => {
             self.stop();
             if root.sub-hover-slot == -1 && !root.owner-hovered && Menu.sub-cursor < 0 {
-                Menu.close-sub();
+                if root.pending-sub-id != "" {
+                    root.owner-hovered = true;
+                    Menu.open-sub(root.pending-sub-id, root.pending-sub-row-y, false);
+                    root.pending-sub-id = "";
+                    root.pending-sub-row-y = -1px;
+                } else {
+                    Menu.close-sub();
+                }
             }
         }
     }
@@ -189,29 +203,46 @@ export component MenuOverlay inherits Rectangle {
                     focused: index == Menu.cursor;
                     active: Menu.sub-open && Menu.sub-owner == entry.id;
                     activated(row-y) => {
-                        close-sub.running = false;
+                        close-sub.stop();
+                        root.pending-sub-id = "";
+                        root.pending-sub-row-y = -1px;
                         if entry.submenu {
+                            root.owner-hovered = true;
                             Menu.open-sub(entry.id, row-y, false);
                         } else {
                             Menu.activated(entry.id);
                         }
                     }
                     entered(row-y) => {
-                        close-sub.running = false;
-                        if entry.submenu {
+                        if entry.submenu && (!Menu.sub-open || Menu.sub-owner == entry.id) {
+                            close-sub.stop();
                             root.owner-hovered = true;
-                            Menu.open-sub(entry.id, row-y, false);
-                        } else {
-                            root.owner-hovered = false;
-                            if Menu.sub-open {
-                                Menu.close-sub();
+                            root.pending-sub-id = "";
+                            root.pending-sub-row-y = -1px;
+                            if !Menu.sub-open {
+                                Menu.open-sub(entry.id, row-y, false);
                             }
+                        } else if Menu.sub-open {
+                            root.owner-hovered = false;
+                            if entry.submenu {
+                                root.pending-sub-id = entry.id;
+                                root.pending-sub-row-y = row-y;
+                            } else {
+                                root.pending-sub-id = "";
+                                root.pending-sub-row-y = -1px;
+                            }
+                            close-sub.stop();
+                            close-sub.start();
                         }
                     }
                     exited => {
                         if entry.submenu && Menu.sub-owner == entry.id {
                             root.owner-hovered = false;
-                            close-sub.running = true;
+                            close-sub.stop();
+                            close-sub.start();
+                        } else if entry.submenu && root.pending-sub-id == entry.id {
+                            root.pending-sub-id = "";
+                            root.pending-sub-row-y = -1px;
                         }
                     }
                 }
@@ -255,6 +286,8 @@ export component MenuOverlay inherits Rectangle {
             changed has-hover => {
                 if self.has-hover {
                     root.sub-hover-slot = -2;
+                    root.pending-sub-id = "";
+                    root.pending-sub-row-y = -1px;
                     close-sub.stop();
                 } else if root.sub-hover-slot == -2 {
                     root.sub-hover-slot = -1;
@@ -293,6 +326,8 @@ export component MenuOverlay inherits Rectangle {
                         activated => { Menu.activated(entry.id); }
                         entered => {
                             root.sub-hover-slot = index;
+                            root.pending-sub-id = "";
+                            root.pending-sub-row-y = -1px;
                             close-sub.stop();
                         }
                         exited => {
