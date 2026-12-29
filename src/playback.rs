@@ -3613,10 +3613,6 @@ impl Controller {
         lyrics.set_active(-1);
         lyrics.set_lines(ModelRc::new(VecModel::from(rows)));
         lyrics.set_status("".into());
-        let position = f64::from(self.ui.global::<ui::Player>().get_position());
-        if timed && position > 0.0 {
-            self.follow_lyrics(position);
-        }
     }
 
     /// `heading`: what is known (`NO_LYRICS`, `NO_LYRICS_HERE`). `note`: why there are none.
