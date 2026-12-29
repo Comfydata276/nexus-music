@@ -197,6 +197,9 @@ mod page_notice;
 mod names;
 
 #[cfg(test)]
+mod mini;
+
+#[cfg(test)]
 pub(crate) fn test_choice(recording: Option<nexus_core::nexus::events::recap::Recording>) -> nexus_core::nexus::client::RecapChoiceView {
     recap_choice::view(recording)
 }
