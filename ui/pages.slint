@@ -2052,10 +2052,14 @@ export component LyricsPage inherits Rectangle {
     }
 
     if Lyrics.lines.length > 0: Rectangle {
+        property <int> top-rev: Lyrics.top-rev;
+        changed top-rev => {
+            scroll.content-y = 0px;
+        }
+
         scroll := ScrollView {
             vertical-scrollbar-policy: always-off;
             horizontal-scrollbar-policy: always-off;
-            content-y <=> Lyrics.scroll-y;
 
             VerticalLayout {
                 width: scroll.visible-width;
