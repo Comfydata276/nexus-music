@@ -238,8 +238,6 @@ export component MenuOverlay inherits Rectangle {
                     exited => {
                         if entry.submenu && Menu.sub-owner == entry.id {
                             root.owner-hovered = false;
-                            close-sub.stop();
-                            close-sub.start();
                         } else if entry.submenu && root.pending-sub-id == entry.id {
                             root.pending-sub-id = "";
                             root.pending-sub-row-y = -1px;
