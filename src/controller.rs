@@ -2904,6 +2904,16 @@ impl Controller {
         self.load_library();
     }
 
+    /// Somebody pressed an arrived request that this PC's copy doesn't have yet: read at once,
+    /// including when only `lastModified` moved with the same recording count.
+    pub(crate) fn library_wanted_for_missing(self: &Rc<Self>) {
+        let mut reads = self.library_reads.get();
+        reads.wanted();
+        reads.wrong = true;
+        self.library_reads.set(reads);
+        self.load_library();
+    }
+
     /// An arrived request needs a library refresh that begins after the arrival: if one is
     /// already in flight, queue another immediately after it finishes.
     pub(crate) fn library_wanted_after_arrival(self: &Rc<Self>) {
@@ -2947,7 +2957,7 @@ impl Controller {
         // not sooner than after any change.)
         let left = self.downloads.borrow().left_for_library();
         let reads = self.library_reads.get();
-        let wrong = reads.wrong || !left.is_empty();
+        let wrong = reads.wrong || !left.is_empty() || self.arrival_missing_from_copy();
         let later = reads.wait(now).is_some();
         let waited = [waited, left].concat();
         let turn = self.turn.get();

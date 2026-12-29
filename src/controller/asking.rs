@@ -74,6 +74,8 @@ pub(super) struct Asking {
     again: Cell<Option<Again>>,
     /// Which file's button was pressed, for each row whose answer is out.
     deciding: RefCell<Vec<(This, HeldPress)>>,
+    /// Arrived rows still waiting for this PC's copy of the library to contain them.
+    pending_arrivals: RefCell<Vec<Row>>,
     #[cfg(test)]
     pub(super) clock_advance: Cell<u64>,
 }
@@ -209,6 +211,7 @@ impl Controller {
         self.asking.known.borrow_mut().select(now.map(|(_, number)| number).unwrap_or_default());
         self.asking.filling.set(false);
         self.asking.deciding.borrow_mut().clear();
+        self.asking.pending_arrivals.borrow_mut().clear();
         let file = now.map(|(context, _)| crate::asks::kept_file(&self.requests_folder(), context));
         if self.asking.kept.borrow().as_ref().map(|held| &held.file) != file.as_ref() {
             self.asking.kept.replace(file.and_then(|file| {
@@ -238,6 +241,7 @@ impl Controller {
         if telling_expired {
             let timed_out = self.keep(|kept, _| kept.telling_expired(now)).flatten();
             if let Some(arrived) = timed_out {
+                self.asking.pending_arrivals.borrow_mut().clear();
                 self.tell_arrived(&arrived, &[]);
             }
         }
@@ -866,7 +870,7 @@ impl Controller {
 
     fn open_asked(self: &Rc<Self>, asked: &beyond::Asked) {
         let here = self.asking.known.borrow().mark(&asked.what) == Mark::Here;
-        if here && !self.playable(&asked.what) { self.library_wanted(); }
+        if here && !self.playable(&asked.what) { self.library_wanted_for_missing(); }
         if let Some(route) = self.page_asked(asked) {
             self.opened_for(&route, &asked.what);
             self.navigate(route);
@@ -948,7 +952,7 @@ impl Controller {
         let on = what.own(&own).and_then(|id| index.as_ref()?.song(&id).map(|song| song.album.clone()));
         let playable = self.playable(what) && row.is_none_or(|row| row.short_line(&own, asks::Here::Pc).is_none());
         self.note(Some(Note::already_here(what, on.as_deref(), playable)));
-        if !playable { self.library_wanted(); }
+        if !playable { self.library_wanted_for_missing(); }
     }
 
     pub(crate) fn take_back(self: &Rc<Self>, row: RowId) {
@@ -1312,6 +1316,19 @@ impl Controller {
         }
     }
 
+    /// Whether an arrived request awaiting a library look is still missing from this PC's copy
+    /// (so a server time move with the same recording count must read the library, as `wrong`
+    /// does for a song that is gone).
+    pub(super) fn arrival_missing_from_copy(&self) -> bool {
+        let index = crate::search::current();
+        let own = Here::of(index.as_deref());
+        if self.asking.pending_arrivals.borrow().iter().any(|row| !row.ready_in(&own)) {
+            return true;
+        }
+        let known = self.asking.known.borrow();
+        known.has_album_waits() && known.rows().any(|row| known.album_updating(row.row) && !row.ready_in(&own))
+    }
+
     /// The list was read. What has come since the last look is told once the library's new
     /// copy is here.
     fn look_for_arrivals(self: &Rc<Self>, new_album_wait: bool) {
@@ -1320,6 +1337,7 @@ impl Controller {
         let arrived = self.keep(|kept, known| kept.list_read_after(known, after_gen, now)).unwrap_or_default();
         let album_arrived = new_album_wait || arrived.iter().any(|row| matches!(row.what, What::Album(_)));
         if !arrived.is_empty() {
+            self.asking.pending_arrivals.replace(arrived.clone());
             self.asking.known.borrow_mut().wait_for_albums(&arrived, now);
         }
         if album_arrived {
@@ -1362,6 +1380,9 @@ impl Controller {
             if wants_more { self.library_wanted_after_arrival(); }
             return;
         };
+        if arrived.is_some() {
+            self.asking.pending_arrivals.replace(next_arrived.clone());
+        }
         let next_album = next_arrived.iter().any(|row| matches!(row.what, What::Album(_)));
         let short_albums: Vec<Row> = next_arrived
             .iter()
