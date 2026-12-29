@@ -1038,16 +1038,6 @@ fn a_playlist_with_a_missing_song_played_from_its_menu_keeps_places_and_dates() 
     assert_eq!(ctl.playback.borrow().queue.len(), 2);
 }
 
-/// One recording on two albums has one rating, whichever of them it was given on.
-#[test]
-fn a_rating_follows_the_recording() {
-    let rig = Rig::new(&[], &[]);
-    let (one, other) = (song("album-song:12:recording:9b1c"), song("album-song:40:recording:9b1c"));
-    rig.ctl.ratings.borrow_mut().insert(crate::ids::recording(&one.id).into_owned(), 4);
-    assert_eq!((rig.ctl.rating_of(&one), rig.ctl.rating_of(&other), rig.ctl.rating_of(&song("song:recording:9b1c"))), (4, 4, 4));
-    assert_eq!(rig.ctl.rating_of(&song("song:recording:77aa")), 0);
-}
-
 /// A server that has been asked for too much at once (429) is there: the app isn't offline, what
 /// is pressed waits as long as the server says and then goes, and so does the song playing.
 #[test]

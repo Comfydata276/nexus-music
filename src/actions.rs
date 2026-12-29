@@ -299,12 +299,6 @@ impl Controller {
         menu.set_cursor_y(4.0 + if menu.get_title().is_empty() { 0.0 } else { 34.0 } + above);
     }
 
-    /// The user's rating for a song, 0 to 5, counting changes made in this session.
-    pub fn rating_of(&self, song: &Song) -> u8 {
-        // (By recording, as the hearts: one song on two albums has one rating.)
-        self.ratings.borrow().get(&*crate::ids::recording(&song.id)).copied().unwrap_or(song.user_rating)
-    }
-
     fn song_menu(&self, song: Song, playlist: Option<(String, (String, usize))>, upcoming: Option<usize>, x: f32, y: f32) {
         self.song_menu_on(song, playlist, upcoming, None, x, y);
     }
@@ -1097,7 +1091,7 @@ impl Controller {
                 *self.prompt.borrow_mut() = Some(PromptAction::NewMix);
                 return self.open_prompt(
                     "Name your mix",
-                    "A mix picks songs from your library by rules you set: a genre, a rating, how long since you played them. You choose the rules next, from the mix's menu.",
+                    "A mix picks songs from your library by rules you set: a genre, how long since you played them. You choose the rules next, from the mix's menu.",
                     "Create mix",
                     Some(""),
                     false,
@@ -2444,7 +2438,7 @@ mod flow_tests {
             press();
             assert_eq!(said(), crate::ids::NOT_YOURS);
         }
-        assert!(!ctl.is_starred(&flow) && ctl.rating_of(&flow) == 0 && !ctl.ui.global::<ui::Prompt>().get_open());
+        assert!(!ctl.is_starred(&flow) && !ctl.ui.global::<ui::Prompt>().get_open());
         assert!(!asked.lock().unwrap().iter().any(|path| path.contains("laylist")), "{asked:?}");
 
         // Left out of a mix, or missing from one: the question for the new playlist's name says so.
@@ -2711,7 +2705,7 @@ mod flow_tests {
         assert_ne!(ctl.ui.global::<ui::Menu>().get_title().as_str(), "Rate");
         ctl.open_song_menu(unrated.clone(), 0., 0.);
         ctl.menu_activated("rate:4");
-        assert_eq!(ctl.rating_of(&unrated), 0);
+        assert!(ctl.pending.borrow().is_empty());
         assert_eq!(ctl.ui.global::<ui::Toast>().get_text().as_str(), "");
 
         // Song details omit "Your rating" even when a stored rating exists on the song.
