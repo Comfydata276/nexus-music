@@ -5320,3 +5320,55 @@ fn ba14_off_thread_disk_scan_never_overwrites_earlier_server_list() {
     assert_eq!(playlists.len(), 1);
     assert_eq!((playlists[0].id.as_str(), playlists[0].name.as_str()), ("p", "From Server"), "late disk scan must not overwrite server list");
 }
+
+/// BA14 (O10 SHOULD 1): kept playlists loaded into the side bar at an offline start are listed
+/// with `covers` so their picture is drawn from cached song covers on disk instead of showing the
+/// plain list icon for the whole session.
+#[test]
+fn ba14_offline_start_draws_kept_playlist_picture_from_cached_song_covers() {
+    let mut rig = Rig::new(&[], &["alder"]);
+    let kept = PageData {
+        label: "Playlist".into(),
+        title: "Porch".into(),
+        songs: vec![Song {
+            id: "alder".into(),
+            title: "Alder".into(),
+            artist: "Wren".into(),
+            cover_art: "art-alder".into(),
+            ..Default::default()
+        }],
+        playlist: Some(Playlist {
+            id: "p".into(),
+            name: "Porch".into(),
+            cover_art: "pl-p".into(),
+            song_count: 1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let pages = rig.ctl.pages_dir().unwrap();
+    crate::controller::store_page(&pages.join(file_name("playlist:p")), &kept);
+    let covers_dir = rig.ctl.covers.dir().to_path_buf();
+    std::fs::create_dir_all(&covers_dir).unwrap();
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(64, 64, image::Rgb([200, 40, 40])).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    std::fs::write(covers_dir.join(format!("{}.{}", crate::ids::file_key("art-alder"), nexus_core::cover::MEDIUM)), png.into_inner()).unwrap();
+
+    rig.ctl.set_offline_mode(true);
+    rig.restart();
+    rig.ctl.client().unwrap().set_offline(true);
+    rig.ctl.sync_offline();
+    rig.ctl.reload_playlists();
+    rig.until("kept playlist in side bar offline", |ctl| {
+        ctl.playlists.borrow().iter().any(|p| p.id == "p" && p.cover_art == "pl-p")
+    });
+
+    // Request the playlist's cover offline: must be drawn from the cached song cover on disk.
+    let _ = rig.ctl.covers.get(&rig.ctl, "pl-p", 64, 48);
+    rig.until("cover load finished", |ctl| ctl.art_pool.idle());
+    rig.settle();
+    let drawn = rig.ctl.covers.get(&rig.ctl, "pl-p", 64, 48).to_rgba8();
+    assert!(drawn.is_some(), "kept playlist picture must be drawn from cached song covers offline");
+    let pixel = drawn.unwrap().as_slice()[0];
+    assert_eq!([pixel.r, pixel.g, pixel.b], [200, 40, 40]);
+}
