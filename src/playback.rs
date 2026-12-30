@@ -1468,6 +1468,7 @@ impl Controller {
             StepOutcome::Blocked(target) => {
                 if self.playback.borrow().playing && !self.settings.borrow().offline {
                     journal::stop(Stopped::Next);
+                    journal::beginning(self.journal_choice());
                 }
                 self.blocked_offline(target, false);
             }
@@ -1482,7 +1483,7 @@ impl Controller {
     }
 
     pub fn previous_track_here(self: &Rc<Self>) {
-        {
+        let step = {
             let pb = self.playback.borrow();
             if pb.order.is_empty() {
                 return;
@@ -1494,30 +1495,20 @@ impl Controller {
                 drop(pb);
                 return self.seek_here(0.0);
             }
-        }
-        let _way = self.way_in(Who::Here, What::Playing);
-        let step = {
-            let pb = self.playback.borrow();
             self.step_in_queue(&pb, QueueStep::Previous)
         };
-        match step {
-            StepOutcome::Play(cursor) => {
-                {
-                    let mut pb = self.playback.borrow_mut();
-                    journal::stop(Stopped::Previous);
-                    journal::beginning(self.journal_choice());
-                    pb.cursor = cursor;
-                }
-                self.start_current(0.0);
-            }
-            StepOutcome::Blocked(target) => {
-                if self.playback.borrow().playing && !self.settings.borrow().offline {
-                    journal::stop(Stopped::Previous);
-                }
-                self.blocked_offline(target, false);
-            }
-            StepOutcome::WrapPaused(_) | StepOutcome::End => {}
+        let StepOutcome::Play(cursor) = step else {
+            // Nothing behind can play: as at the first song, this one from its start.
+            return self.seek_here(0.0);
+        };
+        let _way = self.way_in(Who::Here, What::Playing);
+        {
+            let mut pb = self.playback.borrow_mut();
+            journal::stop(Stopped::Previous);
+            journal::beginning(self.journal_choice());
+            pb.cursor = cursor;
         }
+        self.start_current(0.0);
     }
 
     pub fn seek(self: &Rc<Self>, seconds: f64) {
@@ -2070,6 +2061,15 @@ impl Controller {
                     let pb = self.playback.borrow();
                     self.step_in_queue(&pb, QueueStep::Auto)
                 };
+                let park = if matches!(step, StepOutcome::End | StepOutcome::WrapPaused(_)) {
+                    let pb = self.playback.borrow();
+                    match self.step_in_queue(&pb, QueueStep::Next) {
+                        StepOutcome::WrapPaused(at) => at,
+                        _ => 0,
+                    }
+                } else {
+                    0
+                };
                 let autoplay = !self.is_offline() && self.settings.borrow().autoplay;
                 let outcome = {
                     let mut pb = self.playback.borrow_mut();
@@ -2124,8 +2124,8 @@ impl Controller {
                             return self.load_autoplay();
                         }
                         StepOutcome::End | StepOutcome::WrapPaused(_) => {
-                            // End of the queue: park on the first track, ready to go again.
-                            pb.cursor = 0;
+                            // End of the queue: park on the first track that can play, ready to go again.
+                            pb.cursor = park;
                             pb.turned();
                             pb.playing = false;
                             pb.current_token = 0;
@@ -2137,7 +2137,10 @@ impl Controller {
                 };
                 match outcome {
                     Some(Ok(())) => self.start_current(0.0),
-                    Some(Err(target)) => self.blocked_offline(target, true),
+                    Some(Err(target)) => {
+                        self.blocked_offline(target, true);
+                        journal::beginning(self.playback.borrow().journal_next());
+                    }
                     None => {
                         self.engine.set_playing(false);
                         self.engine.stop();
@@ -2457,10 +2460,6 @@ impl Controller {
         self.sampling_tick();
         let Some((token, seconds)) = position else { return };
         let offline = self.is_offline();
-        let auto = {
-            let pb = self.playback.borrow();
-            self.step_in_queue(&pb, QueueStep::Auto)
-        };
         let lookahead;
         let (arm, submit, checkpoint) = {
             let mut pb = self.playback.borrow_mut();
@@ -2486,6 +2485,7 @@ impl Controller {
                 let settings = self.settings.borrow();
                 (settings.gapless || settings.crossfade > 0.0, settings.autoplay)
             };
+            let auto = if near_end { self.step_in_queue(&pb, QueueStep::Auto) } else { StepOutcome::End };
             // With gapless and crossfade both off, the next track simply loads when this one
             // has finished, which leaves a short natural pause.
             // (Nor does it run on when the sleep timer is waiting for this song to end.)
