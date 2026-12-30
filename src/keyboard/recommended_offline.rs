@@ -10,8 +10,8 @@ use slint::private_unstable_api::re_exports::{
 use super::tests::Shown;
 use crate::ui;
 
-fn find_rect(item: &ItemRc, label: &str) -> Option<LogicalRect> {
-    if !item.is_visible() {
+fn find_rect(item: &ItemRc, label: &str, in_sight: bool) -> Option<LogicalRect> {
+    if in_sight && !item.is_visible() {
         return None;
     }
     if item
@@ -25,7 +25,7 @@ fn find_rect(item: &ItemRc, label: &str) -> Option<LogicalRect> {
     }
     let mut child = item.first_child();
     while let Some(at) = child {
-        if let Some(found) = find_rect(&at, label) {
+        if let Some(found) = find_rect(&at, label, in_sight) {
             return Some(found);
         }
         child = at.next_sibling();
@@ -36,7 +36,18 @@ fn find_rect(item: &ItemRc, label: &str) -> Option<LogicalRect> {
 fn label_rect(shown: &Shown, label: &str) -> Option<LogicalRect> {
     shown.settle();
     let root = WindowInner::from_pub(shown.ctl.ui.window()).window_item_rc().unwrap();
-    find_rect(&root, label)
+    find_rect(&root, label, true)
+}
+
+/// Scrolls the page until the Recommended row is in the middle of the window: at 820x560 it
+/// starts below the fold, and what is scrolled away is not "visible".
+fn bring_into_sight(shown: &Shown, label: &str, height: f32) {
+    shown.settle();
+    let root = WindowInner::from_pub(shown.ctl.ui.window()).window_item_rc().unwrap();
+    let at = find_rect(&root, label, false).unwrap_or_else(|| panic!("{label:?} is not on the page at all"));
+    let view = shown.ctl.ui.global::<ui::View>();
+    view.set_scroll_y((view.get_scroll_y() + height / 2.0 - at.center().y).min(0.0));
+    shown.settle();
 }
 
 #[test]
@@ -80,6 +91,13 @@ fn fix11_recommended_add_button_hidden_offline_at_820_and_1143() {
         app.set_offline(false);
         shown.settle();
 
+        const ROW: &str = "Fern, Wren, Meadow";
+        bring_into_sight(&shown, ROW, height);
+        assert!(
+            label_rect(&shown, ROW).is_some(),
+            "{width}x{height}: the Recommended row is not in sight"
+        );
+
         let online_add = label_rect(&shown, "Add to this playlist")
             .unwrap_or_else(|| panic!("{width}x{height}: '+' button missing online"));
         assert!(
@@ -90,12 +108,20 @@ fn fix11_recommended_add_button_hidden_offline_at_820_and_1143() {
         app.set_offline(true);
         shown.settle();
         assert!(
+            label_rect(&shown, ROW).is_some(),
+            "{width}x{height}: the Recommended row must stay in sight offline"
+        );
+        assert!(
             label_rect(&shown, "Add to this playlist").is_none(),
             "{width}x{height}: '+' button on Recommended rows must be hidden when offline/unreachable"
         );
 
         app.set_offline(false);
         shown.settle();
+        assert!(
+            label_rect(&shown, ROW).is_some(),
+            "{width}x{height}: the Recommended row must stay in sight when online again"
+        );
         assert!(
             label_rect(&shown, "Add to this playlist").is_some(),
             "{width}x{height}: '+' button must return when online again"

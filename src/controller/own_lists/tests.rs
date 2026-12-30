@@ -6105,15 +6105,20 @@ fn fix11_offline_and_unreachable_dim_unkept_recommended_and_refuse_add() {
     assert!(!offer_by_id("fern").unavailable);
     assert!(!offer_by_id("gorse").unavailable);
 
-    // 2. Offline mode ON: unkept "gorse" becomes unavailable; downloaded "fern" stays available.
+    // 2. Offline mode ON: Offline mode opens Downloads by itself, so reopen the playlist from its
+    // kept copy; unkept "gorse" becomes unavailable while downloaded "fern" stays available.
     ctl.set_offline_mode(true);
+    rig.open(Route::Playlist("p".into()));
+    rig.until("Recommended drawn from the kept copy", |ctl| {
+        ctl.ui.global::<ui::View>().get_offers().row_count() == 2
+    });
     assert!(!offer_by_id("fern").unavailable, "downloaded recommended song stays available offline");
     assert!(offer_by_id("gorse").unavailable, "unkept recommended song must be dimmed offline");
 
     // Pressing add offline must not tick the row and must toast the offline refusal.
     ctl.add_suggestion(0);
     assert!(!ctl.ui.global::<ui::View>().get_offers().row_data(0).unwrap().requested, "add offline must not tick row");
-    assert!(ctl.ui.global::<ui::Toast>().get_text().contains("Offline mode"));
+    assert_eq!(rig.toast(), "Playlists can't be changed in Offline mode.");
 
     // 3. Offline mode OFF: both rows brighten again.
     ctl.set_offline_mode(false);
@@ -6132,7 +6137,9 @@ fn fix11_offline_and_unreachable_dim_unkept_recommended_and_refuse_add() {
     rig.open(Route::Settings);
     ctl.set_offline_mode(true);
     rig.open(Route::Playlist("p".into()));
-    rig.settle();
+    rig.until("Recommended drawn on offline reopen", |ctl| {
+        ctl.ui.global::<ui::View>().get_offers().row_count() == 2
+    });
     assert!(!offer_by_id("fern").unavailable);
     assert!(offer_by_id("gorse").unavailable);
 }
