@@ -194,6 +194,21 @@ impl Library {
                     }
                 }
             }
+            "/rest/createPlaylist" => {
+                let name = params(query, "name")
+                    .first()
+                    .copied()
+                    .unwrap_or_default()
+                    .replace('+', " ")
+                    .replace("%20", " ");
+                let songs: Vec<String> = params(query, "songId")
+                    .into_iter()
+                    .map(|id| id.replace("%3A", ":"))
+                    .collect();
+                let count = songs.len();
+                self.second_playlist = Some((name.clone(), songs));
+                return Reply::Ok(format!(r#""playlist":{{"id":"q","name":"{name}","songCount":{count}}}"#));
+            }
             "/rest/deletePlaylist" => self.deleted = true,
             _ => {}
         }
@@ -5771,6 +5786,57 @@ fn win_fix_10_offline_during_quiet_read_does_not_strand_playlist_as_tried() {
     rig.until("playlist p kept on disk once back online", |_| {
         rig.on_disk("playlist:p") == Some(ids(&["alder", "birch"]))
     });
+}
+
+/// WIN-FIX-10 (create/add gap): a playlist created in this app (or added to while listed but not
+/// yet quietly kept) must have its page kept immediately, without waiting for the follow-up
+/// `getPlaylists` + `getPlaylist` round trips, so switching to Offline mode right after the toast
+/// and restarting still shows the playlist and its songs.
+#[test]
+fn win_fix_10_created_and_added_playlists_are_kept_immediately_before_sidebar_reload() {
+    // Part 1: Create from a song's menu, then Offline mode immediately before getPlaylists answers.
+    let mut rig = Rig::new(&[], &["alder"]);
+    rig.hold("/rest/getPlaylists", usize::MAX);
+    rig.ctl.prompt_new_playlist(vec![song("cedar")]);
+    rig.ctl.prompt_confirmed("Offline Test");
+    rig.until("created toast shown", |_| rig.toast().contains("Offline Test"));
+
+    rig.ctl.set_offline_mode(true);
+    rig.stop("/rest/getPlaylists");
+    rig.release_all("/rest/getPlaylists", Release::Close);
+    rig.restart();
+    assert!(rig.ctl.settings.borrow().offline);
+    rig.ctl.client().unwrap().set_offline(true);
+    rig.ctl.sync_offline();
+    rig.ctl.reload_playlists();
+    rig.until("created playlist q listed in side bar offline", |ctl| {
+        ctl.playlists
+            .borrow()
+            .iter()
+            .any(|p| p.id == "q" && p.name == "Offline Test" && p.song_count == 1)
+    });
+    rig.open(Route::Playlist("q".into()));
+    assert_eq!(rig.shown(), ids(&["cedar"]));
+
+    // Part 2: Add to a listed playlist that has not yet been kept, before getPlaylists answers.
+    let rig = Rig::new(&[], &["alder"]);
+    rig.ctl.playlists.borrow_mut().push(crate::subsonic::Playlist {
+        id: "p".into(),
+        name: "Porch".into(),
+        song_count: 1,
+        ..Default::default()
+    });
+    rig.hold("/rest/getPlaylists", usize::MAX);
+    rig.ctl.add_to_playlist("p".into(), vec![song("birch")]);
+    rig.until("added toast shown", |_| rig.toast().starts_with("Added to"));
+    rig.ctl.write_lists_now();
+    assert_eq!(
+        rig.on_disk("playlist:p"),
+        Some(ids(&["alder", "birch"])),
+        "adding to a listed unkept playlist must keep its page immediately",
+    );
+    rig.stop("/rest/getPlaylists");
+    rig.release_all("/rest/getPlaylists", Release::Close);
 }
 
 /// OFFLINE-PLAYLISTS-DL guards: a non-downloaded playlist menu action does not keep a page, a
