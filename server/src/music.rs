@@ -371,4 +371,4 @@ impl Drop for Driving {
 pub(crate) mod aurral;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

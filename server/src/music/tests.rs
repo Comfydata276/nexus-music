@@ -16,7 +16,7 @@ use super::*;
 const OK: &str = r#"{"subsonic-response":{"status":"ok","version":"1.16.1"}}"#;
 
 // Reserve the refusal for the whole request without ever accepting connections.
-fn closed_port() -> (tokio::net::TcpSocket, std::net::SocketAddr) {
+pub(crate) fn closed_port() -> (tokio::net::TcpSocket, std::net::SocketAddr) {
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
     socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
     let address = socket.local_addr().unwrap();
