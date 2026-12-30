@@ -558,6 +558,28 @@ async fn the_same_device_comes_back_inside_ten_seconds_and_not_after() {
     assert!(!late.has_one().await);
 }
 
+/// In a lift or a tunnel nothing closes the old line: it is silent until the device is back on a
+/// new one, and only then replaced.
+#[tokio::test]
+async fn a_host_back_after_fifty_silent_seconds_has_its_jam() {
+    let rig = Rig::with_jams("jam-long-silence", &[1]).await;
+    let mut host = rig.open_jam(0).await;
+    let started = host.start().await;
+    let sam = Guest::join(&rig, &started, "Sam").await;
+    sam.view(|view| view.open).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(limits::FREEZE_MS)).await;
+    sam.view(|view| view.state == State::HostAway).await;
+    tokio::time::advance(Duration::from_millis(50_000 - limits::FREEZE_MS)).await;
+    tokio::time::resume();
+
+    let mut back = rig.open_jam(0).await;
+    back.view = host.view.clone();
+    let attached = back.attach(started.run, started.proof).await.expect("its Jam");
+    assert_eq!((attached.jam.run, attached.jam.people.len(), attached.jam.generation), (started.run, 1, 1));
+    sam.view(|view| view.state == State::Waiting && view.open).await;
+}
+
 /// A report and a Jam message that come together are taken in the order they came.
 #[tokio::test]
 async fn what_the_line_said_just_before_counts() {
