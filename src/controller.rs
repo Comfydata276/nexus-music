@@ -109,7 +109,7 @@ pub(crate) mod test_loop {
     use std::rc::Rc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-    use std::sync::{Mutex, MutexGuard, OnceLock};
+    use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
     use std::time::{Duration, Instant};
 
     pub(crate) type Job = Box<dyn FnOnce() + Send>;
@@ -296,6 +296,29 @@ pub(crate) mod test_loop {
         TARGET.set(Target::Bound(sender.clone()));
         *CURRENT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(sender);
         jobs
+    }
+
+    /// One window, for what its player says (WIN-TEST-PLAYER-WINDOWS). The player's thread is no
+    /// worker of a pool: it posts to whichever loop is held by then, and outlives its window a
+    /// little. So its words carry the window they are for, and no other takes them. (It keeps no
+    /// sender: a loop is over once every sender of it is gone.)
+    pub(crate) struct PlayerWindow(Arc<()>);
+
+    #[derive(Clone)]
+    pub(crate) struct PlayerOf(Weak<()>);
+
+    impl PlayerWindow {
+        pub(super) fn new() -> Self { Self(Arc::new(())) }
+
+        pub(super) fn player(&self) -> PlayerOf { PlayerOf(Arc::downgrade(&self.0)) }
+
+        pub(super) fn has(&self, player: &PlayerOf) -> bool {
+            std::ptr::eq(Arc::as_ptr(&self.0), player.0.as_ptr())
+        }
+    }
+
+    impl PlayerOf {
+        pub(super) fn window_gone(&self) -> bool { self.0.strong_count() == 0 }
     }
 
     /// For a test whose code posts to the window without holding the loop (the sign-in
@@ -680,6 +703,9 @@ pub struct Controller {
     pub downloads: RefCell<crate::downloads::Downloads>,
     pub covers: Covers,
     pub engine: Engine,
+    /// Whose words `engine`'s are, in tests.
+    #[cfg(test)]
+    player_window: test_loop::PlayerWindow,
     pub settings: RefCell<Settings>,
     pub playback: RefCell<Playback>,
     pub playlists: RefCell<Vec<Playlist>>,
@@ -933,10 +959,29 @@ impl Controller {
         let settings_songs_dir = settings.songs_dir.clone();
         crate::mixes::set_rules(settings.rule_mixes.clone());
         crate::audio::source::clean_stale(&paths.buffers);
-        let engine = Engine::new(paths.buffers.clone(), |event| {
-            post(move |ctl| ctl.on_engine_event(event));
+        // (Tests have many windows in one process: a player's words are for its own alone.)
+        #[cfg(test)]
+        let player_window = test_loop::PlayerWindow::new();
+        #[cfg(test)]
+        let player = player_window.player();
+        let engine = Engine::new(paths.buffers.clone(), move |event| {
+            #[cfg(test)]
+            let player = player.clone();
+            #[cfg(test)]
+            if player.window_gone() {
+                return;
+            }
+            post(move |ctl| {
+                #[cfg(test)]
+                if !ctl.player_window.has(&player) {
+                    return;
+                }
+                ctl.on_engine_event(event);
+            });
         });
         Self {
+            #[cfg(test)]
+            player_window,
             covers: Covers::new(paths.covers.clone()),
             api_pool: Pool::new("api", 4, false),
             requests_pool: Pool::new("requests", 2, false),
