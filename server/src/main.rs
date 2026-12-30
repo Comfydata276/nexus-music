@@ -265,7 +265,7 @@ fn run(settings: Settings) -> ExitCode {
         if lyrics.configured() { capabilities.push(nexus_core::nexus::lyrics::CAPABILITY); }
         if quality.configured() { capabilities.push(nexus_core::nexus::quality::CAPABILITY); }
         // (Beside linking, not of it: comparing needs neither a line nor Jams.)
-        let comparisons = settings.comparisons.then(|| {
+        let comparisons = (settings.comparisons && settings.linking).then(|| {
             capabilities.push(nexus_core::nexus::events::compared::CAPABILITY);
             nexus_music_server::events::compared::Comparisons::new()
         });
