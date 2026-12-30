@@ -1001,13 +1001,6 @@ impl LiveDevice {
             self.reply(id, LiveAnswer::Refused(Why::Cannot), &mut out);
             return out;
         }
-        // A tapped song is asked about first, as the same press there would be; a move is not.
-        let taken = if matches!(work.command, Command::PlayThis(_)) { turn.player.takes_tapped(ready) } else { Some(ready) };
-        let Some(ready) = taken else {
-            self.rule.carried(carrying, false, None);
-            self.reply_with_state(id, LiveAnswer::Refused(Why::Cannot), turn, &mut out);
-            return out;
-        };
         let loads = matches!(work.command, Command::Adopt(_) | Command::AdoptPaused(_) | Command::PlayThis(_));
         let carried = turn.player.carry_out(&Self::for_the_player(&work.command), &ready, work.command.chosen_by());
         let changed = if loads { turn.player.facts().queue_number != facts.queue_number } else { carried == Carried::Changed };
