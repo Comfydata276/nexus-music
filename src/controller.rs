@@ -8182,5 +8182,123 @@ mod artist_revisit {
         drop(ctl);
         let _ = std::fs::remove_dir_all(&folder);
     }
+
+    /// WIN-ALBUM-ZA: on Liked songs and playlists, Album Z to A reverses the order of albums while
+    /// keeping each album's own tracks forward (disc, track; unnumbered tracks first, ties in list
+    /// order), Artist Z to A reverses artists while keeping each artist's songs forward, Date
+    /// added descending keeps its reversal (last added on top), and Play from a row queues the
+    /// exact order drawn (matching `order_for` / `playlist_order`).
+    #[test]
+    fn liked_and_playlist_album_and_artist_z_to_a_keep_tracks_forward_and_queue_as_drawn() {
+        let _loop = test_loop::take();
+        let folder = std::env::temp_dir().join(config::temp_for(std::path::Path::new("win-album-za")));
+        let _ = std::fs::create_dir_all(&folder);
+        let ctl = Controller::test_window(Paths::in_dir(&folder));
+        let client = Client::new("http://127.0.0.1:9", "walker", "made-up");
+        client.set_offline(true);
+        ctl.set_test_client(client);
+
+        let make = |id: &str, artist: &str, album: &str, disc: u32, track: u32| Song {
+            id: id.into(),
+            title: id.into(),
+            artist: artist.into(),
+            album: album.into(),
+            disc_number: disc,
+            track,
+            size: 1_000,
+            starred: Some("2026-12-01T10:00:00Z".into()),
+            ..Default::default()
+        };
+        // Two albums by Alder ("Copper" with 2 discs, "Amber" with an unnumbered track) and one
+        // album by Birch ("Glass"), listed interleaved in custom order.
+        let songs = vec![
+            make("c2", "Alder", "Copper", 1, 2),
+            make("g1", "Birch", "Glass", 1, 1),
+            make("a1", "Alder", "Amber", 1, 1),
+            make("c1", "Alder", "Copper", 1, 1),
+            make("a2", "Alder", "Amber", 1, 2),
+            make("g2", "Birch", "Glass", 1, 2),
+            make("c3", "Alder", "Copper", 2, 1),
+            make("a0", "Alder", "Amber", 0, 0),
+        ];
+
+        for (route, key, page) in [
+            (
+                Route::Playlist("p".into()),
+                "playlist:p",
+                PageData {
+                    label: "Playlist".into(),
+                    title: "Road".into(),
+                    context: "Road".into(),
+                    playlist: Some(crate::subsonic::Playlist { id: "p".into(), name: "Road".into(), ..Default::default() }),
+                    songs: songs.clone(),
+                    ..Default::default()
+                },
+            ),
+            (
+                Route::Liked,
+                "liked",
+                PageData {
+                    label: "Liked songs".into(),
+                    title: "Liked songs".into(),
+                    context: "Liked songs".into(),
+                    liked_songs: true,
+                    songs: songs.clone(),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            ctl.nav.borrow_mut().history = vec![HistoryEntry { route, scroll: 0. }];
+            ctl.nav.borrow_mut().index = 0;
+            ctl.apply_page(page, 0.);
+
+            let shown = || ctl.visible_songs().into_iter().map(|song| song.id).collect::<Vec<_>>();
+            let via_order = || {
+                let page = ctl.page.borrow();
+                ctl.order_for(key, &page.songs)
+                    .into_iter()
+                    .map(|i| page.songs[i].id.clone())
+                    .collect::<Vec<_>>()
+            };
+
+            // Album A to Z, then Album Z to A: Glass -> Copper -> Amber, each album forward 1..n.
+            ctl.set_track_sort(3);
+            assert_eq!(shown(), ["a0", "a1", "a2", "c1", "c2", "c3", "g1", "g2"], "{key} Album A-Z");
+            ctl.set_track_sort(3);
+            let album_za = ["g1", "g2", "c1", "c2", "c3", "a0", "a1", "a2"];
+            assert_eq!(shown(), album_za, "{key} Album Z-A must keep tracks forward");
+            assert_eq!(via_order(), album_za, "{key} order_for Album Z-A must match drawn order");
+
+            // Play from the second album's first row ("c1", row 2): queue follows drawn order.
+            ctl.play_page_track(2);
+            let (queued, current) = {
+                let pb = ctl.playback.borrow();
+                let upcoming: Vec<String> = pb.order.iter().skip(pb.cursor).map(|&i| pb.queue[i].id.clone()).collect();
+                (upcoming, pb.current().map(|song| song.id.clone()).unwrap_or_default())
+            };
+            assert_eq!(current, "c1", "{key} clicked row starts at Copper track 1");
+            assert_eq!(queued, ["c1", "c2", "c3", "a0", "a1", "a2"], "{key} queue follows drawn Album Z-A order");
+
+            // Artist A to Z, then Artist Z to A: Birch before Alder, each artist's songs forward.
+            ctl.set_track_sort(2);
+            ctl.set_track_sort(2);
+            let artist_za = ["g1", "g2", "c2", "a1", "c1", "a2", "c3", "a0"];
+            assert_eq!(shown(), artist_za, "{key} Artist Z-A must keep each artist's songs forward");
+            assert_eq!(via_order(), artist_za, "{key} order_for Artist Z-A must match drawn order");
+
+            // Guard: Date added descending still reverses ties (last one added stays on top).
+            let pair = vec![
+                Song { id: "first".into(), ..Default::default() },
+                Song { id: "second".into(), ..Default::default() },
+            ];
+            let mut by_added = TrackView { key: key.into(), sort: SORT_ADDED, descending: true, ..Default::default() };
+            by_added.arrange(&pair, &[100, 100]);
+            assert_eq!(by_added.map, [1, 0], "{key} Date added desc keeps reversal");
+        }
+
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
 }
 
