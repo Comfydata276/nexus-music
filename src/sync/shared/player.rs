@@ -680,9 +680,7 @@ impl Controller {
     }
 
     fn playable_slots<'a>(&self, offer: &'a Offer) -> Vec<Option<&'a Song>> {
-        // (As with no server, while a "Continue here" that waited for one had no answer.)
-        let there = !self.is_offline() && !self.link_no_answer();
-        offer.resolved.iter().map(|song| song.as_ref().filter(|song| there || self.plays_offline(song))).collect()
+        offer.resolved.iter().map(|song| song.as_ref().filter(|song| !self.is_offline() || self.plays_offline(song))).collect()
     }
 
     fn pickup_label(&self, offer: &Offer) -> Option<String> {
@@ -759,17 +757,35 @@ impl Controller {
             return self.pickup_queue(offer);
         }
         let as_it_is = |ctl: &Controller| (ctl.queue_number.get(), ctl.turn.get(), ctl.in_a_jam());
-        let pressed = as_it_is(self);
+        let (pressed, revision) = (as_it_is(self), self.sharing.player.revision.get());
         self.link_once_asked(move |ctl| {
-            if as_it_is(ctl) == pressed {
-                ctl.pickup_queue(offer);
+            if as_it_is(ctl) != pressed {
+                return;
             }
+            // No answer in time, and not known to be away: it may only be slow. Nothing starts.
+            if ctl.link_no_answer() && !ctl.is_offline() {
+                ctl.toast(CANT_PLAY_HERE_NOW);
+                return ctl.offer_again(offer, revision);
+            }
+            ctl.pickup_queue(offer);
         });
+    }
+
+    /// The offer and its row as they were before the press, unless there is another by now, the
+    /// other devices' queue has moved on from `revision`, or a press here has dismissed it.
+    fn offer_again(&self, offer: Offer, revision: u64) {
+        let player = &self.sharing.player;
+        if player.offer.borrow().is_some() || player.revision.get() != revision || player.dismissed.get() >= offer.revision {
+            return;
+        }
+        let Some(title) = self.pickup_label(&offer) else { return };
+        *player.offer.borrow_mut() = Some(offer);
+        self.ui.global::<crate::ui::Player>().set_elsewhere(title.into());
     }
 
     fn pickup_queue(self: &Rc<Self>, offer: Offer) {
         let Some(pickup) = queue::pickup(&offer.queue, &self.playable_slots(&offer)) else {
-            self.toast("Those songs can't play here right now.");
+            self.toast(CANT_PLAY_HERE_NOW);
             return;
         };
         let player = &self.sharing.player;
@@ -784,6 +800,8 @@ impl Controller {
         self.toggle_play();
     }
 }
+
+const CANT_PLAY_HERE_NOW: &str = "Those songs can't play here right now.";
 
 /// What a save says of sound (LEFT-PLACE). A place goes only with sound: core refuses, as
 /// malformed, a capture that is not sounding and names a place, so a save made while paused
