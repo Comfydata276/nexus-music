@@ -207,7 +207,7 @@ fn a_run_whose_line_is_there_is_not_taken_to_another() {
 }
 
 #[test]
-fn the_same_device_comes_back_inside_ten_seconds_and_not_after() {
+fn the_same_device_comes_back_inside_seventy_seconds_and_not_after() {
     let mut rig = Rig::new();
     let mut guest = rig.join("Sam");
     rig.found(&mut guest, &[1]);
@@ -459,7 +459,7 @@ fn twelve_hours_is_the_end_however_lively() {
 }
 
 #[test]
-fn a_host_not_heard_from_freezes_at_twenty_seconds_and_ends_at_thirty() {
+fn a_host_not_heard_from_freezes_at_twenty_seconds_and_ends_at_eighty() {
     let mut rig = Rig::new();
     let guest = rig.join("Sam");
     rig.seen.clear();
