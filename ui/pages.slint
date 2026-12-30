@@ -604,7 +604,8 @@ component OfferRow inherits Rectangle {
 
     height: 56px;
     border-radius: 6px;
-    background: touch.has-hover || add.has-hover || root.offer.marked ? Theme.hover : transparent;
+    background: touch.has-hover || (add.visible && add.has-hover) || root.offer.marked ? Theme.hover : transparent;
+    opacity: root.offer.unavailable ? 0.4 : 1;
     animate background { duration: 120ms; }
 
     accessible-role: list-item;
@@ -720,7 +721,8 @@ component OfferRow inherits Rectangle {
             add := IconButton {
                 width: 36px;
                 height: 36px;
-                visible: root.own || (root.offer.mark != Offered.asking && root.offer.mark != Offered.cannot-ask);
+                visible: (root.own && !App.offline) || (!root.own && root.offer.mark != Offered.asking && root.offer.mark != Offered.cannot-ask);
+                enabled: self.visible;
                 icon: root.settled ? Icons.check : Icons.plus;
                 icon-size: 20px;
                 tint: root.settled ? Theme.accent-bright : Theme.muted;

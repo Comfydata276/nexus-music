@@ -2683,7 +2683,14 @@ impl Controller {
 
     /// Plays a song that's suggested for the playlist on screen, by itself.
     fn play_suggestion(self: &Rc<Self>, song: &str) {
-        let Some(found) = crate::search::current().and_then(|index| index.song(song).cloned()) else { return };
+        let found = crate::search::current()
+            .and_then(|index| index.song(song).cloned())
+            .or_else(|| {
+                let downloads = self.downloads.borrow();
+                let id = downloads.plays_for(song, self.is_offline())?;
+                downloads.entry(id).map(|entry| entry.song.clone())
+            });
+        let Some(found) = found else { return };
         let title = found.title.clone();
         self.play_songs(vec![found], 0, &title, Asked::Song);
     }
@@ -2691,6 +2698,9 @@ impl Controller {
     /// Adds a suggested song to the playlist on screen. The row is ticked at once; the
     /// page then reloads with the song in the list and a fresh suggestion in its place.
     fn add_suggestion(self: &Rc<Self>, index: usize) {
+        if self.refuse_playlist_edit_offline() {
+            return;
+        }
         let (playlist, song) = {
             let mut page = self.page.borrow_mut();
             let Some(playlist) = page.playlist.as_ref().map(|playlist| playlist.id.clone()) else { return };
@@ -4547,7 +4557,7 @@ impl Controller {
                         cover: offer.cover.as_str().into(),
                         duration: if offer.seconds > 0 { clock(offer.seconds).into() } else { "".into() },
                         requested: offer.requested,
-                        unavailable: false,
+                        unavailable: self.offer_unavailable(offer),
                         song: offer.song.as_str().into(),
                         mark: crate::pages::beyond::button(offer.mark),
                         number: offer.number.as_str().into(),
@@ -4761,6 +4771,20 @@ impl Controller {
         self.top_up_page();
     }
 
+    /// Whether a playlist Recommended offer row cannot be played right now (same rule as song
+    /// lists: offline or server unreachable and not downloaded or cached on this PC).
+    pub(crate) fn offer_unavailable(&self, offer: &pages::OfferData) -> bool {
+        if offer.song.is_empty() || !self.is_offline() {
+            return false;
+        }
+        if self.downloads.borrow().plays_for(&offer.song, true).is_some() {
+            return false;
+        }
+        crate::search::current()
+            .and_then(|index| index.song(&offer.song).cloned())
+            .is_none_or(|song| !self.plays_offline(&song))
+    }
+
     /// Each row on screen dimmed or not as it can be played now, drawn again only where that
     /// changes: the rows, the selection and the view stay.
     pub fn redraw_unavailable(&self) {
@@ -4772,6 +4796,16 @@ impl Controller {
             let unavailable = not_here(&page, song) || offline && !self.plays_offline(song);
             if std::mem::replace(&mut track.unavailable, unavailable) != unavailable {
                 self.tracks_model.set_row_data(row, track);
+            }
+        }
+        if !page.offers.is_empty() {
+            let offers = self.ui.global::<ui::View>().get_offers();
+            for (row, offer_data) in page.offers.iter().enumerate() {
+                let Some(mut offer) = offers.row_data(row) else { continue };
+                let unavailable = self.offer_unavailable(offer_data);
+                if std::mem::replace(&mut offer.unavailable, unavailable) != unavailable {
+                    offers.set_row_data(row, offer);
+                }
             }
         }
     }

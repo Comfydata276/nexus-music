@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
-use slint::ComponentHandle;
+use slint::{ComponentHandle, Model};
 
 use nexus_core::whole::Asked as Taken;
 use nexus_core::moving::{self, Asked, Decision, Found, GivingUp, Look, Moving, Record, Setting, Side, Standing, Why};
@@ -2321,6 +2321,22 @@ impl Controller {
             let unavailable = offline && downloads.plays_for(&track.id, true).is_none() && !kept(&track.id);
             std::mem::replace(&mut track.unavailable, unavailable) != unavailable
         });
+        drop(downloads);
+        let page = self.page.borrow();
+        if !page.offers.is_empty() {
+            let offers = self.ui.global::<ui::View>().get_offers();
+            for (row, offer_data) in page.offers.iter().enumerate() {
+                if !offer_data.song.is_empty()
+                    && crate::ids::same(&offer_data.song, id)
+                    && let Some(mut offer) = offers.row_data(row)
+                {
+                    let unavailable = self.offer_unavailable(offer_data);
+                    if std::mem::replace(&mut offer.unavailable, unavailable) != unavailable {
+                        offers.set_row_data(row, offer);
+                    }
+                }
+            }
+        }
     }
 
     /// Runs a few times a second while songs are downloading: moves the progress bars along.
