@@ -2629,3 +2629,19 @@ fn only_pages_that_hold_something_of_requests_go_with_a_wipe() {
     }
     let _ = std::fs::remove_dir_all(&folder);
 }
+
+/// BA1. Nor is the page read ahead kept in memory: opened after the wipe, the artist's page is the
+/// one of whoever Requests is there for now.
+#[test]
+fn an_artist_page_read_ahead_before_a_wipe_is_not_shown_after_it() {
+    let (rig, gate) = late_pages("late-page-memory");
+    let route = Route::Artist("acacia".into());
+    rig.ctl.prefetch(route.clone());
+    gate.wait_entered(1);
+    rig.another_account_settles();
+    gate.release();
+    rig.drain();
+    rig.ctl.navigate(route);
+    rig.drain();
+    assert_eq!(rig.ctl.page.borrow().beyond.as_ref().map(|found| found.connection), Some(9), "shown from before the wipe");
+}
