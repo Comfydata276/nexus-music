@@ -1952,8 +1952,8 @@ impl Controller {
     }
 
     /// With no server a song to come that isn't here can't play: that is said, and what plays
-    /// goes on, as when it is pressed in a list. Asked for the person's own press, and for a
-    /// guest's in a Jam.
+    /// goes on, as when it is pressed in a list. Asked for the person's own press, here and on
+    /// another of their devices, and for a guest's in a Jam.
     pub(crate) fn upcoming_refused_offline(&self, offset: usize) -> bool {
         let chosen = {
             let pb = self.playback.borrow();
