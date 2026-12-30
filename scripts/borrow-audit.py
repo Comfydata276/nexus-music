@@ -63,18 +63,21 @@ import sys
 import tempfile
 
 RECEIVER = r'\b(?:self|ctl|this|controller)'
-ACCESS = re.compile(RECEIVER + r'\.(\w+)(?:\.\w+)*?\.(borrow_mut|borrow|replace|take)\(')
+ACCESS = re.compile(RECEIVER + r'\.(\w+(?:\.\w+)*?)\.(borrow_mut|borrow|replace|take)\(')
 CALL = re.compile(RECEIVER + r'\.(\w+)\(')
 HEAD = re.compile(r'\b(match|if let|while let|for)\b')
-BOUND = re.compile(r'^(\s*)let (?:mut )?(\w+)(?:: [^=]+)? = (?:&mut \*|&\*|&)?' + RECEIVER[2:] + r'\.(\w+)[\w.]*?\.(borrow|borrow_mut)\(\);\s*(?://.*)?$')
-TEMPORARY = re.compile(RECEIVER + r'\.(\w+)(?:\.\w+)*?\.(borrow_mut|borrow)\(\)')
-LATER = re.compile(r'(?:\bpost|\.start|\bspawn|\.spawn|\.request|\.on_\w+|invoke_from_event_loop|single_shot)\(')
+BOUND = re.compile(r'^(\s*)let (?:mut )?(\w+)(?:: [^=]+)? = (?:&mut \*|&\*|&)?' + RECEIVER[2:] + r'\.(\w+(?:\.\w+)*?)\.(borrow|borrow_mut)\(\);\s*(?://.*)?$')
+TEMPORARY = re.compile(RECEIVER + r'\.(\w+(?:\.\w+)*?)\.(borrow_mut|borrow)\(\)')
+LATER = re.compile(r'(?:\bpost|\.start|\bspawn|\.spawn|\.request|\.on_\w+|invoke_from_event_loop|single_shot|\.confirm_action)\(')
 MOST_LINES = 12
 RAW_STR = re.compile(r'[bc]?r(#*)"')
 VIS = r'(?:pub(?:\([^)]*\))?\s+)?'
 BLOCK_ITEM = re.compile(VIS + r'(?:(?:default|const|async|unsafe|extern(?:\s+"[^"]*")?)\s+)*(?:fn|mod|impl|struct|enum|trait|union|if|for|while|loop|match)\b')
 SEMI_ITEM = re.compile(VIS + r'(?:let|use|const|static|type)\b')
 ELSE_KW = re.compile(r'else\b')
+IN_KW = re.compile(r'in\b')
+MOD_DECL = re.compile(r'^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;')
+MOD_INLINE = re.compile(r'^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*\{')
 
 
 def _skip_ws_and_comments(text, pos):
@@ -297,11 +300,13 @@ def strip_cfg_test(lines):
 
     masked = list(lines)
     skipped = 0
+    spans = []
     reason = None
     i = 0
     while i < total:
         if lines[i].strip().startswith('#[cfg(test)]'):
             stop, err = find_item_end(i)
+            spans.append((i, stop))
             if err:
                 reason = err
                 for k in range(i, stop + 1):
@@ -319,7 +324,136 @@ def strip_cfg_test(lines):
         reason = f'read only {len(masked)} of {total} lines'
     if reason is None and skipped and _brace_balance(masked) != _brace_balance(lines):
         reason = 'brace balance changed after skipping `#[cfg(test)]` items'
-    return masked, total - skipped, reason
+    return masked, total - skipped, reason, spans
+
+
+def _module_dir(rel):
+    """Directory where child modules declared with `mod x;` in `rel` live."""
+    base = os.path.basename(rel)
+    if base in ('main.rs', 'lib.rs', 'mod.rs'):
+        return os.path.dirname(rel)
+    return rel[:-3]
+
+
+def _skipped_mod_refs(lines_chunk):
+    """External `mod x;` declarations inside a skipped `#[cfg(test)]` span, tracking inline `mod` nesting."""
+    refs = []
+    mod_stack = []
+    depth = 0
+    for idx, line in enumerate(lines_chunk):
+        decl = MOD_DECL.match(line)
+        if decl:
+            refs.append((idx, [name for name, _ in mod_stack] + [decl.group(1)]))
+        inline = MOD_INLINE.match(line)
+        if inline:
+            mod_stack.append((inline.group(1), depth))
+        depth += _brace_balance([line])
+        while mod_stack and depth <= mod_stack[-1][1]:
+            mod_stack.pop()
+    return refs
+
+
+def _head_and_body(lines, start_line, start_col, kind):
+    """Return `(head, body)` for a `match`, `if let`, `while let` or `for` starting at `(start_line, start_col)`.
+
+    The head ends at this statement's own opening `{` (after `=` for `if let`/`while let`,
+    after `in` for `for`), and the body runs from that `{` to its matching `}`.
+    """
+    if '//' in lines[start_line][:start_col]:
+        return None
+    if kind == 'for' and re.match(r'^\s*(?:unsafe\s+)?impl\b', lines[start_line]):
+        return None
+    window_lines = [lines[start_line][start_col:]] + lines[start_line + 1:min(len(lines), start_line + 9)]
+    window = '\n'.join(window_lines)
+    end = len(window)
+    pos = len(kind)
+    paren = 0
+    brace = 0
+    ready = (kind == 'match')
+    body_offset = None
+    while pos < end:
+        ch = window[pos]
+        if ch in ' \t\r\n':
+            pos += 1
+            continue
+        if ch == '/' and (window.startswith('//', pos) or window.startswith('/*', pos)):
+            pos = _skip_ws_and_comments(window, pos)
+            continue
+        if ch in '"\'rbc':
+            after = _skip_string_or_char(window, pos)
+            if after != pos:
+                pos = after
+                continue
+        if ch in '([':
+            paren += 1
+            pos += 1
+            continue
+        if ch in ')]':
+            if paren > 0:
+                paren -= 1
+            pos += 1
+            continue
+        if not ready and paren == 0:
+            if kind in ('if let', 'while let') and brace == 0 and ch == '=':
+                prev = window[pos - 1] if pos > 0 else ''
+                nxt = window[pos + 1] if pos + 1 < end else ''
+                if prev not in '=!<>' and nxt not in '=>':
+                    ready = True
+                    pos += 1
+                    continue
+            elif kind == 'for' and brace == 0 and ch == 'i' and IN_KW.match(window, pos):
+                prev = window[pos - 1] if pos > 0 else ' '
+                if not (prev.isalnum() or prev == '_'):
+                    ready = True
+                    pos += 2
+                    continue
+        if ch == '{':
+            if ready and paren == 0 and brace == 0:
+                body_offset = pos
+                break
+            brace += 1
+            pos += 1
+            continue
+        if ch == '}':
+            if brace > 0:
+                brace -= 1
+                pos += 1
+                continue
+            return None
+        if ch == ';' and paren == 0 and brace == 0:
+            return None
+        pos += 1
+
+    if body_offset is None:
+        return None
+
+    head = window[:body_offset]
+    # Locate `(body_line, body_col)` in `lines` and extract the matched `{ ... }` body.
+    prefix = window[:body_offset]
+    rel_line = prefix.count('\n')
+    body_line = start_line + rel_line
+    body_col = (start_col + body_offset) if rel_line == 0 else (body_offset - prefix.rfind('\n') - 1)
+    tail_lines = [lines[body_line][body_col:]] + lines[body_line + 1:]
+    tail = '\n'.join(tail_lines)
+    p, tail_end, depth = 0, len(tail), 0
+    while p < tail_end:
+        ch = tail[p]
+        if ch == '/' and (tail.startswith('//', p) or tail.startswith('/*', p)):
+            p = _skip_ws_and_comments(tail, p)
+            continue
+        if ch in '"\'rbc':
+            after = _skip_string_or_char(tail, p)
+            if after != p:
+                p = after
+                continue
+        if ch == '{':
+            depth += 1
+        elif ch == '}':
+            depth -= 1
+            if depth == 0:
+                return head, tail[:p + 1]
+        p += 1
+    return head, tail
 
 
 def now_only(text):
@@ -353,18 +487,46 @@ def block(lines, first):
 
 class Source:
     def __init__(self, root):
-        self.files = {}
-        self.counts = {}
-        self.cut_short = []
+        raw_files = {}
+        stripped = {}
         for path in sorted(glob.glob(os.path.join(root, 'src', '**', '*.rs'), recursive=True)):
             rel = os.path.relpath(path, root).replace(os.sep, '/')
             lines = open(path, encoding='utf-8').read().split('\n')
+            raw_files[rel] = lines
             # (Tests are not the app: skip only each item guarded by #[cfg(test)].)
-            masked, read_lines, reason = strip_cfg_test(lines)
+            stripped[rel] = strip_cfg_test(lines)
+
+        test_files = set()
+        missing_mods = []
+        for rel, (_, _, _, spans) in stripped.items():
+            base = _module_dir(rel)
+            lines = raw_files[rel]
+            for start, stop in spans:
+                for off, parts in _skipped_mod_refs(lines[start:stop + 1]):
+                    prefix = '/'.join(p for p in [base, *parts] if p)
+                    rs = prefix + '.rs'
+                    mod_rs = prefix + '/mod.rs'
+                    sub = prefix + '/'
+                    matched = [f for f in raw_files if f == rs or f == mod_rs or f.startswith(sub)]
+                    if not matched:
+                        missing_mods.append((rel, f'missing test module `{"/".join(parts)}` at line {start + off + 1} (expected {rs} or {mod_rs})'))
+                    else:
+                        test_files.update(matched)
+
+        self.files = {}
+        self.counts = {}
+        self.test_counts = {}
+        self.cut_short = list(missing_mods)
+        for rel, lines in raw_files.items():
+            if rel in test_files:
+                self.test_counts[rel] = len(lines)
+                continue
+            masked, read_lines, reason, _ = stripped[rel]
             self.files[rel] = masked
             self.counts[rel] = (read_lines, len(lines))
             if reason is not None:
                 self.cut_short.append((rel, reason))
+
         self.bodies = {}
         for lines in self.files.values():
             for n, line in enumerate(lines):
@@ -408,20 +570,21 @@ class Source:
                 where = f'{path}:{n + 1}'
                 holding = lambda how: 'writing' if how == 'borrow_mut' else 'reading'
                 # A: in the head of a match, if let, while let or for.
+                handled_head = False
                 for head_at in HEAD.finditer(line):
-                    last, head = n, line[head_at.start():]
-                    while not head.rstrip().endswith('{') and last + 1 < len(lines) and last - n < 8:
-                        last += 1
-                        head += ' ' + lines[last].strip()
-                    if head_at.group(1) == 'for' and ' in ' not in head:
+                    split = _head_and_body(lines, n, head_at.start(), head_at.group(1))
+                    if split is None:
                         continue
+                    head, body = split
                     held = TEMPORARY.findall(head)
                     if held:
-                        body = '\n'.join(block(lines, last))
                         for cell, how in held:
                             for conflict in self.conflicts(cell, how, body):
                                 found.append(f'{where}: `{cell}` is held for {holding(how)} by the head of this `{head_at.group(1)}`, to its end: {conflict}')
+                        handled_head = True
                         break
+                if handled_head:
+                    continue
                 # B: bound by let.
                 bound = BOUND.match(line)
                 if bound:
@@ -698,8 +861,12 @@ impl Controller {
     }
 
     fn reveal(&self, _: u32) {}
-    fn redraw(&self) { self.query.borrow_mut().clear(); }
-    fn do_samples(&self) { self.sampling.engine.borrow_mut().take(); }
+    fn redraw(&self) {
+        self.query.borrow_mut().clear();
+    }
+    fn do_samples(&self) {
+        self.sampling.engine.borrow_mut().take();
+    }
 }
 '''
 
@@ -917,7 +1084,12 @@ if __name__ == '__main__':
         total_read += read_lines
         total_lines += lines_in_file
         print(f'{path}: {read_lines}/{lines_in_file} lines read')
-    print(f'borrow-audit: read {total_read}/{total_lines} lines across {len(source.counts)} files')
+    print(f'borrow-audit: read {total_read}/{total_lines} app lines across {len(source.counts)} files')
+    test_lines = 0
+    for path, lines_in_file in source.test_counts.items():
+        test_lines += lines_in_file
+        print(f'{path}: skipped test file ({lines_in_file} lines)')
+    print(f'borrow-audit: skipped {len(source.test_counts)} test files ({test_lines} lines)')
     if source.cut_short:
         for path, reason in source.cut_short:
             print(f'{path}: cut short ({reason})')
