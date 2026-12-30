@@ -8,7 +8,8 @@ use std::rc::Rc;
 use slint::ComponentHandle;
 use slint::platform::{Key, PointerEventButton, WindowEvent};
 use slint::private_unstable_api::re_exports::{
-    AccessibleStringProperty, ItemRc, LogicalRect, WindowInner,
+    AccessibleStringProperty, ComplexText, Item, ItemRc, LogicalRect, Orientation, SimpleText,
+    WindowInner,
 };
 
 use super::tests::Shown;
@@ -315,4 +316,269 @@ fn mini_player_ignores_repeated_shortcut_keys_and_keeps_fresh_presses() {
     assert_eq!((toggles.get(), nexts.get(), prevs.get()), (2, 2, 2));
 
     let _ = mini.hide();
+}
+
+fn mini_text_of(item: &ItemRc) -> Option<String> {
+    item.downcast::<ComplexText>()
+        .map(|text| text.as_pin_ref().text().to_string())
+        .or_else(|| item.downcast::<SimpleText>().map(|text| text.as_pin_ref().text().to_string()))
+}
+
+fn mini_in_window(item: &ItemRc) -> LogicalRect {
+    let rect = item.geometry();
+    LogicalRect::new(item.map_to_window(rect.origin), rect.size)
+}
+
+fn find_mini_text(item: &ItemRc, words: &str, out: &mut Vec<ItemRc>) {
+    if !item.is_visible() {
+        return;
+    }
+    if mini_text_of(item).as_deref() == Some(words) {
+        out.push(item.clone());
+    }
+    let mut child = item.first_child();
+    while let Some(at) = child {
+        find_mini_text(&at, words, out);
+        child = at.next_sibling();
+    }
+}
+
+fn mini_text_items(mini: &ui::MiniPlayer, words: &str) -> Vec<ItemRc> {
+    let root = WindowInner::from_pub(mini.window()).window_item_rc().unwrap();
+    let mut found = Vec::new();
+    find_mini_text(&root, words, &mut found);
+    found
+}
+
+fn mini_label_rect(mini: &ui::MiniPlayer, label: &str) -> LogicalRect {
+    let root = WindowInner::from_pub(mini.window()).window_item_rc().unwrap();
+    find_bar_rect(&root, label, -1.0).unwrap_or_else(|| panic!("mini button {label:?} missing"))
+}
+
+fn assert_mini_text_unclipped(mini: &ui::MiniPlayer, item: &ItemRc, at: &str) {
+    let rect = item.geometry();
+    let adapter = WindowInner::from_pub(mini.window()).window_adapter();
+    let (wide, tall) = if let Some(text) = item.downcast::<ComplexText>() {
+        let text = text.as_pin_ref();
+        (
+            text.layout_info(Orientation::Horizontal, rect.size.height, &adapter, item),
+            text.layout_info(Orientation::Vertical, rect.size.width, &adapter, item),
+        )
+    } else if let Some(text) = item.downcast::<SimpleText>() {
+        let text = text.as_pin_ref();
+        (
+            text.layout_info(Orientation::Horizontal, rect.size.height, &adapter, item),
+            text.layout_info(Orientation::Vertical, rect.size.width, &adapter, item),
+        )
+    } else {
+        panic!("{at}: expected text item");
+    };
+    assert!(
+        wide.preferred <= rect.size.width + 0.5,
+        "{at}: line width {} cannot fit preferred width {} without clipping",
+        rect.size.width,
+        wide.preferred,
+    );
+    assert!(
+        rect.size.height + 0.5 >= tall.preferred.max(tall.min),
+        "{at}: line height {} cannot fit preferred height {} without clipping",
+        rect.size.height,
+        tall.preferred.max(tall.min),
+    );
+}
+
+fn assert_same_rect(a: LogicalRect, b: LogicalRect, what: &str) {
+    assert!(
+        (a.origin.x - b.origin.x).abs() <= 0.5
+            && (a.origin.y - b.origin.y).abs() <= 0.5
+            && (a.size.width - b.size.width).abs() <= 0.5
+            && (a.size.height - b.size.height).abs() <= 0.5,
+        "{what} jumped from {a:?} to {b:?}",
+    );
+}
+
+/// WIN-MINI-WORDS (Option A): while the big window shows the offline or server-away playback
+/// toast, the mini player's existing `mini-line` (artist line) shows the short approved status
+/// without clipping or layout jump at both 380x124 and 320x124, reverts to the artist when the
+/// toast hides, and yields to existing `mini-line` uses and link `press-notice`.
+#[test]
+fn mini_player_shows_short_playback_notice_on_artist_line_without_clipping_or_jump() {
+    const OFFLINE_BIG: &str = "That isn't downloaded, so it can't play while you're offline";
+    const OFFLINE_MINI: &str = "Not downloaded (offline)";
+    const WAIT_BIG: &str = "Lost the connection to the server. The music will carry on when it's back.";
+    const WAIT_MINI: &str = "Waiting for server\u{2026}";
+
+    let _loop = crate::controller::test_loop::take();
+    let song = |id: &str, title: &str| crate::subsonic::Song {
+        id: id.into(),
+        title: title.into(),
+        artist: "Slow Signal".into(),
+        duration: 200,
+        ..Default::default()
+    };
+
+    for (width, height) in [(380.0_f32, 124.0_f32), (320.0, 124.0)] {
+        let size = format!("{}x{}", width as u32, height as u32);
+        let shown = Shown::new(&format!("mini-words-{}", width as u32), 1143.0, 746.0);
+        let ctl = &shown.ctl;
+        ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:9", "walker", "made-up"));
+        ctl.settings.borrow_mut().cache_limit_mb = 0;
+        let here = song("here1", "Hour One");
+        let away = song("away", "Hour Two");
+        ctl.downloads.borrow_mut().add(crate::downloads::Entry {
+            song: here.clone(),
+            file: "here1.flac".into(),
+            bytes: 5,
+            at: 1,
+        });
+
+        let mini = ui::MiniPlayer::new().unwrap();
+        mini.window().set_size(slint::LogicalSize::new(width, height));
+        mini.show().unwrap();
+        *ctl.mini.borrow_mut() = Some(mini);
+
+        ctl.play_songs(vec![here.clone(), away.clone()], 0, "", crate::jam_guest::aims::Asked::List);
+        ctl.sync_mini();
+        {
+            let mini = ctl.mini.borrow();
+            settle_mini(mini.as_ref().unwrap());
+        }
+
+        // Baseline geometry at this width with the artist shown on `mini-line`.
+        let (title_rect, line_rect, prev_rect, play_rect, next_rect, expand_rect) = {
+            let mini = ctl.mini.borrow();
+            let mini = mini.as_ref().unwrap();
+            let title = mini_text_items(mini, "Hour One");
+            let artist = mini_text_items(mini, "Slow Signal");
+            assert_eq!(title.len(), 1, "{size}: title visible");
+            assert_eq!(artist.len(), 1, "{size}: artist visible");
+            (
+                mini_in_window(&title[0]),
+                mini_in_window(&artist[0]),
+                mini_label_rect(mini, "Previous"),
+                mini_label_rect(mini, "Pause"),
+                mini_label_rect(mini, "Next"),
+                mini_label_rect(mini, "Back to the full window"),
+            )
+        };
+
+        // 1. Offline mode, nothing playable left: big window keeps its sentence, mini-line shows
+        //    "Not downloaded (offline)" with no clipping and 0 px layout jump, then reverts.
+        ctl.settings.borrow_mut().offline = true;
+        ctl.sync_offline();
+        ctl.next_track_here();
+        assert_eq!(ctl.ui.global::<ui::Toast>().get_text().as_str(), OFFLINE_BIG);
+        {
+            let mini = ctl.mini.borrow();
+            let mini = mini.as_ref().unwrap();
+            settle_mini(mini);
+            let notice = mini_text_items(mini, OFFLINE_MINI);
+            assert_eq!(notice.len(), 1, "{size}: mini-line must show {OFFLINE_MINI:?}");
+            assert!(mini_text_items(mini, "Slow Signal").is_empty(), "{size}: artist replaced while notice active");
+            assert_mini_text_unclipped(mini, &notice[0], &format!("{size} offline notice"));
+            assert_same_rect(title_rect, mini_in_window(&mini_text_items(mini, "Hour One")[0]), &format!("{size} title"));
+            assert_same_rect(line_rect, mini_in_window(&notice[0]), &format!("{size} mini-line"));
+            assert_same_rect(prev_rect, mini_label_rect(mini, "Previous"), &format!("{size} Previous"));
+            assert_same_rect(play_rect, mini_label_rect(mini, "Play"), &format!("{size} Play"));
+            assert_same_rect(next_rect, mini_label_rect(mini, "Next"), &format!("{size} Next"));
+            assert_same_rect(expand_rect, mini_label_rect(mini, "Back to the full window"), &format!("{size} Expand"));
+        }
+
+        // Toast ends: mini-line reverts to the artist with no jump.
+        ctl.ui.global::<ui::Toast>().set_visible(false);
+        ctl.sync_mini_link();
+        {
+            let mini = ctl.mini.borrow();
+            let mini = mini.as_ref().unwrap();
+            settle_mini(mini);
+            assert!(mini_text_items(mini, OFFLINE_MINI).is_empty(), "{size}: offline notice must clear");
+            let artist = mini_text_items(mini, "Slow Signal");
+            assert_eq!(artist.len(), 1, "{size}: artist must return after toast ends");
+            assert_same_rect(line_rect, mini_in_window(&artist[0]), &format!("{size} mini-line after revert"));
+        }
+
+        // 2. Server unreachable, nothing playable left: big window keeps its sentence, mini-line
+        //    shows "Waiting for server…" with no clipping and 0 px layout jump, then reverts.
+        ctl.settings.borrow_mut().offline = false;
+        ctl.unreachable.set(false);
+        ctl.reconnect_timer.stop();
+        ctl.play_songs(vec![here.clone(), away.clone()], 0, "", crate::jam_guest::aims::Asked::List);
+        ctl.sync_mini();
+        ctl.set_unreachable(true);
+        ctl.next_track_here();
+        assert_eq!(ctl.ui.global::<ui::Toast>().get_text().as_str(), WAIT_BIG);
+        {
+            let mini = ctl.mini.borrow();
+            let mini = mini.as_ref().unwrap();
+            settle_mini(mini);
+            let notice = mini_text_items(mini, WAIT_MINI);
+            assert_eq!(notice.len(), 1, "{size}: mini-line must show {WAIT_MINI:?}");
+            assert!(mini_text_items(mini, "Slow Signal").is_empty(), "{size}: artist replaced while waiting notice active");
+            assert_mini_text_unclipped(mini, &notice[0], &format!("{size} waiting notice"));
+            assert_same_rect(line_rect, mini_in_window(&notice[0]), &format!("{size} mini-line waiting"));
+            assert_same_rect(prev_rect, mini_label_rect(mini, "Previous"), &format!("{size} Previous waiting"));
+            assert_same_rect(play_rect, mini_label_rect(mini, "Pause"), &format!("{size} Pause waiting"));
+            assert_same_rect(next_rect, mini_label_rect(mini, "Next"), &format!("{size} Next waiting"));
+            assert_same_rect(expand_rect, mini_label_rect(mini, "Back to the full window"), &format!("{size} Expand waiting"));
+        }
+
+        ctl.ui.global::<ui::Toast>().set_visible(false);
+        ctl.sync_mini_link();
+        {
+            let mini = ctl.mini.borrow();
+            let mini = mini.as_ref().unwrap();
+            settle_mini(mini);
+            assert!(mini_text_items(mini, WAIT_MINI).is_empty(), "{size}: waiting notice must clear");
+            assert_eq!(mini_text_items(mini, "Slow Signal").len(), 1, "{size}: artist must return");
+        }
+
+        // 3. Precedence: existing `mini-line` uses (`held-reason`, `transport-waiting`,
+        //    `device-line`) win over playback-notice, and a link `press-notice` stays untouched
+        //    while clearing playback-notice.
+        ctl.unreachable.set(false);
+        ctl.reconnect_timer.stop();
+        ctl.play_songs(vec![here.clone(), away.clone()], 0, "", crate::jam_guest::aims::Asked::List);
+        ctl.sync_mini();
+        ctl.settings.borrow_mut().offline = true;
+        ctl.sync_offline();
+        ctl.next_track_here();
+        {
+            let mini = ctl.mini.borrow();
+            let mini = mini.as_ref().unwrap();
+            settle_mini(mini);
+            assert_eq!(mini_text_items(mini, OFFLINE_MINI).len(), 1);
+
+            mini.set_held_reason("Held by phone".into());
+            settle_mini(mini);
+            assert_eq!(mini_text_items(mini, "Held by phone").len(), 1, "{size}: held-reason must win");
+            assert!(mini_text_items(mini, OFFLINE_MINI).is_empty());
+            mini.set_held_reason("".into());
+
+            mini.set_transport_waiting("Starting\u{2026}".into());
+            settle_mini(mini);
+            assert_eq!(mini_text_items(mini, "Starting\u{2026}").len(), 1, "{size}: transport-waiting must win");
+            assert!(mini_text_items(mini, OFFLINE_MINI).is_empty());
+            mini.set_transport_waiting("".into());
+
+            mini.set_device_line("Phone \u{00b7} Playing".into());
+            settle_mini(mini);
+            assert!(mini_text_items(mini, OFFLINE_MINI).is_empty(), "{size}: device-line must win");
+            mini.set_device_line("".into());
+        }
+
+        ctl.toast_link_outcome("Playing on Pocket.", false);
+        {
+            let mini = ctl.mini.borrow();
+            let mini = mini.as_ref().unwrap();
+            settle_mini(mini);
+            assert_eq!(mini_text_items(mini, "Playing on Pocket.").len(), 1, "{size}: link press-notice stays untouched");
+            assert!(mini_text_items(mini, OFFLINE_MINI).is_empty(), "{size}: link outcome clears playback notice");
+            assert_eq!(mini_text_items(mini, "Slow Signal").len(), 1, "{size}: artist back under link press-notice");
+            let _ = mini.hide();
+        }
+
+        ctl.unreachable.set(false);
+        ctl.reconnect_timer.stop();
+        *ctl.mini.borrow_mut() = None;
+    }
 }
