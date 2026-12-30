@@ -5556,6 +5556,92 @@ mod tests {
         }
     }
 
+    /// The queue of the two tests below: on a downloaded song at 41 s, playing or paused, with two
+    /// to come that are not on this PC.
+    fn on_a_downloaded_song(ctl: &Rc<Controller>, playing: bool) {
+        let songs = ["here", "away", "later"].map(|id| Song { id: id.into(), title: format!("Copy {id}"), ..Default::default() });
+        ctl.downloads.borrow_mut().add(crate::downloads::Entry { song: songs[0].clone(), file: "here.flac".into(), bytes: 5, at: 1 });
+        ctl.replace_queue_at(songs.to_vec(), 0, 41.0, 0, "");
+        if playing {
+            ctl.set_playing_here(true);
+        }
+    }
+
+    /// WIN-LINK-JUMP-OFFLINE: with the music server away (linking stays up), a row of this PC's
+    /// queue is pressed on another of the person's devices, and its song isn't on this PC. It does
+    /// what the press here does: this PC says so, a song that plays goes on, a paused one stays
+    /// paused, the row keeps its place, and nothing begins by itself once the server is back. On
+    /// b061a64a the music stopped, and that song began later.
+    #[test]
+    fn a_row_pressed_elsewhere_that_is_not_here_offline_stops_nothing() {
+        const NOT_HERE: &str = "That isn't downloaded, so it can't play while you're offline";
+        let events = crate::controller::test_loop::take();
+        let missing = Missing::new(&["here", "away", "later"], &[]);
+        for playing in [true, false] {
+            with_lookup_window(&events, &missing, |ctl, _| {
+                on_a_downloaded_song(ctl, playing);
+                let stands = || {
+                    let on = {
+                        let pb = ctl.playback.borrow();
+                        (pb.current_token, pb.turn, pb.position, pb.playing)
+                    };
+                    (queue_ids(ctl), on)
+                };
+                let pressed = |place: usize| {
+                    let id = queue_ids(ctl).0[queue_ids(ctl).1 + 1 + place].clone();
+                    Player { ctl, songs: &Songs::default(), now_ms: 0 }
+                        .carry_out(&Command::Jump { at: place as u64, id }, &Ready::Entry(place), Who::Elsewhere)
+                };
+                let toast = ctl.ui.global::<ui::Toast>();
+                ctl.set_unreachable(true);
+                let before = stands();
+                assert_eq!((before.0.1, before.1.3), (0, playing));
+                for place in [0, 1] {
+                    toast.set_text("".into());
+                    assert_eq!(pressed(place), Carried::Refused, "place {place}, playing: {playing}");
+                    assert_eq!((toast.get_text().as_str(), stands()), (NOT_HERE, before.clone()), "place {place}, playing: {playing}");
+                    assert!(!ctl.ui.global::<ui::Player>().get_reconnecting() && !ctl.waits_for_server());
+                }
+                ctl.set_unreachable(false);
+                ctl.resume_waiting();
+                assert_eq!(stands(), before, "nothing begins by itself, playing: {playing}");
+
+                // With the server there the same press goes to it; and away, to one that is here.
+                assert_eq!(pressed(0), Carried::Changed);
+                assert_eq!((stands().0.1, stands().1.3), (1, true));
+                let later = ctl.playback.borrow().queue[2].clone();
+                ctl.downloads.borrow_mut().add(crate::downloads::Entry { song: later, file: "later.flac".into(), bytes: 5, at: 1 });
+                ctl.set_unreachable(true);
+                assert_eq!(pressed(0), Carried::Changed);
+                assert_eq!((stands().0.1, stands().1.3), (2, true));
+                ctl.set_unreachable(false);
+            });
+        }
+    }
+
+    /// WIN-LINK-JUMP-OFFLINE, as the phone hears it: "cannot", for which it has its words
+    /// ("… couldn't do that."), and never "done". With the server there it is done.
+    #[test]
+    fn a_row_pressed_on_the_phone_that_is_not_here_offline_is_answered_cannot() {
+        let events = crate::controller::test_loop::take();
+        let missing = Missing::new(&["here", "away", "later"], &[]);
+        for (away, playing) in [(true, true), (true, false), (false, true), (false, false)] {
+            with_lookup_window(&events, &missing, |ctl, settled| {
+                on_a_downloaded_song(ctl, playing);
+                ctl.set_unreachable(away);
+                let answer = done_from_the_phone(ctl, "jump", Some(serde_json::json!({"at": 0, "id": "away"})), settled);
+                let how = format!("server away: {away}, playing: {playing}: {answer}");
+                if away {
+                    assert_eq!(answer["refused"], "cannot", "{how}");
+                } else {
+                    assert_eq!(answer["done"], true, "{how}");
+                }
+                assert_eq!(queue_ids(ctl).1, usize::from(!away), "{how}");
+                ctl.set_unreachable(false);
+            });
+        }
+    }
+
     /// C58c: a seek standing on the bar's clock, as the slider leaves one: asked for 177 s,
     /// drawn at 12 s.
     fn c58c_seek_asked(ctl: &Rc<Controller>) {
