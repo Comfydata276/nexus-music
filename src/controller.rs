@@ -8397,7 +8397,8 @@ mod artist_revisit {
         let default_order = ["c2", "g1", "a1", "c1", "a2", "g2", "c3", "a0"];
         let album_az = ["a0", "a1", "a2", "c1", "c2", "c3", "g1", "g2"];
         let album_za = ["g1", "g2", "c1", "c2", "c3", "a0", "a1", "a2"];
-        let artist_za = ["g1", "g2", "c2", "a1", "c1", "a2", "c3", "a0"];
+        let downloads_artist_za = ["g1", "g2", "a0", "a1", "a2", "c1", "c2", "c3"];
+        let mix_artist_za = ["g1", "g2", "c2", "a1", "c1", "a2", "c3", "a0"];
 
         let queue_ids = || -> (Vec<String>, String) {
             let pb = ctl.playback.borrow();
@@ -8501,7 +8502,9 @@ mod artist_revisit {
                 assert_eq!(shown(), default_order, "{key} third Album header click returns to default order");
             }
 
-            // Artist A to Z, then Artist Z to A: Birch before Alder, each artist's songs forward.
+            // Artist A to Z, then Artist Z to A: Birch before Alder; Downloads orders each
+            // artist's songs by album and forward track, while mixes keep their own list order.
+            let artist_za = if key == "downloads" { downloads_artist_za } else { mix_artist_za };
             ctl.set_track_sort(2);
             ctl.set_track_sort(2);
             assert_eq!(shown(), artist_za, "{key} Artist Z-A must keep each artist's songs forward");
@@ -8532,6 +8535,51 @@ mod artist_revisit {
             unsorted.arrange(&pair, &[]);
             assert_eq!(unsorted.map, [0, 1], "{key} unsorted keeps list order");
         }
+
+        // Downloads' real page order is newest first (so a downloaded album stands last track
+        // first): Artist A to Z and Artist Z to A must both put each album forward, track 1 up.
+        let newest_first = vec![
+            make("c3", "Alder", "Copper", 2, 1),
+            make("c2", "Alder", "Copper", 1, 2),
+            make("c1", "Alder", "Copper", 1, 1),
+            make("g2", "Birch", "Glass", 1, 2),
+            make("g1", "Birch", "Glass", 1, 1),
+        ];
+        ctl.nav.borrow_mut().history = vec![HistoryEntry { route: Route::Downloads, scroll: 0. }];
+        ctl.nav.borrow_mut().index = 0;
+        ctl.apply_page(
+            PageData {
+                label: "Offline".into(),
+                title: "Downloads".into(),
+                context: "Downloads".into(),
+                can_play: true,
+                show_album: true,
+                songs: newest_first,
+                ..Default::default()
+            },
+            0.,
+        );
+        let shown = || ctl.visible_songs().into_iter().map(|song| song.id).collect::<Vec<_>>();
+        let via_order = || {
+            let page = ctl.page.borrow();
+            ctl.order_for("downloads", &page.songs)
+                .into_iter()
+                .map(|i| page.songs[i].id.clone())
+                .collect::<Vec<_>>()
+        };
+        ctl.set_track_sort(0);
+        assert_eq!(shown(), ["c3", "c2", "c1", "g2", "g1"], "downloads unsorted stays newest first");
+        ctl.set_track_sort(2);
+        assert_eq!(shown(), ["c1", "c2", "c3", "g1", "g2"], "downloads Artist A-Z puts albums forward");
+        assert_eq!(via_order(), ["c1", "c2", "c3", "g1", "g2"], "downloads order_for Artist A-Z");
+        ctl.set_track_sort(2);
+        assert_eq!(shown(), ["g1", "g2", "c1", "c2", "c3"], "downloads Artist Z-A puts albums forward");
+        assert_eq!(via_order(), ["g1", "g2", "c1", "c2", "c3"], "downloads order_for Artist Z-A");
+        ctl.playback.borrow_mut().source.clear();
+        ctl.play_page(true);
+        let (queued, current) = queue_ids();
+        assert_eq!(current, "g1", "downloads newest-first Artist Z-A Play starts at Glass track 1");
+        assert_eq!(queued, ["g1", "g2", "c1", "c2", "c3"], "downloads newest-first Artist Z-A queues forward");
 
         ctl.release_test_window();
         drop(ctl);
