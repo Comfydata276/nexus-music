@@ -2517,6 +2517,23 @@ impl LivePlayer for Player<'_> {
         pb.order.len().saturating_sub(pb.cursor + 1)
     }
 
+    /// With no server, as a song pressed here (`play_songs`): one that isn't here can't play, and
+    /// nothing is touched; and of its list only what is here is taken.
+    fn takes_tapped(&mut self, ready: Ready) -> Option<Ready> {
+        let (mut songs, begin) = match ready {
+            Ready::Queue(songs, begin) if self.ctl.is_offline() => (songs, begin),
+            ready => return Some(ready),
+        };
+        let here = |id: &String| self.songs.0.get(id).is_some_and(|song| self.ctl.plays_offline(song));
+        if songs.get(begin).is_none_or(|(id, _)| !here(id)) {
+            self.ctl.not_while_offline();
+            return None;
+        }
+        let begin = songs[..begin].iter().filter(|(id, _)| here(id)).count();
+        songs.retain(|(id, _)| here(id));
+        Some(Ready::Queue(songs, begin))
+    }
+
     fn carry_out(&mut self, command: &Command, ready: &Ready, who: Who) -> Carried {
         let ctl = self.ctl;
         if matches!(command, Command::Moved) && stop_refused_for_walks() {
