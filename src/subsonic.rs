@@ -1166,6 +1166,11 @@ impl Client {
         Ok(ServerInfo { version: text("serverVersion") })
     }
 
+    /// As `ping`, waiting no longer than `limit`: only whether it answers.
+    pub fn ping_within(&self, limit: Duration) -> ApiResult<()> {
+        self.call_within::<serde_json::Value>("ping", &[], None, limit).map(drop)
+    }
+
     pub fn album_list(&self, list: &AlbumList, size: u32, offset: u32) -> ApiResult<Vec<Album>> {
         #[derive(Deserialize, Default)]
         #[serde(default)]

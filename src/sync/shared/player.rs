@@ -698,6 +698,7 @@ impl Controller {
         if player.continuing.get().is_some() {
             return;
         }
+        self.link_ask_music();
         let offered = player.offer.borrow().as_ref().map(|offer| (offer.source, offer.revision));
         if let Some((source, revision)) = offered
             && !self.link_continue_from(source, revision)
@@ -705,7 +706,7 @@ impl Controller {
             let offer = player.offer.borrow_mut().take();
             if let Some(offer) = offer {
                 self.ui.global::<crate::ui::Player>().set_elsewhere("".into());
-                self.pickup_queue(offer);
+                self.pickup_queue_once_asked(offer);
             }
         }
     }
@@ -741,9 +742,27 @@ impl Controller {
         if let Some(offer) = offer {
             self.ui.global::<crate::ui::Player>().set_elsewhere("".into());
             if saved {
-                self.pickup_queue(offer);
+                self.pickup_queue_once_asked(offer);
             }
         }
+    }
+
+    /// `pickup_queue`, once the music server has said whether it is there, where the song it
+    /// would start with needs it. What is chosen here meanwhile stands.
+    fn pickup_queue_once_asked(self: &Rc<Self>, offer: Offer) {
+        let needs_it = queue::pickup(&offer.queue, &self.playable_slots(&offer))
+            .and_then(|pickup| pickup.songs.get(pickup.index).map(|song| !self.plays_offline(song)))
+            .unwrap_or(false);
+        if !needs_it {
+            return self.pickup_queue(offer);
+        }
+        let as_it_is = |ctl: &Controller| (ctl.queue_number.get(), ctl.turn.get(), ctl.in_a_jam());
+        let pressed = as_it_is(self);
+        self.link_once_asked(move |ctl| {
+            if as_it_is(ctl) == pressed {
+                ctl.pickup_queue(offer);
+            }
+        });
     }
 
     fn pickup_queue(self: &Rc<Self>, offer: Offer) {
