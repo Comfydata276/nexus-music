@@ -58,6 +58,9 @@ impl Comparisons {
     }
 }
 
+#[cfg(test)]
+mod tests;
+
 fn say(keeper: &Keeper, account: &Account, answer: Answer) -> Result<session::Answer, Refusal> {
     result(Reply::Done { result: answer, receipt: receipt(keeper, account.state())? }, account::encode)
 }
