@@ -202,7 +202,7 @@ impl Controller {
         let shown = self.guest.shown.borrow();
         let Some(jam) = &shown.jam else { return false };
         for unset in [
-            ui::MiniPlayer::set_steering, ui::MiniPlayer::set_remote_sound, ui::MiniPlayer::set_held_reason, ui::MiniPlayer::set_host_trouble, ui::MiniPlayer::set_device_status,
+            ui::MiniPlayer::set_steering, ui::MiniPlayer::set_remote_sound, ui::MiniPlayer::set_held_reason, ui::MiniPlayer::set_host_trouble, ui::MiniPlayer::set_device_status, ui::MiniPlayer::set_playback_notice,
         ] {
             unset(mini, "".into());
         }
