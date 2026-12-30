@@ -18,6 +18,7 @@ use nexus_core::nexus::client::{HostLineEvent, LineEvent, LineId};
 use nexus_core::nexus::jam::app::{FromHost, Playing, ToHost};
 use nexus_core::nexus::jam::host::{Carry, Do, Host, Measure, Queue, Seat, ends::Event};
 use nexus_core::nexus::jam::ids::{Pixels, SongId};
+use nexus_core::nexus::jam::limits::LOOK_THROUGH;
 use nexus_core::nexus::jam::text::Query;
 use nexus_core::nexus::line::{ClientFrame, Envelope};
 
@@ -26,8 +27,6 @@ use crate::subsonic::Song;
 
 /// The line is asked for a turn at most this often while what there is to say has not gone.
 const ASK_AGAIN_MS: u64 = 100;
-/// How many of the index's answers are looked through for the ten a guest may be shown.
-const LOOK_THROUGH: usize = 60;
 
 struct Desk {
     host: Host,

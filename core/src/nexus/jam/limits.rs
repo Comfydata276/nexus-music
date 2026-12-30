@@ -88,6 +88,8 @@ pub const ALL_SEARCHES_PER_MINUTE: usize = 180;
 pub const QUERY_CHARS: usize = 64;
 pub const QUERY_BYTES: usize = 192;
 pub const FOUND_MAX: usize = 10;
+/// How many of the answers of the host's index are looked through for those.
+pub const LOOK_THROUGH: usize = 60;
 pub const FOUND_BYTES: usize = 8 * 1024;
 pub const SEARCH_WITHIN_MS: Time = 2_000;
 pub const SETS_KEPT: usize = 2;

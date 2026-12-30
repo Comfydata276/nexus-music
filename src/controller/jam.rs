@@ -8,10 +8,10 @@ mod past;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use nexus_core::nexus::jam::app::{Ending, Repeat, Why, WhyNot};
+use nexus_core::nexus::jam::app::{Ending, Why, WhyNot};
 use nexus_core::nexus::jam::host::ends::Event;
-use nexus_core::nexus::jam::host::{Ahead, Blocked, Current, Do, Mark, Measure, NotStarted, Queue, Ready, Seat, Steering};
-use nexus_core::nexus::jam::limits::QUEUE_SHOWN;
+use nexus_core::nexus::jam::host::player::repeat_number;
+use nexus_core::nexus::jam::host::{Blocked, Current, Do, Mark, Measure, NotStarted, Queue, Ready, Seat, Steering};
 use nexus_core::nexus::jam::ids::{Pixels, SongId};
 use slint::{ComponentHandle, Image, Model, ModelRc, Rgb8Pixel, SharedPixelBuffer, VecModel};
 
@@ -253,34 +253,12 @@ impl Controller {
 
     // ----- What the player did ---------------------------------------------------------------
 
-    /// The queue as the rules know it: what plays; ahead of it, everything queued by hand and
-    /// at least the stretch the guests are shown, then every request further on; and how many
-    /// more follow. Each entry by its own number (J6).
+    /// The queue as the rules know it ([`Queue::of`]), each entry by its own number (J6).
     fn jam_queue(&self) -> Queue {
         self.stamp_queue();
         let pb = self.playback.borrow();
-        let queued = pb.queued_ahead();
-        let stretch = queued.max(QUEUE_SHOWN);
-        let mut more = 0;
-        let ahead = pb.order.iter().skip(pb.cursor + 1).enumerate()
-            .filter_map(|(place, &entry)| Some((place, pb.queue.get(entry)?)))
-            .filter(|(place, song)| {
-                let wanted = *place < stretch || song.request != 0;
-                more += u64::from(!wanted);
-                wanted
-            })
-            .map(|(place, song)| Ahead {
-                mark: song.request, entry: song.entry, id: song.id.clone(), title: song.title.clone(), artist: song.artist_label().to_owned(),
-                queued: place < queued,
-            }).collect();
-        Queue {
-            now: pb.current().map(|song| Current { turn: pb.turn, song: song.clone() }),
-            ahead,
-            more,
-            newest: pb.newest(),
-            shuffle: pb.shuffle,
-            repeat: match pb.repeat { 1 => Repeat::All, 2 => Repeat::One, _ => Repeat::Off },
-        }
+        let ahead = pb.order.iter().skip(pb.cursor + 1).filter_map(|&entry| pb.queue.get(entry));
+        Queue::of(pb.current().map(|song| Current { turn: pb.turn, song: song.clone() }), ahead, pb.newest(), pb.shuffle, pb.repeat)
     }
 
     /// The player or its queue is not as it was.
@@ -442,7 +420,7 @@ impl Controller {
                 }
             }
             Steering::Shuffle(on) => self.link_shuffle(on),
-            Steering::Repeat(mode) => self.link_repeat(match mode { Repeat::Off => 0, Repeat::All => 1, Repeat::One => 2 }),
+            Steering::Repeat(mode) => self.link_repeat(repeat_number(mode)),
         }
         Ok(())
     }
