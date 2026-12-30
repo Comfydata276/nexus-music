@@ -98,8 +98,13 @@ pub const DRAFT_FOR_MS: Time = 30_000;
 pub const QUIET_MS: Time = 15 * MINUTE;
 pub const LASTS_MS: Time = 12 * 60 * MINUTE;
 pub const FREEZE_MS: Time = 20_000;
-pub const EXPIRE_MS: Time = 30_000;
-pub const GRACE_MS: Time = 10_000;
+/// Since the host's last word, on a line that is there or not: the whole of [`GRACE_MS`] even for
+/// one that went just before the next word was due.
+pub const EXPIRE_MS: Time = GRACE_MS + PULSE_MS;
+/// How long a Jam waits for its host once the line has gone. The app and the server both count it.
+/// It takes in the sixth try of a line opened again after 1, 2, 4, 8, 16 and 32 seconds. (How long
+/// the music stays the device's own is another rule, and shorter: `nexus::host::AWAY_MS`.)
+pub const GRACE_MS: Time = 70_000;
 pub const PULSE_MS: Time = 10_000;
 
 // A history.
