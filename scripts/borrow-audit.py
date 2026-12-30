@@ -637,6 +637,128 @@ impl Controller {
 }
 '''
 
+# A fault under #[cfg(not(test))] is app code and must still be reported.
+CFG_NOT_TEST = '''
+impl Controller {
+    #[cfg(not(test))]
+    fn app_only_fault(&self) {
+        let pb = self.playback.borrow();
+        self.stop();
+    }
+
+    fn stop(&self) {
+        self.playback.borrow_mut().playing = false;
+    }
+}
+'''
+
+# Mend B: two distinct RefCell fields under the same parent struct must not conflict, while
+# borrowing the SAME sub-cell twice must still be reported with its full path.
+DIFFERENT_SUBCELLS = '''
+impl Controller {
+    fn distinct_subcells(&self) {
+        let _ = self.guest.aims.borrow_mut().own_music(self.in_a_jam());
+    }
+
+    fn in_a_jam(&self) -> bool {
+        self.guest.shown.borrow().stage == 1
+    }
+}
+'''
+
+SAME_SUBCELL = '''
+impl Controller {
+    fn colliding_subcell(&self) {
+        let _ = self.guest.aims.borrow_mut().own_music(self.peek_aims());
+    }
+
+    fn peek_aims(&self) -> bool {
+        self.guest.aims.borrow().ready
+    }
+}
+'''
+
+# Mend C: a one-line `if let` ends at its own `{ ... }`, not at a following plain `if` or next fn;
+# a one-line `if let` (or one with a struct pattern `Foo { a }`) that DOES conflict is reported.
+ONE_LINE_IF_LET_SAFE = '''
+impl Controller {
+    fn after_one_line_if_let(&self, waits: Option<u32>) {
+        if let Some(ticket) = waits { return self.reveal(ticket); }
+        if *self.query.borrow() == 1 {
+            self.redraw();
+        }
+    }
+
+    fn sample_volume(&self, volume: f32) {
+        if let Some(engine) = &*self.sampling.engine.borrow() { engine.set_volume(volume); }
+    }
+
+    fn sample_over(&self) {
+        self.do_samples();
+    }
+
+    fn reveal(&self, _: u32) {}
+    fn redraw(&self) { self.query.borrow_mut().clear(); }
+    fn do_samples(&self) { self.sampling.engine.borrow_mut().take(); }
+}
+'''
+
+ONE_LINE_IF_LET_FAULT = '''
+impl Controller {
+    fn one_line_conflict(&self) {
+        if let Some(x) = self.playback.borrow().current.as_ref() { self.stop(); }
+    }
+
+    fn struct_pattern_head_conflict(&self) {
+        if let Foo { a } = self.playback.borrow().current {
+            self.stop();
+        }
+    }
+
+    fn stop(&self) {
+        self.playback.borrow_mut().playing = false;
+    }
+}
+'''
+
+# Mend D: confirm_action stores its closure for later (no conflict with downloads), while its own
+# synchronous body (writing `prompt`) still conflicts if `prompt` is held at the call site.
+CONFIRM_ACTION_LATER = '''
+impl Controller {
+    fn confirm_remove(&self) {
+        let downloads = self.downloads.borrow();
+        let _n = downloads.len();
+        self.confirm_action("Remove?", "All", "Remove", |ctl| ctl.remove_all_downloads());
+    }
+
+    fn confirm_action(&self, _: &str, _: &str, _: &str, _: impl FnOnce(&Self)) {
+        *self.prompt.borrow_mut() = Some(1);
+    }
+
+    fn remove_all_downloads(&self) {
+        self.downloads.borrow_mut().clear();
+    }
+}
+'''
+
+CONFIRM_ACTION_SYNC_FAULT = '''
+impl Controller {
+    fn confirm_while_holding_prompt(&self) {
+        let prompt = self.prompt.borrow();
+        let _ = prompt.is_some();
+        self.confirm_action("Remove?", "All", "Remove", |ctl| ctl.remove_all_downloads());
+    }
+
+    fn confirm_action(&self, _: &str, _: &str, _: &str, _: impl FnOnce(&Self)) {
+        *self.prompt.borrow_mut() = Some(1);
+    }
+
+    fn remove_all_downloads(&self) {
+        self.downloads.borrow_mut().clear();
+    }
+}
+'''
+
 
 # An unclosed #[cfg(test)] item cuts the rest of the file short and must be rejected.
 CUT_SHORT_SAMPLE = '''
@@ -656,14 +778,78 @@ impl Controller {
 }
 '''
 
+# Mend A: external test files declared via `#[cfg(test)] mod x;` (including inside a skipped test
+# module) are left out, real non-test submodules are still audited, and missing test files fail.
+EXTERNAL_TEST_FILE_SKIPPED = {
+    'src/app.rs': '''
+impl Controller {
+    fn stop(&self) {
+        self.playback.borrow_mut().playing = false;
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+mod nested {
+    mod extra;
+}
+''',
+    'src/app/tests.rs': '''
+fn helper(ctl: &Controller) {
+    let pb = ctl.playback.borrow();
+    ctl.stop();
+}
+''',
+    'src/app/nested/extra.rs': '''
+fn extra_helper(ctl: &Controller) {
+    let pb = ctl.playback.borrow();
+    ctl.stop();
+}
+''',
+}
+
+EXTERNAL_APP_FILE_AUDITED = {
+    'src/app.rs': '''
+mod real;
+
+impl Controller {
+    fn stop(&self) {
+        self.playback.borrow_mut().playing = false;
+    }
+}
+''',
+    'src/app/real.rs': '''
+impl Controller {
+    fn real_fault(&self) {
+        let pb = self.playback.borrow();
+        self.stop();
+    }
+}
+''',
+}
+
+MISSING_TEST_FILE = {
+    'src/app.rs': '''
+#[cfg(test)]
+mod missing_tests;
+''',
+}
+
 
 def self_test():
-    def check(text):
+    def check_files(files):
         with tempfile.TemporaryDirectory() as root:
-            os.makedirs(os.path.join(root, 'src'))
-            open(os.path.join(root, 'src', 'sample.rs'), 'w', encoding='utf-8').write(text)
+            for rel, text in files.items():
+                full = os.path.join(root, rel)
+                os.makedirs(os.path.dirname(full), exist_ok=True)
+                open(full, 'w', encoding='utf-8').write(text)
             source = Source(root)
             return source.audit(), source.cut_short
+
+    def check(text):
+        return check_files({'src/sample.rs': text})
 
     wanted = [
         (AS_IT_WAS, ['src/sample.rs:4: `settings` is held for reading by the head of this `match`, to its end: jam_control() writes it',
@@ -676,6 +862,16 @@ def self_test():
         (TEST_MODULE_ABOVE, ['src/sample.rs:14: `playback` is held for reading as `pb`, to the end of its block: stop() writes it']),
         (TEST_OTHER_ITEMS_ABOVE, ['src/sample.rs:19: `playback` is held for reading as `pb`, to the end of its block: stop() writes it']),
         (SAVED_LATER, []),
+        (CFG_NOT_TEST, ['src/sample.rs:5: `playback` is held for reading as `pb`, to the end of its block: stop() writes it']),
+        (DIFFERENT_SUBCELLS, []),
+        (SAME_SUBCELL, ['src/sample.rs:4: `guest.aims` is borrowed for writing in a statement that also calls it: peek_aims() reads it']),
+        (ONE_LINE_IF_LET_SAFE, []),
+        (ONE_LINE_IF_LET_FAULT, [
+            'src/sample.rs:4: `playback` is held for reading by the head of this `if let`, to its end: stop() writes it',
+            'src/sample.rs:8: `playback` is held for reading by the head of this `if let`, to its end: stop() writes it',
+        ]),
+        (CONFIRM_ACTION_LATER, []),
+        (CONFIRM_ACTION_SYNC_FAULT, ['src/sample.rs:4: `prompt` is held for reading as `prompt`, to the end of its block: confirm_action() writes it']),
     ]
     failed = False
     for text, expected in wanted:
@@ -686,10 +882,25 @@ def self_test():
         if got != sorted(expected):
             failed = True
             print('borrow-audit: the script did not report what it should have. Expected:', *sorted(expected), 'and got:', *got, sep='\n  ')
-    _, cut = check(CUT_SHORT_SAMPLE)
-    if not cut:
-        failed = True
-        print('borrow-audit: a cut-short sample was not rejected')
+    for files, expected in [
+        (EXTERNAL_TEST_FILE_SKIPPED, []),
+        (EXTERNAL_APP_FILE_AUDITED, ['src/app/real.rs:4: `playback` is held for reading as `pb`, to the end of its block: stop() writes it']),
+    ]:
+        got, cut = check_files(files)
+        if cut:
+            failed = True
+            print('borrow-audit: valid multi-file sample was cut short:', *cut, sep='\n  ')
+        if got != sorted(expected):
+            failed = True
+            print('borrow-audit: multi-file sample did not match. Expected:', *sorted(expected), 'and got:', *got, sep='\n  ')
+    for label, sample in [
+        ('cut-short sample', {'src/sample.rs': CUT_SHORT_SAMPLE}),
+        ('missing test module', MISSING_TEST_FILE),
+    ]:
+        _, cut = check_files(sample)
+        if not cut:
+            failed = True
+            print(f'borrow-audit: {label} was not rejected')
     if not failed:
         print('borrow-audit: the script reports the fault 0.40.9 had, each of its three shapes, faults below #[cfg(test)] items, cut-short files, and nothing where there is none')
     return 1 if failed else 0
