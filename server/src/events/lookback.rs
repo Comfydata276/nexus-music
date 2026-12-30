@@ -8,7 +8,7 @@
 //!    and offset across its recap Starts (else fall back to the asker's offset).
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -260,21 +260,34 @@ enum FirstTurn {
 impl Snapshot {
     fn read(self, query: Query) -> Result<Lookback, Refusal> {
         let deadline = Instant::now() + READ_TIME;
-        let mut db = data::connect(
-            &self.path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(unavailable)?;
-        db.busy_timeout(Duration::from_millis(100)).map_err(unavailable)?;
-        db.progress_handler(1_000, Some(move || Instant::now() >= deadline))
-            .map_err(unavailable)?;
-        let snapshot = db.transaction().map_err(unavailable)?;
-        let meta = data::meta_of(&snapshot).map_err(unavailable)?;
-        if meta.backend != self.backend || meta.restore != self.restore {
-            return Err(Refusal::NotSignedIn(account::NotSignedIn::DataPutBack));
-        }
-        read_db(&snapshot, self.account, query, deadline)
+        on_snapshot(&self.path, (self.backend, self.restore), deadline, |db| {
+            read_db(db, self.account, query, deadline)
+        })
     }
+}
+
+/// Reads from one read-only snapshot of the data, if it is still the data of this backend and
+/// restore number. SQLite stops at `deadline`.
+pub(super) fn on_snapshot<T>(
+    path: &Path,
+    (backend, restore): (BackendId, u64),
+    deadline: Instant,
+    read: impl FnOnce(&Connection) -> Result<T, Refusal>,
+) -> Result<T, Refusal> {
+    let mut db = data::connect(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(unavailable)?;
+    db.busy_timeout(Duration::from_millis(100)).map_err(unavailable)?;
+    db.progress_handler(1_000, Some(move || Instant::now() >= deadline))
+        .map_err(unavailable)?;
+    let snapshot = db.transaction().map_err(unavailable)?;
+    let meta = data::meta_of(&snapshot).map_err(unavailable)?;
+    if meta.backend != backend || meta.restore != restore {
+        return Err(Refusal::NotSignedIn(account::NotSignedIn::DataPutBack));
+    }
+    read(&snapshot)
 }
 
 /// Read all plays for `account` and `query` from a consistent SQLite connection/snapshot.

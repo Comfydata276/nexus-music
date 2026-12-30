@@ -45,7 +45,7 @@ pub(crate) fn accounts_blocked(accounts: &Accounts, number: u64, life: u64) -> b
 }
 
 /// An account's recap recording as stored (A2, `briefs/a2-contract.md`).
-struct Recap {
+pub(super) struct Recap {
     version: u64,
     accepted_ms: Option<i64>,
     told_ms: Option<i64>,
@@ -55,7 +55,7 @@ struct Recap {
 }
 
 impl Recap {
-    fn read(db: &Connection, account: i64) -> rusqlite::Result<Self> {
+    pub(super) fn read(db: &Connection, account: i64) -> rusqlite::Result<Self> {
         db.query_row(
             "SELECT recap_notice_version, recap_notice_accepted_ms, recap_told_ms, recap_off_ms, recap_compare_out, recap_bytes
              FROM accounts WHERE number = ?1",
@@ -110,7 +110,7 @@ impl Recap {
         }
     }
 
-    fn state(&self, account_full: bool) -> RecapState {
+    pub(super) fn state(&self, account_full: bool) -> RecapState {
         RecapState { version: self.version(), account_full, recording: self.recording(), in_comparisons: !self.compare_out }
     }
 }
