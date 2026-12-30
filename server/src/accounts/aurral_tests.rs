@@ -174,15 +174,24 @@ struct Rig {
     member_password: zeroize::Zeroizing<String>,
     server: Arc<Mutex<Upstream>>,
     number: u64,
+    /// Keeps an unavailable rig's bound, non-listening socket reserved for the whole test so
+    /// connections are refused and no sibling test can claim the same port.
+    _closed: Option<tokio::net::TcpSocket>,
 }
 
 impl Rig {
     fn new(test: &str, available: bool) -> Self { Self::with_timeout(test, available, Duration::from_millis(250), None) }
 
     fn with_timeout(test: &str, available: bool, timeout: Duration, runtime: Option<tokio::runtime::Runtime>) -> Self {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = format!("http://{}", listener.local_addr().unwrap());
-        listener.set_nonblocking(true).unwrap();
+        let (listener, closed, address) = if available {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = format!("http://{}", listener.local_addr().unwrap());
+            listener.set_nonblocking(true).unwrap();
+            (Some(listener), None, address)
+        } else {
+            let (socket, addr) = crate::music::tests::closed_port();
+            (None, Some(socket), format!("http://{addr}"))
+        };
         let music = MusicSide::new(MusicClient::trusting(tokio_rustls::rustls::RootCertStore::empty()).within(timeout), address);
         let (mut bench, made) = Bench::with_music(test, &[("operator@example.test", true)], music);
         if let Some(runtime) = runtime { bench.runtime = runtime; }
@@ -197,7 +206,7 @@ impl Rig {
                         remote(2, "already-there", &member_password, false)],
             ..Default::default()
         }));
-        if available {
+        if let Some(listener) = listener {
             let state = server.clone();
             bench.runtime.spawn(async move {
                 let listener = tokio::net::TcpListener::from_std(listener).unwrap();
@@ -216,7 +225,7 @@ impl Rig {
         }
         bench::signed_in(&bench.sign_in(bench::with_code(&made[0].code, &nexus_password), 1));
         let staff = bench::signed_in(&bench.sign_in_at_the_page(bench::with_password(made[0].email, &nexus_password), 2));
-        Self { bench, staff, nexus_password, admin_password, member_password, server, number: 10 }
+        Self { bench, staff, nexus_password, admin_password, member_password, server, number: 10, _closed: closed }
     }
 
     fn session(&self) -> Session { Session::from_bytes(*self.staff.session.expose_bytes()) }
