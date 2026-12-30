@@ -1722,9 +1722,25 @@ impl Controller {
                                     playlist.song_count = playlist.songs.len() as u32;
                                     playlist.duration = playlist.songs.iter().map(|song| song.duration).sum();
                                 }
+                                let mut listed = playlist.clone();
+                                listed.songs.clear();
                                 let key = format!("playlist:{}", playlist.id);
                                 let page = crate::pages::playlist_page(playlist);
                                 ctl.keep_list(&key, &page);
+                                let all = {
+                                    let mut playlists = ctl.playlists.borrow_mut();
+                                    if !playlists.iter().any(|p| p.id == listed.id) {
+                                        playlists.push(listed);
+                                        Some(playlists.clone())
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some(all) = all {
+                                    ctl.covers.playlists_listed(ctl, &all);
+                                    ctl.playlist_picture(&key, false);
+                                    ctl.show_playlists();
+                                }
                             }
                             ctl.toast(format!("Created “{label}”"));
                             ctl.sidebar_changed();
