@@ -201,7 +201,8 @@ pub const TELL_EVERY_MS: u64 = 60 * 60 * 1000;
 /// How long a [`Note`] is tried: the session it would end is gone by then anyway (8.7).
 pub const NOTE_LIFE_MS: u64 = account::SESSION_IDLE_MS;
 /// The most sign-outs waiting to be told at once, each keyed by the session it ends. When
-/// a fifth comes, the oldest expired goes first, else the oldest.
+/// a fifth comes, expired ones go first, then one of a session ended from elsewhere, else the
+/// oldest.
 pub const NOTES_MAX: usize = 4;
 /// The most a typed address or email is taken to be: longer is refused before anything is
 /// kept or shown of it.
@@ -491,7 +492,9 @@ impl Saved {
 /// finishes the sign-out.
 #[derive(Debug, Serialize)]
 pub struct Note {
-    /// The number of this sign-out (12.2), the same for every telling of it. Never 0.
+    /// The number of this sign-out (12.2), the same for every telling of it. Never 0. The
+    /// session's own number when it was ended from elsewhere: such a note is the first to go
+    /// when a sign-out needs room.
     pub request: u64,
     /// The session it ends, and the secret that ends it.
     pub revoke: SignOutNote,

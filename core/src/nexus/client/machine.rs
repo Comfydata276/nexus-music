@@ -101,7 +101,7 @@ fn retire(live: &mut Live, backend_id: &str, session: u64) {
 /// What becomes of a note there is no room for ([`NOTES_MAX`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Room {
-    /// The oldest waiting makes room for it: it may be all that ends a session still alive.
+    /// One waiting makes room for it: it may be all that ends a session still alive.
     Made,
     /// It is not kept: what it says the server knows already, and one waiting may be all that
     /// ends a session still alive.
@@ -122,7 +122,7 @@ fn keep_note(live: &mut Live, saved: &Saved, request: u64, now_ms: u64, room: Ro
         restore: saved.restore,
         made_ms: now_ms,
     };
-    // The new note is kept first; only then, past four, the oldest goes, and its telling is no
+    // The new note is kept first; only then, past four, another goes, and its telling is no
     // longer waited for (as ruled). Expired ones go before that.
     prune_expired(live, now_ms, out);
     live.notes.retain(|kept| kept.key() != note.key());
@@ -131,9 +131,11 @@ fn keep_note(live: &mut Live, saved: &Saved, request: u64, now_ms: u64, room: Ro
     }
     out.push(Do::Keep(Keep::Note(note.copy())));
     // Room is made among the notes there before this one, never by the new one, even if the
-    // clock was set back behind them all (as ruled).
+    // clock was set back behind them all (as ruled). First one of a session ended from
+    // elsewhere (its request is the session's own number, `forced_out`): the backend knows of
+    // that already. Then the oldest.
     while live.notes.len() >= NOTES_MAX {
-        let Some(index) = live.notes.iter().enumerate().min_by_key(|(_, kept)| kept.made_ms).map(|(index, _)| index) else { break };
+        let Some(index) = live.notes.iter().enumerate().min_by_key(|(_, kept)| (kept.request != kept.session(), kept.made_ms)).map(|(index, _)| index) else { break };
         let gone = live.notes.remove(index);
         out.push(Do::Forget(gone.forget()));
         retire(live, &gone.backend_id, gone.session());
@@ -1208,7 +1210,7 @@ impl Client {
         if let Some(saved) = live.saved.take()
             && let Some(revoke) = &saved.sign_out
         {
-            // No press made this, so no random bytes: the session's own number.
+            // The session's own number, by which `keep_note` knows it from a person's sign-out.
             keep_note(live, &saved, revoke.session.get(), now_ms, Room::IfFree, out);
         }
         out.push(Do::Forget(Forget::Saved));
