@@ -2568,6 +2568,7 @@ fn pages_that_come_in_with_no_wipe_are_on_disk() {
     let (rig, gate) = late_pages("late-page-no-wipe");
     let (opened, ahead) = (Route::Artist("acacia".into()), Route::Artist("birch".into()));
     let files = [rig.file_of(&opened.cache_key()), rig.file_of(&ahead.cache_key())];
+    let keys = [opened.cache_key(), ahead.cache_key()];
     rig.ctl.navigate(opened);
     gate.wait_entered(1);
     rig.ctl.navigate(Route::Home);
@@ -2577,6 +2578,7 @@ fn pages_that_come_in_with_no_wipe_are_on_disk() {
     gate.release();
     rig.drain();
     assert_eq!(files.map(|file| file.exists()), [true, true]);
+    assert_eq!(keys.map(|key| rig.ctl.cache.borrow().contains_key(&key)), [true, true], "in memory");
 }
 
 /// BA1 guard. A page whose fetch began after the wipe is the new one, and stays.
