@@ -5673,6 +5673,7 @@ fn win_fix_10_network_error_stops_quiet_keep_round_and_resumes_next_look() {
     rig.ctl.reload_playlists();
     let first = rig.held("/rest/getPlaylist");
     rig.release(first, Release::Garbage);
+    rig.until("the failed reading is in", |ctl| !ctl.own_lists.keep_busy.get());
     rig.settle();
     assert_eq!(rig.asked("/rest/getPlaylist"), 1, "network/gateway error must stop the round before asking q");
 
@@ -5801,6 +5802,20 @@ fn win_fix_10_created_playlist_is_kept_immediately_before_sidebar_reload() {
     rig.until("created toast shown", |_| rig.toast().contains("Offline Test"));
 
     rig.ctl.set_offline_mode(true);
+    let sidebar_rows = || {
+        rig.ctl
+            .ui
+            .global::<ui::App>()
+            .get_playlists()
+            .iter()
+            .map(|row| (row.id.to_string(), row.name.to_string(), row.subtitle.to_string()))
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        sidebar_rows().iter().any(|(id, name, sub)| id == "q" && name == "Offline Test" && sub == "1 song"),
+        "created playlist must appear in side bar before any restart: {:?}",
+        sidebar_rows()
+    );
     rig.stop("/rest/getPlaylists");
     rig.release_all("/rest/getPlaylists", Release::Close);
     rig.restart();
@@ -5816,6 +5831,43 @@ fn win_fix_10_created_playlist_is_kept_immediately_before_sidebar_reload() {
     });
     rig.open(Route::Playlist("q".into()));
     assert_eq!(rig.shown(), ids(&["cedar"]));
+}
+
+/// WIN-FIX-10-SIDEBAR: a playlist created here appears in the side bar immediately before
+/// `getPlaylists` answers, and once the server's list arrives it stands once (no duplicate row).
+#[test]
+fn win_fix_10_created_playlist_in_sidebar_is_not_duplicated_when_server_list_arrives() {
+    let rig = Rig::new(&[], &["alder"]);
+    rig.hold("/rest/getPlaylists", 1);
+    rig.ctl.prompt_new_playlist(vec![song("cedar")]);
+    rig.ctl.prompt_confirmed("Offline Test");
+    rig.until("created toast shown", |_| rig.toast().contains("Offline Test"));
+
+    let rows_for_q = || {
+        rig.ctl
+            .ui
+            .global::<ui::App>()
+            .get_playlists()
+            .iter()
+            .filter(|row| row.id == "q" && row.name == "Offline Test" && row.subtitle == "1 song")
+            .count()
+    };
+    assert_eq!(
+        rows_for_q(),
+        1,
+        "created playlist must appear in side bar before getPlaylists answers"
+    );
+
+    let req = rig.held("/rest/getPlaylists");
+    rig.release(req, Release::Answer);
+    rig.until("server list arrived", |ctl| ctl.own_lists.lists.borrow().sidebar_read());
+    rig.settle();
+    assert_eq!(rows_for_q(), 1, "server list must leave exactly one row for the created playlist");
+    assert_eq!(
+        rig.ctl.ui.global::<ui::App>().get_playlists().row_count(),
+        2,
+        "side bar holds Porch and Offline Test once each"
+    );
 }
 
 /// WIN-FIX-10 (create/add gap): adding songs to a listed playlist that has not yet been quietly
