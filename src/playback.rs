@@ -4861,6 +4861,222 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// WIN-OFFLINE-QUEUE: in Offline mode or when the server is out of reach, a queue begun
+    /// online skips songs that are not on this PC on Finished, Next, Previous and arm_next
+    /// without setting "Reconnecting…", keeps passed-over songs in the queue, keeps paused
+    /// paused, keeps repeat-one on its song, and wraps repeat-all once to a playable song.
+    #[test]
+    fn offline_queue_skips_unplayable_songs_on_finish_next_previous_and_arm_next() {
+        let _event_loop = crate::controller::test_loop::take();
+        for by_choice in [true, false] {
+            let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-offline-queue-skip")));
+            let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+            ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:9", "walker", "made-up"));
+            ctl.settings.borrow_mut().cache_limit_mb = 0;
+            for id in ["here1", "here2"] {
+                ctl.downloads.borrow_mut().add(crate::downloads::Entry { song: named(id), file: format!("{id}.flac"), bytes: 5, at: 1 });
+            }
+
+            // Begin online with [here1, away, here2], arming `away` for gapless handover.
+            ctl.play_songs(["here1", "away", "here2"].map(named).to_vec(), 0, "", Asked::List);
+            ctl.arm_next();
+            assert_eq!(ctl.playback.borrow().next_cursor, 1, "online arm_next arms away (by_choice: {by_choice})");
+            assert_ne!(ctl.playback.borrow().next_token, 0);
+
+            // Switch to Offline mode or unreachable: stale armed `away` is disarmed, and arm_next
+            // now arms `here2` instead.
+            ctl.settings.borrow_mut().offline = by_choice;
+            ctl.set_unreachable(!by_choice);
+            ctl.sync_offline();
+            assert_eq!(ctl.playback.borrow().next_token, 0, "stale unplayable armed track must be disarmed (by_choice: {by_choice})");
+            ctl.arm_next();
+            assert_eq!(ctl.playback.borrow().next_cursor, 2, "offline arm_next must skip away to here2 (by_choice: {by_choice})");
+            assert_ne!(ctl.playback.borrow().next_token, 0);
+
+            let current = || ctl.playback.borrow().current().map(|song| song.id.clone()).unwrap_or_default();
+            let queue_ids = || ctl.playback.borrow().queue.iter().map(|song| song.id.clone()).collect::<Vec<_>>();
+            let reconnecting = || ctl.ui.global::<ui::Player>().get_reconnecting();
+
+            // Event::Finished skips `away` straight to `here2`, leaving `away` in the queue.
+            ctl.on_engine_event(Event::Finished);
+            assert_eq!(current(), "here2", "Finished must skip away to here2 (by_choice: {by_choice})");
+            assert!(ctl.playback.borrow().playing);
+            assert!(!reconnecting(), "Reconnecting must never be set on Finished (by_choice: {by_choice})");
+            assert!(!ctl.waits_for_server());
+            assert_eq!(queue_ids(), vec!["here1", "away", "here2"], "passed-over song stays in the queue");
+
+            // Previous from `here2` (at 0 s) skips `away` back to `here1`.
+            ctl.playback.borrow_mut().position = 0.0;
+            ctl.previous_track_here();
+            assert_eq!(current(), "here1", "Previous must skip away back to here1 (by_choice: {by_choice})");
+            assert!(ctl.playback.borrow().playing);
+            assert!(!reconnecting());
+
+            // Next from `here1` skips `away` straight to `here2`.
+            ctl.next_track_here();
+            assert_eq!(current(), "here2", "Next must skip away to here2 (by_choice: {by_choice})");
+            assert!(ctl.playback.borrow().playing);
+            assert!(!reconnecting());
+            assert_eq!(queue_ids(), vec!["here1", "away", "here2"]);
+
+            // Paused stays paused across Next.
+            ctl.playback.borrow_mut().cursor = 0;
+            ctl.playback.borrow_mut().playing = false;
+            ctl.next_track_here();
+            assert_eq!(current(), "here2", "paused Next must skip away to here2 (by_choice: {by_choice})");
+            assert!(!ctl.playback.borrow().playing, "paused must stay paused (by_choice: {by_choice})");
+            assert!(!reconnecting());
+
+            // Repeat one stays on its song on Finished.
+            {
+                let mut pb = ctl.playback.borrow_mut();
+                pb.cursor = 0;
+                pb.playing = true;
+                pb.repeat = 2;
+            }
+            ctl.on_engine_event(Event::Finished);
+            assert_eq!(current(), "here1", "repeat-one must stay on here1 (by_choice: {by_choice})");
+            assert!(ctl.playback.borrow().playing);
+            assert!(!reconnecting());
+
+            // Repeat all on [here1, away] wraps round once to here1.
+            ctl.settings.borrow_mut().offline = false;
+            ctl.set_unreachable(false);
+            ctl.play_songs(["here1", "away"].map(named).to_vec(), 0, "", Asked::List);
+            ctl.playback.borrow_mut().repeat = 1;
+            ctl.settings.borrow_mut().offline = by_choice;
+            ctl.set_unreachable(!by_choice);
+            ctl.sync_offline();
+            ctl.on_engine_event(Event::Finished);
+            assert_eq!(current(), "here1", "repeat-all must wrap past away to here1 (by_choice: {by_choice})");
+            assert!(ctl.playback.borrow().playing);
+            assert!(!reconnecting());
+
+            ctl.set_unreachable(false);
+            ctl.release_test_window();
+            drop(ctl);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// WIN-OFFLINE-QUEUE: with [here1, away] (or repeat-all with nothing playable), reaching the
+    /// end of what is on this PC pauses with the offline sentence in Offline mode, and waits for
+    /// the server when only unreachable (carrying on when it returns). Ordinary end of queue
+    /// pauses cleanly without an offline or connection-lost toast.
+    #[test]
+    fn offline_queue_with_nothing_playable_left_pauses_offline_and_waits_when_unreachable() {
+        const OFFLINE_SAID: &str = "That isn't downloaded, so it can't play while you're offline";
+        const LOST_SAID: &str = "Lost the connection to the server. The music will carry on when it's back.";
+        let _event_loop = crate::controller::test_loop::take();
+        for by_choice in [true, false] {
+            let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-offline-queue-end")));
+            let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+            ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:9", "walker", "made-up"));
+            ctl.settings.borrow_mut().cache_limit_mb = 0;
+            ctl.downloads.borrow_mut().add(crate::downloads::Entry { song: named("here1"), file: "here1.flac".into(), bytes: 5, at: 1 });
+
+            let toast = ctl.ui.global::<ui::Toast>();
+            let said = || {
+                let text = if toast.get_visible() { toast.get_text().to_string() } else { String::new() };
+                toast.set_visible(false);
+                text
+            };
+            let current = || ctl.playback.borrow().current().map(|song| song.id.clone()).unwrap_or_default();
+            let reconnecting = || ctl.ui.global::<ui::Player>().get_reconnecting();
+
+            // 1. Finished on [here1, away].
+            ctl.play_songs(["here1", "away"].map(named).to_vec(), 0, "", Asked::List);
+            ctl.settings.borrow_mut().offline = by_choice;
+            ctl.set_unreachable(!by_choice);
+            ctl.sync_offline();
+            said();
+
+            ctl.on_engine_event(Event::Finished);
+            assert!(!reconnecting(), "Reconnecting must not be set (by_choice: {by_choice})");
+            if by_choice {
+                assert!(!ctl.playback.borrow().playing, "Offline mode must pause when nothing playable remains");
+                assert!(!ctl.waits_for_server());
+                assert_eq!(said(), OFFLINE_SAID);
+            } else {
+                assert_eq!(current(), "away", "unreachable must park waiting on away");
+                assert!(ctl.waits_for_server(), "unreachable must wait for the server");
+                assert!(ctl.playback.borrow().playing, "waiting for server keeps playing intent");
+                assert_eq!(said(), LOST_SAID);
+                // Server returns: carries on with `away`.
+                ctl.set_unreachable(false);
+                ctl.resume_waiting();
+                assert!(!ctl.waits_for_server());
+                assert_eq!(current(), "away");
+                assert!(ctl.playback.borrow().playing);
+            }
+
+            // 2. Next on [here1, away].
+            ctl.settings.borrow_mut().offline = false;
+            ctl.set_unreachable(false);
+            ctl.play_songs(["here1", "away"].map(named).to_vec(), 0, "", Asked::List);
+            ctl.settings.borrow_mut().offline = by_choice;
+            ctl.set_unreachable(!by_choice);
+            ctl.sync_offline();
+            said();
+
+            ctl.next_track_here();
+            assert!(!reconnecting());
+            if by_choice {
+                assert!(!ctl.playback.borrow().playing, "Offline mode Next must pause when nothing playable remains");
+                assert!(!ctl.waits_for_server());
+                assert_eq!(said(), OFFLINE_SAID);
+            } else {
+                assert_eq!(current(), "away");
+                assert!(ctl.waits_for_server());
+                assert!(ctl.playback.borrow().playing);
+                assert_eq!(said(), LOST_SAID);
+            }
+
+            // 3. Repeat all on [away1, away2]: goes round once at most, never forever.
+            ctl.settings.borrow_mut().offline = false;
+            ctl.set_unreachable(false);
+            ctl.play_songs(["away1", "away2"].map(named).to_vec(), 0, "", Asked::List);
+            ctl.playback.borrow_mut().repeat = 1;
+            ctl.settings.borrow_mut().offline = by_choice;
+            ctl.set_unreachable(!by_choice);
+            ctl.sync_offline();
+            said();
+
+            ctl.on_engine_event(Event::Finished);
+            assert!(!reconnecting());
+            if by_choice {
+                assert!(!ctl.playback.borrow().playing);
+                assert!(!ctl.waits_for_server());
+                assert_eq!(said(), OFFLINE_SAID);
+            } else {
+                assert_eq!(current(), "away2");
+                assert!(ctl.waits_for_server());
+                assert_eq!(said(), LOST_SAID);
+            }
+
+            // 4. Ordinary end of queue ([here1] at cursor 0, repeat off): pauses with no error toast.
+            ctl.settings.borrow_mut().offline = false;
+            ctl.set_unreachable(false);
+            ctl.play_songs(["here1"].map(named).to_vec(), 0, "", Asked::List);
+            ctl.playback.borrow_mut().repeat = 0;
+            ctl.settings.borrow_mut().offline = by_choice;
+            ctl.set_unreachable(!by_choice);
+            ctl.sync_offline();
+            said();
+
+            ctl.on_engine_event(Event::Finished);
+            assert!(!ctl.playback.borrow().playing);
+            assert!(!ctl.waits_for_server());
+            assert_eq!(said(), "", "ordinary end of queue must not show an offline or lost toast (by_choice: {by_choice})");
+
+            ctl.set_unreachable(false);
+            ctl.release_test_window();
+            drop(toast);
+            drop(ctl);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     /// MARK: with another device the host, the row of its song is marked on the page of the list
     /// it names, found by id; not when the song is listed twice, not on another list's page, not
     /// once the host has no song; it moves with the host's song. Playing here, the place the
