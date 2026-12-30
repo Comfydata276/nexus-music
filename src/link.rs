@@ -5675,11 +5675,14 @@ mod tests {
     fn a_list_from_the_phone_whose_first_song_is_not_here_offline_touches_nothing() {
         let events = crate::controller::test_loop::take();
         let missing = Missing::new(&["here", "away", "later", "other"], &[]);
+        let lists = [(&["other", "here"][..], 0), (&["here", "other", "away"][..], 1)];
         for (what, playing) in [("play_this", true), ("play_this", false), ("adopt", false)] {
-            for (songs, index) in [(&["other", "here"][..], 0), (&["here", "other", "away"][..], 1)] {
+            for (songs, index) in lists {
                 let how = format!("{what}, {songs:?} at {index}, playing: {playing}");
                 with_lookup_window(&events, &missing, |ctl, settled| {
                     on_a_downloaded_song(ctl, false);
+                    // (What an earlier test's player still had to say comes now, with nothing playing.)
+                    while let Ok(job) = events.jobs.try_recv() { job(); }
                     {
                         // (As if it sounded: the engine, with no such file, would say it doesn't.)
                         let mut pb = ctl.playback.borrow_mut();
@@ -5697,7 +5700,15 @@ mod tests {
                     ctl.resume_waiting();
                     assert_eq!(stands(ctl), before, "nothing begins by itself: {how}");
                 });
-                // With the server there it is taken, as before.
+            }
+        }
+        // With the server there it is taken, as before. (After all of those above: here a player
+        // starts, and on a machine with no sound device its word of that comes to whichever window
+        // is there by then. It would pause one marked as playing above, whose answer is then
+        // "changed": the player did change while the songs were looked up.)
+        for what in ["play_this", "adopt"] {
+            for (songs, index) in lists {
+                let how = format!("{what}, {songs:?} at {index}, server there");
                 with_lookup_window(&events, &missing, |ctl, settled| {
                     on_a_downloaded_song(ctl, false);
                     let answer = sent_from_the_phone(ctl, what, songs, index, settled);
