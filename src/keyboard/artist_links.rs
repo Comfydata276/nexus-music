@@ -212,12 +212,14 @@ fn right_click_on_artist_and_album_names_opens_song_menu_without_navigating() {
         let app = shown.ctl.ui.global::<ui::App>();
         app.set_queue_open(false);
         app.set_queue_over(false);
+        view.set_tracks(shown.ctl.tracks_model.clone().into());
         shown.ctl.apply_page(data, 0.0);
         app.set_route("playlist/p".into());
         app.set_page(ui::Page::Tracklist);
         view.set_loading(false);
         shown.settle();
 
+        bring_into_sight(&shown, "Pier Duet, Birch & Acacia", height);
         let row0 = label_rect(&shown, "Pier Solo, Alder").expect("row 0 missing");
         let alder = label_rect(&shown, "Alder").expect("single artist link Alder missing");
         // Baseline: right-click row 0's title (upper half of row, aligned with text column).
@@ -239,7 +241,7 @@ fn right_click_on_artist_and_album_names_opens_song_menu_without_navigating() {
         // Right-click album name where the album column is shown (wide page >= 600px at 1143x746).
         if width >= 1100.0 {
             let album = label_rect(&shown, "Pier Album").expect("album link missing at 1143x746");
-            right_click(&shown, album.center().x, album.center().y);
+            right_click(&shown, album.origin.x + 6.0, album.center().y);
             assert_eq!(
                 menu_labels(&shown),
                 solo_title_menu,
@@ -330,6 +332,7 @@ fn right_click_on_offer_and_queue_names_opens_row_menu_without_navigating() {
 
         app.set_queue_open(false);
         app.set_queue_over(false);
+        view.set_tracks(shown.ctl.tracks_model.clone().into());
         shown.ctl.apply_page(data, 0.0);
         app.set_route("playlist/p".into());
         app.set_page(ui::Page::Tracklist);
@@ -340,8 +343,8 @@ fn right_click_on_offer_and_queue_names_opens_row_menu_without_navigating() {
         bring_into_sight(&shown, "Fern Song, Fern, Meadow", height);
         let offer_artist = label_rect(&shown, "Fern").expect("OfferRow artist link missing");
         let offer_album = label_rect(&shown, "Meadow").expect("OfferRow album link missing");
-        right_click(&shown, offer_artist.center().x, offer_artist.center().y);
-        right_click(&shown, offer_album.center().x, offer_album.center().y);
+        right_click(&shown, offer_artist.origin.x + 6.0, offer_artist.center().y);
+        right_click(&shown, offer_album.origin.x + 6.0, offer_album.center().y);
         assert_eq!(
             *offer_menus.borrow(),
             vec![0, 0],
@@ -397,7 +400,7 @@ fn right_click_on_offer_and_queue_names_opens_row_menu_without_navigating() {
         shown.settle();
 
         let yew = label_rect(&shown, "Yew").expect("player bar artist link missing");
-        right_click(&shown, yew.center().x, yew.center().y);
+        right_click(&shown, yew.origin.x + 6.0, yew.center().y);
         assert_eq!(queue_menus.borrow().len(), 2, "{width}x{height}: player bar artist must open no queue menu");
         assert_eq!(offer_menus.borrow().len(), 2, "{width}x{height}: player bar artist must open no offer menu");
         assert!(navigated.borrow().is_empty(), "{width}x{height}: right-click on player bar artist must not navigate");
