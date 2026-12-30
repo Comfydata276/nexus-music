@@ -781,21 +781,36 @@ impl Controller {
         self.link_host_step();
     }
 
-    /// Asks the music server whether it is there, for [`LOOK_UP_FOR`] at most, and notes what
-    /// comes of it as the app's other looks do. As "Play on this computer" is offered, as music is
-    /// taken here, and after a press refused because the server is away: the next one works once
-    /// it is back. (Not in Offline mode, nor with a sign-in not yet proven, whose proof takes longer.)
+    /// Asks the music server whether it is there, for [`LOOK_UP_FOR`] at most. As "Play on this
+    /// computer" is offered, as music is taken here, and after a press refused because the server
+    /// is away: the next one works once it is back. (Not in Offline mode, nor with a sign-in not
+    /// yet proven, whose proof takes longer.)
+    ///
+    /// Its answer, and a failure, are noted as the app's other looks note them. No answer in that
+    /// time is neither: a slow server is there. What waits is refused, and nothing else; an
+    /// ordinary look, with the limits those have, finds out how it is.
     pub(crate) fn link_ask_music(self: &Rc<Self>) {
-        let Some(client) = self.client().filter(crate::subsonic::Client::proven) else { return };
+        let Some(client) = self.client().filter(crate::subsonic::Client::proven) else {
+            return self.link.music_ask.no_answer.set(false);
+        };
         if self.settings.borrow().offline || self.link.music_ask.out.replace(true) {
             return;
         }
         self.api_pool.spawn(move || {
+            let asked_at = std::time::Instant::now();
             let answer = client.ping_within(LOOK_UP_FOR);
+            // (By the time it took: a limit that ends the reading of an answer has another error.)
+            let ran_out = answer.is_err() && asked_at.elapsed() + TIMER_SLACK >= LOOK_UP_FOR;
             post(move |ctl| {
                 ctl.link.music_ask.out.set(false);
-                let asked = ctl.client().is_some_and(|current| current.is(&client));
-                if asked && !ctl.settings.borrow().offline {
+                let asked = ctl.client().is_some_and(|current| current.is(&client)) && !ctl.settings.borrow().offline;
+                let no_answer = asked && ran_out;
+                ctl.link.music_ask.no_answer.set(no_answer);
+                if no_answer {
+                    if Arc::strong_count(&ctl.server_checks.borrow()) == 1 {
+                        ctl.check_server();
+                    }
+                } else if asked {
                     match answer {
                         Ok(()) if ctl.unreachable.get() => {
                             ctl.set_unreachable(false);
@@ -811,22 +826,30 @@ impl Controller {
                         }
                     }
                 }
-                let waits = ctl.link.music_ask.waits.take();
-                for then in waits {
-                    then(ctl);
+                for then in ctl.link.music_ask.waits.take() {
+                    ctl.link_once_asked(then);
                 }
             });
         });
     }
 
     /// `then`, once the music server has answered `link_ask_music`: at once when nothing is out,
-    /// and when it is already known to be away.
+    /// and when it is already known to be away. Where the last question had no answer in time,
+    /// `then` finds that said (`link_no_answer`): every press that comes here has asked anew.
     pub(crate) fn link_once_asked(self: &Rc<Self>, then: impl FnOnce(&Rc<Self>) + 'static) {
         if self.link.music_ask.out.get() && !self.is_offline() {
             self.link.music_ask.waits.borrow_mut().push(Box::new(then));
         } else {
+            self.link.music_ask.refusing.set(self.link.music_ask.no_answer.get());
             then(self);
+            self.link.music_ask.refusing.set(false);
         }
+    }
+
+    /// What is being started waited for the music server, which gave no answer in time: a song
+    /// that isn't here is not started for it.
+    pub(crate) fn link_no_answer(&self) -> bool {
+        self.link.music_ask.refusing.get()
     }
 
     fn link_find(self: &Rc<Self>, id: AskId, ids: Vec<String>, purpose: Find) {
@@ -2419,6 +2442,9 @@ const MOST_LOOKED_UP: usize = 100;
 /// a press from another device 30 s.) What was found by then counts.
 const LOOK_UP_FOR: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// How much before a limit a timer may end the wait for it.
+const TIMER_SLACK: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// These songs, from this PC's copy of the library and, for those it lacks (new on the server, or no
 /// copy yet), from the music server, one by one, for as long as they are `wanted`.
 ///
@@ -2595,6 +2621,12 @@ impl LivePlayer for Player<'_> {
         {
             ctl.not_while_offline();
             ctl.link_ask_music();
+            return Carried::Refused;
+        }
+        // Nor one that waited for a music server that gave no answer. (The words are core's.)
+        if let Command::Adopt(adopt) = command && ctl.link_no_answer()
+            && adopt.songs.get(adopt.index).and_then(|id| self.songs.0.get(id)).is_some_and(|song| !ctl.plays_offline(song))
+        {
             return Carried::Refused;
         }
         let last = self.to_come().saturating_sub(1);
@@ -5991,7 +6023,8 @@ mod tests {
             }
             assert!(!ctl.is_offline(), "nothing was pressed, and nothing has failed");
             let before = stands(ctl);
-            assert_eq!(sent(ctl, OFFER, &["other", "here"], 0, settled), "This computer couldn't do that.");
+            // ("gone" is not in the copy: the look-up for it runs out too, before or after.)
+            assert_eq!(sent(ctl, OFFER, &["other", "gone"], 0, settled), "This computer couldn't do that.");
             assert_eq!(stands(ctl), before);
         });
     }
@@ -6988,6 +7021,10 @@ mod tests {
 #[derive(Default)]
 struct MusicAsk {
     out: Cell<bool>,
+    /// The last one had no answer in time.
+    no_answer: Cell<bool>,
+    /// What came to nothing by that is being run (`Controller::link_no_answer`).
+    refusing: Cell<bool>,
     /// What waits for the answer (`Controller::link_once_asked`).
     waits: RefCell<Vec<Box<dyn FnOnce(&Rc<Controller>)>>>,
     /// The press whose offer was on the screen when it was last asked for one.
@@ -7711,6 +7748,10 @@ impl Controller {
     /// What was tapped, played here for the offer: the songs found as a command's are, then
     /// loaded and started as an adopt is.
     fn link_offer_play(self: &Rc<Self>, act: Act, play: OfferPlay) {
+        // (Asked as the offer appeared. With no answer then, it is asked again.)
+        if self.link.music_ask.no_answer.get() {
+            self.link_ask_music();
+        }
         let index = crate::search::current();
         let client = self.client();
         self.api_pool.spawn(move || {
@@ -7745,6 +7786,11 @@ impl Controller {
         if songs.get(begin).is_some_and(|song| self.cant_play_offline(song)) {
             self.link_offer_ends(crate::playback::NOT_WHILE_OFFLINE.into());
             self.link_ask_music();
+            return self.link_host_step();
+        }
+        // Nor for a server that gave no answer: it may only be slow, and that isn't said to be offline.
+        if self.link_no_answer() && songs.get(begin).is_some_and(|song| !self.plays_offline(song)) {
+            self.link_offer_ends(words::outcome(Outcome::Refused(Why::Cannot), "This computer"));
             return self.link_host_step();
         }
         // The songs queued by hand are counted in the list as it was sent: one that wasn't
