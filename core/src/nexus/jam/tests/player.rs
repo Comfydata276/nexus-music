@@ -1,12 +1,14 @@
 //! What the hosting app's player comes to for the rules, and a guest's press at the player: the
 //! choices both apps make alike.
 
-use super::host::track;
+use super::host::{Party, arrives, pressed, seen_revision, track};
+use super::*;
 use crate::model::Song as Track;
 use crate::nexus::jam::app::Repeat;
+use crate::nexus::jam::form::Nothing;
 use crate::nexus::jam::host::ends::Event;
-use crate::nexus::jam::host::player::{Goes, Takes, clears, clears_standing, goes, lands, repeat_number, repeat_of, takes};
-use crate::nexus::jam::host::{Carry, Current, Queue};
+use crate::nexus::jam::host::player::{Begin, Goes, Look, Takes, Told, clears, clears_standing, goes, lands, repeat_number, repeat_of, takes};
+use crate::nexus::jam::host::{Carry, Current, Do, Measure, Queue, Seat as Place};
 
 // ----- What the rules are told of the queue --------------------------------------------------
 
@@ -189,4 +191,134 @@ fn the_song_chosen_goes_in_first_and_the_requests_queued_by_hand_behind_it() {
     );
     // None of theirs: it carries no mark, whatever it had.
     assert_eq!(kept(Carry::default().before(chosen)), [("id-A".into(), 0, false)]);
+}
+
+// ----- Whether it is changing ----------------------------------------------------------------
+
+/// Every look there can be. "Changing" is kept from a new queue on, while it means to play and
+/// has something to play; waiting for more songs is told as changing and never kept.
+#[test]
+fn a_queue_is_changing_from_the_moment_it_is_chosen_while_it_means_to_play() {
+    for look in 0..32 {
+        let is = |bit: u32| look & 1 << bit != 0;
+        let look = Look { whole: is(0), changing: is(1), wants: is(2), loaded: is(3), waits_for_more: is(4) };
+        let keeps = match look {
+            Look { wants: false, .. } | Look { loaded: false, .. } => false,
+            Look { whole: true, .. } => true,
+            Look { changing, .. } => changing,
+        };
+        let changing = keeps || look.waits_for_more;
+        assert_eq!(look.told(), Told { whole: look.whole, wants: look.wants, changing, keeps }, "{look:?}");
+    }
+}
+
+/// Look after look, as the app keeps it: chosen, loading, heard, the next song, paused, and gone
+/// on with; and a queue that runs out and waits.
+#[test]
+fn the_next_song_is_no_change_and_neither_is_going_on_after_a_pause() {
+    let mut keeps = false;
+    let mut look = |whole: bool, sounded: bool, wants: bool, loaded: bool, waits_for_more: bool| {
+        let changing = keeps && !sounded;
+        let told = Look { whole, changing, wants, loaded, waits_for_more }.told();
+        keeps = told.keeps;
+        told.changing
+    };
+    assert!(look(true, false, true, true, false), "chosen");
+    assert!(look(false, false, true, true, false), "and not heard yet");
+    assert!(!look(false, true, true, true, false), "heard");
+    assert!(!look(false, false, true, true, false), "the next song");
+    assert!(!look(true, false, false, true, false), "another, paused");
+    assert!(!look(false, false, true, true, false), "and gone on with");
+    assert!(look(false, false, true, false, true), "it ran out, and more are on their way");
+    assert!(!look(false, false, true, true, false), "they are here");
+}
+
+/// A party with a queue put in the place of the last, which the rules have not been told of.
+fn replaced() -> (Party, Guest, Apply, Queue) {
+    let mut party = Party::playing();
+    let mut sam = party.join("Sam");
+    let seen = seen_revision(&mut party, &sam);
+    let clear = pressed(&mut party, &mut sam, seen, guest::Act::Clear(Nothing {}));
+    (party.deck.entries, party.deck.at) = (vec![track("D"), track("E")], 0);
+    party.deck.turn_to(0);
+    let queue = party.deck.facts();
+    (party, sam, clear, queue)
+}
+
+/// Said to be another queue: what was pressed on the one before is refused, and it is changing
+/// until it is heard. In one turn, and in that order.
+#[test]
+fn a_queue_that_took_the_place_of_another_shuts_out_what_was_pressed_on_that_one() {
+    for whole in [true, false] {
+        let (mut party, _sam, clear, queue) = replaced();
+        let todo = party.host.plays(queue, Told { whole, wants: true, changing: true, keeps: true }, party.rig.now);
+        party.perform(todo);
+        assert_eq!(party.host.state(), Playing::Changing);
+        // Heard, by the same player: the grant the press was let through under holds still.
+        party.changed();
+        assert_eq!(party.host.state(), Playing::Playing);
+        let (did, answer) = arrives(&mut party, clear);
+        // (Not said to be another, it is taken as meant for this one, though it finds nothing.)
+        assert_eq!((did.len(), answer), if whole { (0, Some(Err(WhyNot::Changed))) } else { (1, Some(Ok(()))) }, "another queue: {whole}");
+        assert_eq!(party.deck.order(), "D E");
+    }
+}
+
+#[test]
+fn the_player_is_told_of_as_it_was_in_two_calls_by_hand() {
+    let by = |hand: bool, whole: bool| {
+        let (mut party, _sam, _, queue) = replaced();
+        let (told, now) = (Told { whole, wants: true, changing: true, keeps: true }, party.rig.now);
+        let from = party.sent.len();
+        let todo = if hand {
+            let mut todo = if whole { party.host.carried(queue.clone(), true, now) } else { Vec::new() };
+            todo.extend(party.host.player(queue, true, true, now));
+            todo
+        } else {
+            party.host.plays(queue, told, now)
+        };
+        party.perform(todo);
+        party.settle();
+        party.sounds();
+        party.sent.split_off(from)
+    };
+    for whole in [true, false] {
+        let said = by(false, whole);
+        assert!(!said.is_empty());
+        assert_eq!(said, by(true, whole), "another queue: {whole}");
+    }
+}
+
+/// All that is said before Start is known as it is asked for: the state that goes with it has the
+/// song playing, and the guests not steering.
+#[test]
+fn a_jam_begins_with_how_the_player_the_seat_and_the_setting_stand() {
+    let begun = |steer: bool, recorded: bool| {
+        let mut party = Party::idle();
+        party.rig.fact(Fact::Seat(Some(seat(1, 1, true))));
+        (party.deck.entries, party.deck.at) = (vec![track("A"), track("B")], 0);
+        party.deck.turn_to(0);
+        let (queue, now) = (party.deck.facts(), party.rig.now);
+        let measure = Measure { position_ms: 4_000, sounding: true, at: now };
+        let todo = party.host.begin(Begin { queue, wants: true, measure, seat: Place::Mine, recorded, steer }, now);
+        assert!(todo.is_empty() && party.host.is_starting());
+        party.pass(4_000);
+        assert!(party.host.is_on() && party.news.is_empty());
+        let start = party.sent.iter().find_map(|text| match FromHost::read(text.as_bytes()).expect("one the server reads") {
+            FromHost::Start(start) => Some(start),
+            _ => None,
+        }).expect("a start");
+        (start.view.state, start.view.now.is_some_and(|now| now.position_ms == 4_000 && now.sounding), start.view.steer, start.record.is_some())
+    };
+    assert_eq!(begun(true, false), (Playing::Playing, true, true, false));
+    assert_eq!(begun(false, true), (Playing::Playing, true, false, true));
+}
+
+/// The music is another device's by now: nothing of it is lost, as there is no Jam to end yet.
+#[test]
+fn a_start_while_another_device_has_the_music_is_the_servers_to_refuse() {
+    let mut party = Party::idle();
+    let begin = Begin { queue: party.deck.facts(), wants: false, measure: Measure::default(), seat: Place::Other, recorded: false, steer: true };
+    let todo = party.host.begin(begin, party.rig.now);
+    assert!(!todo.iter().any(|what| matches!(what, Do::Over(_) | Do::NotStarted(_))) && party.host.is_starting());
 }

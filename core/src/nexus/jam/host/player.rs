@@ -3,7 +3,9 @@
 //! nothing is done: each player makes its own edits, at its own places.
 
 use super::requests::{Ahead, Carry, Current, Mark, Queue};
+use super::{Do, Host, Measure, Seat};
 use crate::model::Song;
+use crate::nexus::jam::Time;
 use crate::nexus::jam::app::Repeat;
 use crate::nexus::jam::limits::QUEUE_SHOWN;
 
@@ -45,6 +47,77 @@ pub fn repeat_number(repeat: Repeat) -> u8 {
         Repeat::Off => 0,
         Repeat::All => 1,
         Repeat::One => 2,
+    }
+}
+
+// ----- Whether it is changing ----------------------------------------------------------------
+
+/// The player as the app finds it, whenever it or its queue is not as it was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Look {
+    /// The queue is another one than at the last look, or at Start.
+    pub whole: bool,
+    /// [`Told::keeps`] of the last look. The app lets it go as it begins a Jam, and as soon as
+    /// it measures sound: it then looks once more **before** it says the measure
+    /// ([`Host::measured`]), or the guests would be shown a song that moves and changes at once.
+    pub changing: bool,
+    /// The player means to play.
+    pub wants: bool,
+    /// It has the current song, or is getting it.
+    pub loaded: bool,
+    /// The queue ran out, and songs to go on with are on their way.
+    pub waits_for_more: bool,
+}
+
+/// What the rules are told of it ([`Host::plays`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Told {
+    pub whole: bool,
+    pub wants: bool,
+    /// What plays is being changed for something that is not there yet.
+    pub changing: bool,
+    /// For the app to keep until its next look: another queue was chosen and has not sounded yet.
+    /// (Waiting for more songs is told, and never kept.)
+    pub keeps: bool,
+}
+
+impl Look {
+    pub fn told(self) -> Told {
+        let keeps = (self.changing || self.whole) && self.wants && self.loaded;
+        Told { whole: self.whole, wants: self.wants, changing: keeps || self.waits_for_more, keeps }
+    }
+}
+
+/// What the rules are told as the host presses Start.
+pub struct Begin {
+    pub queue: Queue,
+    pub wants: bool,
+    pub measure: Measure,
+    pub seat: Seat,
+    /// The server is to keep a history of it, which is settled here for as long as it lasts.
+    pub recorded: bool,
+    /// The guests can steer.
+    pub steer: bool,
+}
+
+impl Host {
+    /// How things stand, and then Start ([`Host::start`]): all of it in one turn.
+    pub fn begin(&mut self, begin: Begin, now: Time) -> Vec<Do> {
+        let mut todo = self.let_steer(begin.steer, now);
+        todo.extend(self.seated(begin.seat, now));
+        todo.extend(self.player(begin.queue, begin.wants, false, now));
+        todo.extend(self.measured(begin.measure, now));
+        self.start(begin.recorded, now);
+        todo
+    }
+
+    /// The player or its queue is not as it was: all of it in one turn. A queue that took the
+    /// place of another, with what [`Host::carry`] gave, is said to have done so first: what was
+    /// pressed on the one before is not meant for it.
+    pub fn plays(&mut self, queue: Queue, told: Told, now: Time) -> Vec<Do> {
+        let mut todo = if told.whole { self.carried(queue.clone(), told.wants, now) } else { Vec::new() };
+        todo.extend(self.player(queue, told.wants, told.changing, now));
+        todo
     }
 }
 

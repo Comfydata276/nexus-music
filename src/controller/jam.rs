@@ -12,7 +12,7 @@ use nexus_core::link::words::Here;
 use nexus_core::nexus::jam::app::WhyNot;
 use nexus_core::nexus::jam::host::ends::Event;
 use nexus_core::nexus::jam::host::panel::apart;
-use nexus_core::nexus::jam::host::player::{Goes, Takes, clears_standing, goes, lands, repeat_number, takes};
+use nexus_core::nexus::jam::host::player::{Goes, Look, Takes, clears_standing, goes, lands, repeat_number, takes};
 use nexus_core::nexus::jam::host::words::{self, left as left_words};
 use nexus_core::nexus::jam::host::{Blocked, Current, Do, Mark, Measure, Queue, Ready, Seat, Steering};
 use nexus_core::nexus::jam::ids::{Pixels, SongId};
@@ -261,17 +261,12 @@ impl Controller {
         }
         let number = self.queue_number.get();
         let whole = self.jam.queue.replace(number) != number;
-        let (wants, loading, next) = {
+        let told = {
             let pb = self.playback.borrow();
-            (pb.playing, pb.is_loaded(), pb.waits_for_more())
+            Look { whole, changing: self.jam.changing.get(), wants: pb.playing, loaded: pb.is_loaded(), waits_for_more: pb.waits_for_more() }.told()
         };
-        if whole {
-            self.jam.changing.set(true);
-        }
-        if !wants || !loading {
-            self.jam.changing.set(false);
-        }
-        crate::jam::player(self.jam_queue(), whole, wants, self.jam.changing.get() || next);
+        self.jam.changing.set(told.keeps);
+        crate::jam::player(self.jam_queue(), told);
     }
 
     fn jam_measure(&self) -> Measure {

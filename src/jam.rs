@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use nexus_core::nexus::client::{HostLineEvent, LineEvent, LineId};
 use nexus_core::nexus::jam::app::{FromHost, ToHost};
+use nexus_core::nexus::jam::host::player::{Begin, Told};
 use nexus_core::nexus::jam::host::{Carry, Do, Host, Measure, Queue, Seat, ends::Event};
 use nexus_core::nexus::jam::ids::{Pixels, SongId};
 use nexus_core::nexus::jam::limits::LOOK_THROUGH;
@@ -229,13 +230,7 @@ pub(crate) fn has_line() -> bool {
 /// `recorded`: the server is to keep a history of it, which is settled here for as long as it
 /// lasts.
 pub(crate) fn start(queue: Queue, wants: bool, measure: Measure, seat: Seat, recorded: bool, steer: bool) {
-    turn(|host, now, todo| {
-        todo.extend(host.let_steer(steer, now));
-        todo.extend(host.seated(seat, now));
-        todo.extend(host.player(queue, wants, false, now));
-        todo.extend(host.measured(measure, now));
-        host.start(recorded, now);
-    });
+    turn(|host, now, todo| todo.extend(host.begin(Begin { queue, wants, measure, seat, recorded, steer }, now)));
 }
 
 pub(crate) fn happened(event: Event) {
@@ -280,14 +275,9 @@ pub(crate) fn seated(seat: Seat) {
     }
 }
 
-/// `whole`: this queue took the place of another, with what [`carry`] gave.
-pub(crate) fn player(queue: Queue, whole: bool, wants: bool, changing: bool) {
-    turn(|host, now, todo| {
-        if whole {
-            todo.extend(host.carried(queue.clone(), wants, now));
-        }
-        todo.extend(host.player(queue, wants, changing, now));
-    });
+/// A queue that took the place of another did so with what [`carry`] gave.
+pub(crate) fn player(queue: Queue, told: Told) {
+    turn(|host, now, todo| todo.extend(host.plays(queue, told, now)));
 }
 
 pub(crate) fn measured(measure: Measure) {
