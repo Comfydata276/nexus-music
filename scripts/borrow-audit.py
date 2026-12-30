@@ -70,6 +70,256 @@ BOUND = re.compile(r'^(\s*)let (?:mut )?(\w+)(?:: [^=]+)? = (?:&mut \*|&\*|&)?' 
 TEMPORARY = re.compile(RECEIVER + r'\.(\w+)(?:\.\w+)*?\.(borrow_mut|borrow)\(\)')
 LATER = re.compile(r'(?:\bpost|\.start|\bspawn|\.spawn|\.request|\.on_\w+|invoke_from_event_loop|single_shot)\(')
 MOST_LINES = 12
+RAW_STR = re.compile(r'[bc]?r(#*)"')
+VIS = r'(?:pub(?:\([^)]*\))?\s+)?'
+BLOCK_ITEM = re.compile(VIS + r'(?:(?:default|const|async|unsafe|extern(?:\s+"[^"]*")?)\s+)*(?:fn|mod|impl|struct|enum|trait|union|if|for|while|loop|match)\b')
+SEMI_ITEM = re.compile(VIS + r'(?:let|use|const|static|type)\b')
+ELSE_KW = re.compile(r'else\b')
+
+
+def _skip_ws_and_comments(text, pos):
+    """Advance past whitespace and `//` or nested `/* ... */` comments."""
+    end = len(text)
+    while pos < end:
+        ch = text[pos]
+        if ch in ' \t\r\n':
+            pos += 1
+        elif ch == '/' and text.startswith('//', pos):
+            nl = text.find('\n', pos)
+            pos = end if nl == -1 else nl + 1
+        elif ch == '/' and text.startswith('/*', pos):
+            depth = 1
+            pos += 2
+            while pos < end and depth:
+                if text.startswith('/*', pos):
+                    depth += 1
+                    pos += 2
+                elif text.startswith('*/', pos):
+                    depth -= 1
+                    pos += 2
+                else:
+                    pos += 1
+            if depth:
+                return end
+        else:
+            break
+    return pos
+
+
+def _skip_string_or_char(text, pos):
+    """If `text[pos:]` starts a Rust string or char literal, return the index after it; else `pos`."""
+    end = len(text)
+    ch = text[pos]
+    ident_prev = pos > 0 and (text[pos - 1].isalnum() or text[pos - 1] == '_')
+    if ch in 'rbc' and not ident_prev:
+        raw = RAW_STR.match(text, pos)
+        if raw:
+            closing = '"' + raw.group(1)
+            found = text.find(closing, raw.end())
+            return end if found == -1 else found + len(closing)
+    if ch == '"' or (ch in 'bc' and not ident_prev and pos + 1 < end and text[pos + 1] == '"'):
+        pos += 1 if ch == '"' else 2
+        while pos < end:
+            if text[pos] == '\\':
+                pos += 2
+            elif text[pos] == '"':
+                return pos + 1
+            else:
+                pos += 1
+        return end
+    start = pos
+    if ch == 'b' and not ident_prev and pos + 1 < end and text[pos + 1] == "'":
+        pos += 1
+    if text[pos] == "'":
+        if pos + 1 < end and text[pos + 1] == '\\':
+            q = pos + 2
+            while q < end and text[q] != "'" and text[q] != '\n':
+                q += 1
+            if q < end and text[q] == "'":
+                return q + 1
+        elif pos + 2 < end and text[pos + 1] != "'" and text[pos + 1] != '\n' and text[pos + 2] == "'":
+            return pos + 3
+        return start
+    return start
+
+
+def _brace_balance(lines):
+    """Net `{` minus `}` count outside comments and string/char literals."""
+    text = '\n'.join(lines)
+    pos, end, depth = 0, len(text), 0
+    while pos < end:
+        ch = text[pos]
+        if ch == '/' and (text.startswith('//', pos) or text.startswith('/*', pos)):
+            pos = _skip_ws_and_comments(text, pos)
+            continue
+        if ch in '"\'rbc':
+            after = _skip_string_or_char(text, pos)
+            if after != pos:
+                pos = after
+                continue
+        if ch == '{':
+            depth += 1
+        elif ch == '}':
+            depth -= 1
+        pos += 1
+    return depth
+
+
+def strip_cfg_test(lines):
+    """Blank out only each item guarded by `#[cfg(test)]`, keeping original line numbers.
+
+    Returns `(masked_lines, read_lines, cut_short_reason)`. `cut_short_reason` is `None` unless
+    a `#[cfg(test)]` item failed to close cleanly or broke the file's brace balance.
+    """
+    text = '\n'.join(lines)
+    total = len(lines)
+    line_starts = []
+    offset = 0
+    for line in lines:
+        line_starts.append(offset)
+        offset += len(line) + 1
+    end = len(text)
+
+    def find_item_end(start_line):
+        pos = line_starts[start_line]
+        # Skip `#[cfg(test)]` and any stacked attributes like `#[test]` or `#[track_caller]`.
+        while True:
+            pos = _skip_ws_and_comments(text, pos)
+            if pos < end and text.startswith('#[', pos):
+                pos += 2
+                depth = 1
+                while pos < end and depth:
+                    pos = _skip_ws_and_comments(text, pos)
+                    if pos >= end:
+                        return total - 1, f'unclosed attribute at line {start_line + 1}'
+                    after = _skip_string_or_char(text, pos)
+                    if after != pos:
+                        pos = after
+                        continue
+                    if text[pos] == '[':
+                        depth += 1
+                    elif text[pos] == ']':
+                        depth -= 1
+                    pos += 1
+            else:
+                break
+        if pos >= end:
+            return total - 1, f'`#[cfg(test)]` at line {start_line + 1} has no following item'
+
+        is_block_item = bool(BLOCK_ITEM.match(text, pos))
+        needs_semi = (not is_block_item) and bool(SEMI_ITEM.match(text, pos))
+
+        paren = brace = angle = 0
+        closed = False
+        while pos < end:
+            ch = text[pos]
+            if ch in ' \t\r\n':
+                pos += 1
+                continue
+            if ch == '/' and (text.startswith('//', pos) or text.startswith('/*', pos)):
+                pos = _skip_ws_and_comments(text, pos)
+                continue
+            if ch in '"\'rbc':
+                after = _skip_string_or_char(text, pos)
+                if after != pos:
+                    pos = after
+                    continue
+            if ch in '([':
+                paren += 1
+                pos += 1
+                continue
+            if ch in ')]':
+                if paren > 0:
+                    paren -= 1
+                    pos += 1
+                    continue
+                pos -= 1
+                closed = True
+                break
+            if ch == '{':
+                brace += 1
+                pos += 1
+                continue
+            if ch == '}':
+                if brace > 0:
+                    brace -= 1
+                    pos += 1
+                    if brace == 0 and paren == 0:
+                        if needs_semi:
+                            continue
+                        nxt = _skip_ws_and_comments(text, pos)
+                        if nxt < end and ELSE_KW.match(text, nxt):
+                            continue
+                        if nxt < end and text[nxt] in '.?':
+                            continue
+                        if nxt < end and text[nxt] in ';,':
+                            pos = nxt + 1
+                        closed = True
+                        break
+                    continue
+                pos -= 1
+                closed = True
+                break
+            if paren == 0 and brace == 0:
+                if not is_block_item and not needs_semi:
+                    if (ch == '<'
+                            and not (pos > 0 and text[pos - 1] == ' ' and pos + 1 < end and text[pos + 1] == ' ')
+                            and not text.startswith('<=', pos) and not text.startswith('<<', pos)):
+                        angle += 1
+                        pos += 1
+                        continue
+                    if ch == '>' and angle > 0 and not (pos > 0 and text[pos - 1] in '-='):
+                        angle -= 1
+                        pos += 1
+                        continue
+                if ch == ';':
+                    pos += 1
+                    closed = True
+                    break
+                if ch == ',' and not is_block_item and not needs_semi and angle == 0:
+                    pos += 1
+                    closed = True
+                    break
+            pos += 1
+
+        if not closed or brace != 0 or paren != 0:
+            return total - 1, f'unterminated `#[cfg(test)]` item starting at line {start_line + 1}'
+
+        end_pos = max(line_starts[start_line], min(pos - 1, end - 1))
+        lo, hi = start_line, total - 1
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if line_starts[mid] <= end_pos:
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo, None
+
+    masked = list(lines)
+    skipped = 0
+    reason = None
+    i = 0
+    while i < total:
+        if lines[i].strip().startswith('#[cfg(test)]'):
+            stop, err = find_item_end(i)
+            if err:
+                reason = err
+                for k in range(i, stop + 1):
+                    masked[k] = ''
+                skipped += stop - i + 1
+                break
+            for k in range(i, stop + 1):
+                masked[k] = ''
+            skipped += stop - i + 1
+            i = stop + 1
+        else:
+            i += 1
+
+    if reason is None and len(masked) != total:
+        reason = f'read only {len(masked)} of {total} lines'
+    if reason is None and skipped and _brace_balance(masked) != _brace_balance(lines):
+        reason = 'brace balance changed after skipping `#[cfg(test)]` items'
+    return masked, total - skipped, reason
 
 
 def now_only(text):
@@ -104,11 +354,17 @@ def block(lines, first):
 class Source:
     def __init__(self, root):
         self.files = {}
+        self.counts = {}
+        self.cut_short = []
         for path in sorted(glob.glob(os.path.join(root, 'src', '**', '*.rs'), recursive=True)):
+            rel = os.path.relpath(path, root).replace(os.sep, '/')
             lines = open(path, encoding='utf-8').read().split('\n')
-            # (Tests are not the app.)
-            end = next((n for n, line in enumerate(lines) if line.strip() == '#[cfg(test)]'), len(lines))
-            self.files[os.path.relpath(path, root).replace(os.sep, '/')] = lines[:end]
+            # (Tests are not the app: skip only each item guarded by #[cfg(test)].)
+            masked, read_lines, reason = strip_cfg_test(lines)
+            self.files[rel] = masked
+            self.counts[rel] = (read_lines, len(lines))
+            if reason is not None:
+                self.cut_short.append((rel, reason))
         self.bodies = {}
         for lines in self.files.values():
             for n, line in enumerate(lines):
@@ -382,12 +638,32 @@ impl Controller {
 '''
 
 
+# An unclosed #[cfg(test)] item cuts the rest of the file short and must be rejected.
+CUT_SHORT_SAMPLE = '''
+#[cfg(test)]
+mod broken {
+    fn never_closes() {}
+
+impl Controller {
+    fn hidden_fault(&self) {
+        let pb = self.playback.borrow();
+        self.stop();
+    }
+
+    fn stop(&self) {
+        self.playback.borrow_mut().playing = false;
+    }
+}
+'''
+
+
 def self_test():
-    def report(text):
+    def check(text):
         with tempfile.TemporaryDirectory() as root:
             os.makedirs(os.path.join(root, 'src'))
             open(os.path.join(root, 'src', 'sample.rs'), 'w', encoding='utf-8').write(text)
-            return Source(root).audit()
+            source = Source(root)
+            return source.audit(), source.cut_short
 
     wanted = [
         (AS_IT_WAS, ['src/sample.rs:4: `settings` is held for reading by the head of this `match`, to its end: jam_control() writes it',
@@ -403,12 +679,19 @@ def self_test():
     ]
     failed = False
     for text, expected in wanted:
-        got = report(text)
+        got, cut = check(text)
+        if cut:
+            failed = True
+            print('borrow-audit: valid sample was cut short:', *cut, sep='\n  ')
         if got != sorted(expected):
             failed = True
             print('borrow-audit: the script did not report what it should have. Expected:', *sorted(expected), 'and got:', *got, sep='\n  ')
+    _, cut = check(CUT_SHORT_SAMPLE)
+    if not cut:
+        failed = True
+        print('borrow-audit: a cut-short sample was not rejected')
     if not failed:
-        print('borrow-audit: the script reports the fault 0.40.9 had, each of its three shapes, and nothing where there is none')
+        print('borrow-audit: the script reports the fault 0.40.9 had, each of its three shapes, faults below #[cfg(test)] items, cut-short files, and nothing where there is none')
     return 1 if failed else 0
 
 
@@ -416,7 +699,20 @@ if __name__ == '__main__':
     if '--self-test' in sys.argv:
         sys.exit(self_test())
     root = next((arg for arg in sys.argv[1:] if not arg.startswith('-')), os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
-    found = Source(root).audit()
+    source = Source(root)
+    total_read = 0
+    total_lines = 0
+    for path, (read_lines, lines_in_file) in source.counts.items():
+        total_read += read_lines
+        total_lines += lines_in_file
+        print(f'{path}: {read_lines}/{lines_in_file} lines read')
+    print(f'borrow-audit: read {total_read}/{total_lines} lines across {len(source.counts)} files')
+    if source.cut_short:
+        for path, reason in source.cut_short:
+            print(f'{path}: cut short ({reason})')
+        print(f'borrow-audit: {len(source.cut_short)} file{"s" if len(source.cut_short) != 1 else ""} cut short while skipping #[cfg(test)] items')
+        sys.exit(1)
+    found = source.audit()
     for line in found:
         print(line)
     if found:
