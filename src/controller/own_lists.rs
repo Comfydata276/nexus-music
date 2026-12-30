@@ -1339,8 +1339,9 @@ impl Controller {
                     self.playlist_gone(key);
                 } else if self.list_failed(key, ticket) {
                     // (A failure an answer to which would not have been taken changes nothing.)
-                    if matches!(error, ApiError::Network(_)) && !self.settings.borrow().offline {
-                        self.set_unreachable(true);
+                    // One reading lost on a weak line says nothing of the server: it is asked.
+                    if matches!(error, ApiError::Network(_)) {
+                        self.look_at_server();
                     }
                     let on_screen = self.on_screen_key().as_deref() == Some(key);
                     let drawn = self.own_lists.shown.borrow().as_ref().is_some_and(|shown| shown.drawn);
