@@ -734,6 +734,9 @@ pub(crate) struct LyricsAhead {
     pub(crate) rest_until: Option<Instant>,
 }
 
+/// A song was pressed that can't play: there is no server, and it isn't here.
+pub(crate) const NOT_WHILE_OFFLINE: &str = "That isn't downloaded, so it can't play while you're offline";
+
 impl Controller {
     // ---- starting playback ---------------------------------------------------------------------
 
@@ -863,9 +866,9 @@ impl Controller {
         self.sync_page_shuffle();
     }
 
-    fn not_while_offline(&self) {
+    pub(crate) fn not_while_offline(&self) {
         diagnostics::fault(FaultPlace::Playback, FaultShape::Unavailable);
-        self.toast("That isn't downloaded, so it can't play while you're offline");
+        self.toast(NOT_WHILE_OFFLINE);
     }
 
     /// "Play first request": the song plays now, the other requests after it, and then what was
