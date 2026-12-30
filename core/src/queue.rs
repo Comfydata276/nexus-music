@@ -259,6 +259,114 @@ pub fn span(seconds: f64) -> std::time::Duration {
     std::time::Duration::try_from_secs_f64(place_in_song(seconds, 0)).unwrap_or_default()
 }
 
+/// How the queue is moving from its current position (`cursor` in `order`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// Moving on by itself (the current song ended, or arming the next for gapless playback):
+    /// repeat-one (`2`) stays on `cursor`, repeat-all (`1`) wraps once, repeat-off (`0`) ends.
+    Auto,
+    /// Manual Next press: advances past `cursor` even on repeat-one; past the end, repeat-off
+    /// wraps paused while repeat-all/one wraps without pausing.
+    Next,
+    /// Manual Previous press (within the first 3 s, with `cursor > 0`): steps backward toward `0`.
+    Previous,
+}
+
+/// Where [`step`] says the queue should go next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepOutcome {
+    /// Move to this position in `order`, keeping playing/paused state as before.
+    Play(usize),
+    /// Past the end on manual Next with repeat off: wrap to this position and pause.
+    WrapPaused(usize),
+    /// Nothing left in this direction (ordinary end of queue, or `Previous` at `0`).
+    End,
+    /// Offline, there is an entry to go to (`usize` is the next/previous entry online),
+    /// but no remaining candidate can play without the server.
+    Blocked(usize),
+}
+
+/// Decides the next position in `order` from `cursor` (`len = order.len()`, `repeat`: `0` off,
+/// `1` all, `2` one). When `offline` is `false`, `can_play` is never called and the queue moves
+/// strictly in order. When `offline` is `true`, entries for which `can_play(at)` is `false` are
+/// passed over (staying in the queue); repeat-all goes round once at most, never forever.
+pub fn step(
+    len: usize,
+    cursor: usize,
+    repeat: u8,
+    offline: bool,
+    kind: Step,
+    mut can_play: impl FnMut(usize) -> bool,
+) -> StepOutcome {
+    if len == 0 || cursor >= len {
+        return StepOutcome::End;
+    }
+    match kind {
+        Step::Auto => {
+            if repeat == 2 {
+                return if !offline || can_play(cursor) {
+                    StepOutcome::Play(cursor)
+                } else {
+                    StepOutcome::Blocked(cursor)
+                };
+            }
+            let raw = if cursor + 1 < len {
+                cursor + 1
+            } else if repeat == 1 {
+                0
+            } else {
+                return StepOutcome::End;
+            };
+            if !offline {
+                return StepOutcome::Play(raw);
+            }
+            let found = if repeat == 1 {
+                ((cursor + 1)..len).chain(0..=cursor).find(|&at| can_play(at))
+            } else {
+                ((cursor + 1)..len).find(|&at| can_play(at))
+            };
+            found.map_or(StepOutcome::Blocked(raw), StepOutcome::Play)
+        }
+        Step::Next => {
+            let raw = if cursor + 1 < len { cursor + 1 } else { 0 };
+            if !offline {
+                return if cursor + 1 < len || repeat != 0 {
+                    StepOutcome::Play(raw)
+                } else {
+                    StepOutcome::WrapPaused(0)
+                };
+            }
+            if repeat != 0 {
+                return ((cursor + 1)..len)
+                    .chain(0..=cursor)
+                    .find(|&at| can_play(at))
+                    .map_or(StepOutcome::Blocked(raw), StepOutcome::Play);
+            }
+            if cursor + 1 < len {
+                ((cursor + 1)..len)
+                    .find(|&at| can_play(at))
+                    .map_or(StepOutcome::Blocked(raw), StepOutcome::Play)
+            } else {
+                (0..=cursor)
+                    .find(|&at| can_play(at))
+                    .map_or(StepOutcome::Blocked(0), StepOutcome::WrapPaused)
+            }
+        }
+        Step::Previous => {
+            let Some(raw) = cursor.checked_sub(1) else {
+                return StepOutcome::End;
+            };
+            if !offline {
+                return StepOutcome::Play(raw);
+            }
+            (0..cursor)
+                .rev()
+                .find(|&at| can_play(at))
+                .map_or(StepOutcome::Blocked(raw), StepOutcome::Play)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -566,5 +674,57 @@ mod tests {
         assert_eq!(after.songs.len(), 4);
         assert!(!after.songs.iter().any(|song| song.id == "e"));
         assert_eq!(after.songs[after.order[after.cursor]].id, "c");
+    }
+
+    #[test]
+    fn step_online_matches_order_without_consulting_availability() {
+        let never = |_: usize| -> bool { panic!("online step must not ask can_play") };
+        assert_eq!(step(0, 0, 0, false, Step::Auto, never), StepOutcome::End);
+        assert_eq!(step(3, 0, 0, false, Step::Auto, never), StepOutcome::Play(1));
+        assert_eq!(step(3, 2, 0, false, Step::Auto, never), StepOutcome::End);
+        assert_eq!(step(3, 2, 1, false, Step::Auto, never), StepOutcome::Play(0));
+        assert_eq!(step(3, 1, 2, false, Step::Auto, never), StepOutcome::Play(1));
+        assert_eq!(step(3, 0, 0, false, Step::Next, never), StepOutcome::Play(1));
+        assert_eq!(step(3, 2, 0, false, Step::Next, never), StepOutcome::WrapPaused(0));
+        assert_eq!(step(3, 2, 1, false, Step::Next, never), StepOutcome::Play(0));
+        assert_eq!(step(3, 2, 2, false, Step::Next, never), StepOutcome::Play(0));
+        assert_eq!(step(3, 0, 0, false, Step::Previous, never), StepOutcome::End);
+        assert_eq!(step(3, 2, 0, false, Step::Previous, never), StepOutcome::Play(1));
+    }
+
+    #[test]
+    fn step_offline_skips_unplayable_and_handles_repeat_and_blocked() {
+        let here = |flags: &'static [bool]| move |at: usize| flags[at];
+
+        // [here, away, here]: Auto, Next and Previous skip the middle entry.
+        assert_eq!(step(3, 0, 0, true, Step::Auto, here(&[true, false, true])), StepOutcome::Play(2));
+        assert_eq!(step(3, 0, 0, true, Step::Next, here(&[true, false, true])), StepOutcome::Play(2));
+        assert_eq!(step(3, 2, 0, true, Step::Previous, here(&[true, false, true])), StepOutcome::Play(0));
+        // Ordinary end of queue at the last entry is End, not Blocked.
+        assert_eq!(step(3, 2, 0, true, Step::Auto, here(&[true, false, true])), StepOutcome::End);
+        assert_eq!(step(3, 2, 0, true, Step::Next, here(&[true, false, true])), StepOutcome::WrapPaused(0));
+        // Past the end on Next with repeat off skips an unplayable first entry when parking paused.
+        assert_eq!(step(2, 1, 0, true, Step::Next, here(&[false, true])), StepOutcome::WrapPaused(1));
+
+        // [here, away]: nothing playable ahead -> Blocked(1).
+        assert_eq!(step(2, 0, 0, true, Step::Auto, here(&[true, false])), StepOutcome::Blocked(1));
+        assert_eq!(step(2, 0, 0, true, Step::Next, here(&[true, false])), StepOutcome::Blocked(1));
+        // [away, here]: nothing playable behind -> Blocked(0).
+        assert_eq!(step(2, 1, 0, true, Step::Previous, here(&[false, true])), StepOutcome::Blocked(0));
+
+        // Repeat one stays on its song if playable, blocks if not; manual Next still advances.
+        assert_eq!(step(3, 0, 2, true, Step::Auto, here(&[true, false, true])), StepOutcome::Play(0));
+        assert_eq!(step(3, 0, 2, true, Step::Auto, here(&[false, true, true])), StepOutcome::Blocked(0));
+        assert_eq!(step(3, 0, 2, true, Step::Next, here(&[true, false, true])), StepOutcome::Play(2));
+
+        // Repeat all wraps once at most, never forever.
+        assert_eq!(step(2, 0, 1, true, Step::Auto, here(&[true, false])), StepOutcome::Play(0));
+        let mut seen = Vec::new();
+        let outcome = step(3, 1, 1, true, Step::Auto, |at| {
+            seen.push(at);
+            false
+        });
+        assert_eq!(outcome, StepOutcome::Blocked(2));
+        assert_eq!(seen, vec![2, 0, 1], "repeat-all checks each entry once at most");
     }
 }
