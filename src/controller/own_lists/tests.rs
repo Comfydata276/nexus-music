@@ -6300,3 +6300,72 @@ fn win_server_502_open_playlist_look_502_and_ping_502_marks_unreachable() {
     assert_eq!(rig.asked("/rest/ping"), 1);
     assert!(ctl.tracks_model.row_data(0).unwrap().unavailable);
 }
+
+/// WIN-OFFLINE-START-GREY: at an Offline start, a Recommended song that has a cached audio
+/// copy on this PC (not in `downloads`) starts dimmed while the library copy has not yet been
+/// read from disk, and must brighten immediately once `load_library` installs the disk copy.
+#[test]
+fn win_offline_start_grey_cached_recommended_brightens_when_disk_library_loads() {
+    let rig = Rig::new(&[], &["alder"]);
+    rig.lib().similar = ids(&["fern", "gorse"]);
+    let ctl = &rig.ctl;
+
+    // 1. Open playlist online so its kept page holds Recommended rows ("fern" and "gorse").
+    rig.open(Route::Playlist("p".into()));
+    rig.until("Recommended loaded", |ctl| ctl.ui.global::<ui::View>().get_offers().row_count() == 2);
+
+    // 2. Cache "fern" in `song_cache` (heard before, NOT downloaded).
+    ctl.settings.borrow_mut().cache_limit_mb = 2048;
+    let mut fern = song("fern");
+    fern.suffix = "flac".into();
+    let cached_file = ctl.song_cache.file(&fern.id, 0, "flac");
+    std::fs::create_dir_all(cached_file.parent().unwrap()).unwrap();
+    std::fs::write(&cached_file, b"cached-audio").unwrap();
+    ctl.song_cache.forget_listing();
+    assert!(ctl.plays_offline(&fern), "cached fern must play offline once known");
+
+    // 3. Switch to Offline mode with no disk library yet, wait for `look_if_missing` to finish,
+    // then open the kept playlist: both Recommended rows start grey because `search::current()`
+    // is `None`.
+    crate::search::set_current_index(None);
+    ctl.set_offline_mode(true);
+    rig.until("offline look without disk library done", |ctl| !ctl.library_busy.get());
+    assert!(crate::search::current().is_none());
+
+    rig.open(Route::Playlist("p".into()));
+    rig.until("Recommended drawn offline", |ctl| {
+        ctl.ui.global::<ui::View>().get_offers().row_count() == 2
+    });
+    let offer_by_id = |id: &str| {
+        ctl.ui
+            .global::<ui::View>()
+            .get_offers()
+            .iter()
+            .find(|offer| offer.song.as_str() == id)
+            .unwrap_or_else(|| panic!("missing offer {id}"))
+    };
+    assert!(offer_by_id("fern").unavailable, "without library copy, cached Recommended song starts grey");
+    assert!(offer_by_id("gorse").unavailable, "unkept Recommended song starts grey");
+
+    // 4. Write the disk library copy and run `load_library()` offline: cached "fern" must brighten
+    // immediately once the disk copy is installed, while unkept "gorse" stays grey.
+    let pages_dir = ctl.pages_dir().expect("pages dir");
+    std::fs::create_dir_all(&pages_dir).unwrap();
+    let library = crate::search::Library {
+        stamp: nexus_core::library::Stamp::default(),
+        fetched: 1,
+        songs: vec![fern],
+        albums: Vec::new(),
+        artists: Vec::new(),
+    };
+    library.save(&crate::config::library_file(&pages_dir));
+    ctl.load_library();
+    rig.until("disk library copy installed", |_| crate::search::current().is_some());
+    rig.until("load_library finished", |ctl| !ctl.library_busy.get());
+    rig.settle();
+
+    assert!(!offer_by_id("fern").unavailable, "cached Recommended song must brighten once disk library loads");
+    assert!(offer_by_id("gorse").unavailable, "unkept Recommended song must stay grey offline");
+
+    crate::search::set_current_index(None);
+}
