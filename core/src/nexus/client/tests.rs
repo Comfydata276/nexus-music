@@ -1164,20 +1164,20 @@ fn the_note_of_a_forced_out_session_pushes_no_other_out() {
     }
 }
 
-/// BA8: whoever signs in after it stays signed in: while the old note is told, and at a start
-/// that finds both.
-#[test]
-fn a_sign_in_after_a_forced_out_one_is_not_undone_by_its_note() {
-    let next = || SignOutNote { session: SessionId::new(SESSION_ID + 1).unwrap(), secret: SignOutSecret::from_bytes([0x61; 32]) };
-    let mut rig = Rig::new(DeviceKind::Pc);
-    let note = kept_note(&end_from_elsewhere(&mut rig, kept_signed_in(1))).unwrap();
+/// What ends the session after the one ended from elsewhere.
+fn next_revoke() -> SignOutNote {
+    SignOutNote { session: SessionId::new(SESSION_ID + 1).unwrap(), secret: SignOutSecret::from_bytes([0x61; 32]) }
+}
+
+/// Signs in again after an ending, with the next session: gives back the last answer's things.
+fn sign_in_next(rig: &mut Rig) -> Vec<Do> {
     let hello_ask = ask_to(&rig.sign_in_press(), proto::HELLO).id;
     let sign_in = ask_to(&rig.reply(hello_ask, hello()), account::SIGN_IN).id;
     let answer = done(
         SignedIn {
             session: Session::from_bytes([0x62; 32]),
             session_id: SessionId::new(SESSION_ID + 1).unwrap(),
-            sign_out: next(),
+            sign_out: next_revoke(),
             person: person(),
             device: DeviceId::new(3).unwrap(),
             restore: 1,
@@ -1187,14 +1187,42 @@ fn a_sign_in_after_a_forced_out_one_is_not_undone_by_its_note() {
         receipt(1),
     );
     let out = rig.reply(sign_in, answer);
-    assert!(!forgets(&out).contains(&Forget::Saved));
     assert_eq!(rig.shown().screen, Screen::SignedIn);
+    out
+}
+
+/// BA8: nor does it push one out later. A sign-out here that needs room lets the note of the
+/// session ended from elsewhere go, though three waiting are older: the server knows of it.
+#[test]
+fn a_sign_out_that_needs_room_lets_the_note_of_a_forced_out_session_go_first() {
+    let waiting = [101_u64, 102, 103];
+    let mut rig = Rig::new(DeviceKind::Pc);
+    let notes = waiting.map(|session| Note { made_ms: START_MS - 1000 * session, ..old_note(session) }).into();
+    let out = end_from_elsewhere(&mut rig, Kept { notes, ..kept_signed_in(1) });
+    assert_eq!(kept_note(&out).map(|note| note.session()), Some(SESSION_ID));
+    sign_in_next(&mut rig);
+    let out = rig.press(Press::SignOut);
+    assert_eq!(kept_note(&out).map(|note| note.session()), Some(SESSION_ID + 1));
+    assert_eq!(forgets(&out), vec![note_forget(SESSION_ID), Forget::Saved]);
+    let mut left: Vec<u64> = rig.client.live.as_ref().unwrap().notes.iter().map(Note::session).collect();
+    left.sort_unstable();
+    assert_eq!(left, [SESSION_ID + 1, 101, 102, 103], "the three that waited are still there");
+}
+
+/// BA8: whoever signs in after it stays signed in: while the old note is told, and at a start
+/// that finds both.
+#[test]
+fn a_sign_in_after_a_forced_out_one_is_not_undone_by_its_note() {
+    let mut rig = Rig::new(DeviceKind::Pc);
+    let note = kept_note(&end_from_elsewhere(&mut rig, kept_signed_in(1))).unwrap();
+    let out = sign_in_next(&mut rig);
+    assert!(!forgets(&out).contains(&Forget::Saved));
     let tell = ask_to(&rig.happen(Happened::Tick), account::SIGN_OUT).id;
     assert_eq!(forgets(&rig.reply(tell, session_ended())), vec![note_forget(SESSION_ID)]);
     assert_eq!(rig.shown().screen, Screen::SignedIn, "the old note's end is not the new session's");
 
     let mut kept = kept_signed_in(1);
-    kept.saved.as_mut().unwrap().sign_out = Some(next());
+    kept.saved.as_mut().unwrap().sign_out = Some(next_revoke());
     kept.notes = vec![note];
     let mut rig = Rig::new(DeviceKind::Pc);
     let out = rig.start(kept);
