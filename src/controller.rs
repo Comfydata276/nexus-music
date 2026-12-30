@@ -8146,8 +8146,7 @@ mod artist_revisit {
         assert_eq!(via_order(), ["g2", "c12", "c11", "g1", "c21"]);
 
         // Guards: Date added desc keeps its reversal on playlists, Liked songs, and Downloads;
-        // Album desc keeps tracks forward on playlists and Liked songs (WIN-ALBUM-ZA), while
-        // Downloads keeps its existing reversal.
+        // Album desc keeps tracks forward on all three (WIN-ALBUM-ZA / WIN-DOWNLOADS-ZA).
         let pair = vec![
             Song { id: "first".into(), album: "Same".into(), disc_number: 1, track: 1, ..Default::default() },
             Song { id: "second".into(), album: "Same".into(), disc_number: 1, track: 2, ..Default::default() },
@@ -8158,8 +8157,7 @@ mod artist_revisit {
             assert_eq!(by_added.map, [1, 0], "{key} Date added desc");
             let mut by_album = TrackView { key: key.into(), sort: 3, descending: true, ..Default::default() };
             by_album.arrange(&pair, &[]);
-            let expected = if key == "downloads" { [1, 0] } else { [0, 1] };
-            assert_eq!(by_album.map, expected, "{key} Album desc");
+            assert_eq!(by_album.map, [0, 1], "{key} Album desc");
         }
 
         ctl.release_test_window();
@@ -8345,6 +8343,189 @@ mod artist_revisit {
             let mut by_added = TrackView { key: key.into(), sort: SORT_ADDED, descending: true, ..Default::default() };
             by_added.arrange(&pair, &[100, 100]);
             assert_eq!(by_added.map, [1, 0], "{key} Date added desc keeps reversal");
+        }
+
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// WIN-DOWNLOADS-ZA: on Downloads (`downloads`) and all mixes (`mix:*`, both own rule mixes
+    /// and Made-for-you mixes), Album Z to A reverses albums while keeping each album's own tracks
+    /// forward (disc, track; unnumbered tracks first, ties in list order), Artist Z to A reverses
+    /// artists while keeping each artist's songs forward, Play from the page and double-clicking a
+    /// row queue the exact drawn order (matching `order_for` on Downloads), and Date added, Title,
+    /// Duration and unsorted stay unchanged.
+    #[test]
+    fn downloads_and_mixes_album_and_artist_z_to_a_keep_tracks_forward_and_queue_as_drawn() {
+        let _loop = test_loop::take();
+        let folder = std::env::temp_dir().join(config::temp_for(std::path::Path::new("win-downloads-za")));
+        let _ = std::fs::create_dir_all(&folder);
+        let ctl = Controller::test_window(Paths::in_dir(&folder));
+        let client = Client::new("http://127.0.0.1:9", "walker", "made-up");
+        client.set_offline(true);
+        ctl.set_test_client(client);
+
+        let make = |id: &str, artist: &str, album: &str, disc: u32, track: u32| Song {
+            id: id.into(),
+            title: id.into(),
+            artist: artist.into(),
+            album: album.into(),
+            disc_number: disc,
+            track,
+            size: 1_000,
+            duration: 200,
+            ..Default::default()
+        };
+        // Two albums by Alder ("Copper" with 2 discs, "Amber" with an unnumbered track) and one
+        // album by Birch ("Glass"), listed interleaved in default order.
+        let songs = vec![
+            make("c2", "Alder", "Copper", 1, 2),
+            make("g1", "Birch", "Glass", 1, 1),
+            make("a1", "Alder", "Amber", 1, 1),
+            make("c1", "Alder", "Copper", 1, 1),
+            make("a2", "Alder", "Amber", 1, 2),
+            make("g2", "Birch", "Glass", 1, 2),
+            make("c3", "Alder", "Copper", 2, 1),
+            make("a0", "Alder", "Amber", 0, 0),
+        ];
+        let default_order = ["c2", "g1", "a1", "c1", "a2", "g2", "c3", "a0"];
+        let album_az = ["a0", "a1", "a2", "c1", "c2", "c3", "g1", "g2"];
+        let album_za = ["g1", "g2", "c1", "c2", "c3", "a0", "a1", "a2"];
+        let artist_za = ["g1", "g2", "c2", "a1", "c1", "a2", "c3", "a0"];
+
+        let queue_ids = || -> (Vec<String>, String) {
+            let pb = ctl.playback.borrow();
+            let upcoming: Vec<String> = pb.order.iter().skip(pb.cursor).map(|&i| pb.queue[i].id.clone()).collect();
+            (upcoming, pb.current().map(|song| song.id.clone()).unwrap_or_default())
+        };
+
+        for (route, key, saved_sort, page) in [
+            (
+                Route::Downloads,
+                "downloads",
+                true,
+                PageData {
+                    label: "Offline".into(),
+                    title: "Downloads".into(),
+                    context: "Downloads".into(),
+                    can_play: true,
+                    show_album: true,
+                    songs: songs.clone(),
+                    ..Default::default()
+                },
+            ),
+            (
+                Route::Mix("rule:1".into()),
+                "mix:rule:1",
+                false,
+                PageData {
+                    label: "Made for you".into(),
+                    title: "Night drive".into(),
+                    context: "Night drive".into(),
+                    can_play: true,
+                    show_album: true,
+                    songs: songs.clone(),
+                    ..Default::default()
+                },
+            ),
+            (
+                Route::Mix("on-repeat".into()),
+                "mix:on-repeat",
+                false,
+                PageData {
+                    label: "Made for you".into(),
+                    title: "On repeat".into(),
+                    context: "On repeat".into(),
+                    can_play: true,
+                    show_album: true,
+                    songs: songs.clone(),
+                    ..Default::default()
+                },
+            ),
+        ] {
+            ctl.nav.borrow_mut().history = vec![HistoryEntry { route, scroll: 0. }];
+            ctl.nav.borrow_mut().index = 0;
+            ctl.apply_page(page, 0.);
+
+            let shown = || ctl.visible_songs().into_iter().map(|song| song.id).collect::<Vec<_>>();
+            let via_order = || {
+                let page = ctl.page.borrow();
+                ctl.order_for(key, &page.songs)
+                    .into_iter()
+                    .map(|i| page.songs[i].id.clone())
+                    .collect::<Vec<_>>()
+            };
+
+            // Unsorted default order stays untouched.
+            assert_eq!(shown(), default_order, "{key} unsorted default order");
+
+            // Album A to Z, then Album Z to A (column header click on mixes, Sort menu on Downloads).
+            if saved_sort {
+                ctl.set_track_sort(3);
+            } else {
+                ctl.cycle_track_sort(3);
+            }
+            assert_eq!(shown(), album_az, "{key} Album A-Z");
+            if saved_sort {
+                ctl.set_track_sort(3);
+            } else {
+                ctl.cycle_track_sort(3);
+            }
+            assert_eq!(shown(), album_za, "{key} Album Z-A must keep tracks forward");
+            if saved_sort {
+                assert_eq!(via_order(), album_za, "{key} order_for Album Z-A must match drawn order");
+            }
+
+            // Play from the page queues the exact drawn Album Z-A order.
+            ctl.playback.borrow_mut().source.clear();
+            ctl.play_page(true);
+            let (queued, current) = queue_ids();
+            assert_eq!(current, "g1", "{key} Play from page starts at first shown row");
+            assert_eq!(queued, album_za, "{key} Play from page queues drawn Album Z-A order");
+
+            // Double-clicking the second album's first row ("c1", row 2) queues from there in drawn order.
+            ctl.play_page_track(2);
+            let (queued, current) = queue_ids();
+            assert_eq!(current, "c1", "{key} clicked row starts at Copper track 1");
+            assert_eq!(queued, ["c1", "c2", "c3", "a0", "a1", "a2"], "{key} clicked row queues drawn Album Z-A order");
+
+            // On mixes, a third Album header click returns to unsorted default order.
+            if !saved_sort {
+                ctl.cycle_track_sort(3);
+                assert_eq!(shown(), default_order, "{key} third Album header click returns to default order");
+            }
+
+            // Artist A to Z, then Artist Z to A: Birch before Alder, each artist's songs forward.
+            ctl.set_track_sort(2);
+            ctl.set_track_sort(2);
+            assert_eq!(shown(), artist_za, "{key} Artist Z-A must keep each artist's songs forward");
+            if saved_sort {
+                assert_eq!(via_order(), artist_za, "{key} order_for Artist Z-A must match drawn order");
+            }
+            ctl.playback.borrow_mut().source.clear();
+            ctl.play_page(true);
+            let (queued, current) = queue_ids();
+            assert_eq!(current, "g1", "{key} Play from page Artist Z-A starts at Birch track 1");
+            assert_eq!(queued, artist_za, "{key} Play from page queues drawn Artist Z-A order");
+
+            // Guards: Date added desc, Title Z-A, Duration longest first, and unsorted stay as before.
+            let pair = vec![
+                Song { id: "first".into(), title: "Echo".into(), artist: "Alder".into(), album: "Same".into(), disc_number: 1, track: 1, duration: 200, ..Default::default() },
+                Song { id: "second".into(), title: "Echo".into(), artist: "Alder".into(), album: "Same".into(), disc_number: 1, track: 2, duration: 200, ..Default::default() },
+            ];
+            let mut by_added = TrackView { key: key.into(), sort: SORT_ADDED, descending: true, ..Default::default() };
+            by_added.arrange(&pair, &[100, 100]);
+            assert_eq!(by_added.map, [1, 0], "{key} Date added desc keeps reversal");
+            let mut by_title = TrackView { key: key.into(), sort: 1, descending: true, ..Default::default() };
+            by_title.arrange(&pair, &[]);
+            assert_eq!(by_title.map, [1, 0], "{key} Title desc keeps reversal");
+            let mut by_duration = TrackView { key: key.into(), sort: 4, descending: true, ..Default::default() };
+            by_duration.arrange(&pair, &[]);
+            assert_eq!(by_duration.map, [1, 0], "{key} Duration desc keeps reversal");
+            let mut unsorted = TrackView { key: key.into(), sort: 0, descending: false, ..Default::default() };
+            unsorted.arrange(&pair, &[]);
+            assert_eq!(unsorted.map, [0, 1], "{key} unsorted keeps list order");
         }
 
         ctl.release_test_window();
