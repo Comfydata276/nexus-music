@@ -1269,12 +1269,14 @@ impl Controller {
         diagnostics::observe(diagnostics::Line::Note(diagnostics::Note::AppMessage));
         let toast = self.ui.global::<ui::Toast>();
         let was_link_outcome = toast.get_link_outcome();
+        let had_mini = toast.get_visible() && !was_link_outcome && !mini_playback_status(&toast.get_text()).is_empty();
+        let has_mini = !mini_playback_status(&text).is_empty();
         toast.set_link_outcome(false);
         toast.set_wrap_note(wrap);
         toast.set_text(text);
         toast.set_action(action.into());
         toast.set_visible(true);
-        if was_link_outcome {
+        if was_link_outcome || had_mini || has_mini {
             self.sync_mini_link();
         }
         let Some(shown_for) = shown_for else {
@@ -1286,15 +1288,32 @@ impl Controller {
             with(|ctl| ctl.drop_queue_undo());
             if let Some(ui) = weak.upgrade() {
                 let toast = ui.global::<ui::Toast>();
+                let was_link = toast.get_link_outcome();
+                let was_mini = !mini_playback_status(&toast.get_text()).is_empty();
                 toast.set_visible(false);
-                if toast.get_link_outcome() {
+                if was_link {
                     toast.set_link_outcome(false);
+                }
+                if was_link || was_mini {
                     with(|ctl| ctl.sync_mini_link());
                 }
             }
             // An app toast never loses a kept link notice: it is shown again (F16 M4).
             with(|ctl| ctl.link_reshow_kept());
         });
+    }
+
+    /// Short playback status for the mini player's `mini-line`, active only during local playback
+    /// while the matching big-window toast is visible (WIN-MINI-WORDS).
+    pub(crate) fn mini_playback_notice(&self) -> SharedString {
+        if self.link_steering() || self.in_a_jam() {
+            return "".into();
+        }
+        let toast = self.ui.global::<ui::Toast>();
+        if !toast.get_visible() || toast.get_link_outcome() {
+            return "".into();
+        }
+        mini_playback_status(&toast.get_text()).into()
     }
 
     pub(crate) fn listening_playlist_name(&self, id: &str) -> Option<String> {
@@ -1809,6 +1828,7 @@ impl Controller {
         mini.set_held_reason(if following { linked.get_held_reason() } else { "".into() });
         mini.set_host_trouble(if following { linked.get_trouble() } else { "".into() });
         mini.set_press_notice(self.host_press_toast());
+        mini.set_playback_notice(self.mini_playback_notice());
         mini.set_device_line(if following { linked.get_device_line() } else { "".into() });
         mini.set_device_status(if following { linked.get_device_status() } else { "".into() });
         mini.set_dimmed(following && linked.get_dimmed());
@@ -1857,6 +1877,7 @@ impl Controller {
         mini.set_has_track(song.is_some());
         mini.set_song(song.map(|song| song.title.as_str()).unwrap_or_default().into());
         mini.set_artist(song.map(|song| song.artist_label()).unwrap_or_default().into());
+        mini.set_playback_notice(self.mini_playback_notice());
         mini.set_starred(song.is_some_and(|song| self.is_starred(song)));
         mini.set_star_pending(song.is_some_and(|song| self.like_pending(&song.id)));
         let length = song.map(|song| song.duration as f64).unwrap_or(0.0);
@@ -6563,6 +6584,15 @@ fn cards_model(cards: &[CardData]) -> ModelRc<ui::Card> {
 
 fn grid_rows(cards: &[CardData], columns: usize) -> Vec<ui::CardRow> {
     cards.chunks(columns.max(1)).map(|chunk| ui::CardRow { cards: cards_model(chunk) }).collect()
+}
+
+/// Short mini-player wording for playback notices that fit on `mini-line` (WIN-MINI-WORDS).
+pub(crate) fn mini_playback_status(toast_text: &str) -> &'static str {
+    match toast_text {
+        "That isn't downloaded, so it can't play while you're offline" => "Not downloaded (offline)",
+        "Lost the connection to the server. The music will carry on when it's back." => "Waiting for server\u{2026}",
+        _ => "",
+    }
 }
 
 /// Formats seconds as m:ss, or h:mm:ss past an hour.

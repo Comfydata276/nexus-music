@@ -99,6 +99,7 @@ export component MiniPlayer inherits Window {
     in property <bool> following-host;
     in property <string> held-reason;
     in property <string> press-notice;
+    in property <string> playback-notice;
     in property <string> host-trouble;
     in property <image> picture;
     out property <length> art-size: 100px;
@@ -211,12 +212,22 @@ export component MiniPlayer inherits Window {
                     // measured width fits, else the status alone, cut only if that does not fit.
                     property <string> device-words: mini-line-measure.preferred-width <= self.room || root.device-status == ""
                         ? root.device-line : root.device-status;
+                    // Short local playback status (WIN-MINI-WORDS): shown in place of the artist
+                    // only when no link or Jam line is active.
+                    property <bool> showing-playback-notice: root.playback-notice != ""
+                        && root.held-reason == ""
+                        && root.transport-waiting == ""
+                        && root.device-line == ""
+                        && root.remote-sound == ""
+                        && root.steering == "";
                     // One-host mode: the host's name in accent in place of the artist.
                     text: root.held-reason != "" ? root.held-reason : root.transport-waiting != "" ? root.transport-waiting
                         : root.device-line != "" ? self.device-words
                         : root.remote-sound != "" ? root.remote-sound
-                        : root.steering != "" ? "Steering " + root.steering : root.artist;
-                    color: root.transport-waiting == "" && root.device-line != "" ? Theme.accent-bright : Theme.muted;
+                        : root.steering != "" ? "Steering " + root.steering
+                        : root.playback-notice != "" ? root.playback-notice : root.artist;
+                    color: root.transport-waiting == "" && root.device-line != "" ? Theme.accent-bright
+                        : self.showing-playback-notice ? Theme.text : Theme.muted;
                     opacity: root.dimmed ? 0.5 : 1;
                     font-size: 13px;
                     overflow: elide;
