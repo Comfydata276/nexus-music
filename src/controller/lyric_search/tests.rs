@@ -1405,3 +1405,94 @@ fn l1_reopening_lyrics_mid_song_scrolls_active_line_into_view() {
 
     win.hide().unwrap();
 }
+
+/// WIN-LYRICS-RESIZE: resizing or maximising the window mid-line while timed lyrics are open must
+/// bring the lit line back into view without waiting for the next lyric line.
+#[test]
+fn lyrics_resize_mid_line_keeps_active_line_in_view() {
+    use slint::private_unstable_api::re_exports::{ComplexText, ItemRc, SimpleText, WindowInner};
+    use slint::{ComponentHandle, ModelRc, VecModel};
+    use std::time::{Duration, Instant};
+
+    fn line_y(win: &ui::MainWindow, wanted: &str) -> Option<f32> {
+        fn visit(item: &ItemRc, wanted: &str) -> Option<f32> {
+            let text = item.downcast::<ComplexText>().map(|t| t.as_pin_ref().text().to_string())
+                .or_else(|| item.downcast::<SimpleText>().map(|t| t.as_pin_ref().text().to_string()));
+            if text.as_deref() == Some(wanted) {
+                return Some(item.map_to_window(item.geometry().origin).y);
+            }
+            let mut child = item.first_child();
+            while let Some(at) = child {
+                if let Some(y) = visit(&at, wanted) {
+                    return Some(y);
+                }
+                child = at.next_sibling();
+            }
+            None
+        }
+        visit(&WindowInner::from_pub(win.window()).window_item_rc()?, wanted)
+    }
+
+    let _loop = test_loop::take();
+    let win = ui::MainWindow::new().unwrap();
+    win.window().set_size(slint::LogicalSize::new(1143.0, 746.0));
+    win.show().unwrap();
+    let app = win.global::<ui::App>();
+    app.set_signed_in(true);
+
+    let line_text = |i: usize| format!(
+        "Lyric line {i} carries enough words across the chorus to wrap onto extra lines when the window narrows"
+    );
+    let rows: Vec<ui::LyricLine> = (0..30)
+        .map(|i| ui::LyricLine { text: line_text(i).into(), time: i as f32 * 5.0 })
+        .collect();
+    let lyrics = win.global::<ui::Lyrics>();
+    lyrics.set_lines(ModelRc::new(VecModel::from(rows)));
+    lyrics.set_timed(true);
+    lyrics.set_active(20);
+
+    let pump_until_in_view = |wanted: &str, max_y: f32| -> f32 {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut last = -1.0_f32;
+        while Instant::now() < deadline {
+            slint::platform::update_timers_and_animations();
+            let _ = win.window().take_snapshot().unwrap();
+            if let Some(y) = line_y(&win, wanted) {
+                last = y;
+                if (0.0..max_y).contains(&y) {
+                    return y;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        last
+    };
+
+    let target = line_text(20);
+    app.set_page(ui::Page::Lyrics);
+    let y_wide = pump_until_in_view(&target, 680.0);
+    assert!((0.0..680.0).contains(&y_wide), "initial 1143x746 open must scroll active line into view (y={y_wide})");
+    let wide_span = line_y(&win, &line_text(29)).unwrap() - line_y(&win, &line_text(0)).unwrap();
+
+    // 1. Narrow and shorten the window mid-line (same active line 20, page stays open):
+    // extra line wrapping pushes line 20 below the fold; LyricsPage must scroll it back in view.
+    win.window().set_size(slint::LogicalSize::new(820.0, 560.0));
+    let _ = win.window().take_snapshot().unwrap();
+    let narrow_span = line_y(&win, &line_text(29)).unwrap() - line_y(&win, &line_text(0)).unwrap();
+    assert!(narrow_span > wide_span, "narrowing window must wrap lines taller (wide={wide_span}, narrow={narrow_span})");
+    let y_narrow = pump_until_in_view(&target, 480.0);
+    assert!(
+        (0.0..480.0).contains(&y_narrow),
+        "resizing to 820x560 mid-line must scroll active line 20 back into view (y={y_narrow})"
+    );
+
+    // 2. Widen and heighten back to 1143x746 (as when maximising): active line stays in view.
+    win.window().set_size(slint::LogicalSize::new(1143.0, 746.0));
+    let y_grown = pump_until_in_view(&target, 680.0);
+    assert!(
+        (0.0..680.0).contains(&y_grown),
+        "resizing back to 1143x746 mid-line must keep active line 20 in view (y={y_grown})"
+    );
+
+    win.hide().unwrap();
+}
