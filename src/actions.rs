@@ -1690,6 +1690,8 @@ impl Controller {
                     return;
                 }
                 let ids: Vec<String> = songs.iter().map(|s| s.id.clone()).collect();
+                let mut seen = std::collections::HashSet::new();
+                let created_songs: Vec<Song> = songs.into_iter().filter(|s| seen.insert(s.id.clone())).collect();
                 let label = name.clone();
                 let observed = crate::journal::ActionTime::now();
                 // A side bar reading asked meanwhile does not have it (C59 A2-5).
@@ -1704,12 +1706,26 @@ impl Controller {
                         Ok((playlist, ids))
                     },
                     move |ctl, result| match result {
-                        Ok((playlist, ids)) => {
+                        Ok((mut playlist, ids)) => {
                             let at = chrono::Utc::now().timestamp();
-                            ctl.link_playlist_settled(Some(&playlist.id));
+                            let created_id = playlist.id.clone();
+                            ctl.link_playlist_settled(Some(&created_id));
                             ctl.change_added(move |added| {
-                                added.create(&playlist.id, &ids, at);
+                                added.create(&created_id, &ids, at);
                             });
+                            if !playlist.id.is_empty() && nexus_core::playlists::page_may_be_kept(&playlist.comment) {
+                                if playlist.name.is_empty() {
+                                    playlist.name = label.clone();
+                                }
+                                if playlist.songs.len() < created_songs.len() {
+                                    playlist.songs = created_songs;
+                                    playlist.song_count = playlist.songs.len() as u32;
+                                    playlist.duration = playlist.songs.iter().map(|song| song.duration).sum();
+                                }
+                                let key = format!("playlist:{}", playlist.id);
+                                let page = crate::pages::playlist_page(playlist);
+                                ctl.keep_list(&key, &page);
+                            }
                             ctl.toast(format!("Created “{label}”"));
                             ctl.sidebar_changed();
                         }
@@ -1839,6 +1855,8 @@ impl Controller {
         // The add ends in words by the limit from this press, check and add together (C66).
         let name = self.listening_playlist_name(&playlist_id).unwrap_or_else(|| "playlist".into());
         let number = self.edit_waits(Box::new(move |ctl| ctl.toast(format!("Not added to “{name}”. {}", crate::controller::own_lists::NO_ANSWER))));
+        let asked = std::time::Instant::now();
+        let mark = self.list_mark();
         self.request(
             move |client| client.playlist(&id),
             move |ctl, result| {
@@ -1849,6 +1867,7 @@ impl Controller {
                 // If the playlist can't be read, add without the check: the add reads it
                 // itself, and will report whatever is wrong.
                 let Ok(playlist) = result else { return ctl.add_songs_to_playlist(playlist_id, songs, left_out, None, Some(number)) };
+                ctl.keep_downloaded_playlist(playlist.clone(), asked, mark);
                 // Note what's in it now, so the songs about to be added can be told apart.
                 ctl.notice_added(&playlist_id, &playlist.songs);
                 let now: Vec<String> = playlist.songs.iter().map(|song| song.id.clone()).collect();
