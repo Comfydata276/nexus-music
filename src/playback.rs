@@ -5212,6 +5212,25 @@ mod tests {
                 assert_eq!(said(), LOST_SAID);
             }
 
+            // 2b. Previous within 3 s on [away1, here1] at cursor 1 (SHOULD 1): restarts here1
+            // cleanly without pausing, waiting, or showing a toast.
+            ctl.settings.borrow_mut().offline = false;
+            ctl.unreachable.set(false);
+            ctl.reconnect_timer.stop();
+            ctl.play_songs(["away1", "here1"].map(named).to_vec(), 1, "", Asked::List);
+            ctl.settings.borrow_mut().offline = by_choice;
+            ctl.set_unreachable(!by_choice);
+            ctl.sync_offline();
+            said();
+            ctl.playback.borrow_mut().position = 1.0;
+
+            ctl.previous_track_here();
+            assert_eq!(current(), "here1", "Previous with only grey songs behind must stay on here1 (by_choice: {by_choice})");
+            assert!(ctl.playback.borrow().playing, "Previous with only grey songs behind must keep playing (by_choice: {by_choice})");
+            assert_eq!(ctl.playback.borrow().position, 0.0, "Previous must restart here1 at 0.0 (by_choice: {by_choice})");
+            assert!(!ctl.waits_for_server());
+            assert_eq!(said(), "", "Previous restarting here1 must say nothing (by_choice: {by_choice})");
+
             // 3. Repeat all on [away1, away2]: goes round once at most, never forever.
             ctl.settings.borrow_mut().offline = false;
             ctl.set_unreachable(false);
@@ -5249,12 +5268,103 @@ mod tests {
             assert!(!ctl.waits_for_server());
             assert_eq!(said(), "", "ordinary end of queue must not show an offline or lost toast (by_choice: {by_choice})");
 
+            // 4b. Ordinary end of queue on [away, here1] at cursor 1 (SHOULD 4): parks on here1,
+            // not grey song 1, so Play afterwards doesn't bring Reconnecting back.
+            ctl.settings.borrow_mut().offline = false;
+            ctl.unreachable.set(false);
+            ctl.reconnect_timer.stop();
+            ctl.play_songs(["away", "here1"].map(named).to_vec(), 1, "", Asked::List);
+            ctl.playback.borrow_mut().repeat = 0;
+            ctl.settings.borrow_mut().offline = by_choice;
+            ctl.set_unreachable(!by_choice);
+            ctl.sync_offline();
+            said();
+
+            ctl.on_engine_event(Event::Finished);
+            assert_eq!(current(), "here1", "end of queue offline must park on first playable song (by_choice: {by_choice})");
+            assert!(!ctl.playback.borrow().playing);
+            assert!(!ctl.waits_for_server());
+            assert_eq!(said(), "", "parking on first playable song must say nothing (by_choice: {by_choice})");
+
             ctl.set_unreachable(false);
             ctl.release_test_window();
             drop(toast);
             drop(ctl);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// WIN-OFFLINE-QUEUE (O10 SHOULD 3): a song that parked waiting for an unreachable server and
+    /// later starts via `resume_waiting` records its own play-log cause (`next_in_queue` after
+    /// `Event::Finished`, `pressed_here` after `next_track_here`), not the cause of the song
+    /// before it.
+    #[test]
+    fn offline_queue_waited_song_records_its_own_journal_cause() {
+        let _event_loop = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-offline-queue-journal")));
+        let root = dir.join("listening-journal");
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        let probe = crate::journal::tests::JournalProbe::active();
+        ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:9", "walker", "made-up"));
+        ctl.settings.borrow_mut().cache_limit_mb = 0;
+        ctl.downloads.borrow_mut().add(crate::downloads::Entry { song: named("here1"), file: "here1.flac".into(), bytes: 5, at: 1 });
+
+        // 1. Auto-advance from here1 (pressed_here) to away while unreachable -> away must record
+        //    next_in_queue when it starts after the server returns.
+        ctl.play_songs(["here1", "away"].map(named).to_vec(), 0, "", Asked::List);
+        let t1 = ctl.playback.borrow().current_token;
+        ctl.on_engine_event(Event::Started(t1));
+        ctl.set_unreachable(true);
+        ctl.on_engine_event(Event::Finished);
+        assert!(ctl.waits_for_server());
+        ctl.unreachable.set(false);
+        ctl.reconnect_timer.stop();
+        ctl.resume_waiting();
+        let t2 = ctl.playback.borrow().current_token;
+        ctl.on_engine_event(Event::Started(t2));
+
+        // 2. Manual Next from here1 (next_in_queue) to away2 while unreachable -> away2 must
+        //    record pressed_here when it starts after the server returns.
+        ctl.play_songs(["here1", "away2"].map(named).to_vec(), 0, "", Asked::List);
+        journal::beginning(Began::NextInQueue);
+        let t3 = ctl.playback.borrow().current_token;
+        ctl.on_engine_event(Event::Started(t3));
+        ctl.set_unreachable(true);
+        ctl.next_track_here();
+        assert!(ctl.waits_for_server());
+        ctl.unreachable.set(false);
+        ctl.reconnect_timer.stop();
+        ctl.resume_waiting();
+        let t4 = ctl.playback.borrow().current_token;
+        ctl.on_engine_event(Event::Started(t4));
+
+        probe.write(&root);
+        let starts: Vec<(String, String)> = probe
+            .recap_files(&root)
+            .into_values()
+            .flat_map(|text| text.lines().map(str::to_owned).collect::<Vec<_>>())
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(&line).ok())
+            .filter(|row| row["event"]["kind"] == "start")
+            .filter_map(|row| {
+                Some((
+                    row["event"]["song_id"].as_str()?.to_owned(),
+                    row["event"]["began"].as_str()?.to_owned(),
+                ))
+            })
+            .collect();
+        assert_eq!(
+            starts,
+            vec![
+                ("here1".into(), "pressed_here".into()),
+                ("away".into(), "next_in_queue".into()),
+                ("here1".into(), "next_in_queue".into()),
+                ("away2".into(), "pressed_here".into()),
+            ],
+        );
+
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// MARK: with another device the host, the row of its song is marked on the page of the list
