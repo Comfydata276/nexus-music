@@ -276,6 +276,87 @@ fn hello_says_jams_only_where_they_are_switched_on() {
     assert_ne!(said[2], said[0]);
 }
 
+/// Everything the proxy is answered, head and body, but the lines of the head that say the time.
+fn whole_answer(at: SocketAddr, method: &str, path: &str, headers: &str, body: &[u8]) -> String {
+    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    socket.bind(&"127.0.0.2:0".parse::<SocketAddr>().unwrap().into()).unwrap();
+    socket.connect(&at.into()).unwrap();
+    let mut stream: TcpStream = socket.into();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    write!(stream, "{method} {path} HTTP/1.1\r\nHost: nexus.example.org\r\nX-Nexus-Scheme: https\r\nConnection: close\r\n{headers}\r\n").unwrap();
+    stream.write_all(body).unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).unwrap();
+    let answer = String::from_utf8(answer).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 "), "{answer}");
+    answer.split_inclusive("\r\n")
+        .filter(|line| !["date:", "x-nexus-time:"].iter().any(|name| line.to_ascii_lowercase().starts_with(name)))
+        .collect()
+}
+
+/// S-10, S-11, S-14: comparisons are off unless the setting says on, whether linking and Jams
+/// are on or not. Off, or not given, `hello` is the same to the byte and their path is as any
+/// path there is not. On, `hello` has one word more and the path is there.
+#[test]
+fn s10_s11_s14_comparisons_are_there_only_where_they_are_switched_on() {
+    const PATH: &str = "/nexus/api/events/compared";
+    let folders = Folders::new("comparisons");
+    let (_lease, at) = loopback::child();
+    let mut base = settings_with_proxy(&folders, at, "127.0.0.2");
+    base.push(("NEXUS_PUBLIC_ORIGIN", "https://nexus.example.org".into()));
+    for (linking, jams) in [("on", "off"), ("on", "on"), ("off", "off")] {
+        let mut said = Vec::new();
+        for value in [None, Some("off"), Some("on")] {
+            let with = format!("linking {linking}, Jams {jams}, comparisons {value:?}");
+            let mut settings = base.clone();
+            settings.extend([("NEXUS_LINKING", linking.into()), ("NEXUS_JAMS", jams.into())]);
+            settings.extend(value.map(|value| ("NEXUS_COMPARISONS", value.into())));
+            let child = serve(&settings);
+            healthy(&settings);
+            let (status, hello) = proxy_call(at, "GET", proto::HELLO);
+            let ask = |path: &str| [
+                ("GET", "", &b""[..]),
+                ("POST", "Content-Type: application/json\r\nContent-Length: 2\r\n", &b"{}"[..]),
+                ("POST", "Content-Type: application/json\r\nContent-Length: 99999999\r\n", &b""[..]),
+                ("PUT", "Content-Length: 0\r\n", &b""[..]),
+            ].map(|(method, headers, body)| whole_answer(at, method, path, headers, body));
+            // As long as the path itself, so that not even a length differs.
+            let (here, nowhere) = (ask(PATH), ask("/nexus/api/events/compered"));
+            stop(child);
+            assert_eq!(status, 200, "{with}");
+            let status = |answer: &String| answer[9..12].parse::<u16>().unwrap();
+            assert_eq!(nowhere.each_ref().map(status), [404, 405, 405, 405], "{with}");
+            if value == Some("on") {
+                assert_eq!(here.each_ref().map(status), [405, 401, 413, 405], "{with}");
+            } else {
+                assert_eq!(here, nowhere, "{with}");
+            }
+            said.push(String::from_utf8(hello).unwrap());
+        }
+        assert!(!said[0].contains("compar"));
+        assert_eq!(said[0], said[1]);
+        assert_eq!(said[2].matches(",\"comparisons_1\"").count(), 1, "{}", said[2]);
+        assert_eq!(said[2].replace(",\"comparisons_1\"", ""), said[0]);
+    }
+}
+
+/// S-12: any other word, or one that is no text at all, is named, and it stops.
+#[test]
+fn s12_any_other_word_for_comparisons_stops_the_start() {
+    let folders = Folders::new("comparisons-wrong");
+    let settings = settings_for(&folders, "127.0.0.1:9".parse().unwrap());
+    let mut words: Vec<std::ffi::OsString> = ["yes", "true", "ON", "", " "].map(Into::into).into();
+    #[cfg(unix)]
+    words.push(std::os::unix::ffi::OsStringExt::from_vec(b"on\xff".to_vec()));
+    for word in words {
+        let output = command(&borrowed(&settings), &[]).env("NEXUS_COMPARISONS", &word).output().unwrap();
+        let said = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(2), "{word:?}: {said}");
+        assert_eq!(said.trim_end(), "NEXUS_COMPARISONS is wrong: give on or off", "{word:?}");
+        assert!(std::fs::read_dir(folders.state()).unwrap().next().is_none(), "{word:?}: nothing is made in the store");
+    }
+}
+
 #[test]
 fn it_serves_its_id_kept_across_starts_and_says_it_is_healthy() {
     let folders = Folders::new("serves");

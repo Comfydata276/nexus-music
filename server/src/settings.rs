@@ -333,6 +333,26 @@ mod tests {
         pairs
     }
 
+    /// S-10 to S-12 and S-14, as they are read.
+    #[test]
+    fn comparisons_are_off_unless_said_and_need_nothing_else() {
+        assert!(!read(BOTH).unwrap().comparisons);
+        assert!(!read(&with(&[("NEXUS_COMPARISONS", "off")])).unwrap().comparisons);
+        let origin = ("NEXUS_PUBLIC_ORIGIN", "https://nexus.example.org");
+        for beside in [
+            vec![],
+            vec![("NEXUS_LINKING", "off")],
+            vec![("NEXUS_LINKING", "off"), ("NEXUS_JAMS", "off")],
+            vec![("NEXUS_JAMS", "on"), origin],
+        ] {
+            let pairs: Vec<_> = beside.into_iter().chain([("NEXUS_COMPARISONS", "on")]).collect();
+            assert!(read(&with(&pairs)).unwrap().comparisons, "{pairs:?}");
+        }
+        for word in ["", " ", "yes", "true", "On", "on ", "1"] {
+            assert_eq!(read(&with(&[("NEXUS_COMPARISONS", word)])).unwrap_err(), "NEXUS_COMPARISONS is wrong: give on or off");
+        }
+    }
+
     #[test]
     fn two_settings_given_and_the_rest_by_default() {
         let settings = read(BOTH).unwrap();

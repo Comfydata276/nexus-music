@@ -1596,6 +1596,27 @@ fn s1_and_s2_no_answer_before_14_00_utc_on_the_first_of_january() {
     assert!(may_be_answered(Period::December2026, 1_798_812_000_000), "14:00:00.000");
 }
 
+/// Where the server looks for a period's plays: every moment one can have started, whatever its
+/// zone, and not one more. Its end is the moment the period is over everywhere.
+#[test]
+fn a_periods_bounds_hold_every_play_of_it_in_any_zone() {
+    let (from_ms, before_ms) = Period::December2026.utc_bounds();
+    assert_eq!((from_ms, before_ms), (DECEMBER_1_UTC - 14 * HOUR, JANUARY_1_UTC + 14 * HOUR));
+    assert!(!may_be_answered(Period::December2026, before_ms - 1));
+    assert!(may_be_answered(Period::December2026, before_ms));
+
+    let widest = 14 * 60;
+    let holds = |started_at_ms, offset_min| {
+        let who = robin().start(&song("Edge", &["X"]), started_at_ms, Some(offset_min), Some(100_000));
+        Period::December2026.holds(&who.plays[0], 0)
+    };
+    assert!(holds(from_ms, widest), "the first moment of 1 December, in the zone it comes to first");
+    assert!(holds(before_ms - 1, -widest), "the last of 31 December, in the zone it leaves last");
+    for offset_min in [-widest, -300, 0, 600, widest] {
+        assert!(!holds(from_ms - 1, offset_min) && !holds(before_ms, offset_min), "{offset_min}");
+    }
+}
+
 #[test]
 fn s4_a_request_names_the_one_period_there_is() {
     let body = write_request(head(), Period::December2026).unwrap();
