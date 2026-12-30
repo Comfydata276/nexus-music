@@ -505,10 +505,15 @@ impl TrackView {
         // On Songs, "Date added, newest first" is the page's own album-day block order: keep it
         // rather than reversing same-day ties (while leaving the sort button's choice untouched).
         if self.sort != 0 && !(self.key == "songs" && self.sort == SORT_ADDED && self.descending) {
-            if (self.key == "songs" || self.key.starts_with("artist-songs:")) && self.descending {
-                // Reverse only the chosen key on Songs and an artist's "All songs" so ties (and
-                // tracks within each album) stay in forward order instead of flipping albums
-                // backwards (BA9 / ALL-SONGS-ZA). Playlists, Liked songs, and Downloads stay below.
+            let keep_ties = self.key == "songs"
+                || self.key.starts_with("artist-songs:")
+                || ((self.key == "liked" || self.key.starts_with("playlist:")) && matches!(self.sort, 2 | 3));
+            if keep_ties && self.descending {
+                // Reverse only the chosen key (on Songs and an artist's "All songs" for every sort,
+                // and on Liked songs and playlists for Artist and Album) so ties and tracks within
+                // each album stay in forward order instead of flipping albums backwards
+                // (BA9 / ALL-SONGS-ZA / WIN-ALBUM-ZA). Date added on Liked songs and playlists
+                // keeps its full reversal below so the last song added stays on top.
                 use std::cmp::Reverse;
                 map.sort_by_cached_key(|&i| {
                     let song = &songs[i];
@@ -5092,8 +5097,9 @@ impl Controller {
     /// the playlist from elsewhere (the sidebar, a menu) follows the same order.
     pub fn playlist_order(&self, id: &str, songs: &[Song]) -> Vec<usize> {
         self.notice_added(id, songs);
-        let (sort, descending) = self.list_sort(&format!("playlist:{id}"));
-        let mut view = TrackView { sort, descending, ..Default::default() };
+        let key = format!("playlist:{id}");
+        let (sort, descending) = self.list_sort(&key);
+        let mut view = TrackView { key, sort, descending, ..Default::default() };
         view.arrange(songs, &self.playlist_dates(id, songs));
         view.map
     }
@@ -8097,7 +8103,9 @@ mod artist_revisit {
         assert_eq!(shown(), ["g2", "c12", "c11", "g1", "c21"]);
         assert_eq!(via_order(), ["g2", "c12", "c11", "g1", "c21"]);
 
-        // Guards: playlists, Liked songs, and Downloads keep their existing tie reversal untouched.
+        // Guards: Date added desc keeps its reversal on playlists, Liked songs, and Downloads;
+        // Album desc keeps tracks forward on playlists and Liked songs (WIN-ALBUM-ZA), while
+        // Downloads keeps its existing reversal.
         let pair = vec![
             Song { id: "first".into(), album: "Same".into(), disc_number: 1, track: 1, ..Default::default() },
             Song { id: "second".into(), album: "Same".into(), disc_number: 1, track: 2, ..Default::default() },
@@ -8108,7 +8116,8 @@ mod artist_revisit {
             assert_eq!(by_added.map, [1, 0], "{key} Date added desc");
             let mut by_album = TrackView { key: key.into(), sort: 3, descending: true, ..Default::default() };
             by_album.arrange(&pair, &[]);
-            assert_eq!(by_album.map, [1, 0], "{key} Album desc");
+            let expected = if key == "downloads" { [1, 0] } else { [0, 1] };
+            assert_eq!(by_album.map, expected, "{key} Album desc");
         }
 
         ctl.release_test_window();
