@@ -1230,6 +1230,19 @@ fn a_late_unstamped_ending_waits_for_the_check_like_any_late_answer() {
     }
 }
 
+/// BA8: an ending that waited for the check, once obeyed, keeps the note before the forgetting.
+#[test]
+fn a_late_ending_obeyed_after_the_check_keeps_a_note_before_forgetting() {
+    let mut rig = running(1);
+    let change = ask_to(&rig.press(change_password()), account::CHANGE_PASSWORD).id;
+    let out = late_unstamped(&mut rig, change, refused(Refusal::NotSignedIn(account::NotSignedIn::SessionEnded)));
+    let out = rig.reply(check_in(&out), hello());
+    let keep_at = out.iter().position(|thing| matches!(thing, Do::Keep(Keep::Note(_)))).expect("a note is kept");
+    let forget_at = out.iter().position(|thing| matches!(thing, Do::Forget(Forget::Saved))).unwrap();
+    assert!(keep_at < forget_at);
+    assert_eq!(kept_note(&out).unwrap().made_ms, rig.given().now_ms);
+}
+
 /// MUST 3 (second half), L3: a parked password answer for an older restore, then a check naming
 /// ours: the answer is not this restore's, and the change was written: not known. Red before:
 /// "working" for good.

@@ -1095,6 +1095,56 @@ fn the_session_ended_while_the_device_was_offline_for_a_week() {
     assert_eq!(rig.shown().sign_in.state, SignInState::ForcedOut);
 }
 
+/// The session's end, said by our backend to its check: gives back what was to be done.
+fn end_from_elsewhere(rig: &mut Rig, kept: Kept) -> Vec<Do> {
+    let out = rig.start_verified(kept);
+    let check = ask_to(&out, account::LIST_DEVICES).id;
+    let out = rig.reply(check, session_ended());
+    assert_eq!(rig.shown().sign_in.state, SignInState::ForcedOut);
+    out
+}
+
+/// BA8: ended from elsewhere, a note of it is kept before what signing in left is forgotten, as
+/// the button does, so that a store that loses the forgetting does not open as that person.
+#[test]
+fn a_forced_out_device_keeps_a_note_before_forgetting_and_it_is_told_once() {
+    let mut rig = Rig::new(DeviceKind::Pc);
+    let out = end_from_elsewhere(&mut rig, kept_signed_in(1));
+    let keep_at = out.iter().position(|thing| matches!(thing, Do::Keep(Keep::Note(_)))).expect("a note is kept");
+    let forget_at = out.iter().position(|thing| matches!(thing, Do::Forget(Forget::Saved))).unwrap();
+    assert!(keep_at < forget_at, "a death between the two leaves the note");
+    assert_eq!(forgets(&out), vec![Forget::Saved]);
+    let note = kept_note(&out).unwrap();
+    assert_eq!((note.nexus.as_str(), note.key(), note.restore), (NEXUS, (backend().to_hex().as_str(), SESSION_ID), 1));
+    assert_eq!(note.made_ms, rig.given().now_ms, "without the time it would be too old at once");
+    assert_eq!(note.request, SESSION_ID, "the session's own number, which is never given again");
+    // Told like any other, without the session; the server says it is gone, and the note goes.
+    let out = rig.happen(Happened::Tick);
+    let tell = ask_to(&out, account::SIGN_OUT);
+    assert!(tell.authorization.is_none());
+    assert_eq!(body_of(tell)["revoke"]["secret"], hex(&SIGN_OUT_SECRET));
+    let tell = tell.id;
+    assert_eq!(forgets(&rig.reply(tell, session_ended())), vec![note_forget(SESSION_ID)]);
+    rig.now += TELL_EVERY_MS;
+    assert_eq!(asks_to(&rig.happen(Happened::Tick), account::SIGN_OUT), 0, "once");
+    assert_eq!(rig.shown().sign_in.state, SignInState::ForcedOut, "the words stay");
+}
+
+/// BA8: the app closed before the forgetting held: the next start finds the note and the old
+/// sign-in, opens signed out and hands the player nothing, in Offline mode too.
+#[test]
+fn a_start_with_the_note_of_a_forced_out_session_does_not_open_as_that_person() {
+    for offline in [false, true] {
+        let note = kept_note(&end_from_elsewhere(&mut Rig::new(DeviceKind::Pc), kept_signed_in(1))).expect("a note is kept");
+        let mut rig = Rig::new(DeviceKind::Pc);
+        let out = rig.start(Kept { notes: vec![note], offline, ..kept_signed_in(1) });
+        assert!(handed(&out).is_empty(), "offline {offline}: the player is handed nothing");
+        assert_eq!(forgets(&out), vec![Forget::Saved], "offline {offline}: forgotten now, and the note kept to be told");
+        assert_eq!(rig.shown().screen, Screen::SignIn);
+        assert!(!rig.shown().plays);
+    }
+}
+
 #[test]
 fn the_backend_put_back_from_a_copy_means_signing_in_again_with_the_music_kept() {
     let mut rig = Rig::new(DeviceKind::Phone);

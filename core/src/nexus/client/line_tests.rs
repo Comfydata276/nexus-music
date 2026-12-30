@@ -1081,6 +1081,34 @@ fn authenticated_session_end_before_ready_signs_out_only_the_current_line() {
     assert!(text(&mut client, permit.line, 1_003, END).things.is_empty());
 }
 
+/// BA8: an ending over the live line, said by its last frame or to its opening, keeps the note
+/// before what signing in left is forgotten, and wakes the app for nothing.
+#[test]
+fn an_ending_over_the_live_line_keeps_a_note_before_forgetting() {
+    for refused in [false, true] {
+        let mut client = Client::default();
+        let scope = start(&mut client, 10, true);
+        let permit = opening(&configure(&mut client, scope, true, 9_000));
+        let ended = if refused {
+            assert!(matches!(client.waits_for_line(permit, 1_001), Some(LineSend::Upgrade(_))));
+            let refusal = Refusal::NotSignedIn(NotSignedIn::SessionEnded);
+            let status = refusal.status();
+            let body = AnswerBody::new(serde_json::to_vec(&Reply::<SignedOut>::Refused(refusal)).unwrap()).with_backend(Some(scope.backend));
+            drive(&mut client, 1_002, LineEvent::Rejected { line: permit.line, status, body })
+        } else {
+            upgrade(&mut client, permit, 1_001);
+            text(&mut client, permit.line, 1_002, END)
+        };
+        let keep_at = ended.things.iter().position(|thing| matches!(thing, Do::Keep(Keep::Note(_)))).expect("a note is kept");
+        let forget_at = ended.things.iter().position(|thing| matches!(thing, Do::Forget(Forget::Saved))).unwrap();
+        assert!(keep_at < forget_at, "refused {refused}");
+        let Do::Keep(Keep::Note(note)) = &ended.things[keep_at] else { unreachable!() };
+        assert_eq!((note.session(), note.made_ms), (30, given().now_ms), "refused {refused}");
+        assert_eq!(ended.next_ms, None, "refused {refused}");
+        assert!(client.app_session().is_none());
+    }
+}
+
 #[path = "host_line_tests.rs"]
 mod host_line_tests;
 
