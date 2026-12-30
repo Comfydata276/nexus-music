@@ -513,7 +513,7 @@ impl Playback {
         let mut at = self.cursor + 1;
         while at < self.order.len() {
             let entry = self.queue.get(self.order[at]).map_or(0, |song| song.entry);
-            if nexus_core::nexus::jam::host::player::clears(entry, upto, also) {
+            if crate::jam::clears(entry, upto, also) {
                 self.drop_at(at);
                 gone += 1;
             } else {

@@ -25,6 +25,8 @@ use nexus_core::nexus::line::{ClientFrame, Envelope};
 
 /// What the window shows of it.
 pub(crate) use nexus_core::nexus::jam::host::panel::{Panel as Shown, Pick};
+/// Which entries a guest's Clear takes: the player asks here, and names nothing of the rules.
+pub(crate) use nexus_core::nexus::jam::host::player::clears;
 
 use crate::controller::post;
 use crate::subsonic::Song;
