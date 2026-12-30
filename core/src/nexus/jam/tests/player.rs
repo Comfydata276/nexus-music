@@ -4,7 +4,8 @@
 use super::host::track;
 use crate::model::Song as Track;
 use crate::nexus::jam::app::Repeat;
-use crate::nexus::jam::host::player::{repeat_number, repeat_of};
+use crate::nexus::jam::host::ends::Event;
+use crate::nexus::jam::host::player::{Goes, Takes, clears, clears_standing, goes, lands, repeat_number, repeat_of, takes};
 use crate::nexus::jam::host::{Current, Queue};
 
 // ----- What the rules are told of the queue --------------------------------------------------
@@ -73,4 +74,91 @@ fn repeat_is_the_players_number_both_ways() {
         assert_eq!((repeat_of(number), repeat_number(repeat)), (repeat, number));
     }
     assert_eq!(repeat_of(3), Repeat::Off);
+}
+
+// ----- A guest's press -----------------------------------------------------------------------
+
+/// A list as a player holds it, with one entry taken out and put in where it lands.
+fn moved(list: &str, queued: usize, entry: char, after: Option<char>) -> (String, bool) {
+    let place = |entry: char| list.chars().position(|there| there == entry).expect("ahead");
+    let (to, by_hand) = lands(place(entry), after.map(place), queued);
+    let mut left: Vec<char> = list.chars().filter(|there| *there != entry).collect();
+    left.insert(to, entry);
+    (left.into_iter().collect(), by_hand)
+}
+
+#[test]
+fn a_moved_song_lands_straight_after_the_one_it_was_put_behind() {
+    // A and B are queued by hand; C, D and E are the list's.
+    for (entry, after, list, by_hand) in [
+        ('D', None, "DABCE", true), ('A', None, "ABCDE", true),
+        ('D', Some('A'), "ADBCE", true), ('D', Some('B'), "ABDCE", true),
+        ('E', Some('C'), "ABCED", false), ('D', Some('C'), "ABCDE", false),
+        ('A', Some('B'), "BACDE", true), ('A', Some('C'), "BCADE", false), ('A', Some('E'), "BCDEA", false),
+    ] {
+        assert_eq!(moved("ABCDE", 2, entry, after), (list.into(), by_hand), "{entry} after {after:?}");
+    }
+    assert_eq!(moved("ABC", 0, 'C', Some('A')), ("ACB".into(), false), "nothing is queued by hand");
+}
+
+#[test]
+fn a_clear_takes_what_was_there_and_what_it_names_and_nothing_without_a_number() {
+    for (entry, taken) in [(0, false), (1, true), (6, true), (7, false), (8, false), (9, true)] {
+        assert_eq!(clears(entry, 6, &[9, 0]), taken, "{entry}");
+    }
+    assert!(!clears(1, 0, &[]));
+}
+
+#[test]
+fn a_clear_takes_what_the_player_stands_on_only_stopped_and_named() {
+    let on = Track { request: 4, entry: 12, ..track("on") };
+    assert_eq!(clears_standing(&on, false, &[11, 12]), Some(4));
+    assert_eq!(clears_standing(&on, true, &[11, 12]), None, "it plays");
+    assert_eq!(clears_standing(&on, false, &[11]), None, "it is not named");
+    assert_eq!(clears_standing(&Track { entry: 0, ..on }, false, &[0]), None, "it has no number");
+}
+
+#[test]
+fn a_play_goes_before_the_paused_song_and_a_jump_to_its_place() {
+    for (at, on, playing, before, comes_to) in [
+        (Some(5), false, false, true, Goes::Before(5)),
+        (Some(5), false, true, true, Goes::To(5)),
+        (Some(5), false, false, false, Goes::To(5)),
+        (Some(5), false, true, false, Goes::To(5)),
+        // (A second copy ahead goes first.)
+        (Some(5), true, false, true, Goes::Before(5)),
+        (None, true, false, true, Goes::On),
+        (None, true, true, false, Goes::On),
+        (None, false, false, true, Goes::Gone),
+        (None, false, true, false, Goes::Gone),
+    ] {
+        assert_eq!(goes(at, on, playing, before), comes_to, "{at:?}, on it {on}, playing {playing}, a play {before}");
+    }
+}
+
+#[test]
+fn what_plays_is_never_taken_and_what_the_stopped_player_stands_on_is() {
+    for (ahead, on, playing, comes_to) in [
+        (true, false, true, Takes::Ahead), (true, false, false, Takes::Ahead), (true, true, false, Takes::Ahead),
+        (false, true, false, Takes::Standing), (false, true, true, Takes::Gone),
+        (false, false, false, Takes::Gone), (false, false, true, Takes::Gone),
+    ] {
+        assert_eq!(takes(ahead, on, playing), comes_to, "ahead {ahead}, on it {on}, playing {playing}");
+    }
+}
+
+#[test]
+fn another_account_or_none_ends_it_and_so_does_a_server_with_no_jams() {
+    for (before, now, offered, comes_to) in [
+        (Some(1), Some(1), true, None),
+        (Some(1), Some(1), false, Some(Event::NotOffered)),
+        (Some(1), Some(2), true, Some(Event::AccountChanged)),
+        (Some(1), Some(2), false, Some(Event::AccountChanged)),
+        (None, Some(2), true, Some(Event::AccountChanged)),
+        (Some(1), None, false, Some(Event::SignedOut)),
+        (Some(1), None, true, Some(Event::SignedOut)),
+        (None, None, false, Some(Event::SignedOut)),
+    ] {
+        assert_eq!(Event::of_account(before, now, offered), comes_to, "{before:?} to {now:?}, offered {offered}");
+    }
 }

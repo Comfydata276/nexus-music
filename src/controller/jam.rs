@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use nexus_core::nexus::jam::app::{Ending, Why, WhyNot};
 use nexus_core::nexus::jam::host::ends::Event;
-use nexus_core::nexus::jam::host::player::repeat_number;
+use nexus_core::nexus::jam::host::player::{Goes, Takes, clears_standing, goes, lands, repeat_number, takes};
 use nexus_core::nexus::jam::host::{Blocked, Current, Do, Mark, Measure, NotStarted, Queue, Ready, Seat, Steering};
 use nexus_core::nexus::jam::ids::{Pixels, SongId};
 use slint::{ComponentHandle, Image, Model, ModelRc, Rgb8Pixel, SharedPixelBuffer, VecModel};
@@ -172,12 +172,8 @@ impl Controller {
         if before != generation || !offered {
             self.forget_past_jams();
         }
-        if crate::jam::is_on() && (before != generation || !offered) {
-            crate::jam::happened(match generation {
-                None => Event::SignedOut,
-                Some(_) if before != generation => Event::AccountChanged,
-                Some(_) => Event::NotOffered,
-            });
+        if crate::jam::is_on() && let Some(event) = Event::of_account(before, generation, offered) {
+            crate::jam::happened(event);
         }
     }
 
@@ -322,12 +318,19 @@ impl Controller {
             }),
             Do::Steer { edit, steering } => self.jam_edit(edit, |ctl| ctl.jam_steer(steering)),
             Do::Take { edit, mark } => self.jam_edit(edit, |ctl| {
-                if entry_ahead(&ctl.playback.borrow(), mark).is_none() {
-                    return ctl.take_unbegun(mark).then_some(()).ok_or(WhyNot::Gone);
+                let comes_to = {
+                    let pb = ctl.playback.borrow();
+                    takes(entry_ahead(&pb, mark).is_some(), pb.current().is_some_and(|song| song.request == mark), pb.playing)
+                };
+                match comes_to {
+                    Takes::Ahead => {
+                        ctl.came_in(Who::Guest, What::Playing);
+                        ctl.guest_changes_next(|pb| if let Some(at) = entry_ahead(pb, mark) { pb.drop_at(at) });
+                        Ok(())
+                    }
+                    Takes::Standing => ctl.take_unbegun(mark).then_some(()).ok_or(WhyNot::Gone),
+                    Takes::Gone => Err(WhyNot::Gone),
                 }
-                ctl.came_in(Who::Guest, What::Playing);
-                ctl.guest_changes_next(|pb| if let Some(at) = entry_ahead(pb, mark) { pb.drop_at(at) });
-                Ok(())
             }),
             Do::Begun => self.toast("That song has already begun."),
             // A guest's press is made only if the rules still say it may be, of the player as it is.
@@ -338,10 +341,8 @@ impl Controller {
                     let pb = self.playback.borrow();
                     (entry_ahead(&pb, mark), pb.cursor, pb.current().is_some_and(|song| song.request == mark), pb.playing)
                 };
-                match at {
-                    // A Play while nothing plays: taken from its place and put before the song the
-                    // player stands on, which then carries on where it was, as for one in no queue.
-                    Some(at) if before && !playing => {
+                match goes(at, on_it, playing, before) {
+                    Goes::Before(at) => {
                         let song = {
                             let pb = self.playback.borrow();
                             pb.order.get(at).and_then(|&entry| pb.queue.get(entry)).cloned()
@@ -353,10 +354,9 @@ impl Controller {
                             self.play_before_what_is_paused(song);
                         }
                     }
-                    Some(at) => self.jump_to_upcoming(at - cursor - 1),
-                    // The queue is on it already, and it was not begun.
-                    None if on_it => self.set_playing(true),
-                    None => self.toast("That song isn't in the queue any more."),
+                    Goes::To(at) => self.jump_to_upcoming(at - cursor - 1),
+                    Goes::On => self.set_playing(true),
+                    Goes::Gone => self.toast("That song isn't in the queue any more."),
                 }
             }
             Do::Over(why) => {
@@ -393,16 +393,8 @@ impl Controller {
             Steering::Remove { entry } => self.remove_upcoming_here(place(entry)?),
             Steering::Move { entry, after } => {
                 let from = place(entry)?;
-                // After one queued by hand, or first, it is queued by hand; after one that is
-                // not, it is not. Places are counted as they are with it taken out.
-                let (to, queued) = match after {
-                    None => (0, true),
-                    Some(after) => {
-                        let at = place(after)?;
-                        let queued = at < self.playback.borrow().queued_ahead();
-                        (if at < from { at + 1 } else { at }, queued)
-                    }
-                };
+                let after = after.map(place).transpose()?;
+                let (to, queued) = lands(from, after, self.playback.borrow().queued_ahead());
                 self.move_upcoming_here(from, to, queued);
             }
             Steering::Clear { upto, also } => {
@@ -411,7 +403,7 @@ impl Controller {
                 let standing = {
                     let pb = self.playback.borrow();
                     let Some(current) = pb.current() else { return Err(WhyNot::Gone) };
-                    (!pb.playing && current.entry != 0 && also.contains(&current.entry)).then_some(current.request)
+                    clears_standing(current, pb.playing, &also)
                 };
                 self.came_in(Who::Guest, What::Playing);
                 self.guest_changes_next(|pb| { pb.clear_upto(upto, &also); });

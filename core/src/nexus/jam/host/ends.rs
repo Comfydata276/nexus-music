@@ -38,6 +38,19 @@ pub enum Event {
     LinkReplaced,
 }
 
+impl Event {
+    /// What a look at the account comes to for a Jam that is on: who was signed in and who is, by
+    /// numbers of the app's own, and whether their server offers Jams now. None: nothing ended.
+    pub fn of_account(before: Option<u64>, now: Option<u64>, offered: bool) -> Option<Self> {
+        match now {
+            _ if before == now && offered => None,
+            None => Some(Self::SignedOut),
+            Some(_) if before != now => Some(Self::AccountChanged),
+            Some(_) => Some(Self::NotOffered),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct End {
     pub why: Ending,

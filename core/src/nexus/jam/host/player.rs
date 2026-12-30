@@ -2,7 +2,7 @@
 //! comes to at them: the choices alone, the same on every app. Nothing is remembered here, and
 //! nothing is done: each player makes its own edits, at its own places.
 
-use super::requests::{Ahead, Current, Queue};
+use super::requests::{Ahead, Current, Mark, Queue};
 use crate::model::Song;
 use crate::nexus::jam::app::Repeat;
 use crate::nexus::jam::limits::QUEUE_SHOWN;
@@ -45,5 +45,81 @@ pub fn repeat_number(repeat: Repeat) -> u8 {
         Repeat::Off => 0,
         Repeat::All => 1,
         Repeat::One => 2,
+    }
+}
+
+// ----- What a guest's press comes to ---------------------------------------------------------
+
+/// Where a moved entry lands, and whether it is queued by hand there. All of these are **places
+/// after the current song**: `from`, its own; `after`, that of the entry it is to follow, or none
+/// to go first; and the place it lands on, counted as they are with it taken out. `queued`: how
+/// many straight after the current song are queued by hand.
+///
+/// After one queued by hand, or first, it is queued by hand; after one that is not, it is not.
+pub fn lands(from: usize, after: Option<usize>, queued: usize) -> (usize, bool) {
+    match after {
+        None => (0, true),
+        Some(after) => (if after < from { after + 1 } else { after }, after < queued),
+    }
+}
+
+/// Whether a guest's Clear takes the entry ahead with this number: it was there by `upto`, or it
+/// is one of `also`. One with no number is never taken.
+///
+/// With nothing on at all the app answers a Clear [`Gone`](crate::nexus::jam::app::WhyNot::Gone),
+/// and an Add [`Unavailable`](crate::nexus::jam::app::WhyNot::Unavailable).
+pub fn clears(entry: u64, upto: u64, also: &[u64]) -> bool {
+    entry != 0 && (entry <= upto || also.contains(&entry))
+}
+
+/// The request the stopped player stands on, if a Clear names it with the rest that waited: it
+/// goes too, as a request not begun. Asked before the Clear is made, and done after it.
+pub fn clears_standing(current: &Song, playing: bool, also: &[u64]) -> Option<Mark> {
+    (!playing && current.entry != 0 && also.contains(&current.entry)).then_some(current.request)
+}
+
+/// What a guest's Play or Jump of a request in the queue comes to ([`super::Do::Jump`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Goes {
+    /// Taken from this place in the playing order and put before the song the player stands on,
+    /// which then carries on where it was, as for one in no queue. (One that cannot be played
+    /// just now is not taken from its place first.)
+    Before(usize),
+    /// The player goes to this place in the playing order.
+    To(usize),
+    /// The player is on it already, and it was not begun: it is begun.
+    On,
+    /// It is not in the queue any more.
+    Gone,
+}
+
+/// `at`: where the entry is **in the playing order**, if it is ahead of the current one; `on`:
+/// the current one is it; `before`: a Play, and not a Jump.
+pub fn goes(at: Option<usize>, on: bool, playing: bool, before: bool) -> Goes {
+    match at {
+        Some(at) if before && !playing => Goes::Before(at),
+        Some(at) => Goes::To(at),
+        None if on => Goes::On,
+        None => Goes::Gone,
+    }
+}
+
+/// What taking a request out of the queue comes to ([`super::Do::Take`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Takes {
+    /// Its entry ahead is taken out.
+    Ahead,
+    /// The stopped player stands on it, as it could not be begun: it is taken out, and the player
+    /// is on the next, and past the last on the first, as silent as it was.
+    Standing,
+    Gone,
+}
+
+/// `ahead`: it is ahead of the current one; `on`: the current one is it. What plays is not taken.
+pub fn takes(ahead: bool, on: bool, playing: bool) -> Takes {
+    match (ahead, on && !playing) {
+        (true, _) => Takes::Ahead,
+        (false, true) => Takes::Standing,
+        (false, false) => Takes::Gone,
     }
 }
