@@ -885,3 +885,48 @@ fn mark_and_may_keep_guard_outside_reads_against_own_edits_and_fences() {
     assert!(!lists.may_keep("playlist:other", prev_turn));
     assert!(lists.may_keep("playlist:other", lists.mark()));
 }
+
+#[test]
+fn playlist_needs_keep_checks_missing_name_and_changed_without_comparing_counts() {
+    use crate::model::Playlist;
+
+    let pl = |id: &str, name: &str, changed: &str, song_count: u32| Playlist {
+        id: id.into(),
+        name: name.into(),
+        changed: changed.into(),
+        song_count,
+        ..Default::default()
+    };
+
+    // Missing kept page: read even when `changed` is empty.
+    let listed = pl("p", "Offline Test", "", 4);
+    assert!(playlist_needs_keep(&listed, None, None));
+
+    // Empty `changed` with kept page and same name: do NOT re-read, even when counts differ.
+    let kept = pl("p", "Offline Test", "", 2);
+    assert!(!playlist_needs_keep(&listed, Some(&kept), None));
+    assert!(!playlist_needs_keep(&pl("p", "Offline Test", "", 99), Some(&pl("p", "Offline Test", "2026-12-30T10:00:00Z", 2)), None));
+
+    // Non-empty `changed`: reads when it differs (including kept empty), skips when equal even if count differs.
+    let listed_v2 = pl("p", "Offline Test", "2026-12-30T11:00:00Z", 7);
+    assert!(playlist_needs_keep(&listed_v2, Some(&kept), None));
+    assert!(playlist_needs_keep(&listed_v2, Some(&pl("p", "Offline Test", "2026-12-30T10:00:00Z", 7)), None));
+    assert!(!playlist_needs_keep(&listed_v2, Some(&pl("p", "Offline Test", "2026-12-30T11:00:00Z", 2)), None));
+
+    // Renamed on the server: reads even when `changed` is empty or unchanged.
+    assert!(playlist_needs_keep(&pl("p", "Renamed", "", 2), Some(&kept), None));
+    assert!(playlist_needs_keep(&pl("p", "Renamed", "t1", 2), Some(&pl("p", "Offline Test", "t1", 2)), None));
+
+    // Per-run "tried at these figures" mark suppresses repeat reads at the same (name, changed),
+    // and allows a fresh try when either name or changed moves.
+    let mark_v2 = ListedMark::of(&listed_v2);
+    assert!(!playlist_needs_keep(&listed_v2, None, Some(&mark_v2)));
+    assert!(!playlist_needs_keep(&listed_v2, Some(&kept), Some(&mark_v2)));
+    assert!(playlist_needs_keep(&pl("p", "Offline Test", "2026-12-30T12:00:00Z", 7), Some(&kept), Some(&mark_v2)));
+    assert!(playlist_needs_keep(&pl("p", "Renamed", "2026-12-30T11:00:00Z", 7), Some(&kept), Some(&mark_v2)));
+
+    // Empty id and linking records are never kept.
+    assert!(!playlist_needs_keep(&pl("", "Blank", "t1", 1), None, None));
+    let link = Playlist { comment: crate::playlists::COMMENT.into(), ..pl("link", "Link", "t1", 1) };
+    assert!(!playlist_needs_keep(&link, None, None));
+}

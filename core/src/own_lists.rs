@@ -1039,5 +1039,49 @@ pub fn kept_sidebar_playlists(kept: Vec<KeptPlaylist>) -> Vec<crate::model::Play
     out
 }
 
+/// The listed figures that decide whether a playlist's kept page is missing or out of date
+/// (WIN-FIX-10): only its name and `changed` stamp, never its song count (Aurral's list counts
+/// songs it hasn't got while the playlist itself leaves them out).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedMark {
+    pub name: String,
+    pub changed: String,
+}
+
+impl ListedMark {
+    pub fn of(playlist: &crate::model::Playlist) -> Self {
+        Self { name: playlist.name.clone(), changed: playlist.changed.clone() }
+    }
+}
+
+/// Whether a listed playlist should be quietly read to keep its page for offline use (WIN-FIX-10):
+/// - Empty ids and linking records are never kept.
+/// - Already tried in this run at the same `(name, changed)` -> false (so a failing playlist is
+///   not asked at every 30 s look).
+/// - No kept page -> true.
+/// - Kept page exists -> true when the listed name differs, or when the listed `changed` is
+///   non-empty and differs from the kept `changed`. Empty `changed` means not known and never
+///   re-reads an already-kept page. Song counts are never compared.
+pub fn playlist_needs_keep(
+    listed: &crate::model::Playlist,
+    kept: Option<&crate::model::Playlist>,
+    tried: Option<&ListedMark>,
+) -> bool {
+    if listed.id.is_empty() || !crate::playlists::page_may_be_kept(&listed.comment) {
+        return false;
+    }
+    let mark = ListedMark::of(listed);
+    if tried == Some(&mark) {
+        return false;
+    }
+    let Some(kept) = kept else {
+        return true;
+    };
+    if listed.name != kept.name {
+        return true;
+    }
+    !listed.changed.is_empty() && listed.changed != kept.changed
+}
+
 #[cfg(test)]
 mod tests;
