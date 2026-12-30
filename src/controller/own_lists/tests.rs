@@ -6221,3 +6221,82 @@ fn undo_last_refuses_playlist_undo_offline_and_keeps_it_armed() {
     assert!(ctl.undo.borrow().is_some(), "refused offline undo must stay armed");
     assert_eq!(rig.lib().playlist, ids(&["alder"]), "server untouched while offline");
 }
+
+/// WIN-SERVER-502: when the music server stops behind a proxy (502) while nothing is playing,
+/// the side bar's reading confirms with one quiet ping; if the ping also returns 502, the
+/// unreachable chip appears and an open playlist's unkept rows dim immediately.
+#[test]
+fn win_server_502_sidebar_and_ping_502_marks_unreachable_and_dims_open_playlist() {
+    let rig = Rig::new(&[], &["alder"]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Playlist("p".into()), &["alder"]);
+    assert!(!ctl.tracks_model.row_data(0).unwrap().unavailable, "open playlist song starts bright");
+
+    rig.hold("/rest/getPlaylists", 1);
+    rig.hold("/rest/ping", 1);
+    ctl.reload_playlists();
+    let sidebar = rig.held("/rest/getPlaylists");
+    rig.release(sidebar, Release::Garbage);
+
+    let ping = rig.held("/rest/ping");
+    rig.release(ping, Release::Garbage);
+
+    let app = ctl.ui.global::<ui::App>();
+    rig.until("502 sidebar + 502 ping marks server unreachable", |_| app.get_offline());
+    rig.settle();
+    assert_eq!(app.get_offline_label(), "Can't reach server");
+    assert!(ctl.reconnect_timer.running());
+    assert_eq!(rig.asked("/rest/ping"), 1, "one confirmation ping only");
+    assert!(
+        ctl.tracks_model.row_data(0).unwrap().unavailable,
+        "open playlist song dims once server is marked unreachable"
+    );
+}
+
+/// WIN-SERVER-502 guard: a single 502 on the side bar reading followed by a healthy ping must
+/// leave the app online and the open playlist bright.
+#[test]
+fn win_server_502_sidebar_502_with_healthy_ping_stays_online() {
+    let rig = Rig::new(&[], &["alder"]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Playlist("p".into()), &["alder"]);
+
+    rig.hold("/rest/getPlaylists", 1);
+    ctl.reload_playlists();
+    let sidebar = rig.held("/rest/getPlaylists");
+    rig.release(sidebar, Release::Garbage);
+
+    rig.until("quiet confirmation ping sent", |_| rig.asked("/rest/ping") == 1);
+    rig.settle();
+    let app = ctl.ui.global::<ui::App>();
+    assert!(!app.get_offline(), "healthy ping must not mark server unreachable");
+    assert!(!ctl.reconnect_timer.running());
+    assert_eq!(rig.asked("/rest/ping"), 1);
+    assert!(!ctl.tracks_model.row_data(0).unwrap().unavailable, "open playlist stays bright");
+}
+
+/// WIN-SERVER-502: a 502 on refreshing an already-drawn playlist (`list_answer`) confirms via
+/// one quiet ping and marks the server unreachable (dimming rows) if the ping also fails with 502.
+#[test]
+fn win_server_502_open_playlist_look_502_and_ping_502_marks_unreachable() {
+    let rig = Rig::new(&[], &["alder"]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Playlist("p".into()), &["alder"]);
+    assert!(!ctl.tracks_model.row_data(0).unwrap().unavailable);
+
+    rig.hold("/rest/getPlaylist", 1);
+    rig.hold("/rest/ping", 1);
+    ctl.refresh_page();
+    let list = rig.held("/rest/getPlaylist");
+    rig.release(list, Release::Garbage);
+
+    let ping = rig.held("/rest/ping");
+    rig.release(ping, Release::Garbage);
+
+    let app = ctl.ui.global::<ui::App>();
+    rig.until("502 playlist look + 502 ping marks server unreachable", |_| app.get_offline());
+    rig.settle();
+    assert_eq!(app.get_offline_label(), "Can't reach server");
+    assert_eq!(rig.asked("/rest/ping"), 1);
+    assert!(ctl.tracks_model.row_data(0).unwrap().unavailable);
+}
