@@ -2,7 +2,7 @@
 //! comes to at them: the choices alone, the same on every app. Nothing is remembered here, and
 //! nothing is done: each player makes its own edits, at its own places.
 
-use super::requests::{Ahead, Current, Mark, Queue};
+use super::requests::{Ahead, Carry, Current, Mark, Queue};
 use crate::model::Song;
 use crate::nexus::jam::app::Repeat;
 use crate::nexus::jam::limits::QUEUE_SHOWN;
@@ -121,5 +121,24 @@ pub fn takes(ahead: bool, on: bool, playing: bool) -> Takes {
         (true, _) => Takes::Ahead,
         (false, true) => Takes::Standing,
         (false, false) => Takes::Gone,
+    }
+}
+
+// ----- The requests that go along ------------------------------------------------------------
+
+impl Carry {
+    /// Whether the entry with this mark is one of these: it has its place in the queue already,
+    /// and is moved, not asked for twice. An entry marked 0 is nobody's request and never one of
+    /// these, though `first` is 0 whenever the first song is none.
+    pub fn has(&self, mark: Mark) -> bool {
+        mark != 0 && (mark == self.first || self.songs.iter().any(|song| song.request == mark))
+    }
+
+    /// `song` and these behind it, as they go in before the song the player stands on: `song`
+    /// plays, so it is no longer queued by hand; the others are. What the player stood on comes
+    /// after them, and is no longer queued by hand either.
+    pub fn before(self, song: Song) -> Vec<Song> {
+        let first = Song { request: self.first, queued: false, ..song };
+        std::iter::once(first).chain(self.songs.into_iter().map(|song| Song { queued: true, ..song })).collect()
     }
 }

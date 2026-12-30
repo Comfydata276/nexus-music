@@ -601,8 +601,7 @@ impl Playback {
         // (One that has its place in the queue already is moved, not asked for twice.)
         let mut at = self.cursor;
         while let Some(&entry) = self.order.get(at) {
-            let mark = self.queue[entry].request;
-            if mark != 0 && (mark == carry.first || carry.songs.iter().any(|song| song.request == mark)) {
+            if carry.has(self.queue[entry].request) {
                 self.drop_at(at);
             } else {
                 at += 1;
@@ -617,8 +616,7 @@ impl Playback {
             }
             self.left.push((entry, self.position));
         }
-        let first = Song { request: carry.first, queued: false, ..song };
-        let songs: Vec<Song> = std::iter::once(first).chain(carry.songs.into_iter().map(|song| Song { queued: true, ..song })).collect();
+        let songs = carry.before(song);
         let many = songs.len();
         if let Some(stood_on) = self.queue.get_mut(place) {
             stood_on.queued = false;

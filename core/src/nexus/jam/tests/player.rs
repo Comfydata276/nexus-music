@@ -6,7 +6,7 @@ use crate::model::Song as Track;
 use crate::nexus::jam::app::Repeat;
 use crate::nexus::jam::host::ends::Event;
 use crate::nexus::jam::host::player::{Goes, Takes, clears, clears_standing, goes, lands, repeat_number, repeat_of, takes};
-use crate::nexus::jam::host::{Current, Queue};
+use crate::nexus::jam::host::{Carry, Current, Queue};
 
 // ----- What the rules are told of the queue --------------------------------------------------
 
@@ -161,4 +161,32 @@ fn another_account_or_none_ends_it_and_so_does_a_server_with_no_jams() {
     ] {
         assert_eq!(Event::of_account(before, now, offered), comes_to, "{before:?} to {now:?}, offered {offered}");
     }
+}
+
+// ----- The requests that go along ------------------------------------------------------------
+
+/// Were an ordinary song one of them, the host's own would be thrown out of the queue.
+#[test]
+fn an_ordinary_song_is_never_one_of_the_requests_that_go_along() {
+    let request = |mark| Track { request: mark, ..track(&mark.to_string()) };
+    assert!(!Carry::default().has(0));
+    let carry = Carry { first: 0, songs: vec![request(5), request(6)] };
+    assert_eq!([0, 4, 5, 6, 7].map(|mark| carry.has(mark)), [false, false, true, true, false]);
+    let carry = Carry { first: 4, songs: vec![request(5)] };
+    assert_eq!([0, 4, 5, 6].map(|mark| carry.has(mark)), [false, true, true, false]);
+    // (One with no mark among them would still be nobody's.)
+    assert!(!Carry { first: 0, songs: vec![request(0)] }.has(0));
+}
+
+#[test]
+fn the_song_chosen_goes_in_first_and_the_requests_queued_by_hand_behind_it() {
+    let kept = |songs: Vec<Track>| songs.into_iter().map(|song| (song.id, song.request, song.queued)).collect::<Vec<_>>();
+    let waiting = || vec![Track { request: 5, ..track("B") }, Track { request: 6, queued: true, ..track("C") }];
+    let chosen = Track { request: 9, queued: true, ..track("A") };
+    assert_eq!(
+        kept(Carry { first: 4, songs: waiting() }.before(chosen.clone())),
+        [("id-A".into(), 4, false), ("id-B".into(), 5, true), ("id-C".into(), 6, true)],
+    );
+    // None of theirs: it carries no mark, whatever it had.
+    assert_eq!(kept(Carry::default().before(chosen)), [("id-A".into(), 0, false)]);
 }
