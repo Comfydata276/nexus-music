@@ -86,6 +86,15 @@ pub struct OwnLists {
     /// playlist had songs (so an open that cleanly received 0 offers does not re-ask every time,
     /// while a kept copy saved empty, downloaded without offers, or after a failed offers try does).
     pub(super) offers_tried: RefCell<HashSet<String>>,
+    /// Listed playlists already tried in this run, by id -> `(name, changed)` as listed when
+    /// tried (WIN-FIX-10). Cleared on account switch and Clear cache so a failing playlist is
+    /// not asked again at every 30 s sidebar look while unchanged.
+    keep_tried: RefCell<HashMap<String, rule::ListedMark>>,
+    /// True while one quiet listed-playlist fetch is in flight (strictly one at a time).
+    keep_busy: std::cell::Cell<bool>,
+    /// True after a network error stops the current round until the next `playlists_arrived`
+    /// (or account switch / Clear cache).
+    keep_stopped: std::cell::Cell<bool>,
     /// The reads of copies on disk under way, by list.
     cold: RefCell<HashMap<String, Cold>>,
     /// Callers waiting on a read in `cold` (for example a playlist menu action), by list.
@@ -229,6 +238,9 @@ impl Default for OwnLists {
             sidebar_wake_ms: Default::default(),
             sidebar_listed: std::cell::Cell::new(false),
             offers_tried: RefCell::default(),
+            keep_tried: RefCell::default(),
+            keep_busy: std::cell::Cell::new(false),
+            keep_stopped: std::cell::Cell::new(false),
             cold: RefCell::default(),
             cold_waiters: RefCell::default(),
             edit_limits: RefCell::default(),
@@ -377,6 +389,9 @@ impl Controller {
         self.own_lists.sidebar_wake_ms.set(None);
         self.own_lists.sidebar_listed.set(false);
         self.own_lists.offers_tried.borrow_mut().clear();
+        self.own_lists.keep_tried.borrow_mut().clear();
+        self.own_lists.keep_busy.set(false);
+        self.own_lists.keep_stopped.set(false);
         // (A read of the last account's copies still under way is not taken: `turn`.)
         self.own_lists.cold.borrow_mut().clear();
         self.own_lists.cold_waiters.borrow_mut().clear();
@@ -386,8 +401,18 @@ impl Controller {
     /// taken.
     pub(crate) fn lists_offline(&self, on: bool) {
         self.own_lists.lists.borrow_mut().offline(on);
+        if on {
+            self.own_lists.keep_stopped.set(true);
+        }
         self.arm_list_check();
         if on { self.bar_heart_offline() } else { self.bar_heart_soon() }
+    }
+
+    /// Clears the per-run listed-playlist sync marks after Clear cache removes kept pages
+    /// (WIN-FIX-10), so the next list reading keeps them again.
+    pub(super) fn clear_kept_list_marks(&self) {
+        self.own_lists.keep_tried.borrow_mut().clear();
+        self.own_lists.keep_stopped.set(false);
     }
 
     /// An own change to `key` is on its way to the server.
@@ -580,6 +605,7 @@ impl Controller {
     pub(crate) fn list_deleted(self: &Rc<Self>, key: &str) {
         self.own_lists.lists.borrow_mut().deleted(key);
         if let Some(id) = key.strip_prefix("playlist:") {
+            self.own_lists.keep_tried.borrow_mut().remove(id);
             self.checked_collection(id, &[]);
             self.cancel_playlist_removes(id);
         }
@@ -969,6 +995,31 @@ impl Controller {
             return;
         }
         if self.own_lists.lists.borrow().sidebar_read() || self.own_lists.sidebar_listed.get() {
+            // The server's list arrived before this disk scan finished: retire kept pages on disk
+            // that are no longer in the list, never touching one made or kept here after that scan
+            // began (WIN-FIX-10).
+            let listed: Vec<String> = self.playlists.borrow().iter().map(|p| p.id.clone()).collect();
+            let mut on_disk: Vec<String> = Vec::new();
+            for (_, page) in kept {
+                let Some(playlist) = page.playlist else { continue };
+                if playlist.id.is_empty() || !nexus_core::playlists::page_may_be_kept(&playlist.comment) {
+                    continue;
+                }
+                let key = format!("playlist:{}", playlist.id);
+                let seen_key = seen.get(&key).copied().unwrap_or(0);
+                if self.own_lists.lists.borrow().is_gone(&key)
+                    || self.cache.borrow().contains_key(&key)
+                    || !self.own_lists.copies.read_fits(owner, &key, seen_key)
+                {
+                    continue;
+                }
+                on_disk.push(playlist.id);
+            }
+            on_disk.sort_unstable();
+            on_disk.dedup();
+            for id in rule::retired_playlists(&on_disk, &listed) {
+                self.playlist_gone(&format!("playlist:{id}"));
+            }
             return;
         }
         let mut by_id: HashMap<String, (Duration, PageData)> = HashMap::new();
@@ -1058,6 +1109,9 @@ impl Controller {
         let waiters = self.own_lists.cold_waiters.borrow_mut().remove(key).unwrap_or_default();
         for waiter in waiters {
             waiter(self, kept.as_ref().map(|(_, data)| data.clone()));
+        }
+        if key.starts_with("playlist:") && self.own_lists.sidebar_listed.get() {
+            self.keep_listed_playlists();
         }
 
         let shown = self.own_lists.shown.borrow().clone().filter(|shown| shown.key == key && shown.waiting);
@@ -1536,15 +1590,93 @@ impl Controller {
         self.own_lists.lists.borrow().mark()
     }
 
-    /// Keeps the page of a playlist fetched for downloading (`with_songs_of` or `read_collections`),
-    /// so an offline or unreachable start finds it in the side bar and opens it from disk even if
-    /// the playlist was never opened on this PC. Does nothing if the playlist is no longer kept
-    /// downloaded, was deleted, has an own change in flight or settled/fenced since `mark`, or has
-    /// a newer local edit or copy in memory.
+    /// Starts a quiet round keeping pages for listed playlists that have no kept page here or
+    /// whose name or `changed` stamp moved since they were kept (WIN-FIX-10).
+    pub(super) fn start_keep_listed_playlists(self: &Rc<Self>) {
+        self.own_lists.keep_stopped.set(false);
+        self.keep_listed_playlists();
+    }
+
+    /// Quietly reads the next listed playlist that needs a kept page, one at a time, never in
+    /// Offline mode, stopping the round at the first network error (WIN-FIX-10).
+    fn keep_listed_playlists(self: &Rc<Self>) {
+        if self.is_offline()
+            || !self.own_lists.sidebar_listed.get()
+            || self.own_lists.keep_busy.get()
+            || self.own_lists.keep_stopped.get()
+        {
+            return;
+        }
+        let Some(client) = self.client() else { return };
+        let now = self.list_now_ms();
+        let next = {
+            let playlists = self.playlists.borrow();
+            let cache = self.cache.borrow();
+            let cold = self.own_lists.cold.borrow();
+            let lists = self.own_lists.lists.borrow();
+            let tried = self.own_lists.keep_tried.borrow();
+            playlists.iter().find_map(|listed| {
+                let key = format!("playlist:{}", listed.id);
+                if cold.contains_key(&key) || lists.is_gone(&key) || lists.reading(&key, now) {
+                    return None;
+                }
+                let kept = cache.get(&key).and_then(|(_, page)| page.playlist.as_ref());
+                if rule::playlist_needs_keep(listed, kept, tried.get(&listed.id)) {
+                    Some((listed.id.clone(), rule::ListedMark::of(listed)))
+                } else {
+                    None
+                }
+            })
+        };
+        let Some((id, listed_mark)) = next else { return };
+        let turn = self.turn.get();
+        let asked = Instant::now();
+        let mark = self.list_mark();
+        self.own_lists.keep_busy.set(true);
+        self.own_lists.keep_tried.borrow_mut().insert(id.clone(), listed_mark.clone());
+        self.api_pool.spawn(move || {
+            let result = client.playlist(&id);
+            post(move |ctl| {
+                if ctl.turn.get() != turn {
+                    return;
+                }
+                ctl.own_lists.keep_busy.set(false);
+                if ctl.is_offline() {
+                    return;
+                }
+                match result {
+                    Ok(playlist) => {
+                        ctl.keep_downloaded_playlist(playlist, asked, mark);
+                        ctl.keep_listed_playlists();
+                    }
+                    Err(ApiError::Network(_) | ApiError::Gateway(_) | ApiError::Busy(_)) => {
+                        let mut tried = ctl.own_lists.keep_tried.borrow_mut();
+                        if tried.get(&id) == Some(&listed_mark) {
+                            tried.remove(&id);
+                        }
+                        ctl.own_lists.keep_stopped.set(true);
+                    }
+                    Err(_) => {
+                        ctl.keep_listed_playlists();
+                    }
+                }
+            });
+        });
+    }
+
+    /// Keeps the page of a playlist fetched for downloading (`with_songs_of` or `read_collections`)
+    /// or quietly kept for the side bar (`keep_listed_playlists`), so an offline or unreachable
+    /// start finds it in the side bar and opens it from disk even if the playlist was never opened
+    /// on this PC. Does nothing if the playlist is neither listed nor kept downloaded, is a
+    /// linking record, was deleted, has an own change in flight or settled/fenced since `mark`, or
+    /// has a newer local edit or copy in memory.
     pub(crate) fn keep_downloaded_playlist(&self, playlist: Playlist, asked: Instant, mark: rule::Mark) {
         let key = format!("playlist:{}", playlist.id);
+        let wanted = self.downloads.borrow().keeps_collection(&playlist.id)
+            || self.playlists.borrow().iter().any(|listed| listed.id == playlist.id);
         if !self.own_lists.lists.borrow().may_keep(&key, mark)
-            || !self.downloads.borrow().keeps_collection(&playlist.id)
+            || !wanted
+            || !nexus_core::playlists::page_may_be_kept(&playlist.comment)
             || self.own_lists.named.borrow().get(&playlist.id).is_some_and(|&at| at > asked)
             || self.cache.borrow().get(&key).is_some_and(|(at, _)| *at > asked)
             || self.own_lists.cold.borrow().get(&key).is_some_and(|cold| !cold.edits.is_empty())

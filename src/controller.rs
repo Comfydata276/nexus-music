@@ -5492,6 +5492,7 @@ impl Controller {
         // (By the server's own counts, before those of the playlists as read take their place.)
         self.reload_changed_playlist();
         self.follow_playing_playlist();
+        self.start_keep_listed_playlists();
         self.counts_as_read();
         self.show_playlists();
     }
@@ -6352,6 +6353,7 @@ impl Controller {
         self.song_cache.clear();
         self.cache.borrow_mut().clear();
         self.own_lists.offers_tried.borrow_mut().clear();
+        self.clear_kept_list_marks();
         let _ = std::fs::remove_dir_all(&self.paths.pages);
         let _ = std::fs::create_dir_all(&self.paths.pages);
         self.refresh_cache_size();
