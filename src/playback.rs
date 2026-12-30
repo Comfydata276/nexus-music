@@ -1946,16 +1946,24 @@ impl Controller {
         if self.link_press(LinkPress::Jump(offset)) {
             return;
         }
-        // With no server a song that isn't here can't play: what plays goes on, as when it is
-        // pressed in a list.
+        if !self.upcoming_refused_offline(offset) {
+            self.jump_to_upcoming_here(offset);
+        }
+    }
+
+    /// With no server a song to come that isn't here can't play: that is said, and what plays
+    /// goes on, as when it is pressed in a list. Asked for the person's own press, and for a
+    /// guest's in a Jam.
+    pub(crate) fn upcoming_refused_offline(&self, offset: usize) -> bool {
         let chosen = {
             let pb = self.playback.borrow();
             pb.order.get(pb.cursor + 1 + offset).and_then(|&entry| pb.queue.get(entry)).cloned()
         };
-        if chosen.is_some_and(|song| self.cant_play_offline(&song)) {
-            return self.not_while_offline();
+        let refused = chosen.is_some_and(|song| self.cant_play_offline(&song));
+        if refused {
+            self.not_while_offline();
         }
-        self.jump_to_upcoming_here(offset);
+        refused
     }
 
     pub fn jump_to_upcoming_here(self: &Rc<Self>, offset: usize) {
