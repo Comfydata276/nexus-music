@@ -1399,6 +1399,30 @@ fn a_start_is_never_asked_twice_and_one_with_no_answer_leaves_no_jam() {
     assert!(party.rig.hall.live(&party.rig.link.invitation(), party.rig.now) && !party.rig.hall.live(&before.invitation(), party.rig.now));
 }
 
+/// A FAULT, written down as it is today and not cured here (JAM-HOST H1, design 3.7). The account
+/// has a silent Jam on another device, and nobody has the music. The server says "already", but
+/// names a Jam only to the device that hosts it; so this one finds none to clear, asks to start
+/// again, is told "already" again, and goes on so for as long as the other Jam is there, with its
+/// panel saying it is starting. The cure is to give up at the second "already": this test is then
+/// to say that. (The device's own old Jam is cleared and Start succeeds, which must stay so: the
+/// end of [`a_start_is_never_asked_twice_and_one_with_no_answer_leaves_no_jam`].)
+#[test]
+fn a_start_goes_round_in_circles_while_another_device_of_the_account_has_a_silent_jam() {
+    let mut party = Party::idle();
+    let other = Who { device: DeviceId::new(2).unwrap(), session: SessionId::new(2).unwrap(), place: place(2), ..party.rig.who };
+    let theirs = party.rig.start(other, waiting_view()).expect("started").run;
+    party.rig.seen.clear();
+    party.host.start(false, party.rig.now);
+    // (Well inside the thirty seconds after which the other, silent here, is given up.)
+    party.pass(15_000);
+    let asked = |what: &str| party.sent.iter().filter(|text| text.contains(what)).count();
+    let (prepares, reads) = (asked(r#""prepare""#), asked(r#""read""#));
+    assert!(prepares > 3 && prepares.abs_diff(reads) <= 1, "it asks over and over: {prepares} and {reads} times");
+    assert!(party.host.is_starting() && party.news.is_empty(), "and the host is told nothing");
+    let ToHost::Mine(app::ReadBack { jam: Some(jam), .. }) = party.rig.ask(other, FromHost::Read(app::Ask { ask: 9 })) else { panic!("their Jam is gone") };
+    assert_eq!(jam.run, theirs, "which is theirs to end");
+}
+
 #[test]
 fn a_start_the_server_refuses_or_never_hears_comes_to_nothing() {
     let mut party = Party::idle();
