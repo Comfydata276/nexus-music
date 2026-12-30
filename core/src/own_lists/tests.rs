@@ -927,6 +927,6 @@ fn playlist_needs_keep_checks_missing_name_and_changed_without_comparing_counts(
 
     // Empty id and linking records are never kept.
     assert!(!playlist_needs_keep(&pl("", "Blank", "t1", 1), None, None));
-    let link = Playlist { comment: crate::playlists::COMMENT.into(), ..pl("link", "Link", "t1", 1) };
+    let link = Playlist { comment: r#"{"nexus_music_link":2,"key":"later"}"#.into(), ..pl("link", "Link", "t1", 1) };
     assert!(!playlist_needs_keep(&link, None, None));
 }
