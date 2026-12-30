@@ -2061,8 +2061,11 @@ export component LyricsPage inherits Rectangle {
             scroll.content-y = 0px;
         }
         // Let rows exist before `changed follow` runs, so reopening Lyrics or Now Playing
-        // mid-song scrolls to the already-active line (O10 L1).
+        // mid-song (O10 L1), or resizing/maximising the window (WIN-LYRICS-RESIZE), scrolls to
+        // the already-active line.
         property <bool> ready;
+        changed width => { self.ready = false; }
+        changed height => { self.ready = false; }
         Timer {
             interval: 50ms;
             running: !body.ready;
