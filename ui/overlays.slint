@@ -78,6 +78,10 @@ export component MenuOverlay inherits Rectangle {
     // own background/padding, -1 for outside the submenu. Tracking the slot instead of a bool
     // ensures an out-of-order exited after a wheel scroll cannot clear a newer row's hover.
     property <int> sub-hover-slot: -1;
+    // Which parent row the pointer is over: >= 0 for a row index, -1 for none. Tracking the slot
+    // ensures an old row's exited arriving after a new row's entered cannot cancel the new row's
+    // hover or close timer.
+    property <int> parent-hover-slot: -1;
     property <bool> owner-hovered: false;
     // While a submenu is open, what a hovered sibling parent row wants once the grace runs out:
     // "" to close, or another submenu row's id (with its row-y) to switch to it.
@@ -88,6 +92,12 @@ export component MenuOverlay inherits Rectangle {
     changed shown => {
         Menu.cursor = -1;
         flick.content-y = 0;
+        root.parent-hover-slot = -1;
+        root.sub-hover-slot = -1;
+        root.owner-hovered = false;
+        root.pending-sub-id = "";
+        root.pending-sub-row-y = -1px;
+        close-sub.stop();
     }
     property <bool> sub-up: Menu.sub-open;
     changed sub-up => {
@@ -109,14 +119,13 @@ export component MenuOverlay inherits Rectangle {
         }
     }
 
-    // Short grace while the pointer crosses from a parent row (or slantwise across sibling rows)
-    // into its submenu panel.
+    // Short grace while the pointer rests on another parent row before closing or switching.
     close-sub := Timer {
         interval: 220ms;
         running: false;
         triggered => {
             self.stop();
-            if root.sub-hover-slot == -1 && !root.owner-hovered && Menu.sub-cursor < 0 {
+            if root.parent-hover-slot >= 0 && root.sub-hover-slot == -1 && !root.owner-hovered && Menu.sub-cursor < 0 {
                 if root.pending-sub-id != "" {
                     root.owner-hovered = true;
                     Menu.open-sub(root.pending-sub-id, root.pending-sub-row-y, false);
@@ -214,6 +223,7 @@ export component MenuOverlay inherits Rectangle {
                         }
                     }
                     entered(row-y) => {
+                        root.parent-hover-slot = index;
                         if entry.submenu && (!Menu.sub-open || Menu.sub-owner == entry.id) {
                             close-sub.stop();
                             root.owner-hovered = true;
@@ -236,11 +246,12 @@ export component MenuOverlay inherits Rectangle {
                         }
                     }
                     exited => {
-                        if entry.submenu && Menu.sub-owner == entry.id {
+                        if root.parent-hover-slot == index {
+                            root.parent-hover-slot = -1;
                             root.owner-hovered = false;
-                        } else if entry.submenu && root.pending-sub-id == entry.id {
                             root.pending-sub-id = "";
                             root.pending-sub-row-y = -1px;
+                            close-sub.stop();
                         }
                     }
                 }
@@ -289,8 +300,6 @@ export component MenuOverlay inherits Rectangle {
                     close-sub.stop();
                 } else if root.sub-hover-slot == -2 {
                     root.sub-hover-slot = -1;
-                    close-sub.stop();
-                    close-sub.start();
                 }
             }
         }
@@ -331,8 +340,6 @@ export component MenuOverlay inherits Rectangle {
                         exited => {
                             if root.sub-hover-slot == index {
                                 root.sub-hover-slot = -1;
-                                close-sub.stop();
-                                close-sub.start();
                             }
                         }
                     }
