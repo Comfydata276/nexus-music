@@ -1496,3 +1496,164 @@ fn lyrics_resize_mid_line_keeps_active_line_in_view() {
 
     win.hide().unwrap();
 }
+
+/// WIN-LYRICS-RESIZE (O10 anchor mend): opening Lyrics in a low 820x560 window with long wrapped
+/// lines must still scroll the active line into view and keep following subsequent active lines
+/// (the anchor must not be taller than the lyrics viewport).
+#[test]
+fn lyrics_follows_long_active_line_at_820x560() {
+    use slint::private_unstable_api::re_exports::{ComplexText, ItemRc, SimpleText, WindowInner};
+    use slint::{ComponentHandle, ModelRc, VecModel};
+    use std::time::{Duration, Instant};
+
+    fn line_y(win: &ui::MainWindow, wanted: &str) -> Option<f32> {
+        fn visit(item: &ItemRc, wanted: &str) -> Option<f32> {
+            let text = item.downcast::<ComplexText>().map(|t| t.as_pin_ref().text().to_string())
+                .or_else(|| item.downcast::<SimpleText>().map(|t| t.as_pin_ref().text().to_string()));
+            if text.as_deref() == Some(wanted) {
+                return Some(item.map_to_window(item.geometry().origin).y);
+            }
+            let mut child = item.first_child();
+            while let Some(at) = child {
+                if let Some(y) = visit(&at, wanted) {
+                    return Some(y);
+                }
+                child = at.next_sibling();
+            }
+            None
+        }
+        visit(&WindowInner::from_pub(win.window()).window_item_rc()?, wanted)
+    }
+
+    let _loop = test_loop::take();
+    let win = ui::MainWindow::new().unwrap();
+    win.window().set_size(slint::LogicalSize::new(820.0, 560.0));
+    win.show().unwrap();
+    let app = win.global::<ui::App>();
+    app.set_signed_in(true);
+    app.set_queue_open(false);
+
+    let line_text = |i: usize| format!(
+        "Lyric line {i} carries enough words across the chorus to wrap onto extra lines when the window narrows"
+    );
+    let rows: Vec<ui::LyricLine> = (0..40)
+        .map(|i| ui::LyricLine { text: line_text(i).into(), time: i as f32 * 5.0 })
+        .collect();
+    let lyrics = win.global::<ui::Lyrics>();
+    lyrics.set_lines(ModelRc::new(VecModel::from(rows)));
+    lyrics.set_timed(true);
+    lyrics.set_active(20);
+
+    let pump_until_in_view = |wanted: &str| -> f32 {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut last = -1.0_f32;
+        while Instant::now() < deadline {
+            slint::platform::update_timers_and_animations();
+            let _ = win.window().take_snapshot().unwrap();
+            if let Some(y) = line_y(&win, wanted) {
+                last = y;
+                if (0.0..480.0).contains(&y) {
+                    return y;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        last
+    };
+
+    app.set_page(ui::Page::Lyrics);
+    let y20 = pump_until_in_view(&line_text(20));
+    assert!((0.0..480.0).contains(&y20), "820x560 Lyrics open must scroll wrapped line 20 into view (y={y20})");
+
+    lyrics.set_active(21);
+    let y21 = pump_until_in_view(&line_text(21));
+    assert!((0.0..480.0).contains(&y21), "820x560 Lyrics must keep wrapped line 21 in view (y={y21})");
+
+    let before35 = line_y(&win, &line_text(35)).unwrap();
+    assert!(before35 > 480.0, "line 35 must start below the 820x560 fold (y={before35})");
+    lyrics.set_active(35);
+    let y35 = pump_until_in_view(&line_text(35));
+    assert!((0.0..480.0).contains(&y35), "820x560 Lyrics must scroll wrapped line 35 into view (y={y35})");
+
+    win.hide().unwrap();
+}
+
+/// WIN-LYRICS-RESIZE (O10 anchor mend): in a low 1143x560 Now Playing window (with the queue panel
+/// closed so lyrics sit beside the cover), one-row timed lyrics must scroll to the active line on
+/// opening and keep following subsequent active lines.
+#[test]
+fn now_playing_follows_active_line_at_1143x560() {
+    use slint::private_unstable_api::re_exports::{ComplexText, ItemRc, SimpleText, WindowInner};
+    use slint::{ComponentHandle, ModelRc, VecModel};
+    use std::time::{Duration, Instant};
+
+    fn line_y(win: &ui::MainWindow, wanted: &str) -> Option<f32> {
+        fn visit(item: &ItemRc, wanted: &str) -> Option<f32> {
+            let text = item.downcast::<ComplexText>().map(|t| t.as_pin_ref().text().to_string())
+                .or_else(|| item.downcast::<SimpleText>().map(|t| t.as_pin_ref().text().to_string()));
+            if text.as_deref() == Some(wanted) {
+                return Some(item.map_to_window(item.geometry().origin).y);
+            }
+            let mut child = item.first_child();
+            while let Some(at) = child {
+                if let Some(y) = visit(&at, wanted) {
+                    return Some(y);
+                }
+                child = at.next_sibling();
+            }
+            None
+        }
+        visit(&WindowInner::from_pub(win.window()).window_item_rc()?, wanted)
+    }
+
+    let _loop = test_loop::take();
+    let win = ui::MainWindow::new().unwrap();
+    win.window().set_size(slint::LogicalSize::new(1143.0, 560.0));
+    win.show().unwrap();
+    let app = win.global::<ui::App>();
+    app.set_signed_in(true);
+    app.set_queue_open(false);
+    win.global::<ui::Player>().set_has_track(true);
+
+    let line_text = |i: usize| format!("Lyric line {i}");
+    let rows: Vec<ui::LyricLine> = (0..40)
+        .map(|i| ui::LyricLine { text: line_text(i).into(), time: i as f32 * 5.0 })
+        .collect();
+    let lyrics = win.global::<ui::Lyrics>();
+    lyrics.set_lines(ModelRc::new(VecModel::from(rows)));
+    lyrics.set_timed(true);
+    lyrics.set_active(20);
+
+    let pump_until_in_view = |wanted: &str| -> f32 {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut last = -1.0_f32;
+        while Instant::now() < deadline {
+            slint::platform::update_timers_and_animations();
+            let _ = win.window().take_snapshot().unwrap();
+            if let Some(y) = line_y(&win, wanted) {
+                last = y;
+                if (0.0..480.0).contains(&y) {
+                    return y;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        last
+    };
+
+    app.set_page(ui::Page::NowPlaying);
+    let y20 = pump_until_in_view(&line_text(20));
+    assert!((0.0..480.0).contains(&y20), "1143x560 Now Playing open must scroll line 20 into view (y={y20})");
+
+    lyrics.set_active(21);
+    let y21 = pump_until_in_view(&line_text(21));
+    assert!((0.0..480.0).contains(&y21), "1143x560 Now Playing must keep line 21 in view (y={y21})");
+
+    let before35 = line_y(&win, &line_text(35)).unwrap();
+    assert!(before35 > 480.0, "line 35 must start below the 1143x560 Now Playing fold (y={before35})");
+    lyrics.set_active(35);
+    let y35 = pump_until_in_view(&line_text(35));
+    assert!((0.0..480.0).contains(&y35), "1143x560 Now Playing must scroll line 35 into view (y={y35})");
+
+    win.hide().unwrap();
+}
