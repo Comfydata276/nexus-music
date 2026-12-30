@@ -368,12 +368,20 @@ impl Hall {
     }
 
     fn ended(&mut self, turn: &mut Turn<'_>, who: Who, end: app::EndRun) -> Result<Option<ToHost>, Why> {
-        let room = self.mine(&who, end.run)?;
+        // One that waits for its host is on no line. Its own device and session end it from any:
+        // an app that has given it up, or was opened again, cannot attach, and has this in the way
+        // of its next. In the history it is what had happened to it.
+        let waits = self.rooms.get(&who.account).is_some_and(|room| room.run == end.run && hosts(room, &who) && room.life.lost());
+        let (room, why) = if waits {
+            (self.rooms.get_mut(&who.account).ok_or(Why::NoJam)?, Ending::HostLost)
+        } else {
+            (self.mine(&who, end.run)?, Ending::Ended)
+        };
         if let Some(record) = end.record {
             room.noted(turn, record);
         }
         room.ended(end.last);
-        self.end(turn, who.account, Ending::Ended, false);
+        self.end(turn, who.account, why, false);
         Ok(Some(ToHost::Done(app::Done { ask: end.ask, run: end.run })))
     }
 
