@@ -284,8 +284,8 @@ fn scrolling_a_long_playlist_submenu_keeps_it_open() {
 
 /// WIN-MENUS M2: a diagonal move across a sibling parent row ("Add to Liked songs") into the
 /// submenu keeps it open; returning to the owner row keeps it open; resting on another submenu
-/// row switches after the grace; leaving that sibling row to empty space closes instead of
-/// switching.
+/// row switches after the grace; leaving a brushed sibling row to empty space keeps the open
+/// submenu with its owner, while resting on another row, Escape, or clicking outside closes it.
 #[test]
 fn diagonal_move_across_sibling_parent_row_keeps_submenu_open_and_resting_switches_or_closes() {
     let clock = crate::controller::test_loop::take();
@@ -516,8 +516,12 @@ fn album_menu_passing_up_over_play_to_upward_submenu_keeps_it_open() {
         );
         shown.settle();
 
-        let play_row = label_rect(&shown, "Play").expect("Play row missing in album menu");
+        let menu = shown.ctl.ui.global::<ui::Menu>();
+        assert_eq!(menu.get_entries().row_data(0).unwrap().id.as_str(), "play");
         let add_row = label_rect(&shown, "Add to playlist").expect("Add to playlist row missing in album menu");
+        // (The bar at the bottom has a "Play" of its own, and it comes first in the window.)
+        let mut play_row = add_row;
+        play_row.origin.y -= add_row.size.height;
         let title_y = play_row.origin.y - 17.0;
         let above_menu_y = (play_row.origin.y - 60.0).max(20.0);
 
@@ -541,7 +545,6 @@ fn album_menu_passing_up_over_play_to_upward_submenu_keeps_it_open() {
         clock.pass(150);
         shown.settle();
 
-        let menu = shown.ctl.ui.global::<ui::Menu>();
         assert!(
             menu.get_open() && menu.get_sub_open() && menu.get_sub_owner() == "add-to",
             "{width}x{height}: passing over Play onto title and page must keep the upward submenu open",
@@ -553,6 +556,23 @@ fn album_menu_passing_up_over_play_to_upward_submenu_keeps_it_open() {
         assert!(
             menu.get_open() && menu.get_sub_open() && menu.get_sub_owner() == "add-to",
             "{width}x{height}: arriving on a playlist above Add to playlist must keep the submenu open",
+        );
+
+        // Leaving the submenu itself onto empty page space keeps it open with its owner, and
+        // moving back into the list keeps it open too.
+        move_to(&shown, 10.0, 10.0);
+        clock.pass(280);
+        shown.settle();
+        assert!(
+            menu.get_open() && menu.get_sub_open() && menu.get_sub_owner() == "add-to",
+            "{width}x{height}: leaving the submenu onto the page must keep it open with its owner",
+        );
+        move_to(&shown, upper_playlist.center().x, upper_playlist.center().y);
+        clock.pass(280);
+        shown.settle();
+        assert!(
+            menu.get_open() && menu.get_sub_open() && menu.get_sub_owner() == "add-to",
+            "{width}x{height}: returning to the submenu from empty page space must keep it open",
         );
 
         // Control: resting on "Play" past 220 ms closes the submenu while keeping the menu open.
