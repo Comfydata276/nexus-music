@@ -2529,6 +2529,14 @@ impl LivePlayer for Player<'_> {
         {
             return Carried::Refused;
         }
+        // One that is to play, and can't: with no server the song it starts with isn't here. As a
+        // song pressed here: said on this PC, nothing is touched, and nothing waits to start later.
+        if let Command::Adopt(adopt) = command
+            && adopt.songs.get(adopt.index).and_then(|id| self.songs.0.get(id)).is_some_and(|song| ctl.cant_play_offline(song))
+        {
+            ctl.not_while_offline();
+            return Carried::Refused;
+        }
         let last = self.to_come().saturating_sub(1);
         let already = {
             let pb = ctl.playback.borrow();
@@ -7448,6 +7456,12 @@ impl Controller {
                     ctl.link_offer_ends(words::outcome(Outcome::Refused(Why::Cannot), "This computer"));
                     return ctl.link_host_step();
                 };
+                // As a song pressed here: with no server one that isn't here can't play. Nothing is
+                // touched, and the start is over.
+                if songs.get(begin).is_some_and(|song| ctl.cant_play_offline(song)) {
+                    ctl.link_offer_ends(crate::playback::NOT_WHILE_OFFLINE.into());
+                    return ctl.link_host_step();
+                }
                 // The songs queued by hand are counted in the list as it was sent: one that wasn't
                 // found must not hand its mark to the song after it.
                 let queued = play.songs.iter().skip(play.index + 1).take(play.queued)
