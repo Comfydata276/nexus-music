@@ -23,7 +23,7 @@
 //!   ([`Controller::take_list_in`]).
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -82,6 +82,10 @@ pub struct OwnLists {
     sidebar_wake_ms: std::cell::Cell<Option<u64>>,
     /// True once `playlists_arrived` has replaced the side bar from the server in this turn.
     pub(super) sidebar_listed: std::cell::Cell<bool>,
+    /// Playlist keys whose Recommended offers were cleanly asked for in this turn while the
+    /// playlist had songs (so an open that cleanly received 0 offers does not re-ask every time,
+    /// while a kept copy saved empty, downloaded without offers, or after a failed offers try does).
+    pub(super) offers_tried: RefCell<HashSet<String>>,
     /// The reads of copies on disk under way, by list.
     cold: RefCell<HashMap<String, Cold>>,
     /// Callers waiting on a read in `cold` (for example a playlist menu action), by list.
@@ -224,6 +228,7 @@ impl Default for OwnLists {
             sidebar_wake: slint::Timer::default(),
             sidebar_wake_ms: Default::default(),
             sidebar_listed: std::cell::Cell::new(false),
+            offers_tried: RefCell::default(),
             cold: RefCell::default(),
             cold_waiters: RefCell::default(),
             edit_limits: RefCell::default(),
@@ -371,6 +376,7 @@ impl Controller {
         self.own_lists.sidebar_wake.stop();
         self.own_lists.sidebar_wake_ms.set(None);
         self.own_lists.sidebar_listed.set(false);
+        self.own_lists.offers_tried.borrow_mut().clear();
         // (A read of the last account's copies still under way is not taken: `turn`.)
         self.own_lists.cold.borrow_mut().clear();
         self.own_lists.cold_waiters.borrow_mut().clear();
@@ -1135,6 +1141,16 @@ impl Controller {
         self.own_lists.shown.borrow().as_ref().is_some_and(|shown| shown.key == key && shown.waiting)
     }
 
+    /// Whether a drawn kept playlist has no Recommended offers and has not had them cleanly asked
+    /// for in this turn (e.g. kept while empty, kept by the download/preload path, or after a
+    /// failed first offers try).
+    fn playlist_needs_offers(&self, route: &Route, key: &str, drawn: bool) -> bool {
+        drawn
+            && matches!(route, Route::Playlist(id) if !nexus_core::playlists::read_only(id))
+            && self.page.borrow().offers.is_empty()
+            && !self.own_lists.offers_tried.borrow().contains(key)
+    }
+
     /// The server asked for the own list on screen as `Lists::ask` decides, once what is kept
     /// of it is drawn (`drawn`) or known not to be there.
     fn ask_shown(self: &Rc<Self>, route: Route, key: String, force: bool, drawn: bool) {
@@ -1148,10 +1164,16 @@ impl Controller {
             view.set_error("".into());
         }
         // Opening with nothing kept is the person asking for it, as Ctrl+R is.
-        let moment = if force || !drawn { Moment::Forced } else { Moment::Opened };
+        let needs_offers = self.playlist_needs_offers(&route, &key, drawn);
+        let fresh_needs_offers = needs_offers
+            && !self.page.borrow().songs.is_empty()
+            && !self.is_offline()
+            && self.own_lists.lists.borrow().age_ms(&key, self.list_now_ms()).is_some_and(|age| age < rule::FRESH_MS)
+            && !self.own_lists.lists.borrow().reading(&key, self.list_now_ms());
+        let moment = if force || !drawn || fresh_needs_offers { Moment::Forced } else { Moment::Opened };
         match self.list_ask(&key, moment) {
             Some(ticket) => {
-                let stage = if force || !drawn { Stage::Whole } else { Stage::of(ticket, Stage::List) };
+                let stage = if force || !drawn || needs_offers { Stage::Whole } else { Stage::of(ticket, Stage::List) };
                 self.read_list(route, key, ticket, stage);
             }
             None if !drawn && self.is_offline() && !self.disk_copy_coming(&key) => {
@@ -1205,9 +1227,16 @@ impl Controller {
                     post(move |ctl| ctl.list_part(&key, ticket, turn, part, false));
                 }
             };
-            let whole = crate::pages::enrich(&client, &route, &page, &mut publish, &crate::requests::always_wanted()).unwrap_or(page);
+            let (whole, extras_ok) = match &route {
+                Route::Playlist(_) => match crate::pages::playlist_extras_checked(&client, &page) {
+                    Ok(Some(whole)) => (whole, true),
+                    Ok(None) => (page, true),
+                    Err(()) => (page, false),
+                },
+                _ => (crate::pages::enrich(&client, &route, &page, &mut publish, &crate::requests::always_wanted()).unwrap_or(page), true),
+            };
             let spare = whole.clone();
-            post(move |ctl| ctl.list_part_last(&key, ticket, turn, whole, spare));
+            post(move |ctl| ctl.list_part_last(&key, ticket, turn, whole, spare, extras_ok));
         });
     }
 
@@ -1279,16 +1308,17 @@ impl Controller {
     /// A later part of a whole reading: drawn (and, the last, kept) only if its first part was
     /// taken and nothing since would have passed it over.
     fn list_part(self: &Rc<Self>, key: &str, ticket: Ticket, turn: u64, page: PageData, last: bool) {
-        self.list_part_spared(key, ticket, turn, page, last.then_some(None));
+        self.list_part_spared(key, ticket, turn, page, last.then_some((None, true)));
     }
 
     /// The last part of a whole reading, with a copy of it to keep (made off this thread).
-    fn list_part_last(self: &Rc<Self>, key: &str, ticket: Ticket, turn: u64, page: PageData, spare: PageData) {
-        self.list_part_spared(key, ticket, turn, page, Some(Some(spare)));
+    fn list_part_last(self: &Rc<Self>, key: &str, ticket: Ticket, turn: u64, page: PageData, spare: PageData, extras_ok: bool) {
+        self.list_part_spared(key, ticket, turn, page, Some((Some(spare), extras_ok)));
     }
 
-    /// `last`: the part is the last, with a copy of it to keep if one was made.
-    fn list_part_spared(self: &Rc<Self>, key: &str, ticket: Ticket, turn: u64, mut page: PageData, last: Option<Option<PageData>>) {
+    /// `last`: the part is the last, with a copy of it to keep if one was made and whether
+    /// playlist extras completed without a server error.
+    fn list_part_spared(self: &Rc<Self>, key: &str, ticket: Ticket, turn: u64, mut page: PageData, last: Option<(Option<PageData>, bool)>) {
         if self.turn.get() != turn || !self.own_lists.lists.borrow_mut().took(key, ticket) {
             return;
         }
@@ -1296,7 +1326,16 @@ impl Controller {
             self.took_liked(&page.songs, false);
             self.put_likes_over(&mut page);
         }
-        if let Some(spare) = last {
+        if let Some((spare, extras_ok)) = last {
+            if let Some(id) = key.strip_prefix("playlist:")
+                && !nexus_core::playlists::read_only(id)
+            {
+                if extras_ok && !page.songs.is_empty() {
+                    self.own_lists.offers_tried.borrow_mut().insert(key.to_string());
+                } else if !extras_ok {
+                    self.own_lists.offers_tried.borrow_mut().remove(key);
+                }
+            }
             self.keep_list_spared(key, &page, spare);
             self.observe_playlist(&page);
             self.source_list_now(key, &page.songs);
@@ -1719,6 +1758,9 @@ impl Controller {
     /// is told by the caller; a refusal drops the copies and reads it again.
     pub(crate) fn playlist_edited_here(self: &Rc<Self>, id: &str, edit: ListEdit) {
         let key = format!("playlist:{id}");
+        if matches!(&edit, ListEdit::Append(songs) if !songs.is_empty()) {
+            self.own_lists.offers_tried.borrow_mut().remove(&key);
+        }
         let on_screen = self.on_screen_key().as_deref() == Some(key.as_str())
             && self.page.borrow().playlist.as_ref().is_some_and(|playlist| playlist.id == id);
         let count = if on_screen {

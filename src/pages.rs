@@ -1072,11 +1072,13 @@ const SUGGESTED: usize = 10;
 /// Songs from the library that would suit a playlist: ones the server reckons similar to a
 /// few of the songs in it, picked afresh each time, so asking again gives different ones.
 /// If the server has nothing to go on, songs of the kind the playlist is mostly made of.
-fn playlist_extras(client: &Client, page: &PageData) -> Option<PageData> {
+/// Returns `Err(())` when a server call failed and left no picks, so a later open can retry.
+pub(crate) fn playlist_extras_checked(client: &Client, page: &PageData) -> Result<Option<PageData>, ()> {
     // (Nothing can be added to a playlist Aurral makes.)
-    page.playlist.as_ref().filter(|playlist| !nexus_core::playlists::read_only(&playlist.id))?;
-    if page.songs.is_empty() {
-        return None;
+    if page.playlist.as_ref().filter(|playlist| !nexus_core::playlists::read_only(&playlist.id)).is_none()
+        || page.songs.is_empty()
+    {
+        return Ok(None);
     }
     let listed: std::collections::HashSet<_> = page.songs.iter().map(|song| crate::ids::recording(&song.id)).collect();
     // The same song from another album is no suggestion either, nor another recording of it.
@@ -1084,10 +1086,21 @@ fn playlist_extras(client: &Client, page: &PageData) -> Option<PageData> {
     let mut seeds: Vec<&Song> = page.songs.iter().filter(|song| !crate::ids::not_in_library(song)).collect();
     fastrand::shuffle(&mut seeds);
     seeds.truncate(3);
-    let similar: Vec<Vec<Song>> = std::thread::scope(|scope| {
-        let asked: Vec<_> = seeds.iter().map(|seed| scope.spawn(|| client.similar_songs(&seed.id, 30).unwrap_or_default())).collect();
-        asked.into_iter().map(|asked| asked.join().unwrap_or_default()).collect()
+    let results: Vec<ApiResult<Vec<Song>>> = std::thread::scope(|scope| {
+        let asked: Vec<_> = seeds.iter().map(|seed| scope.spawn(|| client.similar_songs(&seed.id, 30))).collect();
+        asked.into_iter().map(|asked| asked.join().unwrap_or_else(|_| Ok(Vec::new()))).collect()
     });
+    let mut any_err = false;
+    let similar: Vec<Vec<Song>> = results
+        .into_iter()
+        .map(|res| match res {
+            Ok(songs) => songs,
+            Err(_) => {
+                any_err = true;
+                Vec::new()
+            }
+        })
+        .collect();
     let mut picks: Vec<Song> = Vec::new();
     let take = |song: &Song, picks: &mut Vec<Song>| {
         let known = listed.contains(&crate::ids::recording(&song.id)) || named.contains(&(plain(&song.title), plain(&song.artist))) || picks.iter().any(|pick| crate::ids::same(&pick.id, &song.id));
@@ -1116,13 +1129,18 @@ fn playlist_extras(client: &Client, page: &PageData) -> Option<PageData> {
             if picks.is_empty() {
                 note = "More of the kind of music this playlist is mostly made of.";
             }
-            for song in client.random_songs(40, Some(genre)).unwrap_or_default() {
-                take(&song, &mut picks);
+            match client.random_songs(40, Some(genre)) {
+                Ok(songs) => {
+                    for song in songs {
+                        take(&song, &mut picks);
+                    }
+                }
+                Err(_) => any_err = true,
             }
         }
     }
     if picks.is_empty() {
-        return None;
+        return if any_err { Err(()) } else { Ok(None) };
     }
     let mut page = page.clone();
     page.offers_heading = "Recommended".into();
@@ -1147,7 +1165,11 @@ fn playlist_extras(client: &Client, page: &PageData) -> Option<PageData> {
             ..Default::default()
         })
         .collect();
-    Some(page)
+    Ok(Some(page))
+}
+
+fn playlist_extras(client: &Client, page: &PageData) -> Option<PageData> {
+    playlist_extras_checked(client, page).ok().flatten()
 }
 
 /// Every song in the library, the newest arrivals first. Made from the copy of the library
