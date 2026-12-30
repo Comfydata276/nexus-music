@@ -41,8 +41,8 @@ pub enum Event {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct End {
     pub why: Ending,
-    /// Whether the server is told, if the line is there to tell it by. Otherwise it knows, or
-    /// finds out by the line.
+    /// Whether the server is told: at once if the line is there to tell it by, or on the next.
+    /// Otherwise it knows, or finds out by the line.
     pub tell: bool,
 }
 
