@@ -289,6 +289,98 @@ impl Controller {
 }
 '''
 
+# A test-only field above a real fault: skipping the field must not cut the rest of the file.
+TEST_FIELD_ABOVE = '''
+struct Controller {
+    #[cfg(test)]
+    pub(crate) tray_updates: Cell<usize>,
+    playback: RefCell<Playback>,
+}
+
+impl Controller {
+    fn fault_below_test_field(&self) {
+        let pb = self.playback.borrow();
+        self.stop();
+    }
+
+    fn stop(&self) {
+        self.playback.borrow_mut().playing = false;
+    }
+}
+'''
+
+# A test-only module (with its own test-only borrow) above a real fault: only the real fault
+# below the module is reported.
+TEST_MODULE_ABOVE = '''
+#[cfg(test)]
+mod test_loop {
+    impl Controller {
+        fn test_only_conflict(&self) {
+            let pb = self.playback.borrow();
+            self.stop();
+        }
+    }
+}
+
+impl Controller {
+    fn fault_below_test_mod(&self) {
+        let pb = self.playback.borrow();
+        self.stop();
+    }
+
+    fn stop(&self) {
+        self.playback.borrow_mut().playing = false;
+    }
+}
+'''
+
+# Test-only use, function and if statement above a real fault: only those items are skipped.
+TEST_OTHER_ITEMS_ABOVE = '''
+#[cfg(test)]
+use std::cell::Cell;
+
+impl Controller {
+    #[cfg(test)]
+    fn test_only_helper(&self) -> Result<(u32, u32), String> {
+        let pb = self.playback.borrow();
+        self.stop();
+        Ok((0, 0))
+    }
+
+    fn fault_below_test_if(&self) {
+        #[cfg(test)]
+        if true {
+            let pb = self.playback.borrow();
+            self.stop();
+        }
+        let pb = self.playback.borrow();
+        self.stop();
+    }
+
+    fn stop(&self) {
+        self.playback.borrow_mut().playing = false;
+    }
+}
+'''
+
+# C-13: calling save_settings_soon() while settings is held must produce no report, because
+# save_settings_soon() only touches settings inside a timer callback that runs later.
+SAVED_LATER = '''
+impl Controller {
+    fn save_while_holding_settings(&self) {
+        let settings = self.settings.borrow();
+        let _volume = settings.volume;
+        self.save_settings_soon();
+    }
+
+    fn save_settings_soon(&self) {
+        self.save_timer.start(slint::TimerMode::SingleShot, SETTLE, || {
+            with(|ctl| ctl.settings.borrow_mut().saved = true);
+        });
+    }
+}
+'''
+
 
 def self_test():
     def report(text):
@@ -304,6 +396,10 @@ def self_test():
         (OTHER_SHAPES, ['src/sample.rs:17: `playback` is borrowed for reading in a statement that also calls it: stop() writes it',
                         'src/sample.rs:25: `playback` is held for writing by the head of this `if let`, to its end: sync_transport() reads it',
                         'src/sample.rs:4: `playback` is held for reading as `pb`, to the end of its block: stop() writes it']),
+        (TEST_FIELD_ABOVE, ['src/sample.rs:10: `playback` is held for reading as `pb`, to the end of its block: stop() writes it']),
+        (TEST_MODULE_ABOVE, ['src/sample.rs:14: `playback` is held for reading as `pb`, to the end of its block: stop() writes it']),
+        (TEST_OTHER_ITEMS_ABOVE, ['src/sample.rs:19: `playback` is held for reading as `pb`, to the end of its block: stop() writes it']),
+        (SAVED_LATER, []),
     ]
     failed = False
     for text, expected in wanted:
