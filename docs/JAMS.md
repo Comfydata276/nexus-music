@@ -40,7 +40,7 @@ and random bytes by the caller.
 | `form.rs` | the strict forms every message is made of: each member once, none extra, lists bounded |
 | `app.rs` | the app-line envelope: what the host says and is told |
 | `guest.rs` | the guest wire: what a guest says and is told, in a browser or in an app |
-| `life.rs` | run lifetime: quiet, twelve hours, freeze, expiry, the ten-second grace |
+| `life.rs` | run lifetime: quiet, twelve hours, freeze, expiry, the wait for a lost line |
 | `seat.rs` | what the server sees of the host's line and seat, and what it does to a run |
 | `ops.rs` | a member's numbers, the outcomes kept, the one change in flight |
 | `search.rs` | searches out at the host, and the result sets a member may pick from |
@@ -196,7 +196,7 @@ equal one is dropped (an equal one still says that the state holds under its `gr
 - `by`, in `now`, `picks` and `queue`, is a `participant` this run has had, here still or not. A state
   that credits any other is not shown, and is answered `no`/`no_one` with `ask` null; what else
   came with it (the answer to a change) counts. In `attach` the answer carries the `ask` and
-  **nothing is attached**: the app attaches again inside the same ten seconds, crediting only those
+  **nothing is attached**: the app attaches again inside the same wait, crediting only those
   the server has named to it, and after a second refusal nobody. Whoever the server names after
   that, in `people` or an `apply`, is credited again. The view in `start` credits nobody and has no
   picks, as nobody has joined: the host leaves out what a past Jam put in its queue.
@@ -707,7 +707,7 @@ meanwhile.
 | Jam | 20 places, held ones counted, the one away the longest giving way to a newcomer; 40 picks; 40 joins or returns, 60 changes and 45 searches a minute; of the changes, 20 skips, backs and jumps and 2 clears; 8 changes waiting, 1 out; 4 searches out; the host asked 3 things a second |
 | Server | 8 Jams; 64 guests; 8 openings not yet joined; 240 page or socket attempts by links that are a Jam's and 240 by others, 120 joins, 240 changes and 180 searches a minute |
 | Times | change 5 s; search 2 s; join 5 s after the opening, 1.5 s of them safe; guest silent 60 s; a place held while the Jam lasts; draft 30 s |
-| Run | ends after 15 minutes quiet or 12 hours; frozen 20 s and ended 30 s after the host's last word; 10 s to come back after a lost line |
+| Run | ends after 15 minutes quiet or 12 hours; frozen 20 s and ended 80 s after the host's last word (a line silent for 75 s is closed, with no wait); 70 s to come back after a lost line |
 
 A count a minute is of any sixty seconds; a member's changes are two at once and one more as each
 six seconds pass, so eleven fit in one minute and ten in the next. A Clear is outside the
@@ -803,12 +803,19 @@ stays deleted, and nothing more of it is written.
 
 ## What ends a run
 
-Another device taking the seat; the host's line lost for more than ten seconds, or closed for a
+Another device taking the seat; the host's line lost for more than seventy seconds, or closed for a
 reason that gets no grace; the host signed out or its account switched off; data put back; the
 host leaving on purpose or going to the car; the times above; `end`; the host's listening data deleted,
 if the Jam keeps a history; the server stopping. The
 link, every member, every proof and every waiting change stop working in the same step, before
 anyone is told.
+
+The seventy seconds are the Jam's own. The account's judge still keeps the seat for ten, so a host
+back later than that takes it again with its next report, and another device that plays meanwhile
+ends the Jam. The app counts the same seventy (`GRACE_MS`), and an older one its own ten: it does not
+attach after that, and its guests wait for nothing. While a Jam waits for its host, `end` is taken
+from that device and session on any line, for that run only, and is written as `host_lost`. The app
+says it on its next line when the host pressed End and no answer came (`Host::owed`).
 
 Nothing that names a person, a song, a search or a link is written to a log, a count or an error:
 each such value prints as its type alone.
