@@ -680,7 +680,9 @@ impl Controller {
     }
 
     fn playable_slots<'a>(&self, offer: &'a Offer) -> Vec<Option<&'a Song>> {
-        offer.resolved.iter().map(|song| song.as_ref().filter(|song| !self.is_offline() || self.plays_offline(song))).collect()
+        // (As with no server, while a "Continue here" that waited for one had no answer.)
+        let there = !self.is_offline() && !self.link_no_answer();
+        offer.resolved.iter().map(|song| song.as_ref().filter(|song| there || self.plays_offline(song))).collect()
     }
 
     fn pickup_label(&self, offer: &Offer) -> Option<String> {
