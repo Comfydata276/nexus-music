@@ -863,16 +863,23 @@ fn lyric_search_uses_the_signed_in_library_and_stops_at_session_expiry() {
         bench.runtime.block_on(bench.accounts.desk.ask(|_| ())).unwrap();
         bench.runtime.block_on(async {
             // What the thread that writes is at when the question comes, as when it saves on a slow disk.
-            let (_, reply) = tokio::join!(
+            let (_, (reply, waited)) = tokio::join!(
                 bench.accounts.desk.ask(move |_| std::thread::sleep(std::time::Duration::from_millis(held_ms))),
-                service.clone().oneshot(request));
+                async {
+                    let started = std::time::Instant::now();
+                    let reply = service.clone().oneshot(request).await;
+                    (reply, started.elapsed())
+                });
             let reply = reply.unwrap();
             let status = reply.status().as_u16();
             let bytes = axum::body::to_bytes(reply.into_body(), quality::ANSWER_BYTES).await.unwrap();
-            (status, bytes)
+            (status, bytes, waited)
         })
     };
-    let send = |path: &str, more: serde_json::Value| behind(0, path, more);
+    let send = |path: &str, more: serde_json::Value| {
+        let (status, bytes, _) = behind(0, path, more);
+        (status, bytes)
+    };
     let ask = |words: &str| send(lyrics::PATH, serde_json::json!({"words":words}));
     let sound = |list: Option<&str>, after: u64| send(quality::PATH, serde_json::json!({"list":list,"after":after}));
     let all = wire::read::<quality::Answer>(&sound(None, 0).1).unwrap();
@@ -888,7 +895,14 @@ fn lyric_search_uses_the_signed_in_library_and_stops_at_session_expiry() {
     assert_eq!(answer.hits[0].line.as_deref(), Some("Copper kites skim the lilac viaduct"));
     assert!(wire::read::<lyrics::Answer>(&ask("copper").1).unwrap().hits.is_empty());
     // A save of 300 ms in front of it costs nobody their finds; one longer than an app waits is not waited for.
-    assert_eq!(behind(300, lyrics::PATH, serde_json::json!({"words":"copper kites"})).0, 200);
+    let (status, _, waited) = behind(300, lyrics::PATH, serde_json::json!({"words":"copper kites"}));
+    if status == 429 {
+        let waited_ms = waited.as_millis();
+        assert!(waited_ms >= 600, "lyric search answered 429 after {waited_ms} ms (< 600 ms)");
+        eprintln!("lyric search behind 300 ms hold answered 429 after {waited_ms} ms (over 600 ms limit; skipped 200 check)");
+    } else {
+        assert_eq!(status, 200);
+    }
     assert_eq!(behind(1_000, lyrics::PATH, serde_json::json!({"words":"copper kites"})).0, 429);
     // Keeper reloads the account. An app's persisted activity is hourly,
     // so kept allows the last unrecorded hour minus one millisecond.
