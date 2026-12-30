@@ -1642,12 +1642,30 @@ impl Controller {
                 }
                 ctl.own_lists.keep_busy.set(false);
                 if ctl.is_offline() {
+                    let mut tried = ctl.own_lists.keep_tried.borrow_mut();
+                    if tried.get(&id) == Some(&listed_mark) {
+                        tried.remove(&id);
+                    }
                     return;
                 }
                 match result {
                     Ok(playlist) => {
-                        ctl.keep_downloaded_playlist(playlist, asked, mark);
-                        ctl.keep_listed_playlists();
+                        let key = format!("playlist:{id}");
+                        if ctl.own_lists.lists.borrow().may_keep(&key, mark) {
+                            ctl.keep_downloaded_playlist(playlist, asked, mark);
+                            ctl.keep_listed_playlists();
+                        } else {
+                            let mut tried = ctl.own_lists.keep_tried.borrow_mut();
+                            if tried.get(&id) == Some(&listed_mark) {
+                                tried.remove(&id);
+                            }
+                            drop(tried);
+                            if ctl.own_lists.lists.borrow().is_gone(&key) {
+                                ctl.keep_listed_playlists();
+                            } else {
+                                ctl.own_lists.keep_stopped.set(true);
+                            }
+                        }
                     }
                     Err(ApiError::Network(_) | ApiError::Gateway(_) | ApiError::Busy(_)) => {
                         let mut tried = ctl.own_lists.keep_tried.borrow_mut();
