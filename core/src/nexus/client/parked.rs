@@ -160,7 +160,7 @@ impl Client {
                 Purpose::App { .. } => {}
                 what => self.stale_terminal(what),
             }
-            self.terminal_reply(origin, named, Some(named), Ending::Session(why), out);
+            self.terminal_reply(origin, named, Some(named), Ending::Session(why), given.now_ms, out);
             return;
         }
         match what {

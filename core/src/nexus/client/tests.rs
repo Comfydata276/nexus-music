@@ -1145,6 +1145,64 @@ fn a_start_with_the_note_of_a_forced_out_session_does_not_open_as_that_person() 
     }
 }
 
+/// BA8: a note waiting may be all that ends a session still alive: this one, of a session that
+/// has ended, never pushes one out. With four waiting it is not kept; with three it is.
+#[test]
+fn the_note_of_a_forced_out_session_pushes_no_other_out() {
+    for waiting in [NOTES_MAX, NOTES_MAX - 1] {
+        let sessions: Vec<u64> = (101..).take(waiting).collect();
+        let mut rig = Rig::new(DeviceKind::Pc);
+        let kept = Kept { notes: sessions.iter().map(|session| old_note(*session)).collect(), ..kept_signed_in(1) };
+        let out = end_from_elsewhere(&mut rig, kept);
+        assert_eq!(forgets(&out), vec![Forget::Saved], "{waiting} waiting: only the sign-in goes");
+        let room = waiting < NOTES_MAX;
+        assert_eq!(kept_note(&out).map(|note| note.session()), room.then_some(SESSION_ID), "{waiting} waiting");
+        let mut still: Vec<u64> = rig.client.live.as_ref().unwrap().notes.iter().map(Note::session).collect();
+        still.retain(|session| *session != SESSION_ID);
+        still.sort_unstable();
+        assert_eq!(still, sessions, "{waiting} waiting: all still there");
+    }
+}
+
+/// BA8: whoever signs in after it stays signed in: while the old note is told, and at a start
+/// that finds both.
+#[test]
+fn a_sign_in_after_a_forced_out_one_is_not_undone_by_its_note() {
+    let next = || SignOutNote { session: SessionId::new(SESSION_ID + 1).unwrap(), secret: SignOutSecret::from_bytes([0x61; 32]) };
+    let mut rig = Rig::new(DeviceKind::Pc);
+    let note = kept_note(&end_from_elsewhere(&mut rig, kept_signed_in(1))).unwrap();
+    let hello_ask = ask_to(&rig.sign_in_press(), proto::HELLO).id;
+    let sign_in = ask_to(&rig.reply(hello_ask, hello()), account::SIGN_IN).id;
+    let answer = done(
+        SignedIn {
+            session: Session::from_bytes([0x62; 32]),
+            session_id: SessionId::new(SESSION_ID + 1).unwrap(),
+            sign_out: next(),
+            person: person(),
+            device: DeviceId::new(3).unwrap(),
+            restore: 1,
+            music: MusicLoginResult::Login(login(1)),
+            notice: Notice::new("Recorded.").unwrap(),
+        },
+        receipt(1),
+    );
+    let out = rig.reply(sign_in, answer);
+    assert!(!forgets(&out).contains(&Forget::Saved));
+    assert_eq!(rig.shown().screen, Screen::SignedIn);
+    let tell = ask_to(&rig.happen(Happened::Tick), account::SIGN_OUT).id;
+    assert_eq!(forgets(&rig.reply(tell, session_ended())), vec![note_forget(SESSION_ID)]);
+    assert_eq!(rig.shown().screen, Screen::SignedIn, "the old note's end is not the new session's");
+
+    let mut kept = kept_signed_in(1);
+    kept.saved.as_mut().unwrap().sign_out = Some(next());
+    kept.notes = vec![note];
+    let mut rig = Rig::new(DeviceKind::Pc);
+    let out = rig.start(kept);
+    assert_eq!(handed(&out).len(), 1, "the new sign-in's music login");
+    assert!(forgets(&out).is_empty(), "neither the sign-in nor the note");
+    assert_eq!(rig.shown().screen, Screen::SignedIn);
+}
+
 #[test]
 fn the_backend_put_back_from_a_copy_means_signing_in_again_with_the_music_kept() {
     let mut rig = Rig::new(DeviceKind::Phone);

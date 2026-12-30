@@ -486,7 +486,9 @@ impl Saved {
 
 /// A sign-out the backend has not yet taken (11): it can end that one session and do
 /// nothing else, and nothing in it can sign anyone in. It holds the revoke-only secret the
-/// sign-in answer gave ([`SignOutNote`]), never the session.
+/// sign-in answer gave ([`SignOutNote`]), never the session. One is kept too when the backend
+/// said the session has ended, if there is room: a start that finds it beside that sign-in
+/// finishes the sign-out.
 #[derive(Debug, Serialize)]
 pub struct Note {
     /// The number of this sign-out (12.2), the same for every telling of it. Never 0.
@@ -498,7 +500,7 @@ pub struct Note {
     pub nexus: String,
     pub backend_id: String,
     pub restore: u64,
-    /// When the person signed out: the note is given up [`NOTE_LIFE_MS`] after.
+    /// When the sign-in ended here: the note is given up [`NOTE_LIFE_MS`] after.
     pub made_ms: u64,
 }
 

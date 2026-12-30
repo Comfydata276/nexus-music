@@ -98,6 +98,49 @@ fn retire(live: &mut Live, backend_id: &str, session: u64) {
     live.flight.retain(|flight| !matches!(&flight.what, Purpose::Tell { backend: told, session: number, .. } if Some(*told) == backend && *number == session));
 }
 
+/// What becomes of a note there is no room for ([`NOTES_MAX`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Room {
+    /// The oldest waiting makes room for it: it may be all that ends a session still alive.
+    Made,
+    /// It is not kept: what it says the server knows already, and one waiting may be all that
+    /// ends a session still alive.
+    IfFree,
+}
+
+/// Keeps the note of the sign-in just taken out of `live`, if it has a session and the secret
+/// that ends it: told to the backend later, and what finishes the sign-out at the next start
+/// if the forgetting that follows does not hold. `request` is the number of this sign-out
+/// (12.2), the same for every telling of it.
+fn keep_note(live: &mut Live, saved: &Saved, request: u64, now_ms: u64, room: Room, out: &mut Vec<Do>) {
+    let (Some(_), Some(revoke)) = (&saved.session, saved.sign_out.as_ref()) else { return };
+    let note = Note {
+        request,
+        revoke: copy_note(revoke),
+        nexus: saved.nexus.clone(),
+        backend_id: saved.backend_id.clone(),
+        restore: saved.restore,
+        made_ms: now_ms,
+    };
+    // The new note is kept first; only then, past four, the oldest goes, and its telling is no
+    // longer waited for (as ruled). Expired ones go before that.
+    prune_expired(live, now_ms, out);
+    live.notes.retain(|kept| kept.key() != note.key());
+    if room == Room::IfFree && live.notes.len() >= NOTES_MAX {
+        return;
+    }
+    out.push(Do::Keep(Keep::Note(note.copy())));
+    // Room is made among the notes there before this one, never by the new one, even if the
+    // clock was set back behind them all (as ruled).
+    while live.notes.len() >= NOTES_MAX {
+        let Some(index) = live.notes.iter().enumerate().min_by_key(|(_, kept)| kept.made_ms).map(|(index, _)| index) else { break };
+        let gone = live.notes.remove(index);
+        out.push(Do::Forget(gone.forget()));
+        retire(live, &gone.backend_id, gone.session());
+    }
+    live.notes.push(note);
+}
+
 /// A body account encoded, as the text an ask carries.
 pub(super) fn hidden(body: Result<account::WireBody, account::BadMessage>) -> Option<Hidden> {
     let body = body.ok()?;
@@ -730,33 +773,11 @@ impl Client {
         let Some(saved) = live.saved.take() else { return };
         // A deliberate sign-out leaves Offline mode without resuming this session's work.
         live.offline = false;
-        if let (Some(_), Some(revoke)) = (&saved.session, saved.sign_out.as_ref()) {
+        if let Some(revoke) = &saved.sign_out {
             // One number for this sign-out, the same for every telling of it (12.2). With
             // no random bytes, the session's own number, which is never given again.
             let request = request_id(given).map_or(revoke.session.get(), account::RequestId::get);
-            let note = Note {
-                request,
-                revoke: copy_note(revoke),
-                nexus: saved.nexus.clone(),
-                backend_id: saved.backend_id.clone(),
-                restore: saved.restore,
-                made_ms: given.now_ms,
-            };
-            // The new note is kept first; only then, past four, the oldest goes, and its
-            // telling is no longer waited for (as ruled). Expired ones go before that.
-            prune_expired(live, given.now_ms, out);
-            let (backend_id, session) = (note.backend_id.clone(), note.session());
-            live.notes.retain(|kept| kept.key() != (backend_id.as_str(), session));
-            out.push(Do::Keep(Keep::Note(note.copy())));
-            // Room is made among the notes there before this one, never by the new one, even
-            // if the clock was set back behind them all (as ruled).
-            while live.notes.len() >= NOTES_MAX {
-                let Some(index) = live.notes.iter().enumerate().min_by_key(|(_, kept)| kept.made_ms).map(|(index, _)| index) else { break };
-                let gone = live.notes.remove(index);
-                out.push(Do::Forget(gone.forget()));
-                retire(live, &gone.backend_id, gone.session());
-            }
-            live.notes.push(note);
+            keep_note(live, &saved, request, given.now_ms, Room::Made, out);
         }
         out.push(Do::Forget(Forget::Saved));
         self.invalidate(&saved.nexus);
@@ -1086,7 +1107,7 @@ impl Client {
                 return None;
             }
             if seen.restore > self.live.as_ref()?.saved.as_ref()?.restore {
-                self.terminal_reply(&nexus, seen.backend, from.stamp, Ending::Session(Why::DataPutBack), out);
+                self.terminal_reply(&nexus, seen.backend, from.stamp, Ending::Session(Why::DataPutBack), given.now_ms, out);
                 return None;
             }
         }
@@ -1176,13 +1197,20 @@ impl Client {
 
     /// The backend said, to this session, that this session has ended (8.7): the one
     /// thing that signs a device out (6.3's table). What signing in left goes, the music
-    /// login with it; downloads and settings stay.
-    pub(super) fn forced_out(&mut self, out: &mut Vec<Do>) {
+    /// login with it; downloads and settings stay. A note of it is kept first, as signing out
+    /// here does: the app may close before the forgetting holds, and the next start then
+    /// finishes it. Told with the next telling, not now: the backend knows.
+    fn forced_out(&mut self, now_ms: u64, out: &mut Vec<Do>) {
         if let Some(origin) = self.active_origin().map(str::to_owned) {
             self.invalidate(&origin);
         }
         let Some(live) = self.live.as_mut() else { return };
-        live.saved = None;
+        if let Some(saved) = live.saved.take()
+            && let Some(revoke) = &saved.sign_out
+        {
+            // No press made this, so no random bytes: the session's own number.
+            keep_note(live, &saved, revoke.session.get(), now_ms, Room::IfFree, out);
+        }
         out.push(Do::Forget(Forget::Saved));
         self.ended(SignInState::ForcedOut, out);
     }
@@ -1266,7 +1294,7 @@ impl Client {
                 _ => Ending::Session(why),
             };
             self.reject_caller(what, AppResult::Stopped, out);
-            self.terminal_reply(&origin, backend, body.1, ending, out);
+            self.terminal_reply(&origin, backend, body.1, ending, given.now_ms, out);
             return;
         }
         if !matches!(what, Purpose::Hello(_) | Purpose::Verify { .. }) {
@@ -1306,7 +1334,7 @@ impl Client {
             }
             Purpose::Tell { backend, session, origin } => {
                 let outcome = outcome(account::read_reply::<SignedOut>(status, bytes));
-                self.answered_tell(backend, session, origin, outcome, body.1, out);
+                self.answered_tell(backend, session, origin, outcome, body.1, given.now_ms, out);
             }
             Purpose::Events { account, batch } => self.answered_events(account, batch, status, bytes, from, given, out),
             Purpose::RecapNotice { scope, accept } => self.answered_recap_notice(scope, accept, status, bytes, from, given, out),
@@ -1330,10 +1358,10 @@ impl Client {
     /// account now signed in. Its note goes only on a "done" stamped by the backend it was
     /// made for, or a definite "that session is gone"; busy, not dealt with, a failure or
     /// another backend's answer keeps it, to be told again.
-    fn answered_tell(&mut self, backend: BackendId, session: u64, origin: String, outcome: Outcome<SignedOut>, stamp: Option<BackendId>, out: &mut Vec<Do>) {
+    fn answered_tell(&mut self, backend: BackendId, session: u64, origin: String, outcome: Outcome<SignedOut>, stamp: Option<BackendId>, now_ms: u64, out: &mut Vec<Do>) {
         match outcome {
             Outcome::Done(_, seen) if seen.backend == backend => {
-                self.terminal_reply(&origin, backend, stamp, Ending::Note { backend, session, why: Why::SessionEnded }, out);
+                self.terminal_reply(&origin, backend, stamp, Ending::Note { backend, session, why: Why::SessionEnded }, now_ms, out);
             }
             Outcome::Done(_, seen) | Outcome::Refused(_, Some(seen)) if seen.backend != backend => {
                 self.foreign_reply(&origin, Some(backend), Some(seen.backend), out);
@@ -1400,9 +1428,9 @@ impl Client {
         true
     }
 
-    pub(super) fn terminal_reply(&mut self, origin: &str, expected: BackendId, stamped: Option<BackendId>, ending: Ending, out: &mut Vec<Do>) {
+    pub(super) fn terminal_reply(&mut self, origin: &str, expected: BackendId, stamped: Option<BackendId>, ending: Ending, now_ms: u64, out: &mut Vec<Do>) {
         match stamped {
-            Some(named) if named == expected => self.obey_ending(ending, out),
+            Some(named) if named == expected => self.obey_ending(ending, now_ms, out),
             Some(named) => { self.foreign_reply(origin, Some(expected), Some(named), out); }
             None => {
                 self.invalidate(origin);
@@ -1412,10 +1440,10 @@ impl Client {
         }
     }
 
-    fn obey_ending(&mut self, ending: Ending, out: &mut Vec<Do>) {
+    fn obey_ending(&mut self, ending: Ending, now_ms: u64, out: &mut Vec<Do>) {
         match ending {
             Ending::Session(Why::DataPutBack) => self.start_again(out),
-            Ending::Session(_) => self.forced_out(out),
+            Ending::Session(_) => self.forced_out(now_ms, out),
             Ending::Note { backend, session, why } => self.settle_note(backend, session, why == Why::DataPutBack, out),
         }
     }
@@ -1498,9 +1526,9 @@ impl Client {
         if self.confirmed(&origin) == Some(hello.id) {
             let ending = self.origin_state_mut(&origin).ending.take();
             match ending {
-                Some(Ending::Session(why)) if ours == Some(true) => self.obey_ending(Ending::Session(why), out),
+                Some(Ending::Session(why)) if ours == Some(true) => self.obey_ending(Ending::Session(why), given.now_ms, out),
                 Some(Ending::Note { backend, session, why }) if backend == hello.id => {
-                    self.obey_ending(Ending::Note { backend, session, why }, out);
+                    self.obey_ending(Ending::Note { backend, session, why }, given.now_ms, out);
                 }
                 _ => {}
             }

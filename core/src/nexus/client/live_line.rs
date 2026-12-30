@@ -1746,7 +1746,7 @@ impl Client {
         if let Outcome::Refused(why @ (Why::SessionEnded | Why::DataPutBack), _) = answer {
             self.line.cancel();
             self.line.attempt = true;
-            self.terminal_reply(&origin, expected, body.1, Ending::Session(why), things);
+            self.terminal_reply(&origin, expected, body.1, Ending::Session(why), given.now_ms, things);
             return;
         }
         if self.line.connection.as_ref().is_none_or(|conn| conn.epoch != self.epoch(&origin)) {
@@ -1812,7 +1812,7 @@ impl Client {
                     line::End::SessionEnded => Why::SessionEnded,
                     line::End::DataPutBack => Why::DataPutBack,
                 };
-                self.terminal_reply(&origin, backend, stamp, Ending::Session(why), &mut update.things);
+                self.terminal_reply(&origin, backend, stamp, Ending::Session(why), given.now_ms, &mut update.things);
             }
             self.show(given, &mut update.things);
             return;
