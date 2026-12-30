@@ -1496,6 +1496,154 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    const NOT_HERE: &str = "That isn't downloaded, so it can't play while you're offline";
+
+    /// WIN-JAM-GUEST-PLAY-OFFLINE (A1's walk, 31 Dec): a Jam that has played, with the music
+    /// server away or Offline mode on. A guest's "Play now" on a song to come that isn't on this
+    /// PC does what the host's own press does: the PC says so, what plays or is paused stays as it
+    /// was, the song keeps its place, and nothing begins by itself once the server is back. The
+    /// guest is told that it was not done. On 4379aaec the PC left the paused song for the other.
+    #[test]
+    fn a_guests_play_now_on_a_song_that_is_not_here_offline_stops_nothing() {
+        let _loop = crate::controller::test_loop::take();
+        let list = |ids: &[&str]| ids.iter().map(|id| song(id)).collect::<Vec<_>>();
+        for (by_choice, playing) in [(false, false), (false, true), (true, false), (true, true)] {
+            let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-jam-play-now-away")));
+            let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+            ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:9", "made-up", "made-up"));
+            ctl.wire_jam();
+            let _stage = stage::set();
+            let mut server = Server {
+                ctl: &ctl, library: list(&["A", "B", "C", "D"]), view: None, record: None, op: 0, heard: String::new(),
+                link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),
+            };
+            ctl.jam_seat(Seat::Mine);
+            ctl.play_songs(list(&["A", "B", "C"]), 0, "", Asked::Song);
+            server.starts();
+            server.adds("D").expect("added");
+            ctl.seek_here(42.0);
+            if !playing {
+                assert_eq!(server.steers(Change::Pause(server.on())), Ok(()));
+            }
+            assert_eq!(server.board(), (Some("Title A".into()), vec!["Title D".into()]));
+            let toast = ctl.ui.global::<ui::Toast>();
+            let away = |away: bool| {
+                ctl.settings.borrow_mut().offline = by_choice && away;
+                ctl.set_unreachable(!by_choice && away);
+                toast.set_text("".into());
+            };
+            let stands = || {
+                let on = {
+                    let pb = ctl.playback.borrow();
+                    (pb.current().map(|song| song.id.clone()), pb.current_token, pb.turn, pb.position, pb.playing)
+                };
+                (order(&ctl), on)
+            };
+
+            // The guest's own request, and a song of the host's.
+            away(true);
+            let before = stands();
+            assert_eq!((before.0.as_str(), before.1.4), ("A D* B C", playing));
+            for id in ["D", "B"] {
+                toast.set_text("".into());
+                let press = Change::Jump(OnEntry { entry: server.handle(id) });
+                assert_eq!(server.steers(press), Err(WhyNot::Expired), "{id}, by choice: {by_choice}, playing: {playing}");
+                assert_eq!((toast.get_text().as_str(), stands()), (NOT_HERE, before.clone()), "{id}, by choice: {by_choice}, playing: {playing}");
+                assert!(!ctl.ui.global::<ui::Player>().get_reconnecting() && !ctl.waits_for_server());
+            }
+            assert_eq!(server.board(), (Some("Title A".into()), vec!["Title D".into()]), "the guests see it as it was");
+
+            // The server is back: nothing begins by itself.
+            away(false);
+            ctl.resume_waiting();
+            server.pass(1_500);
+            assert_eq!(stands(), before);
+
+            // Away again: a song that is here is gone to. And back: the one refused is too.
+            ctl.downloads.borrow_mut().add(crate::downloads::Entry { song: song("B"), file: "B.flac".into(), bytes: 5, at: 1 });
+            away(true);
+            let press = Change::Jump(OnEntry { entry: server.handle("B") });
+            assert_eq!(server.steers(press), Ok(()), "by choice: {by_choice}, playing: {playing}");
+            assert_eq!((stands().1.0.as_deref(), stands().1.4), (Some("B"), true));
+            assert_eq!(toast.get_text(), "");
+            server.board();
+            away(false);
+            let press = Change::Jump(OnEntry { entry: server.handle("D") });
+            assert_eq!(server.steers(press), Ok(()), "by choice: {by_choice}, playing: {playing}");
+            assert_eq!((stands().1.0.as_deref(), stands().1.4), (Some("D"), true));
+            drop(server);
+            ctl.release_test_window();
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// The same, for a guest's other presses that make the PC begin a song: Skip in a paused Jam
+    /// with nothing to come that is here; and, before anything has played, Play and "Play now" on
+    /// a request, which are the host's "Play first request". (These held on 4379aaec.)
+    #[test]
+    fn a_guests_skip_and_first_request_offline_stop_nothing() {
+        let _loop = crate::controller::test_loop::take();
+        let list = |ids: &[&str]| ids.iter().map(|id| song(id)).collect::<Vec<_>>();
+        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-jam-skip-away")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:9", "made-up", "made-up"));
+        ctl.wire_jam();
+        let _stage = stage::set();
+        let mut server = Server {
+            ctl: &ctl, library: list(&["A", "B", "D"]), view: None, record: None, op: 0, heard: String::new(),
+            link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),
+        };
+        let toast = ctl.ui.global::<ui::Toast>();
+        let on = || (ctl.playback.borrow().current().map(|song| song.id.clone()), ctl.playback.borrow().position, ctl.playback.borrow().playing);
+
+        // Skip, paused.
+        ctl.jam_seat(Seat::Mine);
+        ctl.play_songs(list(&["A", "B"]), 0, "", Asked::Song);
+        server.starts();
+        server.adds("D").expect("added");
+        ctl.seek_here(42.0);
+        assert_eq!(server.steers(Change::Pause(server.on())), Ok(()));
+        server.board();
+        ctl.set_unreachable(true);
+        toast.set_text("".into());
+        assert_eq!(server.steers(Change::Skip(server.on())), Ok(()));
+        assert_eq!((toast.get_text().as_str(), order(&ctl).as_str(), on()), (NOT_HERE, "A D* B", (Some("A".to_owned()), 42.0, false)));
+        ctl.set_unreachable(false);
+        ctl.resume_waiting();
+        server.pass(1_500);
+        assert_eq!((order(&ctl).as_str(), on()), ("A D* B", (Some("A".to_owned()), 42.0, false)), "nothing begins by itself");
+
+        // Nothing plays: the request waits in the stopped queue, and then in no queue.
+        for queued in [true, false] {
+            if !queued {
+                ctl.stop_playback();
+            }
+            ctl.jam_seat(Seat::Nobody);
+            if !queued && server.board().1.is_empty() {
+                server.adds("D").expect("kept");
+            }
+            assert_eq!(server.board(), (None, vec!["Title D".into()]));
+            ctl.set_unreachable(true);
+            let before = (order(&ctl), on());
+            let pick = server.view.as_ref().unwrap().picks[0].pick;
+            for press in [Change::Play(OnSong { song: None }), Change::Jump(OnEntry { entry: pick })] {
+                toast.set_text("".into());
+                server.asks(press.clone());
+                let op = server.op;
+                let refused = server.pass(6_000).iter().any(|word| matches!(word, FromHost::Refused(it) if it.op == op && it.why == WhyNot::Expired));
+                assert!(refused, "{press:?}, queued: {queued}");
+                assert_eq!((toast.get_text().as_str(), (order(&ctl), on())), (NOT_HERE, before.clone()), "{press:?}, queued: {queued}");
+            }
+            ctl.set_unreachable(false);
+            ctl.resume_waiting();
+            assert_eq!(server.board(), (None, vec!["Title D".into()]), "it still waits");
+            assert_eq!((order(&ctl), on()), before, "nothing begins by itself");
+        }
+        drop(server);
+        ctl.release_test_window();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// J6: "Guests can steer" switched off before a Jam is started holds from its first view.
     #[test]
     fn steering_off_at_start() {
