@@ -671,6 +671,7 @@ component OfferRow inherits Rectangle {
                 fallback-id: root.offer.artist-id;
                 fallback-name: root.offer.artist-name;
                 kind: root.own ? CardKind.artist : CardKind.outside-artist;
+                menu(x, y) => { root.menu(x, y); }
             }
         }
 
@@ -689,6 +690,7 @@ component OfferRow inherits Rectangle {
                         root.activated();
                     }
                 }
+                menu(x, y) => { root.menu(x, y); }
             }
         }
 
