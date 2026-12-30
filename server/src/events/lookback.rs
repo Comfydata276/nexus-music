@@ -17,7 +17,7 @@ use axum::extract::State as AxumState;
 use axum::http::{HeaderMap, Response};
 use nexus_core::nexus::account::{self, DeviceId, Refusal, Reply, RequestHead};
 use nexus_core::nexus::events::lookback::{self, Lookback, Query};
-use nexus_core::nexus::events::plays::{PlayReader, RowOutcome, StoredRow, read_local_hint};
+use nexus_core::nexus::events::plays::{Play, PlayReader, RowOutcome, StoredRow, read_local_hint};
 use nexus_core::nexus::kept::{Access, Account, Fingerprint, SessionKind};
 use nexus_core::nexus::proto::BackendId;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -156,7 +156,7 @@ struct Snapshot {
     changes: u64,
 }
 
-fn owner(keeper: &mut Keeper, head: &RequestHead, hash: &Fingerprint, now: u64) -> Result<(u64, Account), Refusal> {
+pub(super) fn owner(keeper: &mut Keeper, head: &RequestHead, hash: &Fingerprint, now: u64) -> Result<(u64, Account), Refusal> {
     let (number, _, account, kind) = authenticated(keeper, head, hash, Access::ReadHistory, now)?;
     if kind != SessionKind::App {
         return Err(denied());
@@ -296,7 +296,36 @@ pub fn read_db(
         .map_err(unavailable)?
         .and_then(|ms| u64::try_from(ms).ok());
 
-    let (from_ms, before_ms) = query.utc_bounds();
+    let (plays, invalid_rows) = plays_started(db, account, query.utc_bounds(), deadline)?;
+
+    // Pass 3 (only if any play lacks a recorded offset and the query was date-bounded):
+    // resolve the account's most-recorded zone/offset across its recap Starts.
+    let needs_account_fallback = (query.from_date.is_some() || query.through_date.is_some())
+        && plays.iter().any(|play| play.started_local.is_none());
+    let account_fallback = if needs_account_fallback {
+        let samples = local_hints(db, account, deadline)?;
+        Some(fallback_offset(&samples, query.fallback_offset_min))
+    } else {
+        None
+    };
+
+    Ok(lookback::tally(
+        &plays,
+        query,
+        first_ms,
+        invalid_rows,
+        account_fallback,
+    ))
+}
+
+/// Every play `account` started from `from_ms` until `before_ms`, whole, and how many rows
+/// could not be read.
+pub(super) fn plays_started(
+    db: &Connection,
+    account: i64,
+    (from_ms, before_ms): (u64, u64),
+    deadline: Instant,
+) -> Result<(Vec<Play>, u64), Refusal> {
     let from = super::sql(from_ms).map_err(unavailable)?;
     let before = super::sql(before_ms).map_err(unavailable)?;
 
@@ -398,33 +427,13 @@ pub fn read_db(
         }
     }
 
-    let plays = reader.finish();
-
-    // Pass 3 (only if any play lacks a recorded offset and the query was date-bounded):
-    // resolve the account's most-recorded zone/offset across its recap Starts.
-    let needs_account_fallback = (query.from_date.is_some() || query.through_date.is_some())
-        && plays.iter().any(|play| play.started_local.is_none());
-    let account_fallback = if needs_account_fallback {
-        Some(account_fallback_offset(db, account, query.fallback_offset_min, deadline)?)
-    } else {
-        None
-    };
-
-    Ok(lookback::tally(
-        &plays,
-        query,
-        first_ms,
-        invalid_rows,
-        account_fallback,
-    ))
+    Ok((reader.finish(), invalid_rows))
 }
 
-fn account_fallback_offset(
-    db: &Connection,
-    account: i64,
-    asker_offset_min: i16,
-    deadline: Instant,
-) -> Result<i16, Refusal> {
+/// The zone and offset each of the account's recap Starts recorded, over its whole history.
+pub(super) type LocalHints = Vec<(Option<String>, Option<i16>)>;
+
+pub(super) fn local_hints(db: &Connection, account: i64, deadline: Instant) -> Result<LocalHints, Refusal> {
     let mut stmt = db
         .prepare(
             "SELECT at_ms, row_id, raw_event
@@ -437,7 +446,7 @@ fn account_fallback_offset(
         .map_err(unavailable)?;
     let mut cursor_at = i64::MAX;
     let mut cursor_row = i64::MAX;
-    let mut samples: Vec<(Option<String>, Option<i16>)> = Vec::new();
+    let mut samples = LocalHints::new();
     loop {
         if Instant::now() >= deadline {
             return Err(busy());
@@ -467,10 +476,14 @@ fn account_fallback_offset(
             break;
         }
     }
-    Ok(lookback::resolve_fallback_offset(
+    Ok(samples)
+}
+
+pub(super) fn fallback_offset(samples: &LocalHints, asker_offset_min: i16) -> i16 {
+    lookback::resolve_fallback_offset(
         samples.iter().map(|(z, o)| (z.as_deref(), *o)),
         asker_offset_min,
-    ))
+    )
 }
 
 fn feed_row(
