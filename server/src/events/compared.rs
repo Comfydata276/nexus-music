@@ -117,19 +117,18 @@ impl Comparisons {
         };
 
         let place = tokio::time::timeout(self.wait, self.place.clone().acquire_owned());
-        let mut place = place.await.map_err(|_| busy())?.map_err(unavailable)?;
+        let _place = place.await.map_err(|_| busy())?.map_err(unavailable)?;
         for _ in 0..2 {
             let (from, deadline) = (source.clone(), end.min(Instant::now() + READ_TIME));
             #[cfg(test)]
             let after_read = self.after_read.clone();
-            let read;
-            (read, place) = tokio::task::spawn_blocking(move || {
+            let read = tokio::task::spawn_blocking(move || {
                 let read = from.read(deadline);
                 #[cfg(test)]
                 if let Some(after_read) = after_read {
                     after_read();
                 }
-                (read, place)
+                read
             }).await.map_err(unavailable)?;
             let Read { answer, used } = read?;
 
