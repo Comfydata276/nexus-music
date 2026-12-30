@@ -8,11 +8,13 @@ mod past;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use nexus_core::nexus::jam::app::{Ending, Why, WhyNot};
+use nexus_core::link::words::Here;
+use nexus_core::nexus::jam::app::WhyNot;
 use nexus_core::nexus::jam::host::ends::Event;
 use nexus_core::nexus::jam::host::panel::apart;
 use nexus_core::nexus::jam::host::player::{Goes, Takes, clears_standing, goes, lands, repeat_number, takes};
-use nexus_core::nexus::jam::host::{Blocked, Current, Do, Mark, Measure, NotStarted, Queue, Ready, Seat, Steering};
+use nexus_core::nexus::jam::host::words::{self, left as left_words};
+use nexus_core::nexus::jam::host::{Blocked, Current, Do, Mark, Measure, Queue, Ready, Seat, Steering};
 use nexus_core::nexus::jam::ids::{Pixels, SongId};
 use slint::{ComponentHandle, Image, Model, ModelRc, Rgb8Pixel, SharedPixelBuffer, VecModel};
 
@@ -74,21 +76,15 @@ impl Controller {
             });
         });
         jam.on_end(|| {
-            super::with(|ctl| ctl.jam_question(
-                "End this Jam?", "Everyone leaves it and the link stops working. Your music and your queue stay as they are.", "End Jam",
-                |_| crate::jam::happened(Event::Pressed),
-            ));
+            let ask = words::END;
+            super::with(|ctl| ctl.jam_question(ask.title, ask.message, ask.button, |_| crate::jam::happened(Event::Pressed)));
         });
         jam.on_replace(|| {
-            super::with(|ctl| ctl.jam_question(
-                "Replace the link?",
-                "Everyone here now is sent out, and the old link stops working for good. Songs already asked for stay in your queue. Share the new link with the people you want back.",
-                "Replace link",
-                |ctl| {
-                    crate::jam::replace_link();
-                    ctl.ui.global::<ui::Jam>().set_pane(SHARE);
-                },
-            ));
+            let ask = words::REPLACE;
+            super::with(|ctl| ctl.jam_question(ask.title, ask.message, ask.button, |ctl| {
+                crate::jam::replace_link();
+                ctl.ui.global::<ui::Jam>().set_pane(SHARE);
+            }));
         });
         jam.on_remove(|number| {
             if let Ok(number) = number.parse() {
@@ -104,7 +100,7 @@ impl Controller {
             let Some(pick) = SongId::from_hex(&pick) else { return };
             super::with(|ctl| match crate::jam::play(pick) {
                 Some(what) => ctl.jam_do(what),
-                None => ctl.toast("That song was taken back just now."),
+                None => ctl.toast(words::TAKEN_BACK),
             });
         });
     }
@@ -333,7 +329,7 @@ impl Controller {
                     Takes::Gone => Err(WhyNot::Gone),
                 }
             }),
-            Do::Begun => self.toast("That song has already begun."),
+            Do::Begun => self.toast(words::BEGUN),
             // A guest's press is made only if the rules still say it may be, of the player as it is.
             Do::Play(_, Some(edit)) | Do::Jump(_, Some(edit), _) if !self.jam_may(edit) => {}
             Do::Play(song, _) => self.play_before_what_is_paused(*song),
@@ -357,22 +353,22 @@ impl Controller {
                     }
                     Goes::To(at) => self.jump_to_upcoming(at - cursor - 1),
                     Goes::On => self.set_playing(true),
-                    Goes::Gone => self.toast("That song isn't in the queue any more."),
+                    Goes::Gone => self.toast(words::GONE),
                 }
             }
             Do::Over(why) => {
                 self.jam_show();
                 self.jam_question_is_over();
-                if let Some(words) = over_words(why) {
-                    self.toast_note(words);
+                if let Some(said) = words::over(why) {
+                    self.toast_note(said);
                 }
             }
             Do::NotStarted(why) => {
                 self.jam_show();
-                self.ui.global::<ui::Jam>().set_trouble(not_started_words(why).into());
+                self.ui.global::<ui::Jam>().set_trouble(words::not_started(why).into());
             }
-            Do::Incomplete => self.toast_note("Jam history incomplete. The Jam and your music go on."),
-            Do::Unconfirmed => self.toast_note("Your server didn't answer in time. Check the Jam panel for how things stand, and try again if you need to."),
+            Do::Incomplete => self.toast_note(words::INCOMPLETE),
+            Do::Unconfirmed => self.toast_note(words::UNCONFIRMED),
             // (Done away from the window.)
             Do::Search { .. } | Do::Cover { .. } => {}
         }
@@ -468,7 +464,7 @@ impl Controller {
         jam.set_on(now.on);
         jam.set_starting(now.starting);
         jam.set_away(now.away);
-        jam.set_state(if now.changing { "Changing music…" } else if now.waiting { "Waiting for the first song" } else { "" }.into());
+        jam.set_state(words::state(&now).into());
         jam.set_silent(now.waiting);
         let (name, mark) = apart(now.asked_for.as_deref().unwrap_or_default());
         (jam.set_asked_for(name.into()), jam.set_asked_for_mark(mark.into()));
@@ -498,10 +494,7 @@ impl Controller {
         if !crate::jam::is_on() {
             return false;
         }
-        let to = if name.is_empty() { "another device" } else { name };
-        self.jam_question(
-            "Move the music?", &format!("Moving the music to {to} ends your Jam. Everyone leaves it and the link stops working."), "Move and end Jam", go,
-        );
+        self.jam_question(words::MOVE, &words::moving(name), words::MOVE_AND_END, go);
         true
     }
 }
@@ -567,50 +560,7 @@ fn code(link: &str) -> Option<Image> {
 
 /// `read`: there is a copy of the library here, whatever is in it.
 fn blocked_words(why: Blocked, read: bool) -> &'static str {
-    match why {
-        Blocked::NotOffered => "Your server doesn't offer Jams.",
-        Blocked::SignedOut => "Sign in to start a Jam.",
-        Blocked::Offline => "Offline mode is on. A Jam needs your server.",
-        Blocked::Car => "Music is playing in the car.",
-        Blocked::NoLine => "Waiting for the connection to your server.",
-        Blocked::NoLibrary if read => "Your library is empty, so there's nothing to search. Add music first, then start a Jam.",
-        Blocked::NoLibrary => "Your library isn't ready to search yet. Give it a moment.",
-        Blocked::OtherDevice => "The music is on another device. Bring it to this computer first, then start the Jam.",
-    }
-}
-
-fn not_started_words(why: NotStarted) -> &'static str {
-    match why {
-        NotStarted::NoAnswer => "Your server didn't answer, so no Jam was started. Try again.",
-        NotStarted::Refused(Why::Busy) => "Your server has as many Jams as it can hold. Try again later.",
-        NotStarted::Over(Ending::OtherDevice) => "The music moved to another device, so no Jam was started.",
-        NotStarted::Over(Ending::Ended | Ending::Left | Ending::SignedOut) => "",
-        NotStarted::Over(_) => "No Jam was started. Try again.",
-        NotStarted::Refused(_) => "Your server couldn't start a Jam just now. Try again.",
-    }
-}
-
-/// Nothing is said of an end the host asked for.
-fn over_words(why: Ending) -> Option<&'static str> {
-    Some(match why {
-        Ending::Ended | Ending::Left | Ending::SignedOut => return None,
-        Ending::OtherDevice => "Your Jam has ended: the music moved to another device.",
-        Ending::Car => "Your Jam has ended: the music moved to the car.",
-        Ending::Quiet => "Your Jam has ended: nothing had played for 15 minutes.",
-        Ending::TwelveHours => "Your Jam has ended after 12 hours. You can start another.",
-        Ending::HostLost => "Your Jam has ended: the connection to your server was lost.",
-        Ending::Erased => "Your Jam has ended: your listening history was deleted, and this Jam’s with it.",
-        _ => "Your Jam has ended.",
-    })
-}
-
-fn left_words(lasts: u64, quiet: Option<u64>) -> String {
-    let minutes = |count: u64| if count == 1 { "1 minute".to_owned() } else { format!("{count} minutes") };
-    match quiet {
-        Some(left) => format!("Ends in {} if nothing plays.", minutes(left.max(1))),
-        None if lasts <= 30 => format!("Ends in {}.", minutes(lasts.max(1))),
-        None => String::new(),
-    }
+    words::blocked(why, read, Here::Pc)
 }
 
 #[cfg(test)]

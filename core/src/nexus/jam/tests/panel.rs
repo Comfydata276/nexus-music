@@ -2,8 +2,10 @@
 
 use super::host::Party;
 use super::*;
-use crate::nexus::jam::host::Host;
+use crate::link::words::Here;
+use crate::nexus::jam::app::Why;
 use crate::nexus::jam::host::panel::{Panel, apart};
+use crate::nexus::jam::host::{Blocked, Host, NotStarted, words};
 
 fn picks(host: &Host, now: Time) -> Vec<(String, String, String)> {
     host.panel(now).picks.into_iter().map(|pick| (pick.title, pick.artist, pick.by)).collect()
@@ -101,4 +103,83 @@ fn the_number_that_tells_two_of_one_name_apart_is_never_cut_off_with_it() {
     ] {
         assert_eq!(apart(name), parts);
     }
+}
+
+// ----- The words -----------------------------------------------------------------------------
+
+#[test]
+fn what_keeps_a_jam_from_being_started_is_said_of_the_device_it_stands_on() {
+    let same = [
+        (Blocked::NotOffered, false, "Your server doesn't offer Jams."),
+        (Blocked::SignedOut, false, "Sign in to start a Jam."),
+        (Blocked::Offline, false, "Offline mode is on. A Jam needs your server."),
+        (Blocked::Car, false, "Music is playing in the car."),
+        (Blocked::NoLine, false, "Waiting for the connection to your server."),
+        (Blocked::NoLibrary, true, "Your library is empty, so there's nothing to search. Add music first, then start a Jam."),
+        (Blocked::NoLibrary, false, "Your library isn't ready to search yet. Give it a moment."),
+    ];
+    for (why, read, said) in same {
+        assert_eq!([Here::Pc, Here::Phone].map(|here| words::blocked(why, read, here)), [said, said]);
+    }
+    let other = |here| words::blocked(Blocked::OtherDevice, true, here);
+    assert_eq!(other(Here::Pc), "The music is on another device. Bring it to this computer first, then start the Jam.");
+    assert_eq!(other(Here::Phone), "The music is on another device. Bring it to this phone first, then start the Jam.");
+}
+
+#[test]
+fn why_no_jam_was_started_is_said_and_nothing_of_what_the_host_did() {
+    use app::Ending;
+    for (why, said) in [
+        (NotStarted::NoAnswer, "Your server didn't answer, so no Jam was started. Try again."),
+        (NotStarted::Refused(Why::Busy), "Your server has as many Jams as it can hold. Try again later."),
+        (NotStarted::Refused(Why::Already), "Your server couldn't start a Jam just now. Try again."),
+        (NotStarted::Refused(Why::OtherDevice), "Your server couldn't start a Jam just now. Try again."),
+        (NotStarted::Over(Ending::OtherDevice), "The music moved to another device, so no Jam was started."),
+        (NotStarted::Over(Ending::Ended), ""), (NotStarted::Over(Ending::Left), ""), (NotStarted::Over(Ending::SignedOut), ""),
+        (NotStarted::Over(Ending::HostLost), "No Jam was started. Try again."),
+    ] {
+        assert_eq!(words::not_started(why), said, "{why:?}");
+    }
+}
+
+#[test]
+fn why_the_jam_is_over_is_said_unless_the_host_ended_it() {
+    use app::Ending;
+    for (why, said) in [
+        (Ending::Ended, None), (Ending::Left, None), (Ending::SignedOut, None),
+        (Ending::OtherDevice, Some("Your Jam has ended: the music moved to another device.")),
+        (Ending::Car, Some("Your Jam has ended: the music moved to the car.")),
+        (Ending::Quiet, Some("Your Jam has ended: nothing had played for 15 minutes.")),
+        (Ending::TwelveHours, Some("Your Jam has ended after 12 hours. You can start another.")),
+        (Ending::HostLost, Some("Your Jam has ended: the connection to your server was lost.")),
+        (Ending::Erased, Some("Your Jam has ended: your listening history was deleted, and this Jam’s with it.")),
+        (Ending::Restored, Some("Your Jam has ended.")),
+    ] {
+        assert_eq!(words::over(why), said, "{why:?}");
+    }
+    // The two that say how long are true.
+    assert_eq!((QUIET_MS, LASTS_MS), (15 * MINUTE, 12 * 60 * MINUTE));
+}
+
+#[test]
+fn what_is_left_is_said_only_once_it_matters() {
+    for (lasts, quiet, said) in [
+        (720, None, ""), (31, None, ""), (30, None, "Ends in 30 minutes."), (1, None, "Ends in 1 minute."), (0, None, "Ends in 1 minute."),
+        (700, Some(15), "Ends in 15 minutes if nothing plays."), (700, Some(1), "Ends in 1 minute if nothing plays."), (700, Some(0), "Ends in 1 minute if nothing plays."),
+        (5, Some(15), "Ends in 15 minutes if nothing plays."),
+    ] {
+        assert_eq!(words::left(lasts, quiet), said, "{lasts}, {quiet:?}");
+    }
+}
+
+#[test]
+fn where_no_song_plays_the_panel_says_what_is_waited_for() {
+    let said = |changing, waiting| words::state(&Panel { changing, waiting, ..Panel::default() });
+    assert_eq!([said(true, false), said(false, true), said(false, false)], ["Changing music…", "Waiting for the first song", ""]);
+}
+
+#[test]
+fn moving_the_music_is_asked_of_the_device_by_its_name() {
+    assert_eq!(words::moving("Fern"), "Moving the music to Fern ends your Jam. Everyone leaves it and the link stops working.");
+    assert_eq!(words::moving(""), "Moving the music to another device ends your Jam. Everyone leaves it and the link stops working.");
 }

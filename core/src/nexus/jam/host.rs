@@ -15,6 +15,7 @@ pub mod panel;
 pub mod player;
 pub mod requests;
 pub mod shown;
+pub mod words;
 
 use super::app::{self, Apply, Change, Entry, FromHost, HostView, Mode, Note, Noted, Person, Repeat, ToHost, Why, WhyNot};
 use super::history::NOTICE;
