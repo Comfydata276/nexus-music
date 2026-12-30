@@ -25,6 +25,10 @@ use crate::nexus::account::{
 use crate::ids::artist_is_only_a_name;
 use crate::nexus::wire::{self, BadMessage, Fields, Value, WireBody};
 
+/// Where an app asks for its person's comparisons.
+pub const PATH: &str = "/nexus/api/events/compared";
+/// What a server says of itself while it answers there.
+pub const CAPABILITY: &str = "comparisons_1";
 /// The most an answer may take, with everything around it.
 pub const REPLY_BYTES: usize = 64 * 1024;
 /// Somebody with fewer counted plays than this is not compared.
@@ -77,6 +81,13 @@ impl Period {
         match self {
             Self::December2026 => december::query(offset_min),
         }
+    }
+
+    /// Every moment a play of the period can have started, whatever its zone, in UTC: the first
+    /// one, and the first after them. Which plays between them are of the period is for
+    /// [`compared`] to say.
+    pub fn utc_bounds(self) -> (u64, u64) {
+        self.query(0).utc_bounds()
     }
 
     /// Whether a play started inside the period: by its own local time or, where it has

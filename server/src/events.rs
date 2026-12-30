@@ -29,6 +29,7 @@ use crate::jam::Jams;
 use crate::live::Config as LiveConfig;
 use crate::store::keeper::Keeper;
 
+pub mod compared;
 mod held;
 pub mod lookback;
 mod overview;

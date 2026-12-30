@@ -42,7 +42,7 @@ fn main() -> ExitCode {
     }));
     let settings = match Settings::read(|name| match std::env::var(name) {
         Ok(value) => Some(value),
-        Err(std::env::VarError::NotUnicode(_)) if matches!(name, "NEXUS_LINKING" | "NEXUS_JAMS" | "NEXUS_JAMS_APP") => Some(String::new()),
+        Err(std::env::VarError::NotUnicode(_)) if matches!(name, "NEXUS_LINKING" | "NEXUS_JAMS" | "NEXUS_JAMS_APP" | "NEXUS_COMPARISONS") => Some(String::new()),
         Err(_) => None,
     }) {
         Ok(settings) => settings,
@@ -264,6 +264,11 @@ fn run(settings: Settings) -> ExitCode {
         let mut capabilities: Vec<_> = hello.has().iter().map(String::as_str).collect();
         if lyrics.configured() { capabilities.push(nexus_core::nexus::lyrics::CAPABILITY); }
         if quality.configured() { capabilities.push(nexus_core::nexus::quality::CAPABILITY); }
+        // (Beside linking, not of it: comparing needs neither a line nor Jams.)
+        let comparisons = settings.comparisons.then(|| {
+            capabilities.push(nexus_core::nexus::events::compared::CAPABILITY);
+            nexus_music_server::events::compared::Comparisons::new()
+        });
         let live = settings.linking.then(|| {
             capabilities.push(HAS_LIVE);
             match settings.public_origin.as_deref().filter(|_| settings.jams) {
@@ -276,7 +281,7 @@ fn run(settings: Settings) -> ExitCode {
         });
         let hello = Hello::new(hello.nexus, hello.id, hello.speaks, &capabilities).expect("valid backend capabilities");
         let shell = serve::Shell::with_reader(settings.proxy, &hello, accounts.clone(), settings.public_origin.as_deref(),
-            settings.data_budget, settings.recap_allowance, live, (lyrics, quality));
+            settings.data_budget, settings.recap_allowance, live, (lyrics, quality), comparisons);
         serve::serve(listener, shell, true).await;
         ExitCode::SUCCESS
     });

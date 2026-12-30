@@ -39,6 +39,9 @@ pub struct Settings {
     /// off unless given as on. It says nothing where there is no page, so that Jams are switched
     /// off without it.
     pub jams_app: bool,
+    /// Comparing the people here (`NEXUS_COMPARISONS`): off unless given as on. It needs neither
+    /// linking nor Jams. Off, nothing of it is said, answered, read or worked out.
+    pub comparisons: bool,
     /// The independent WebSocket budget (`NEXUS_LIVE_LINES`).
     pub live_lines: usize,
 }
@@ -130,13 +133,18 @@ impl Settings {
             Some("on") => true,
             Some(_) => return Err("NEXUS_JAMS_APP is wrong: give on or off".into()),
         };
+        let comparisons = match get("NEXUS_COMPARISONS").as_deref() {
+            None | Some("off") => false,
+            Some("on") => true,
+            Some(_) => return Err("NEXUS_COMPARISONS is wrong: give on or off".into()),
+        };
         let live_lines = match setting("NEXUS_LIVE_LINES") {
             None => crate::bounds::LIVE_LINES_DEFAULT,
             Some(value) => value.parse::<usize>().ok()
                 .filter(|cap| (1..=nexus_core::nexus::line::MAX_LINES).contains(cap))
                 .ok_or_else(|| "NEXUS_LIVE_LINES is wrong: give a whole number from 1 to 256".to_string())?,
         };
-        Ok(Settings { music_server, proxy, data, state, listen, public_origin, data_budget, recap_allowance, linking, jams, jams_app, live_lines })
+        Ok(Settings { music_server, proxy, data, state, listen, public_origin, data_budget, recap_allowance, linking, jams, jams_app, comparisons, live_lines })
     }
 
     /// Whether both folders are there, and apart on the disk as well as in their names: not
@@ -272,6 +280,7 @@ mod tests {
             linking: true,
             jams: false,
             jams_app: false,
+            comparisons: false,
             live_lines: crate::bounds::LIVE_LINES_DEFAULT,
         };
         assert_eq!(settings("state").check_folders(), Ok(()));

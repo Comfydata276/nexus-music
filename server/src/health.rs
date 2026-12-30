@@ -146,6 +146,7 @@ mod tests {
                 linking: false,
                 jams: false,
                 jams_app: false,
+                comparisons: false,
                 live_lines: 0,
             };
             Running { accounts, settings, runtime, server, root, cleanup }
