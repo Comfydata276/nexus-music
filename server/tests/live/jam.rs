@@ -519,7 +519,7 @@ async fn a_sign_out_and_a_restore_end_it_though_the_line_be_away() {
 }
 
 #[tokio::test]
-async fn the_same_device_comes_back_inside_ten_seconds_and_not_after() {
+async fn the_same_device_comes_back_inside_seventy_seconds_and_not_after() {
     let rig = Rig::with_jams("jam-grace", &[2]).await;
     let mut host = rig.open_jam(0).await;
     let started = host.start().await;
@@ -549,7 +549,7 @@ async fn the_same_device_comes_back_inside_ten_seconds_and_not_after() {
     for _ in 0..100 {
         tokio::task::yield_now().await;
     }
-    assert_eq!((sam.line.closed(), rig.jams().totals()), (None, (1, 1)), "not before ten seconds");
+    assert_eq!((sam.line.closed(), rig.jams().totals()), (None, (1, 1)), "not before seventy seconds");
     tokio::time::advance(Duration::from_millis(1)).await;
     assert_eq!(sam.closed().await, Closing::Ended);
     tokio::time::resume();
