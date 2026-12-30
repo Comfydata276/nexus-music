@@ -2048,7 +2048,7 @@ struct FindGateState {
     released: bool,
 }
 
-/// Deterministic hold/release hook for `Call::Find`. Dropping it always releases the gate so a
+/// Deterministic hold/release hook for a call to a server (`Call::Find` first). Dropping it always releases the gate so a
 /// failing assertion never leaves a worker parked.
 struct FindGate {
     state: Arc<(Mutex<FindGateState>, std::sync::Condvar)>,
@@ -2061,7 +2061,7 @@ impl FindGate {
         let end = Instant::now() + Duration::from_secs(20);
         while guard.in_find < count {
             let left = end.saturating_duration_since(Instant::now());
-            assert!(!left.is_zero(), "Call::Find #{count} never arrived");
+            assert!(!left.is_zero(), "held call #{count} never arrived");
             let (g, _) = cv.wait_timeout(guard, left).unwrap();
             guard = g;
         }
@@ -2461,4 +2461,102 @@ fn just_come_song_stands_once_when_find_lands_before_enter() {
     assert_eq!(page.offers[0].mark, Mark::Free, "remaining offer button stays untouched");
     let want_album = crate::asks::scene::mbid(9);
     assert!(page.tail.iter().flat_map(|s| &s.cards).any(|c| c.id == want_album.as_str()), "beyond-library album offer stays");
+}
+
+/// BA1. Home is on screen and Requests is there. What an artist's page asks for last (their albums
+/// that aren't here) is held until the gate lets go, and so is an album.
+fn late_pages(name: &str) -> (KeptArtistRig, FindGate) {
+    use crate::asks::scene::{self, Answer, Call};
+    let events = test_loop::take();
+    let state = Arc::new((Mutex::new(FindGateState { in_find: 0, released: false }), std::sync::Condvar::new()));
+    let gate = FindGate { state: state.clone() };
+    let wait = move || {
+        let (lock, cv) = &*state;
+        let mut guard = lock.lock().unwrap();
+        guard.in_find += 1;
+        cv.notify_all();
+        while !guard.released {
+            guard = cv.wait(guard).unwrap();
+        }
+    };
+    let wait_for_album = wait.clone();
+    let scene = scene::server(move |call| match call {
+        Call::Artist { .. } => {
+            wait();
+            Answer::Artist { artist: scene::artist(1, "Acacia"), albums: vec![scene::album(9, "Still away")], beside: Default::default() }
+        }
+        Call::Mine { .. } => Answer::Mine { rows: Vec::new(), more: false },
+        other => panic!("{other:?}"),
+    });
+    let server = fake::server(move |target, _, stream| {
+        let reply = match target.split('?').next().unwrap() {
+            "/rest/getArtist" => r#""artist":{"id":"acacia","name":"Acacia","album":[{"id":"harbour","name":"Harbour","artist":"Acacia","artistId":"acacia"}]}"#,
+            "/rest/getArtistInfo2" => r#""artistInfo2":{"biography":"From the coast.","musicBrainzId":"a5000000-0000-4000-a000-000000000001"}"#,
+            "/rest/getAlbum" => {
+                wait_for_album();
+                r#""album":{"id":"harbour","name":"Harbour","artist":"Acacia","artistId":"acacia","song":[{"id":"s1","title":"Leaves","artistId":"acacia","artist":"Acacia"}]}"#
+            }
+            "/rest/getAlbumList2" => r#""albumList2":{"album":[]}"#,
+            _ => "",
+        };
+        fake::ok(stream, reply);
+    });
+    let folder = std::env::temp_dir().join(config::temp_for(Path::new(name)));
+    let ctl = Controller::test_window(Paths::in_dir(&folder));
+    ctl.set_test_client(Client::new(&server, "fixture", "fixture"));
+    ctl.asking_changed();
+    ctl.navigate(Route::Home);
+    let rig = KeptArtistRig { ctl, folder, events, asked: Arc::default(), _scene: scene };
+    rig.drain();
+    (rig, gate)
+}
+
+impl KeptArtistRig {
+    /// Where the copy of this page is kept.
+    fn file_of(&self, key: &str) -> PathBuf {
+        self.ctl.pages_dir().unwrap().join(super::file_name(key))
+    }
+
+    /// Requests is somebody else's now: every page that holds something of it goes.
+    fn another_account_settles(&self) {
+        crate::asks::scene::resume(9);
+        self.ctl.requests_changed(crate::requests::Change::Wipe);
+    }
+}
+
+/// What was left on disk of a page wiped while it was being fetched, for the words of a failure.
+fn left_after_the_wipe(file: &Path) -> Option<&'static str> {
+    let left = std::fs::read_to_string(file).ok()?;
+    Some(if left.contains(crate::pages::NOT_HERE) { "the page, with its shelf of what isn't here" } else { "the page" })
+}
+
+/// BA1. An artist's page is still loading when Requests is switched off or becomes another
+/// person's. What comes in afterwards is the old page: it is not left on disk behind the wipe.
+#[test]
+fn an_artist_page_that_comes_in_after_a_wipe_is_not_left_on_disk() {
+    let (rig, gate) = late_pages("late-page-opened");
+    let route = Route::Artist("acacia".into());
+    let file = rig.file_of(&route.cache_key());
+    rig.ctl.navigate(route);
+    gate.wait_entered(1);
+    // (Away from it, so that the wipe doesn't fetch it anew.)
+    rig.ctl.navigate(Route::Home);
+    rig.another_account_settles();
+    gate.release();
+    rig.drain();
+    assert_eq!(left_after_the_wipe(&file), None, "written after the wipe");
+}
+
+/// BA1. The same for a page read ahead, with the pointer resting on the artist.
+#[test]
+fn an_artist_page_read_ahead_that_comes_in_after_a_wipe_is_not_left_on_disk() {
+    let (rig, gate) = late_pages("late-page-ahead");
+    let route = Route::Artist("acacia".into());
+    let file = rig.file_of(&route.cache_key());
+    rig.ctl.prefetch(route);
+    gate.wait_entered(1);
+    rig.another_account_settles();
+    gate.release();
+    rig.drain();
+    assert_eq!(left_after_the_wipe(&file), None, "written after the wipe");
 }
