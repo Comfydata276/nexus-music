@@ -5749,6 +5749,30 @@ fn win_fix_10_deleted_elsewhere_retired_when_disk_scan_finishes_after_server_lis
     assert!(!rig.ctl.playlists.borrow().iter().any(|p| p.id == "q"), "retired q must not return offline");
 }
 
+/// WIN-FIX-10 (O10 SHOULD): if Offline mode is turned on while a quiet playlist read is in
+/// flight, that answer is not kept AND the playlist must not stay marked as tried, so once back
+/// online the next sidebar reading keeps it on disk.
+#[test]
+fn win_fix_10_offline_during_quiet_read_does_not_strand_playlist_as_tried() {
+    let rig = Rig::new(&[], &["alder", "birch"]);
+    rig.hold("/rest/getPlaylist", 1);
+    rig.ctl.reload_playlists();
+    let req = rig.held("/rest/getPlaylist");
+
+    rig.ctl.set_offline_mode(true);
+    rig.release(req, Release::Answer);
+    rig.settle();
+    rig.ctl.write_lists_now();
+    assert!(rig.on_disk("playlist:p").is_none(), "answer landing while offline must not be kept");
+
+    rig.ctl.set_offline_mode(false);
+    rig.later(31_000);
+    rig.ctl.reload_playlists();
+    rig.until("playlist p kept on disk once back online", |_| {
+        rig.on_disk("playlist:p") == Some(ids(&["alder", "birch"]))
+    });
+}
+
 /// OFFLINE-PLAYLISTS-DL guards: a non-downloaded playlist menu action does not keep a page, a
 /// stale collection sync never resurrects a deleted playlist, and turning off a playlist's
 /// download keeps its page (matching an opened playlist).
