@@ -505,6 +505,11 @@ impl TrackView {
         // On Songs, "Date added, newest first" is the page's own album-day block order: keep it
         // rather than reversing same-day ties (while leaving the sort button's choice untouched).
         if self.sort != 0 && !(self.key == "songs" && self.sort == SORT_ADDED && self.descending) {
+            // Downloads' own order is newest first, so an album downloaded whole stands last track first:
+            // under an artist its songs go by album and track instead.
+            if self.key == "downloads" && self.sort == 2 {
+                map.sort_by_cached_key(|&i| (songs[i].album.to_lowercase(), songs[i].album_place()));
+            }
             let keep_ties = self.key == "songs"
                 || self.key.starts_with("artist-songs:")
                 || ((self.key == "liked"
