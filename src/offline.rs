@@ -534,6 +534,13 @@ impl Controller {
         });
     }
 
+    /// `check_server`, unless the server is being asked already: that answer will do.
+    pub(crate) fn look_at_server(self: &Rc<Self>) {
+        if Arc::strong_count(&self.server_checks.borrow()) == 1 {
+            self.check_server();
+        }
+    }
+
     /// The server is reachable: send what was held back, and top up downloaded playlists.
     pub(crate) fn came_online(self: &Rc<Self>) {
         self.flush_pending();
