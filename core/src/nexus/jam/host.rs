@@ -17,7 +17,7 @@ pub mod shown;
 use super::app::{self, Apply, Change, Entry, FromHost, HostView, Mode, Note, Noted, Person, Repeat, ToHost, Why, WhyNot};
 use super::history::NOTICE;
 use super::ids::{DraftId, Handle, Link, Pixels, Proof, RunId, SongId};
-use super::limits::{CHANGE_WITHIN_MS, FOUND_MAX, GRACE_MS, NAMES_KEPT, PLACES, PULSE_MS, QUEUE_SHOWN, QUIET_MS};
+use super::limits::{CHANGE_WITHIN_MS, EXPIRE_MS, FOUND_MAX, GRACE_MS, NAMES_KEPT, PLACES, PULSE_MS, QUEUE_SHOWN, QUIET_MS};
 use super::text::{Label, Query, Shown, Track};
 use super::{Time, Upto};
 use crate::model::Song;
@@ -214,6 +214,9 @@ enum What {
     Check { again: bool },
     /// Ending the one there was.
     Clear { again: bool },
+    /// Whether the Jam an End is owed to is there still, and then that End.
+    Settle,
+    Settled,
     Attach,
     Read,
     Remove(u64),
@@ -322,6 +325,9 @@ pub struct Host {
     random: Box<dyn FnMut(&mut [u8]) -> bool + Send>,
     run: Option<Run>,
     starting: bool,
+    /// A Jam that is over here, and whose server has not said that it knows. It is asked about on
+    /// the next line, for as long as it can still wait there for its host.
+    owed: Option<(RunId, Time)>,
     last_ask: u64,
     asked: Vec<Asked>,
     /// Answers the server waits for, changes before searches.
@@ -381,6 +387,7 @@ impl Host {
             random: Box::new(random),
             run: None,
             starting: false,
+            owed: None,
             last_ask: 0,
             asked: Vec::new(),
             answers: VecDeque::new(),
@@ -528,6 +535,8 @@ impl Host {
     pub fn start(&mut self, recorded: bool, now: Time) {
         if self.run.is_none() && !self.starting && self.connected {
             (self.starting, self.recorded) = (true, recorded);
+            // An old one in the way is found and ended by the Start itself.
+            self.owed = None;
             self.heard = self.is_heard();
             self.ask(What::Prepare, now);
         }
@@ -630,11 +639,17 @@ impl Host {
             self.ask(What::Check { again: false }, now);
         }
         let Some(run) = self.run.take() else { return starting };
+        if end.tell {
+            self.owed = Some((run.id, now.saturating_add(EXPIRE_MS)));
+        }
         if end.tell && run.line == Line::Up {
             let ask = self.asks(What::Clear { again: false }, now);
             let record = self.notes.last(run.id).filter(|_| self.recorded).map(Box::new);
             let last = self.recorded.then(|| self.notes.count(unsaid));
             self.wishes.push_back(Say::End(ask, run.id, record, last));
+        } else if self.connected {
+            // Back on a line, and whether the Jam is on it was not said yet.
+            self.settle_owed(now);
         }
         self.requests.forget();
         self.finds.clear();
@@ -956,7 +971,19 @@ impl Host {
                 self.ask(What::Attach, now);
                 Vec::new()
             }
-            _ => Vec::new(),
+            Some(Line::Up | Line::Back(_)) => Vec::new(),
+            None => {
+                self.settle_owed(now);
+                Vec::new()
+            }
+        }
+    }
+
+    /// Ask whether the Jam an End is owed to is there still. Past its time it is not.
+    fn settle_owed(&mut self, now: Time) {
+        self.owed = self.owed.filter(|(_, until)| now < *until);
+        if self.owed.is_some() {
+            self.ask(What::Settle, now);
         }
     }
 
@@ -1054,6 +1081,10 @@ impl Host {
                 self.ask(What::Read, now);
                 vec![Do::Unconfirmed]
             }
+            What::Settle | What::Settled => {
+                self.settle_owed(now);
+                Vec::new()
+            }
         }
     }
 
@@ -1069,7 +1100,7 @@ impl Host {
                 self.wishes.push_back(Say::Start(ask, it.draft));
             },
             ToHost::Started(it) => return self.started(it, now),
-            ToHost::Mine(it) => return match self.answered(it.ask, |what| matches!(what, What::Check { .. } | What::Read)) {
+            ToHost::Mine(it) => return match self.answered(it.ask, |what| matches!(what, What::Check { .. } | What::Read | What::Settle)) {
                 Some(What::Check { again }) => match it.jam {
                     Some(jam) => {
                         let ask = self.asks(What::Clear { again }, now);
@@ -1078,6 +1109,16 @@ impl Host {
                     }
                     None => self.cleared(again, now),
                 },
+                Some(What::Settle) => {
+                    match (it.jam, self.owed) {
+                        (Some(jam), Some((run, _))) if jam.run == run => {
+                            let ask = self.asks(What::Settled, now);
+                            self.wishes.push_back(Say::End(ask, run, None, None));
+                        }
+                        _ => self.owed = None,
+                    }
+                    Vec::new()
+                }
                 Some(_) => match it.jam.filter(|jam| self.is_run(jam.run)) {
                     Some(jam) => self.mine(jam, now),
                     None => self.happened(Event::LineGone, now),
@@ -1087,8 +1128,13 @@ impl Host {
             ToHost::Attached(it) => if self.answered(it.ask, |what| what == What::Attach).is_some() && self.is_run(it.jam.run) {
                 return self.mine(it.jam, now);
             },
-            ToHost::Done(it) => if let Some(What::Clear { again }) = self.answered(it.ask, |what| matches!(what, What::Clear { .. } | What::Remove(_))) {
-                return self.cleared(again, now);
+            ToHost::Done(it) => match self.answered(it.ask, |what| matches!(what, What::Clear { .. } | What::Settled | What::Remove(_))) {
+                Some(What::Clear { again }) => {
+                    self.owed = self.owed.filter(|(run, _)| *run != it.run);
+                    return self.cleared(again, now);
+                }
+                Some(What::Settled) => self.owed = None,
+                _ => {}
             },
             ToHost::Replaced(it) => if self.answered(it.ask, |what| what == What::Replace).is_some() && let Some(run) = self.run.as_mut().filter(|run| run.id == it.run) {
                 (run.generation, run.link, run.replacing) = (it.generation, Some(it.link), false);
@@ -1222,6 +1268,10 @@ impl Host {
             Some(What::Attach) => self.happened(Event::LineGone, now),
             Some(What::Replace | What::Remove(_)) => {
                 self.ask(What::Read, now);
+                Vec::new()
+            }
+            Some(What::Settle | What::Settled) => {
+                self.owed = None;
                 Vec::new()
             }
             Some(What::Read) | None => Vec::new(),
