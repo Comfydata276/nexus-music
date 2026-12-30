@@ -5995,6 +5995,8 @@ mod tests {
                 }
                 ctl.resume_waiting();
                 assert_eq!(stands(ctl), before, "nothing begins by itself: {is:?}");
+                // (What it asked is answered in its own window, not in the next one's.)
+                events.rest(ctl);
             });
         }
     }

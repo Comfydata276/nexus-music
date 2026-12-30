@@ -986,39 +986,49 @@ mod tests {
         assert_eq!(asked(&sought, 2, &ids, copy(1, &[])).1, 20);
     }
 
-    /// WIN-OFFER-ASKS-FIRST: "Continue here" from the saved queue, whose songs aren't here, with a
-    /// music server that says nothing. What this PC holds stays, it says so, and the app isn't
-    /// away for a question that ran out (M1; on 57da5d60 it was).
+    /// WIN-OFFER-ASKS-FIRST: "Continue here" from the saved queue, whose song isn't here, with a
+    /// music server that gives no answer in time. What this PC holds stays, also where a later
+    /// song of that queue is here; it says so; and the app isn't away for it (M1). The server may
+    /// only be slow: the row stays, for the next press (M2; on 59d69fa4 it was used up).
     #[test]
     fn a_saved_queue_is_not_taken_up_where_the_server_says_nothing() {
         use crate::controller::jam_guest::tests::{own, song};
         let events = crate::controller::test_loop::take();
-        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-continue-silent")));
-        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
-        let server = crate::subsonic::fake::server(|_, _, _| std::thread::sleep(Duration::from_secs(6)));
-        ctl.set_test_client(crate::subsonic::Client::new(&server, "made-up", "made-up"));
-        ctl.replace_queue_at(vec![song("before")], 0, 0.0, 0, "");
-        let resolved = ["lantern", "harbour", "meadow"].map(|id| Some(song(id))).to_vec();
-        *ctl.sharing.player.offer.borrow_mut() = Some(Offer { revision: 9, source: DeviceId::new(4).unwrap(), claimed_at: 1_700_000_000, queue: window(30.0), resolved });
-        let before = (own(&ctl), ctl.queue_number.get());
-        let toast = ctl.ui.global::<crate::ui::Toast>();
-        toast.set_text("".into());
-        // (As the press on "Continue here" asks.)
-        ctl.link_ask_music();
-        let nonce = Nonce::from_bytes([3; 16]);
-        ctl.shared_queue_continue_started(nonce, 9);
-        ctl.shared_queue_continued(nonce, true);
-        assert_eq!((own(&ctl), ctl.queue_number.get()), before, "it waits for the answer");
-        while toast.get_text().is_empty() {
-            events.jobs.recv_timeout(Duration::from_secs(8)).expect("the question runs out")();
+        for later_here in [false, true] {
+            let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-continue-silent")));
+            let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+            let server = crate::subsonic::fake::server(|_, _, _| std::thread::sleep(Duration::from_secs(6)));
+            ctl.set_test_client(crate::subsonic::Client::new(&server, "made-up", "made-up"));
+            ctl.replace_queue_at(vec![song("before")], 0, 0.0, 0, "");
+            if later_here {
+                ctl.downloads.borrow_mut().add(crate::downloads::Entry { song: song("meadow"), file: "meadow.flac".into(), bytes: 5, at: 1 });
+            }
+            let resolved = ["lantern", "harbour", "meadow"].map(|id| Some(song(id))).to_vec();
+            *ctl.sharing.player.offer.borrow_mut() = Some(Offer { revision: 9, source: DeviceId::new(4).unwrap(), claimed_at: 1_700_000_000, queue: window(30.0), resolved });
+            let before = (own(&ctl), ctl.queue_number.get());
+            let toast = ctl.ui.global::<crate::ui::Toast>();
+            toast.set_text("".into());
+            // (As the press on "Continue here" asks.)
+            ctl.link_ask_music();
+            let nonce = Nonce::from_bytes([3; 16]);
+            ctl.shared_queue_continue_started(nonce, 9);
+            ctl.shared_queue_continued(nonce, true);
+            assert_eq!((own(&ctl), ctl.queue_number.get()), before, "it waits for the answer");
+            while toast.get_text().is_empty() && ctl.queue_number.get() == before.1 {
+                events.jobs.recv_timeout(Duration::from_secs(8)).expect("the question runs out")();
+            }
+            assert_eq!((own(&ctl), ctl.queue_number.get()), before, "a later song here: {later_here}");
+            assert_eq!(toast.get_text().as_str(), "Those songs can't play here right now.");
+            assert_eq!(ctl.sharing.player.offer.borrow().as_ref().map(|offer| offer.revision), Some(9), "still offered");
+            assert!(!ctl.ui.global::<crate::ui::Player>().get_elsewhere().is_empty(), "and its row is there");
+            assert!(!ctl.is_offline());
+            // (What it asked is answered in its own window, not in the next one's.)
+            events.rest(&ctl);
+            ctl.release_test_window();
+            drop(toast);
+            drop(ctl);
+            let _ = std::fs::remove_dir_all(dir);
         }
-        assert_eq!(toast.get_text().as_str(), "Those songs can't play here right now.");
-        assert_eq!((own(&ctl), ctl.queue_number.get()), before);
-        assert!(!ctl.is_offline());
-        ctl.release_test_window();
-        drop(toast);
-        drop((ctl, events));
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// JAM-W1: "Continue here" waits for the other device to save its queue. In a Jam joined
