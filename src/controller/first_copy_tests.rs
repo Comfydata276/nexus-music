@@ -2560,3 +2560,72 @@ fn an_artist_page_read_ahead_that_comes_in_after_a_wipe_is_not_left_on_disk() {
     rig.drain();
     assert_eq!(left_after_the_wipe(&file), None, "written after the wipe");
 }
+
+/// BA1 guard. Where nothing is wiped, both ways of fetching keep their page, also when Requests is
+/// only drawn again meanwhile.
+#[test]
+fn pages_that_come_in_with_no_wipe_are_on_disk() {
+    let (rig, gate) = late_pages("late-page-no-wipe");
+    let (opened, ahead) = (Route::Artist("acacia".into()), Route::Artist("birch".into()));
+    let files = [rig.file_of(&opened.cache_key()), rig.file_of(&ahead.cache_key())];
+    rig.ctl.navigate(opened);
+    gate.wait_entered(1);
+    rig.ctl.navigate(Route::Home);
+    rig.ctl.prefetch(ahead);
+    gate.wait_entered(2);
+    rig.ctl.requests_changed(crate::requests::Change::Redraw);
+    gate.release();
+    rig.drain();
+    assert_eq!(files.map(|file| file.exists()), [true, true]);
+}
+
+/// BA1 guard. A page whose fetch began after the wipe is the new one, and stays.
+#[test]
+fn an_artist_page_opened_after_a_wipe_is_on_disk() {
+    let (rig, gate) = late_pages("late-page-after");
+    let route = Route::Artist("acacia".into());
+    let file = rig.file_of(&route.cache_key());
+    rig.another_account_settles();
+    gate.release();
+    rig.drain();
+    rig.ctl.navigate(route);
+    rig.drain();
+    assert!(file.exists());
+}
+
+/// BA1 guard. A wipe takes no album and no playlist: an album that comes in after it is written,
+/// and the copies there stay.
+#[test]
+fn an_album_that_comes_in_after_a_wipe_is_on_disk_and_a_playlist_stays() {
+    let (rig, gate) = late_pages("late-page-album");
+    let playlist = rig.file_of("playlist:road");
+    super::store_page(&playlist, &PageData { title: "Road".into(), ..Default::default() });
+    let route = Route::Album("harbour".into());
+    let file = rig.file_of(&route.cache_key());
+    rig.ctl.navigate(route);
+    gate.wait_entered(1);
+    rig.another_account_settles();
+    gate.release();
+    rig.drain();
+    assert_eq!((file.exists(), playlist.exists()), (true, true));
+}
+
+/// BA1 guard. Which pages go when a wipe came during their fetch: those the wipe itself takes.
+#[test]
+fn only_pages_that_hold_something_of_requests_go_with_a_wipe() {
+    let folder = std::env::temp_dir().join(config::temp_for(Path::new("late-page-kinds")));
+    let wipes = std::sync::atomic::AtomicU64::new(4);
+    let page = PageData { title: "Acacia".into(), ..Default::default() };
+    let stays = |key: &str, began: u64| {
+        let file = folder.join(super::file_name(key));
+        super::store_fetched(&file, key, &page, &wipes, began);
+        file.exists()
+    };
+    for key in ["artist:a", "search:a", "outside-artist:a", "outside-album:a", "requests"] {
+        assert_eq!((stays(key, 4), stays(key, 3)), (true, false), "{key}");
+    }
+    for key in ["home", "liked", "album:a", "playlist:a", "artist-songs:a", "artists"] {
+        assert_eq!((stays(key, 4), stays(key, 3)), (true, true), "{key}");
+    }
+    let _ = std::fs::remove_dir_all(&folder);
+}
