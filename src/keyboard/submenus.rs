@@ -340,12 +340,35 @@ fn diagonal_move_across_sibling_parent_row_keeps_submenu_open_and_resting_switch
     );
     assert!(label_rect(&shown, "Birch").is_some());
 
-    // Brushing a sibling submenu row and leaving into empty space closes rather than opening it.
+    // Brushing a sibling submenu row and leaving into empty space keeps the current submenu open
+    // with its owner (neither switching nor closing); resting on another row closes it, and
+    // Escape or clicking outside closes it.
     move_to(&shown, add_row.center().x, add_row.center().y);
     move_to(&shown, 10.0, 10.0);
     clock.pass(280);
     shown.settle();
-    assert!(menu.get_open() && !menu.get_sub_open(), "leaving a brushed sibling submenu row must close, not switch");
+    assert!(
+        menu.get_open() && menu.get_sub_open() && menu.get_sub_owner() == "go-artist",
+        "brushing a sibling submenu row and leaving to empty space must keep the open submenu with its owner",
+    );
+
+    // Resting on another row closes the submenu while keeping the parent open.
+    move_to(&shown, like_row.center().x, like_row.center().y);
+    clock.pass(280);
+    shown.settle();
+    assert!(menu.get_open() && !menu.get_sub_open(), "resting on another row must close the submenu");
+
+    // Escape closes the submenu, and clicking outside closes both panels.
+    move_to(&shown, go_artist.center().x, go_artist.center().y);
+    assert!(menu.get_sub_open());
+    shown.ctl.ui.invoke_keys_to_window();
+    shown.settle();
+    shown.key(Key::Escape);
+    assert!(menu.get_open() && !menu.get_sub_open(), "Escape must close the submenu");
+    move_to(&shown, add_row.center().x, add_row.center().y);
+    assert!(menu.get_sub_open());
+    shown.click(10.0, 10.0);
+    assert!(!menu.get_open() && !menu.get_sub_open(), "clicking outside must close both panels");
 }
 
 /// WIN-MENUS M2 (round 2): a slower diagonal stroke across two sibling parent rows (270 ms total,
@@ -466,4 +489,79 @@ fn moving_up_over_title_and_page_to_an_upward_submenu_keeps_it_open() {
     clock.pass(280);
     shown.settle();
     assert!(menu.get_open() && !menu.get_sub_open(), "resting on Add to queue must still close the submenu");
+}
+
+/// WIN-MENUS WM-ALBUM-UP: on an album menu, passing up from "Add to playlist" briefly over "Play"
+/// (< 220 ms) and then across the menu title and page above into an upward-opening playlist list
+/// stops the close timer on leaving "Play" and keeps the list open; resting on "Play" for 220 ms
+/// still closes it. Checked at both 1143x746 and 820x560.
+#[test]
+fn album_menu_passing_up_over_play_to_upward_submenu_keeps_it_open() {
+    let clock = crate::controller::test_loop::take();
+    clock.hold_clock();
+    for (width, height, open_x, open_y) in [(1143.0_f32, 746.0_f32, 380.0_f32, 520.0_f32), (820.0, 560.0, 220.0, 340.0)] {
+        let shown = Shown::new(&format!("submenu-album-up-{}", width as u32), width, height);
+        shown.ctl.wire_actions();
+        for i in 1..=30 {
+            shown.ctl.playlists.borrow_mut().push(Playlist {
+                id: format!("pl{i}"),
+                name: format!("List {i}"),
+                ..Default::default()
+            });
+        }
+        shown.ctl.open_card_menu(
+            &ui::Card { kind: ui::CardKind::Album, id: "alb1".into(), title: "Rain".into(), ..Default::default() },
+            open_x,
+            open_y,
+        );
+        shown.settle();
+
+        let play_row = label_rect(&shown, "Play").expect("Play row missing in album menu");
+        let add_row = label_rect(&shown, "Add to playlist").expect("Add to playlist row missing in album menu");
+        let title_y = play_row.origin.y - 17.0;
+        let above_menu_y = (play_row.origin.y - 60.0).max(20.0);
+
+        move_to(&shown, add_row.center().x, add_row.center().y);
+        let upper_playlist = label_rect(&shown, "List 2").expect("List 2 missing in Add to playlist submenu");
+        assert!(
+            upper_playlist.origin.y < add_row.origin.y,
+            "{width}x{height}: expected submenu to open upwards above Add to playlist: add={add_row:?} list2={upper_playlist:?}",
+        );
+
+        // Brief pass-over across "Play" (80 ms < 220 ms), then onto the menu title (150 ms) and
+        // the page above the menu and left of the list (150 ms): 380 ms total > 220 ms, but
+        // leaving "Play" stops the close timer so the submenu stays open with its owner.
+        move_to(&shown, play_row.center().x, play_row.center().y);
+        clock.pass(80);
+        shown.settle();
+        move_to(&shown, add_row.center().x, title_y);
+        clock.pass(150);
+        shown.settle();
+        move_to(&shown, add_row.center().x, above_menu_y);
+        clock.pass(150);
+        shown.settle();
+
+        let menu = shown.ctl.ui.global::<ui::Menu>();
+        assert!(
+            menu.get_open() && menu.get_sub_open() && menu.get_sub_owner() == "add-to",
+            "{width}x{height}: passing over Play onto title and page must keep the upward submenu open",
+        );
+
+        move_to(&shown, upper_playlist.center().x, upper_playlist.center().y);
+        clock.pass(280);
+        shown.settle();
+        assert!(
+            menu.get_open() && menu.get_sub_open() && menu.get_sub_owner() == "add-to",
+            "{width}x{height}: arriving on a playlist above Add to playlist must keep the submenu open",
+        );
+
+        // Control: resting on "Play" past 220 ms closes the submenu while keeping the menu open.
+        move_to(&shown, play_row.center().x, play_row.center().y);
+        clock.pass(280);
+        shown.settle();
+        assert!(
+            menu.get_open() && !menu.get_sub_open(),
+            "{width}x{height}: resting on Play must close the submenu",
+        );
+    }
 }
