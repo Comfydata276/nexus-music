@@ -7595,6 +7595,47 @@ mod artist_revisit {
         let _ = std::fs::remove_dir_all(folder);
     }
 
+    /// WIN-TEST-PLAYER-WINDOWS: a player says things from a thread of its own ("no sound device"
+    /// among them), and may say them once a later window is there: its test's next one, or another
+    /// test's. They are not that window's, and what plays there plays on. (On 7114ec2b it was
+    /// paused, and tests were red by luck.) A window's own player is heard.
+    #[test]
+    fn what_an_earlier_windows_player_says_late_is_not_taken_by_a_later_window() {
+        use crate::audio::engine::Event;
+
+        let mut events = test_loop::take();
+        let mut paused = Vec::new();
+        for (how, another_test, gone) in [("its test's next window", false, false), ("another test's", true, false), ("another test's, its own gone", true, true)] {
+            let folder = std::env::temp_dir().join(config::temp_for(std::path::Path::new("late-player")));
+            let first = Controller::test_window(Paths::in_dir(&folder));
+            let (speak, spoken) = first.engine.says_later(Event::NoDevice);
+            first.release_test_window();
+            let first = (!gone).then_some(first);
+            // (What another test has when it takes the loop: posts come to a new receiver.)
+            let _old = another_test.then(|| events.next_window());
+            let later = Controller::test_window(Paths::in_dir(&folder.join("later")));
+            {
+                let mut pb = later.playback.borrow_mut();
+                (pb.playing, pb.current_token) = (true, 77);
+            }
+            let hear = |(speak, spoken): (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)| {
+                drop(speak);
+                spoken.recv_timeout(Duration::from_secs(10)).expect("the player has spoken");
+                while let Ok(job) = events.jobs.try_recv() { job(); }
+                later.playback.borrow().playing
+            };
+            if !hear((speak, spoken)) {
+                paused.push(how);
+                later.playback.borrow_mut().playing = true;
+            }
+            assert!(!hear(later.engine.says_later(Event::NoDevice)), "{how}: its own player is heard");
+            later.release_test_window();
+            drop((later, first));
+            let _ = std::fs::remove_dir_all(folder);
+        }
+        assert!(paused.is_empty(), "paused by an earlier window's player: {paused:?}");
+    }
+
     /// C98, round 1: the person left the artist's page while the artist was asked of the music
     /// server. The answer draws nothing where they are now, and keeps nothing.
     fn the_artists_answer_comes_after_going_to(to: Route) {

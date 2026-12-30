@@ -323,6 +323,9 @@ enum Cmd {
     LetGo(Sender<()>),
     /// The last one: answered once everything the player had is given back.
     End(Sender<()>),
+    /// A test's: said once the first of the two is let go, and answered (`Engine::says_later`).
+    #[cfg(test)]
+    Say(Event, Receiver<()>, Sender<()>),
 }
 
 struct OpenError {
@@ -469,6 +472,15 @@ impl Engine {
         if self.tx.send(Cmd::LetGo(gone)).is_ok() {
             let _ = heard.recv_timeout(within);
         }
+    }
+
+    /// For a test: the player's own thread says `event` once the first of these is dropped, though
+    /// the player be gone by then, and answers the second when it has.
+    #[cfg(test)]
+    pub(crate) fn says_later(&self, event: Event) -> (Sender<()>, Receiver<()>) {
+        let ((speak, when), (said, spoken)) = (mpsc::channel(), mpsc::channel());
+        let _ = self.tx.send(Cmd::Say(event, when, said));
+        (speak, spoken)
     }
 
     /// The player is done with, as when it is dropped; but waits for its device to be given
@@ -812,6 +824,12 @@ impl Worker {
                     self.output = None;
                 }
                 let _ = gone.send(());
+            }
+            #[cfg(test)]
+            Cmd::Say(event, when, said) => {
+                let _ = when.recv();
+                self.emit(event);
+                let _ = said.send(());
             }
             // (`run` ends by it.)
             Cmd::Wake | Cmd::End(_) => {}
