@@ -1401,6 +1401,24 @@ fn an_end_pressed_as_the_line_comes_back_is_told_too() {
     }
 }
 
+/// A line can look alive for a while after it has died, and what is written to it is lost.
+#[test]
+fn an_end_said_on_a_line_that_had_died_is_said_again() {
+    let mut party = Party::playing();
+    party.join("Jo");
+    let todo = party.host.happened(Event::Pressed, party.rig.now);
+    party.perform(todo);
+    assert!(matches!(party.host.next(party.rig.now), Some(FromHost::End(_))), "into nothing");
+    party.pass(3_000);
+    lose_the_line(&mut party);
+    party.pass(20_000);
+    assert!(party.rig.live());
+    new_line(&mut party);
+    party.pass(3_000);
+    assert!(!party.rig.live() && !party.host.is_on());
+    assert!(matches!(party.news[..], [Do::Over(app::Ending::Ended)]));
+}
+
 /// The old one is out of the way of a new one, and what is owed to it is not said of that.
 #[test]
 fn a_start_right_after_an_end_nobody_was_told_of_is_no_failure() {
