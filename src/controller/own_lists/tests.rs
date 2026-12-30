@@ -6199,3 +6199,25 @@ fn fix11_offline_and_unreachable_dim_unkept_recommended_and_refuse_add() {
     assert!(!offer_by_id("fern").unavailable);
     assert!(offer_by_id("gorse").unavailable);
 }
+
+/// BORROW-AUDIT-REPAIR (O10 SHOULD): taking a song out of a playlist, switching Offline mode on,
+/// and pressing Undo (`undo_last`) refuses with the Offline mode toast and keeps the undo armed.
+#[test]
+fn undo_last_refuses_playlist_undo_offline_and_keeps_it_armed() {
+    let rig = Rig::new(&[], &["alder", "birch"]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Playlist("p".into()), &["alder", "birch"]);
+
+    // 1. Remove a song online so `self.undo` holds a playlist edit (`Undo::Removed`).
+    ctl.open_track_menu(rig.row_of("birch"), 0., 0.);
+    ctl.menu_activated("remove-playlist");
+    rig.until("birch removed", |_| rig.shown() == ids(&["alder"]));
+    assert!(ctl.undo.borrow().is_some(), "Undo armed after removing a song");
+
+    // 2. Turn Offline mode on and press Undo: refused in words, undo kept armed.
+    ctl.set_offline_mode(true);
+    ctl.undo_last();
+    assert_eq!(rig.toast(), "Playlists can't be changed in Offline mode.");
+    assert!(ctl.undo.borrow().is_some(), "refused offline undo must stay armed");
+    assert_eq!(rig.lib().playlist, ids(&["alder"]), "server untouched while offline");
+}

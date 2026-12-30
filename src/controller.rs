@@ -1490,7 +1490,8 @@ impl Controller {
     /// Takes back a clear while its toast is visible, or a playlist edit from the last minute.
     pub fn undo_last(self: &Rc<Self>) {
         // A playlist's edit is not taken back offline (nor made): refused in words (B2).
-        if self.undo.borrow().as_ref().is_some_and(|(_, undo)| undo.playlist().is_some()) && self.refuse_playlist_edit_offline() {
+        let of_a_playlist = self.undo.borrow().as_ref().is_some_and(|(_, undo)| undo.playlist().is_some());
+        if of_a_playlist && self.refuse_playlist_edit_offline() {
             return;
         }
         let Some((at, undo)) = self.undo.borrow_mut().take() else { return };
@@ -4275,9 +4276,10 @@ impl Controller {
 
     /// The button under the page's title.
     fn page_action(self: &Rc<Self>) {
+        let retry = self.page.borrow().offers_retry;
         match self.current_route() {
             Some(Route::Import) => self.prompt_request_missing_songs(),
-            Some(route @ (Route::OutsideAlbum(_) | Route::OutsideArtist(_))) if self.page.borrow().offers_retry => self.show(route, 0.0, false, None),
+            Some(route @ (Route::OutsideAlbum(_) | Route::OutsideArtist(_))) if retry => self.show(route, 0.0, false, None),
             Some(Route::OutsideAlbum(_)) => self.ask_for_album_shown(),
             Some(Route::OutsideArtist(_)) => self.prompt_request_all(),
             // "Find music": the cursor goes into the search box.
