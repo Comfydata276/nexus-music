@@ -98,14 +98,6 @@ pub trait LivePlayer {
     /// Moved is a stop with Who::Nobody and must never claim the queue.
     fn carry_out(&mut self, command: &Command, ready: &Ready, who: Who) -> Carried;
 
-    /// One-host mode: a song or list tapped on another device (`play_this`, never a move of
-    /// music) is about to take the place of this player's queue. What of it the same press here
-    /// would take, by the player's own rule; or none, where that press would be refused: the
-    /// player has said why, and nothing of it is touched. By default, all of it.
-    fn takes_tapped(&mut self, ready: Ready) -> Option<Ready> {
-        Some(ready)
-    }
-
     /// One-host mode: "may be started from elsewhere" (D2 4.8): whether a remote Play could
     /// start this player now (the phone: whether Android would let it). Said to followers as
     /// `can_start`, so they show "can't be started from here" and do not send a Play that

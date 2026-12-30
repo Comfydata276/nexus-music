@@ -80,8 +80,6 @@ struct Player {
     async_stop: bool,
     /// A remote Play could start it now (the phone in the background: no).
     can_start: bool,
-    /// The same tap here would be refused.
-    refuses_taps: bool,
     current_id: &'static str,
     transport_cursor: Option<usize>,
     next_id: &'static str,
@@ -106,7 +104,6 @@ impl Player {
             title: "North Arcade",
             async_stop: false,
             can_start: true,
-            refuses_taps: false,
             current_id: "hill",
             transport_cursor: None,
             next_id: "bay",
@@ -170,7 +167,6 @@ impl LivePlayer for Player {
     }
     fn has_song(&self) -> bool { !self.empty }
     fn can_start(&self) -> bool { self.can_start }
-    fn takes_tapped(&mut self, ready: Ready) -> Option<Ready> { (!self.refuses_taps).then_some(ready) }
     fn entry_at(&self, at: usize) -> Option<String> {
         TRANSPORT_SONGS.get(self.transport_cursor? + 1 + at).map(|id| (*id).into())
     }
@@ -519,33 +515,6 @@ fn play_this_delivered_to_a_device_that_has_stopped_being_host() {
     assert_eq!(lookup, Command::Adopt(tapped));
     node.word(Some((tablet().device, Act::new(99).unwrap())), node.seq);
     assert_eq!(answer(&node.finish(id)), Some(LiveAnswer::Refused(Why::NotHost)));
-}
-
-/// WIN-LINK-TAP-OFFLINE: a tapped song that the host's player would refuse, pressed there, is
-/// answered "cannot" and never reaches the player: it plays on, and is the host by the same
-/// start as before. A move of music is not asked about.
-#[test]
-fn a_tap_the_player_would_refuse_is_answered_cannot_and_touches_nothing() {
-    let mut node = host_node();
-    let act = node.host_here();
-    node.player.refuses_taps = true;
-    let tapped = Adopt::fitted(&["hill".into(), "bay".into()], 1, 0, 0.0, "Evening").unwrap().0;
-    let (id, _) = work(&node.ask(&phone(), 1, Command::PlayThis(tapped.clone()), 3));
-    let before = node.player.facts;
-    assert_eq!(answer(&node.finish(id)), Some(LiveAnswer::Refused(Why::Cannot)));
-    assert!(node.player.applies.is_empty(), "{:?}", node.player.applies);
-    assert_eq!((node.player.facts, node.act()), (before, Some(act)));
-    // Once it would be taken, the next tap is.
-    node.player.refuses_taps = false;
-    let (id, _) = work(&node.ask(&phone(), 2, Command::PlayThis(tapped.clone()), 3));
-    assert_eq!(answer(&node.finish(id)), Some(LiveAnswer::Done));
-    assert_eq!(node.player.applies.len(), 1);
-
-    let mut taker = Node::new(&phone(), vec![pc()], Mode::OneHost);
-    taker.player.refuses_taps = true;
-    taker.word(Some((pc().device, Act::new(7).unwrap())), 0);
-    let (id, _) = work(&taker.ask(&pc(), 1, Command::Adopt(tapped), 3));
-    assert_eq!(answer(&taker.finish(id)), Some(LiveAnswer::Done), "a move is taken as before");
 }
 
 /// Section 6: a `moved` and a `done` arriving late, twice, and from a device that is not the
