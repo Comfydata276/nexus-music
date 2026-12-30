@@ -413,10 +413,11 @@ impl Controller {
             Steering::Seek { to_ms } => self.seek_here(to_ms as f64 / 1_000.0),
             Steering::Jump { entry } => {
                 let at = place(entry)?;
-                // As the host's own press on it: said here, and nothing moves. The guest hears what
-                // a request that could not be begun is answered.
+                // As the host's own press on it: said here, and nothing moves. Answered as no more
+                // to be tried: a guest's page repeats by itself what was only late (`Expired`), and
+                // would begin the song as the server came back.
                 if self.upcoming_refused_offline(at) {
-                    return Err(WhyNot::Expired);
+                    return Err(WhyNot::Unavailable);
                 }
                 self.jump_to_upcoming_here(at);
             }
@@ -1510,7 +1511,8 @@ mod tests {
     /// server away or Offline mode on. A guest's "Play now" on a song to come that isn't on this
     /// PC does what the host's own press does: the PC says so, what plays or is paused stays as it
     /// was, the song keeps its place, and nothing begins by itself once the server is back. The
-    /// guest is told that it was not done. On 4379aaec the PC left the paused song for the other.
+    /// guest is told that the song can't be played just now, which no page tries again by itself
+    /// (`Expired` it would, for half a minute). On 4379aaec the PC left the paused song for the other.
     #[test]
     fn a_guests_play_now_on_a_song_that_is_not_here_offline_stops_nothing() {
         let _loop = crate::controller::test_loop::take();
@@ -1555,7 +1557,7 @@ mod tests {
             for id in ["D", "B"] {
                 toast.set_text("".into());
                 let press = Change::Jump(OnEntry { entry: server.handle(id) });
-                assert_eq!(server.steers(press), Err(WhyNot::Expired), "{id}, by choice: {by_choice}, playing: {playing}");
+                assert_eq!(server.steers(press), Err(WhyNot::Unavailable), "{id}, by choice: {by_choice}, playing: {playing}");
                 assert_eq!((toast.get_text().as_str(), stands()), (NOT_HERE, before.clone()), "{id}, by choice: {by_choice}, playing: {playing}");
                 assert!(!ctl.ui.global::<ui::Player>().get_reconnecting() && !ctl.waits_for_server());
             }
