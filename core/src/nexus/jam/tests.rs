@@ -6,6 +6,7 @@ mod history;
 mod host;
 mod joined;
 mod limits;
+mod panel;
 mod player;
 mod runs;
 mod steered_edges;

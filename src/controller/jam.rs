@@ -10,6 +10,7 @@ use std::rc::Rc;
 
 use nexus_core::nexus::jam::app::{Ending, Why, WhyNot};
 use nexus_core::nexus::jam::host::ends::Event;
+use nexus_core::nexus::jam::host::panel::apart;
 use nexus_core::nexus::jam::host::player::{Goes, Takes, clears_standing, goes, lands, repeat_number, takes};
 use nexus_core::nexus::jam::host::{Blocked, Current, Do, Mark, Measure, NotStarted, Queue, Ready, Seat, Steering};
 use nexus_core::nexus::jam::ids::{Pixels, SongId};
@@ -522,15 +523,6 @@ fn pick_rows(picks: &[crate::jam::Pick]) -> Vec<ui::JamPick> {
         let (by, by_mark) = apart(&pick.by);
         ui::JamPick { pick: pick.pick.to_hex().into(), title: pick.title.as_str().into(), artist: pick.artist.as_str().into(), by: by.into(), by_mark: by_mark.into() }
     }).collect()
-}
-
-/// A name, and the number in brackets at its end, which is what tells two of one name apart.
-fn apart(name: &str) -> (&str, &str) {
-    let number = |mark: &str| mark.strip_suffix(')').is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()));
-    match name.rfind(" (") {
-        Some(at) if at > 0 && number(&name[at + 2..]) => (&name[..at], &name[at + 1..]),
-        _ => (name, ""),
-    }
 }
 
 /// Makes `model` read as `rows`, leaving those that are the same where they are: the keyboard

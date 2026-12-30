@@ -11,6 +11,7 @@ pub mod ends;
 pub mod finds;
 mod notes;
 pub mod pace;
+pub mod panel;
 pub mod player;
 pub mod requests;
 pub mod shown;

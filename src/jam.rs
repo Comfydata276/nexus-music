@@ -15,12 +15,15 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::Duration;
 
 use nexus_core::nexus::client::{HostLineEvent, LineEvent, LineId};
-use nexus_core::nexus::jam::app::{FromHost, Playing, ToHost};
+use nexus_core::nexus::jam::app::{FromHost, ToHost};
 use nexus_core::nexus::jam::host::{Carry, Do, Host, Measure, Queue, Seat, ends::Event};
 use nexus_core::nexus::jam::ids::{Pixels, SongId};
 use nexus_core::nexus::jam::limits::LOOK_THROUGH;
 use nexus_core::nexus::jam::text::Query;
 use nexus_core::nexus::line::{ClientFrame, Envelope};
+
+/// What the window shows of it.
+pub(crate) use nexus_core::nexus::jam::host::panel::{Panel as Shown, Pick};
 
 use crate::controller::post;
 use crate::subsonic::Song;
@@ -213,63 +216,9 @@ fn search(text: &Query) -> Option<(u64, Vec<Song>)> {
 
 // ---- the window ------------------------------------------------------------------------------------
 
-/// What the window shows of it.
-#[derive(Clone, PartialEq, Eq, Default)]
-pub(crate) struct Shown {
-    pub on: bool,
-    pub starting: bool,
-    pub away: bool,
-    pub waiting: bool,
-    pub changing: bool,
-    pub link: Option<String>,
-    /// Number, name, and whether they are there now.
-    pub people: Vec<(u64, String, bool)>,
-    pub picks: Vec<Pick>,
-    /// Who asked for the song that plays.
-    pub asked_for: Option<String>,
-    /// Whole minutes left of the twelve hours, and of the quiet if it is quiet.
-    pub lasts_min: u64,
-    pub quiet_min: Option<u64>,
-}
-
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) struct Pick {
-    pub pick: SongId,
-    pub title: String,
-    pub artist: String,
-    pub by: String,
-}
-
 /// None: this server has not opened a line for Jams in this run of the app.
 pub(crate) fn shown() -> Option<Shown> {
-    let slot = desk();
-    let host = &slot.as_ref()?.host;
-    let people = host.people();
-    // Two of one name are told apart by the order they came in.
-    let named = |number: u64, name: &str| {
-        let twin = people.iter().any(|person| person.participant != number && person.name.as_str() == name);
-        if twin { format!("{name} ({number})") } else { name.to_owned() }
-    };
-    let who = |number: u64, name: Option<&str>| name.map_or_else(|| format!("Guest {number}"), |name| named(number, name));
-    let (lasts, quiet) = host.left(now()).unwrap_or_default();
-    Some(Shown {
-        on: host.is_on(),
-        starting: host.is_starting(),
-        away: host.is_away(),
-        waiting: host.state() == Playing::Waiting,
-        changing: host.state() == Playing::Changing,
-        link: host.link().map(|link| link.text()),
-        people: people.iter().map(|person| (person.participant, named(person.participant, person.name.as_str()), person.here)).collect(),
-        picks: host.requests().into_iter().map(|row| Pick {
-            pick: row.pick,
-            title: row.title.as_str().to_owned(),
-            artist: row.artist.as_str().to_owned(),
-            by: who(row.participant, row.name.as_ref().map(|name| name.as_str())),
-        }).collect(),
-        asked_for: host.asked_for().map(|(number, name)| who(number, name.map(|name| name.as_str()))),
-        lasts_min: lasts.div_ceil(60_000),
-        quiet_min: quiet.map(|left| left.div_ceil(60_000)),
-    })
+    desk().as_ref().map(|desk| desk.host.panel(now()))
 }
 
 /// A line is open for Jams, and judged.
