@@ -2104,9 +2104,12 @@ export component LyricsPage inherits Rectangle {
                     }
 
                     // Taller than the line, so scrolling it into view leaves room around the lyric.
+                    // Never taller than the page itself: Slint does not scroll at all to something
+                    // that doesn't fit.
                     anchor := Rectangle {
-                        y: -120px;
-                        height: parent.height + 360px;
+                        property <length> room: clamp((scroll.visible-height - parent.height - 8px) / 3, 0px, 120px);
+                        y: -self.room;
+                        height: min(parent.height + 3 * self.room, max(0px, scroll.visible-height - 8px));
                     }
 
                     label := Text {
