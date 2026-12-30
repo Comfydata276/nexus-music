@@ -170,11 +170,7 @@ impl Town {
 
     /// The answer itself, letter for letter, without the receipt that goes with it.
     pub fn text(&self, key: &str) -> String {
-        let (status, body) = self.compared(key);
-        let body = String::from_utf8(body).unwrap();
-        assert_eq!(status, 200, "{key}: {body}");
-        let answer = body.strip_prefix(r#"{"done":{"result":"#).and_then(|rest| rest.rsplit_once(r#","receipt":"#));
-        answer.unwrap_or_else(|| panic!("{key}: {body}")).0.to_owned()
+        text(self.compared(key))
     }
 
     /// The person's cards; `None` if they get none.
@@ -188,11 +184,7 @@ impl Town {
     }
 
     pub fn refusal(&self, key: &str) -> Refusal {
-        let (status, body) = self.compared(key);
-        match rules::read_reply(status, &body) {
-            Ok(Reply::Refused(why)) => why,
-            _ => panic!("{key} is not refused: {status}, {}", String::from_utf8_lossy(&body)),
-        }
+        refusal(self.compared(key))
     }
 
     // ---- What people do -------------------------------------------------------------------------
@@ -362,6 +354,21 @@ impl Town {
             }
         }
         cells
+    }
+}
+
+/// The answer in a whole one, letter for letter.
+pub fn text((status, body): (u16, Vec<u8>)) -> String {
+    let body = String::from_utf8(body).unwrap();
+    assert_eq!(status, 200, "{body}");
+    let answer = body.strip_prefix(r#"{"done":{"result":"#).and_then(|rest| rest.rsplit_once(r#","receipt":"#));
+    answer.unwrap_or_else(|| panic!("{body}")).0.to_owned()
+}
+
+pub fn refusal((status, body): (u16, Vec<u8>)) -> Refusal {
+    match rules::read_reply(status, &body) {
+        Ok(Reply::Refused(why)) => why,
+        _ => panic!("not refused: {status}, {}", String::from_utf8_lossy(&body)),
     }
 }
 

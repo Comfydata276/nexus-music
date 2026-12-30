@@ -3,14 +3,19 @@
 //! The clock is the bench's, and it stands in January 2027.
 
 use std::collections::BTreeSet;
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use nexus_core::nexus::account::{NotAllowed, Refusal};
 use nexus_core::nexus::events::compared::{self as rules, REPLY_BYTES};
 use nexus_core::nexus::events::recap::Choice;
 
-use super::Comparisons;
+use tokio::sync::Semaphore;
+
+use super::{Comparisons, WAIT, WHOLE};
 use house::{House, HouseArtist, HousePlay, HouseSong, Resident};
-use town::Town;
+use town::{Town, refusal, text};
 
 #[path = "../../../../core/tests/fixtures/compared/house.rs"]
 mod house;
@@ -342,6 +347,195 @@ fn a_person_whose_stored_name_is_none_is_passed_over() {
     check(&town, "v1");
 }
 
+// ---- While an answer is worked out ---------------------------------------------------------------------
+
+/// Stops every read once it has read, until the test says go on. It keeps its place meanwhile.
+struct Gate {
+    has_read: Receiver<()>,
+    go_on: Sender<()>,
+}
+
+/// Longer than anything here takes; it only ends a test that would hang.
+const LONG: Duration = Duration::from_secs(20);
+
+impl Gate {
+    fn wait(&self) {
+        self.has_read.recv_timeout(LONG).expect("a read");
+    }
+
+    fn open(&self) {
+        self.go_on.send(()).unwrap();
+    }
+
+    fn nothing_read(&self) -> bool {
+        self.has_read.try_recv() == Err(TryRecvError::Empty)
+    }
+}
+
+fn gated(wait: Duration, whole: Duration) -> (Arc<Comparisons>, Gate) {
+    let ((read, has_read), (go_on, go)) = (channel(), channel());
+    let go = Mutex::new(go);
+    let after_read = Arc::new(move || {
+        let _ = read.send(());
+        let _ = go.lock().unwrap().recv_timeout(LONG);
+    });
+    let here = Comparisons { place: Arc::new(Semaphore::new(1)), wait, whole, after_read: Some(after_read) };
+    (Arc::new(here), Gate { has_read, go_on })
+}
+
+/// What `person` gets if the first of `changes` happens after the first read, the next after the
+/// second, and so on. There must be as many reads.
+fn during(town: &Town, gate: &Gate, person: &str, changes: &[&dyn Fn()]) -> (u16, Vec<u8>) {
+    let answer = std::thread::scope(|threads| {
+        let asked = threads.spawn(|| town.compared(person));
+        for change in changes {
+            gate.wait();
+            change();
+            gate.open();
+        }
+        asked.join().unwrap()
+    });
+    assert!(gate.nothing_read());
+    answer
+}
+
+/// S-6: however Sam goes after Robin's answer was worked out, it is worked out once more, and it
+/// is the answer without Sam.
+#[test]
+fn s6_somebody_goes_meanwhile_and_the_answer_is_without_them() {
+    let (here, gate) = gated(WAIT, WHOLE);
+    let town = Town::new("s6", &House::a(), Some(here));
+    let (with, without) = (house::expected("house_a").remove("robin").unwrap(), house::expected("v1").remove("robin").unwrap());
+    let nothing: &dyn Fn() = &|| {};
+    let choose = |choice| _ = town.choose("sam", choice);
+    let ways: [(&str, &dyn Fn(), &dyn Fn()); 4] = [
+        ("leaves", &|| choose(Choice::LeaveComparisons), &|| choose(Choice::RejoinComparisons)),
+        ("stops recording", &|| choose(Choice::Off), &|| choose(Choice::On)),
+        ("is held", &|| town.hold("sam", true), &|| town.hold("sam", false)),
+        ("is switched off", &|| town.switch("sam", false), &|| town.switch("sam", true)),
+    ];
+    for (way, goes, comes_back) in ways {
+        assert_eq!(text(during(&town, &gate, "robin", &[nothing])), with, "before Sam {way}");
+        assert_eq!(text(during(&town, &gate, "robin", &[goes, nothing])), without, "Sam {way}");
+        comes_back();
+    }
+}
+
+/// S-6, a history deleted: the account is as it was, but for its life.
+#[test]
+fn s6_a_history_deleted_meanwhile_is_seen() {
+    let (here, gate) = gated(WAIT, WHOLE);
+    let town = Town::new("s6-deleted", &House::a(), Some(here));
+    let answer = during(&town, &gate, "robin", &[&|| town.delete_history("sam"), &|| {}]);
+    assert_eq!(text(answer), house::expected("v1")["robin"]);
+}
+
+/// S-7: Sam goes during the first go and Priya during the second. There is no third.
+#[test]
+fn s7_a_change_each_time_is_busy() {
+    let (here, gate) = gated(WAIT, WHOLE);
+    let town = Town::new("s7", &House::a(), Some(here));
+    let sam: &dyn Fn() = &|| _ = town.choose("sam", Choice::LeaveComparisons);
+    let priya: &dyn Fn() = &|| _ = town.choose("priya", Choice::Off);
+    let answer = during(&town, &gate, "robin", &[sam, priya]);
+    assert_eq!(refusal(answer), Refusal::Busy { retry_after_seconds: None });
+}
+
+/// Plays that come in meanwhile are no reason to start again: the answer is of what was read.
+#[test]
+fn plays_that_come_in_meanwhile_change_nothing() {
+    let house = House::a();
+    let (here, gate) = gated(WAIT, WHOLE);
+    let town = Town::new("meanwhile", &house, Some(here));
+    let more = house.clone().v5_lee_reaches_fifty();
+    let answer = during(&town, &gate, "robin", &[&|| town.send(&more, &more.plays[house.plays.len()..])]);
+    assert_eq!(text(answer), house::expected("house_a")["robin"]);
+}
+
+/// D-10, and Lee, who isn't compared, leaves meanwhile. Then +10 h is the commonest, and by that
+/// Dana's last play is of January.
+#[test]
+fn d10_somebody_not_compared_whose_offsets_were_used_is_looked_at_too() {
+    let (here, gate) = gated(WAIT, WHOLE);
+    let town = Town::new("d10-leaves", &d10().0, Some(here));
+    let answer = during(&town, &gate, "robin", &[&|| _ = town.choose("lee", Choice::LeaveComparisons), &|| {}]);
+    let rules::Answer::Ready(cards) = read(answer) else { panic!("no cards") };
+    assert_eq!(cards.people, 2);
+}
+
+fn read((status, body): (u16, Vec<u8>)) -> rules::Answer {
+    match rules::read_reply(status, &body) {
+        Ok(nexus_core::nexus::account::Reply::Done { result, .. }) => result,
+        _ => panic!("{status}, {}", String::from_utf8_lossy(&body)),
+    }
+}
+
+/// S-1: before the period is over nothing is read, for anybody.
+#[test]
+fn s1_nothing_is_read_before_the_period_is_over() {
+    let (here, gate) = gated(WAIT, WHOLE);
+    let town = Town::new("s1-read", &House::a(), Some(here));
+    town.bench.set(OVER - 1);
+    for person in ["robin", "sam", "alex"] {
+        assert_eq!(town.text(person), NONE);
+        assert!(gate.nothing_read(), "{person}");
+    }
+}
+
+/// S-5: of two at once the second waits for the first, and both get their answer.
+#[test]
+fn s5_two_at_once_are_answered_one_after_the_other() {
+    let (here, gate) = gated(WAIT, WHOLE);
+    let town = Town::new("s5", &House::a(), Some(here));
+    let answers = house::expected("house_a");
+    std::thread::scope(|threads| {
+        let robin = threads.spawn(|| town.compared("robin"));
+        gate.wait();
+        let sam = threads.spawn(|| town.compared("sam"));
+        assert!(gate.has_read.recv_timeout(Duration::from_millis(500)).is_err(), "two reads at once");
+        gate.open();
+        assert_eq!(text(robin.join().unwrap()), answers["robin"]);
+        gate.wait();
+        gate.open();
+        assert_eq!(text(sam.join().unwrap()), answers["sam"]);
+    });
+}
+
+/// S-5: the wait has an end. (It is shortened here.)
+#[test]
+fn s5_whoever_waits_too_long_is_told_busy() {
+    let (here, gate) = gated(Duration::from_millis(200), WHOLE);
+    let town = Town::new("s5-busy", &House::a(), Some(here));
+    std::thread::scope(|threads| {
+        let robin = threads.spawn(|| town.compared("robin"));
+        gate.wait();
+        assert_eq!(town.refusal("sam"), Refusal::Busy { retry_after_seconds: None });
+        assert!(gate.nothing_read());
+        gate.open();
+        assert_eq!(text(robin.join().unwrap()), house::expected("house_a")["robin"]);
+    });
+}
+
+/// The whole call has an end, and it is this that says "busy", not the door. Its read is still
+/// going on, so the place isn't free until that has ended. (The time is shortened here.)
+#[test]
+fn a_call_given_up_keeps_its_place_until_its_read_has_ended() {
+    let (here, gate) = gated(WAIT, Duration::from_secs(3));
+    let town = Town::new("given-up", &House::a(), Some(here.clone()));
+    assert_eq!(town.refusal("robin"), Refusal::Busy { retry_after_seconds: None });
+    gate.wait();
+    assert_eq!(here.place.available_permits(), 0, "its read hasn't ended");
+    assert_eq!(town.refusal("sam"), Refusal::Busy { retry_after_seconds: None });
+    assert!(gate.nothing_read(), "two reads at once");
+    gate.open();
+    let until = Instant::now() + LONG;
+    while here.place.available_permits() == 0 {
+        assert!(Instant::now() < until, "the place never came back");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(text(during(&town, &gate, "robin", &[&|| {}])), house::expected("house_a")["robin"]);
+}
+
 // ---- What a call leaves behind ------------------------------------------------------------------------
 
 /// S-8: a call changes no cell but those that say when the asking device was last here, and how far
@@ -416,4 +610,69 @@ fn s9_an_answer_is_never_larger_than_it_may_be() {
     assert_eq!((only.songs, only.top.len()), (9, 5));
     let ids: BTreeSet<_> = only.top.iter().map(|song| song.song_id.len()).collect();
     assert_eq!(ids, [1_001].into(), "whole ids");
+}
+
+// ---- How long it takes ---------------------------------------------------------------------------------
+
+/// A line of /proc/self/status, in KiB.
+fn memory(field: &str) -> u64 {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let line = status.lines().find_map(|line| line.strip_prefix(field)).unwrap();
+    line.split_whitespace().next().unwrap().parse().unwrap()
+}
+
+/// Five people with a busy December, 300 songs each; then with a year before it, and a play that
+/// doesn't say its local time, so that every whole history is looked through; then with a second
+/// go. For a machine with nothing else on it:
+/// `cargo test --release -p nexus-music-server --lib how_long -- --ignored --nocapture`
+#[test]
+#[ignore = "a measurement: run it by itself, in --release, on a quiet machine"]
+fn how_long_five_people_take() {
+    const DECEMBER: u64 = 1_000;
+    const YEAR: u64 = 12_000;
+    let small = |before: u64| {
+        let mut small = Small::new();
+        for name in ["Robin", "Sam", "Priya", "Lee", "Dana"] {
+            small = small.person(name);
+            let person = name.to_lowercase();
+            for number in 0..300 {
+                let mut song = small.0.songs.last().unwrap().clone();
+                song.id = format!("song-{person}-{number}");
+                song.title = format!("Song {number} of {name}");
+                small.0.songs.push(song);
+            }
+            for number in 0..before + DECEMBER {
+                let minutes = if number < before { (before - number) * 43 } else { (number - before) * 43 };
+                let start_ms = if number < before { SECOND_DAY - 48 * HOUR - minutes * 60_000 } else { SECOND_DAY + minutes * 60_000 };
+                small.0.plays.push(HousePlay {
+                    person: person.clone(),
+                    song: format!("song-{person}-{}", number * 7 % 300),
+                    start_ms,
+                    offset_min: if before > 0 && number == before { None } else { EAST },
+                    heard_ms: Some(200_000),
+                    old_form: false,
+                });
+            }
+        }
+        small.0
+    };
+    for (what, before) in [("December alone", 0), ("a year before it", YEAR)] {
+        let (here, gate) = gated(WAIT, WHOLE);
+        let town = Town::new("how-long", &small(before), Some(here));
+        // On again after off: Dana's row says something else, and Dana is still compared.
+        let off_and_on = || {
+            town.choose("dana", Choice::Off);
+            town.choose("dana", Choice::On);
+        };
+        let goes: [(&str, &[&dyn Fn()]); 2] = [("one go", &[&|| {}]), ("two goes", &[&off_and_on, &|| {}])];
+        for (how, changes) in goes {
+            // From here on the peak is counted afresh (proc(5), clear_refs).
+            std::fs::write("/proc/self/clear_refs", "5").unwrap();
+            let (at_rest, began) = (memory("VmRSS:"), Instant::now());
+            let rules::Answer::Ready(cards) = read(during(&town, &gate, "robin", changes)) else { panic!("no cards") };
+            let (took, peak) = (began.elapsed(), memory("VmHWM:"));
+            assert_eq!(cards.people, 5);
+            println!("{what}, {how}: {} ms, {} MiB more at its peak", took.as_millis(), peak.saturating_sub(at_rest) / 1024);
+        }
+    }
 }
