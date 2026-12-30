@@ -4547,6 +4547,7 @@ impl Controller {
                         cover: offer.cover.as_str().into(),
                         duration: if offer.seconds > 0 { clock(offer.seconds).into() } else { "".into() },
                         requested: offer.requested,
+                        unavailable: false,
                         song: offer.song.as_str().into(),
                         mark: crate::pages::beyond::button(offer.mark),
                         number: offer.number.as_str().into(),

@@ -212,6 +212,9 @@ mod submenus;
 mod artist_links;
 
 #[cfg(test)]
+mod recommended_offline;
+
+#[cfg(test)]
 pub(crate) fn test_choice(recording: Option<nexus_core::nexus::events::recap::Recording>) -> nexus_core::nexus::client::RecapChoiceView {
     recap_choice::view(recording)
 }

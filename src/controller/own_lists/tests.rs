@@ -263,9 +263,15 @@ impl Rig {
             };
             match release {
                 Release::Answer => {
-                    let reply = reading.unwrap_or_else(|| library.write(path, query));
-                    drop(library);
-                    answer(stream, reply);
+                    if path == "/rest/stream" {
+                        use std::io::Write;
+                        drop(library);
+                        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: audio/flac\r\nContent-Length: 5\r\nConnection: close\r\n\r\nmusic");
+                    } else {
+                        let reply = reading.unwrap_or_else(|| library.write(path, query));
+                        drop(library);
+                        answer(stream, reply);
+                    }
                 }
                 Release::Refuse(code) => {
                     drop(library);
@@ -5714,4 +5720,65 @@ fn fix9_downloaded_kept_playlist_without_offers_loads_recommended_once_on_first_
 
     rig.release_all("/rest/stream", Release::Close);
     rig.stop("/rest/stream");
+}
+
+/// WIN-FIX-11: in Offline mode and while the server can't be reached, playlist Recommended rows
+/// that are not on this PC are marked unavailable (dimmed) like ordinary song rows, downloaded
+/// Recommended rows stay available, and adding a suggestion offline does not tick the row.
+#[test]
+fn fix11_offline_and_unreachable_dim_unkept_recommended_and_refuse_add() {
+    let rig = Rig::new(&[], &["alder"]);
+    rig.lib().similar = ids(&["fern", "gorse"]);
+    let ctl = &rig.ctl;
+
+    // Download "fern" onto this PC; leave "gorse" server-only.
+    ctl.download_songs(vec![song("fern")]);
+    rig.until("fern downloaded", |ctl| ctl.downloads.borrow().has("fern"));
+
+    rig.open(Route::Playlist("p".into()));
+    rig.until("Recommended loaded", |ctl| ctl.ui.global::<ui::View>().get_offers().row_count() == 2);
+
+    let offer_by_id = |id: &str| {
+        ctl.ui
+            .global::<ui::View>()
+            .get_offers()
+            .iter()
+            .find(|offer| offer.song.as_str() == id)
+            .unwrap_or_else(|| panic!("missing offer {id}"))
+    };
+
+    // 1. Online: both Recommended rows are available.
+    assert!(!offer_by_id("fern").unavailable);
+    assert!(!offer_by_id("gorse").unavailable);
+
+    // 2. Offline mode ON: unkept "gorse" becomes unavailable; downloaded "fern" stays available.
+    ctl.set_offline_mode(true);
+    assert!(!offer_by_id("fern").unavailable, "downloaded recommended song stays available offline");
+    assert!(offer_by_id("gorse").unavailable, "unkept recommended song must be dimmed offline");
+
+    // Pressing add offline must not tick the row and must toast the offline refusal.
+    ctl.add_suggestion(0);
+    assert!(!ctl.ui.global::<ui::View>().get_offers().row_data(0).unwrap().requested, "add offline must not tick row");
+    assert!(ctl.ui.global::<ui::Toast>().get_text().contains("Offline mode"));
+
+    // 3. Offline mode OFF: both rows brighten again.
+    ctl.set_offline_mode(false);
+    assert!(!offer_by_id("fern").unavailable);
+    assert!(!offer_by_id("gorse").unavailable);
+
+    // 4. Server unreachable: same dimming rule as Offline mode.
+    ctl.set_unreachable(true);
+    assert!(!offer_by_id("fern").unavailable, "downloaded recommended song stays available while unreachable");
+    assert!(offer_by_id("gorse").unavailable, "unkept recommended song must be dimmed while unreachable");
+
+    ctl.set_unreachable(false);
+    assert!(!offer_by_id("gorse").unavailable);
+
+    // 5. Opening the kept playlist while already offline sets unavailable immediately.
+    rig.open(Route::Settings);
+    ctl.set_offline_mode(true);
+    rig.open(Route::Playlist("p".into()));
+    rig.settle();
+    assert!(!offer_by_id("fern").unavailable);
+    assert!(offer_by_id("gorse").unavailable);
 }

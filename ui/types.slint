@@ -112,6 +112,8 @@ export struct Offer {
     // and artist ids are then the library's, and `requested` says whether it's been added.
     song: string,
     requested: bool,
+    // Can't be played right now: offline or unreachable and not kept on this PC.
+    unavailable: bool,
     // The song this album's page was opened for.
     marked: bool,
     // Thirty seconds of it can be heard; and 1: they are asked for, 2: they are being heard.
