@@ -507,13 +507,18 @@ impl TrackView {
         if self.sort != 0 && !(self.key == "songs" && self.sort == SORT_ADDED && self.descending) {
             let keep_ties = self.key == "songs"
                 || self.key.starts_with("artist-songs:")
-                || ((self.key == "liked" || self.key.starts_with("playlist:")) && matches!(self.sort, 2 | 3));
+                || ((self.key == "liked"
+                    || self.key.starts_with("playlist:")
+                    || self.key == "downloads"
+                    || self.key.starts_with("mix:"))
+                    && matches!(self.sort, 2 | 3));
             if keep_ties && self.descending {
                 // Reverse only the chosen key (on Songs and an artist's "All songs" for every sort,
-                // and on Liked songs and playlists for Artist and Album) so ties and tracks within
-                // each album stay in forward order instead of flipping albums backwards
-                // (BA9 / ALL-SONGS-ZA / WIN-ALBUM-ZA). Date added on Liked songs and playlists
-                // keeps its full reversal below so the last song added stays on top.
+                // and on Liked songs, playlists, Downloads, and mixes for Artist and Album) so ties
+                // and tracks within each album stay in forward order instead of flipping albums
+                // backwards (BA9 / ALL-SONGS-ZA / WIN-ALBUM-ZA / WIN-DOWNLOADS-ZA). Date added,
+                // Title, and Duration on Liked songs, playlists, Downloads, and mixes keep their
+                // full reversal below so the last song added stays on top.
                 use std::cmp::Reverse;
                 map.sort_by_cached_key(|&i| {
                     let song = &songs[i];
