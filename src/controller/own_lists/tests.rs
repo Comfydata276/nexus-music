@@ -5636,12 +5636,10 @@ fn win_fix_10_unchanged_asks_nothing_more_and_changed_or_rename_reads_once() {
     assert_eq!(rig.asked("/rest/getPlaylist"), before_restart + 2, "no repeat read after rename settled");
 }
 
-/// WIN-FIX-10: a failing playlist is not asked again at every 30 s look while unchanged (until
-/// Clear cache resets the per-run marks), and a network error stops the round immediately.
+/// WIN-FIX-10: a failing playlist is not asked again at every 30 s look while unchanged, until
+/// Clear cache resets the per-run marks.
 #[test]
-fn win_fix_10_failing_playlist_not_retried_every_look_and_network_error_stops_round() {
-    // Part 1: per-playlist server failure is marked tried and not re-asked at the next look;
-    // Clear cache resets the marks so it is kept once the server answers.
+fn win_fix_10_failing_playlist_not_retried_every_look_until_clear_cache() {
     let rig = Rig::new(&[], &["alder"]);
     rig.lib().refuse.insert("/rest/getPlaylist".into(), 50);
     rig.ctl.reload_playlists();
@@ -5662,10 +5660,13 @@ fn win_fix_10_failing_playlist_not_retried_every_look_and_network_error_stops_ro
         rig.on_disk("playlist:p") == Some(ids(&["alder"]))
     });
     assert_eq!(rig.asked("/rest/getPlaylist"), 2);
-    drop(rig);
+}
 
-    // Part 2: first network/gateway error stops the round before asking "q"; next online
-    // sidebar list resumes and keeps both.
+/// WIN-FIX-10: the first network/gateway error stops the quiet keep round before asking the next
+/// playlist, clears the failed playlist's tried mark, and the next online sidebar list resumes
+/// and keeps both.
+#[test]
+fn win_fix_10_network_error_stops_quiet_keep_round_and_resumes_next_look() {
     let rig = Rig::new(&[], &["alder"]);
     rig.lib().second_playlist = Some(("Harbour".into(), ids(&["cedar"])));
     rig.hold("/rest/getPlaylist", 1);
@@ -5788,13 +5789,11 @@ fn win_fix_10_offline_during_quiet_read_does_not_strand_playlist_as_tried() {
     });
 }
 
-/// WIN-FIX-10 (create/add gap): a playlist created in this app (or added to while listed but not
-/// yet quietly kept) must have its page kept immediately, without waiting for the follow-up
-/// `getPlaylists` + `getPlaylist` round trips, so switching to Offline mode right after the toast
-/// and restarting still shows the playlist and its songs.
+/// WIN-FIX-10 (create/add gap): a playlist created in this app must have its page kept
+/// immediately, without waiting for the follow-up `getPlaylists` + `getPlaylist` round trips, so
+/// switching to Offline mode right after the toast and restarting still shows it and its songs.
 #[test]
-fn win_fix_10_created_and_added_playlists_are_kept_immediately_before_sidebar_reload() {
-    // Part 1: Create from a song's menu, then Offline mode immediately before getPlaylists answers.
+fn win_fix_10_created_playlist_is_kept_immediately_before_sidebar_reload() {
     let mut rig = Rig::new(&[], &["alder"]);
     rig.hold("/rest/getPlaylists", usize::MAX);
     rig.ctl.prompt_new_playlist(vec![song("cedar")]);
@@ -5817,9 +5816,13 @@ fn win_fix_10_created_and_added_playlists_are_kept_immediately_before_sidebar_re
     });
     rig.open(Route::Playlist("q".into()));
     assert_eq!(rig.shown(), ids(&["cedar"]));
-    drop(rig);
+}
 
-    // Part 2: Add to a listed playlist that has not yet been kept, before getPlaylists answers.
+/// WIN-FIX-10 (create/add gap): adding songs to a listed playlist that has not yet been quietly
+/// kept must keep its page immediately, without waiting for the follow-up `getPlaylists` +
+/// `getPlaylist` round trips.
+#[test]
+fn win_fix_10_added_playlist_is_kept_immediately_before_sidebar_reload() {
     let rig = Rig::new(&[], &["alder"]);
     rig.ctl.playlists.borrow_mut().push(crate::subsonic::Playlist {
         id: "p".into(),
@@ -5836,6 +5839,7 @@ fn win_fix_10_created_and_added_playlists_are_kept_immediately_before_sidebar_re
         Some(ids(&["alder", "birch"])),
         "adding to a listed unkept playlist must keep its page immediately",
     );
+    assert_eq!(rig.asked("/rest/getPlaylist"), 1, "kept from add's own read without a second getPlaylist");
     rig.stop("/rest/getPlaylists");
     rig.release_all("/rest/getPlaylists", Release::Close);
 }
