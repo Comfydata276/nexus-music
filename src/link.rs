@@ -5795,6 +5795,8 @@ mod tests {
             with_lookup_window(&events, &missing, |ctl, settled| {
                 let here = Song { id: "here".into(), title: "Copy here".into(), ..Default::default() };
                 ctl.downloads.borrow_mut().add(crate::downloads::Entry { song: here, file: "here.flac".into(), bytes: 5, at: 1 });
+                // (What an earlier test's player still had to say comes now, with nothing playing.)
+                while let Ok(job) = events.jobs.try_recv() { job(); }
                 {
                     let mut pb = ctl.playback.borrow_mut();
                     (pb.playing, pb.current_token, pb.position) = (playing, 77, 41.0);
