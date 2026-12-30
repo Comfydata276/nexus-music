@@ -5343,7 +5343,9 @@ mod tests {
             .recap_files(&root)
             .into_values()
             .flat_map(|text| text.lines().map(str::to_owned).collect::<Vec<_>>())
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(&line).ok())
+            // Each recap row is kept as a JSON string (core `journal_line`); the header is an object and falls out.
+            .filter_map(|line| serde_json::from_str::<String>(&line).ok())
+            .filter_map(|row| serde_json::from_str::<serde_json::Value>(&row).ok())
             .filter(|row| row["event"]["kind"] == "start")
             .filter_map(|row| {
                 Some((
