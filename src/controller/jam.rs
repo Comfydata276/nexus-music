@@ -411,7 +411,15 @@ impl Controller {
             Steering::Skip => self.next_track_here(),
             Steering::Back => self.previous_track_here(),
             Steering::Seek { to_ms } => self.seek_here(to_ms as f64 / 1_000.0),
-            Steering::Jump { entry } => self.jump_to_upcoming_here(place(entry)?),
+            Steering::Jump { entry } => {
+                let at = place(entry)?;
+                // As the host's own press on it: said here, and nothing moves. The guest hears what
+                // a request that could not be begun is answered.
+                if self.upcoming_refused_offline(at) {
+                    return Err(WhyNot::Expired);
+                }
+                self.jump_to_upcoming_here(at);
+            }
             Steering::Remove { entry } => self.remove_upcoming_here(place(entry)?),
             Steering::Move { entry, after } => {
                 let from = place(entry)?;
