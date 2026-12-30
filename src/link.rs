@@ -2564,7 +2564,11 @@ impl LivePlayer for Player<'_> {
             (Command::Previous, _) => ctl.previous_track_here(),
             (Command::Seek { to }, _) => ctl.seek_here(*to),
             (Command::Volume { to }, _) => ctl.set_volume_here(*to as f32),
-            (Command::Jump { .. }, Ready::Entry(at)) => ctl.jump_to_upcoming_here(*at),
+            // As the press here: with no server a song that isn't here can't play. Said on this
+            // PC, nothing moves, and the other device is told that it couldn't be done.
+            (Command::Jump { .. }, Ready::Entry(at)) => if !ctl.upcoming_refused_offline(*at) {
+                ctl.jump_to_upcoming_here(*at);
+            },
             (Command::Remove { .. }, Ready::Entry(at)) => ctl.remove_upcoming_here(*at),
             (Command::Move { to, queued, .. }, Ready::Entry(from)) => {
                 ctl.move_upcoming_here(*from, (*to as usize).min(last), *queued);
