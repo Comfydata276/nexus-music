@@ -3876,13 +3876,15 @@ impl Controller {
         }
         let (turn, wipes) = (self.turn.get(), self.wipes.clone());
         self.api_pool.spawn(move || {
-            let page = fetch_whole(&client, &route, &dir, &wipes);
+            let began = wipes.load(std::sync::atomic::Ordering::SeqCst);
+            let page = fetch_whole(&client, &route, &dir, &wipes, began);
             post(move |ctl| {
                 ctl.prefetching.borrow_mut().remove(&key);
                 if ctl.turn.get() != turn {
                     return;
                 }
-                if let Ok(page) = page && !page.local {
+                // (Nor is one kept in memory that was fetched since before a wipe.)
+                if let Ok(page) = page && !page.local && !wiped_since(&ctl.wipes, began, &key) {
                     ctl.remember(&key, Instant::now(), page);
                 }
             });
@@ -6475,9 +6477,8 @@ fn card_route(card: &ui::Card) -> Option<Route> {
     })
 }
 
-/// Loads a page with its extras and writes it to the disk cache, in `dir`.
-fn fetch_whole(client: &Client, route: &Route, dir: &std::path::Path, wipes: &std::sync::atomic::AtomicU64) -> ApiResult<PageData> {
-    let began = wipes.load(std::sync::atomic::Ordering::SeqCst);
+/// Loads a page with its extras and writes it to the disk cache, in `dir` (`store_fetched`).
+fn fetch_whole(client: &Client, route: &Route, dir: &std::path::Path, wipes: &std::sync::atomic::AtomicU64, began: u64) -> ApiResult<PageData> {
     let page = pages::load(client, route)?;
     let whole = pages::enrich(client, route, &page, &mut |_| {}, &crate::requests::always_wanted()).unwrap_or(page);
     let key = route.cache_key();
@@ -6489,13 +6490,18 @@ fn fetch_whole(client: &Client, route: &Route, dir: &std::path::Path, wipes: &st
 /// (`Controller::requests_changed`) takes every copy of them.
 const OF_REQUESTS: [&str; 4] = ["artist:", "search:", "outside-", "requests"];
 
+/// Whether a wipe that takes the page `key` has come since `wipes` stood at `began`.
+fn wiped_since(wipes: &std::sync::atomic::AtomicU64, began: u64, key: &str) -> bool {
+    wipes.load(std::sync::atomic::Ordering::SeqCst) != began && OF_REQUESTS.iter().any(|of| key.starts_with(of))
+}
+
 /// Writes a page a worker has fetched. `began` is what `wipes` stood at when the fetch began: if a
 /// wipe has come since, a page it takes is not left behind it.
 fn store_fetched(file: &std::path::Path, key: &str, page: &PageData, wipes: &std::sync::atomic::AtomicU64, began: u64) {
     store_page(file, page);
     // Looked at after the writing: before it, a wipe that comes in between would be missed. (The
     // copy of a fetch begun since the wipe may go with it. It is fetched again when next opened.)
-    if wipes.load(std::sync::atomic::Ordering::SeqCst) != began && OF_REQUESTS.iter().any(|of| key.starts_with(of)) {
+    if wiped_since(wipes, began, key) {
         let _ = std::fs::remove_file(file);
     }
 }
