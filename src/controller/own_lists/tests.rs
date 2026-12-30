@@ -56,6 +56,9 @@ struct Library {
     missing: usize,
     /// Optional second playlist ("q") for multi-playlist hint tests (C72 F4).
     second_playlist: Option<(String, Vec<String>)>,
+    /// Optional `changed` stamps on "p" and "q" (WIN-FIX-10).
+    changed: String,
+    second_changed: String,
     /// The songs of the album "a".
     album: Vec<String>,
     /// Popular songs returned by `/rest/getTopSongs`.
@@ -102,6 +105,7 @@ impl Library {
         let other = params(query, "u").contains(&"other");
         let id = params(query, "id").first().copied().unwrap_or_default().replace("%3A", ":");
         let id = id.as_str();
+        let stamp = |value: &str| if value.is_empty() { String::new() } else { format!(r#","changed":"{value}""#) };
         Some(match path {
             "/rest/getStarred2" => {
                 let liked = if other { &self.other_liked } else { &self.liked };
@@ -110,22 +114,26 @@ impl Library {
             "/rest/getPlaylist" if id == "q" && self.second_playlist.is_some() => {
                 let (name, songs) = self.second_playlist.as_ref().unwrap();
                 Reply::Ok(format!(
-                    r#""playlist":{{"id":"q","name":"{name}","songCount":{},"entry":[{}]}}"#,
+                    r#""playlist":{{"id":"q","name":"{name}","songCount":{}{},"entry":[{}]}}"#,
                     songs.len(),
+                    stamp(&self.second_changed),
                     songs.iter().map(|id| entries(&[id.clone()], self.likes(id))).collect::<Vec<_>>().join(",")
                 ))
             }
             "/rest/getPlaylist" if self.deleted => Reply::Fail(70),
             "/rest/getPlaylist" => Reply::Ok(format!(
-                r#""playlist":{{"id":"p","name":"{}","songCount":{},"entry":[{}]}}"#,
-                self.name, self.playlist.len(),
+                r#""playlist":{{"id":"p","name":"{}","songCount":{}{},"entry":[{}]}}"#,
+                self.name, self.playlist.len(), stamp(&self.changed),
                 self.playlist.iter().map(|id| entries(&[id.clone()], self.likes(id))).collect::<Vec<_>>().join(",")
             )),
             "/rest/getPlaylists" if self.deleted => Reply::Ok(r#""playlists":{"playlist":[]}"#.into()),
             "/rest/getPlaylists" => {
-                let mut rows = vec![format!(r#"{{"id":"p","name":"{}","songCount":{}}}"#, self.name, self.playlist.len() + self.missing)];
+                let mut rows = vec![format!(
+                    r#"{{"id":"p","name":"{}","songCount":{}{}}}"#,
+                    self.name, self.playlist.len() + self.missing, stamp(&self.changed)
+                )];
                 if let Some((name, songs)) = &self.second_playlist {
-                    rows.push(format!(r#"{{"id":"q","name":"{name}","songCount":{}}}"#, songs.len()));
+                    rows.push(format!(r#"{{"id":"q","name":"{name}","songCount":{}{}}}"#, songs.len(), stamp(&self.second_changed)));
                 }
                 Reply::Ok(format!(r#""playlists":{{"playlist":[{}]}}"#, rows.join(",")))
             }
@@ -5534,6 +5542,211 @@ fn win_fix_10_listed_unopened_playlists_are_kept_and_open_offline() {
     assert_eq!(rig.shown(), ids(&["cedar", "elm"]));
     rig.settle();
     assert_eq!(rig.asked("/rest/getPlaylist"), get_playlist_before, "no getPlaylist asked offline");
+}
+
+/// WIN-FIX-10: an unchanged list (even with a song-count mismatch or after a restart) asks no
+/// further `getPlaylist`, while a new `changed` stamp or rename reads that playlist once.
+#[test]
+fn win_fix_10_unchanged_asks_nothing_more_and_changed_or_rename_reads_once() {
+    let mut rig = Rig::new(&[], &["alder", "birch"]);
+    {
+        let mut lib = rig.lib();
+        lib.changed = "t1".into();
+        lib.missing = 3;
+        lib.second_playlist = Some(("Harbour".into(), ids(&["cedar"])));
+        lib.second_changed = "s1".into();
+    }
+
+    rig.ctl.reload_playlists();
+    rig.until("both listed playlists kept on disk", |_| {
+        rig.on_disk("playlist:p") == Some(ids(&["alder", "birch"]))
+            && rig.on_disk("playlist:q") == Some(ids(&["cedar"]))
+    });
+    assert_eq!(rig.asked("/rest/getPlaylist"), 2);
+
+    // Unchanged list (even though listed songCount=5 != kept 2): asks nothing more.
+    rig.later(31_000);
+    rig.ctl.reload_playlists();
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getPlaylist"), 2, "unchanged list and count mismatch must not re-read");
+
+    // Restart with unchanged pages on disk: disk preload populates cache, zero server getPlaylist.
+    rig.restart();
+    let before_restart = rig.asked("/rest/getPlaylist");
+    rig.ctl.reload_playlists();
+    rig.until("sidebar read and disk pages loaded after restart", |ctl| {
+        ctl.own_lists.lists.borrow().sidebar_read()
+            && rig.kept("playlist:p").is_some()
+            && rig.kept("playlist:q").is_some()
+    });
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getPlaylist"), before_restart, "restart with unchanged kept pages asks no getPlaylist");
+
+    // New `changed` stamp on "p": reads "p" once and not again on the next look.
+    {
+        let mut lib = rig.lib();
+        lib.playlist = ids(&["alder", "birch", "dogwood"]);
+        lib.changed = "t2".into();
+    }
+    rig.later(31_000);
+    rig.ctl.reload_playlists();
+    rig.until("p refreshed on disk after changed moved", |_| {
+        rig.on_disk("playlist:p") == Some(ids(&["alder", "birch", "dogwood"]))
+    });
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getPlaylist"), before_restart + 1, "only changed playlist p read once");
+
+    rig.later(31_000);
+    rig.ctl.reload_playlists();
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getPlaylist"), before_restart + 1, "no repeat read once p matches t2");
+
+    // Rename on "q" (even with empty `changed`): reads "q" once and not again.
+    {
+        let mut lib = rig.lib();
+        lib.second_playlist = Some(("Harbour Renamed".into(), ids(&["cedar", "elm"])));
+        lib.second_changed.clear();
+    }
+    rig.later(31_000);
+    rig.ctl.reload_playlists();
+    rig.until("q refreshed on disk after rename", |_| {
+        rig.on_disk("playlist:q") == Some(ids(&["cedar", "elm"]))
+    });
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getPlaylist"), before_restart + 2, "renamed playlist q read once");
+
+    rig.later(31_000);
+    rig.ctl.reload_playlists();
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getPlaylist"), before_restart + 2, "no repeat read after rename settled");
+}
+
+/// WIN-FIX-10: a failing playlist is not asked again at every 30 s look while unchanged (until
+/// Clear cache resets the per-run marks), and a network error stops the round immediately.
+#[test]
+fn win_fix_10_failing_playlist_not_retried_every_look_and_network_error_stops_round() {
+    // Part 1: per-playlist server failure is marked tried and not re-asked at the next look;
+    // Clear cache resets the marks so it is kept once the server answers.
+    let rig = Rig::new(&[], &["alder"]);
+    rig.lib().refuse.insert("/rest/getPlaylist".into(), 50);
+    rig.ctl.reload_playlists();
+    rig.until("failing playlist tried once", |_| rig.asked("/rest/getPlaylist") == 1);
+    rig.settle();
+
+    rig.later(31_000);
+    rig.ctl.reload_playlists();
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getPlaylist"), 1, "failing playlist must not be asked at every sidebar look");
+
+    rig.lib().refuse.remove("/rest/getPlaylist");
+    rig.ctl.confirm_clear_cache();
+    rig.ctl.prompt_confirmed("");
+    rig.later(31_000);
+    rig.ctl.reload_playlists();
+    rig.until("playlist kept after clear_cache resets marks", |_| {
+        rig.on_disk("playlist:p") == Some(ids(&["alder"]))
+    });
+    assert_eq!(rig.asked("/rest/getPlaylist"), 2);
+    drop(rig);
+
+    // Part 2: first network/gateway error stops the round before asking "q"; next online
+    // sidebar list resumes and keeps both.
+    let rig = Rig::new(&[], &["alder"]);
+    rig.lib().second_playlist = Some(("Harbour".into(), ids(&["cedar"])));
+    rig.hold("/rest/getPlaylist", 1);
+    rig.ctl.reload_playlists();
+    let first = rig.held("/rest/getPlaylist");
+    rig.release(first, Release::Garbage);
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getPlaylist"), 1, "network/gateway error must stop the round before asking q");
+
+    rig.later(31_000);
+    rig.ctl.reload_playlists();
+    rig.until("both playlists kept on next online sidebar list", |_| {
+        rig.on_disk("playlist:p") == Some(ids(&["alder"]))
+            && rig.on_disk("playlist:q") == Some(ids(&["cedar"]))
+    });
+}
+
+/// WIN-FIX-10: an in-flight quiet playlist answer that lands after a change of account is not
+/// kept in memory or written to disk.
+#[test]
+fn win_fix_10_late_answer_after_account_switch_is_not_kept() {
+    let rig = Rig::new(&[], &["alder"]);
+    rig.hold("/rest/getPlaylist", 1);
+    rig.ctl.reload_playlists();
+    let req = rig.held("/rest/getPlaylist");
+
+    rig.ctl.playlists.borrow_mut().clear();
+    rig.ctl.turn.set(rig.ctl.turn.get().wrapping_add(1));
+    rig.ctl.new_list_turn();
+
+    rig.release(req, Release::Answer);
+    rig.settle();
+    rig.ctl.write_lists_now();
+    assert!(rig.kept("playlist:p").is_none(), "late answer after account switch must not be kept in memory");
+    assert!(rig.on_disk("playlist:p").is_none(), "late answer after account switch must not be kept on disk");
+}
+
+/// WIN-FIX-10 ("deleted elsewhere"): when the server's list arrives before the startup disk
+/// scan finishes, kept pages absent from the server's list are retired once the disk scan ends
+/// (and do not come back offline), while a playlist made/kept here after that reading is kept.
+#[test]
+fn win_fix_10_deleted_elsewhere_retired_when_disk_scan_finishes_after_server_list() {
+    let mut rig = Rig::new(&[], &["alder", "birch"]);
+    rig.lib().second_playlist = Some(("Gone Elsewhere".into(), ids(&["cedar"])));
+    rig.ctl.reload_playlists();
+    rig.until("both playlists kept on disk", |_| {
+        rig.on_disk("playlist:p") == Some(ids(&["alder", "birch"]))
+            && rig.on_disk("playlist:q") == Some(ids(&["cedar"]))
+    });
+
+    // "q" is deleted elsewhere before the next start; simulate the server's list arriving while
+    // the startup disk scan is held.
+    rig.lib().second_playlist = None;
+    rig.ctl.playlists.borrow_mut().clear();
+    rig.ctl.cache.borrow_mut().clear();
+    rig.ctl.turn.set(rig.ctl.turn.get().wrapping_add(1));
+    rig.ctl.new_list_turn();
+
+    let gate = rig.hold_disk();
+    rig.ctl.preload_lists();
+    rig.ctl.reload_playlists();
+    rig.until("server list arrived while disk scan held", |ctl| {
+        ctl.own_lists.lists.borrow().sidebar_read()
+            && ctl.playlists.borrow().len() == 1
+            && ctl.playlists.borrow()[0].id == "p"
+    });
+
+    // A playlist made/kept here after that reading (even if its file is on disk when the scan
+    // runs) must NOT be retired when the scan ends.
+    let made_here = crate::pages::playlist_page(Playlist {
+        id: "r".into(),
+        name: "Made Here".into(),
+        song_count: 1,
+        songs: vec![song("elm")],
+        ..Default::default()
+    });
+    rig.ctl.keep_list("playlist:r", &made_here);
+    crate::controller::store_page(&rig.ctl.pages_dir().unwrap().join(file_name("playlist:r")), &made_here);
+
+    drop(gate);
+    rig.until("stale q retired from disk once scan finishes", |_| rig.on_disk("playlist:q").is_none());
+    rig.ctl.write_lists_now();
+    assert_eq!(rig.on_disk("playlist:r"), Some(ids(&["elm"])), "playlist made here after reading must stay");
+    assert_eq!(rig.on_disk("playlist:p"), Some(ids(&["alder", "birch"])), "listed playlist p must stay");
+
+    // Next offline start must not bring "q" back.
+    rig.ctl.set_offline_mode(true);
+    rig.restart();
+    rig.ctl.client().unwrap().set_offline(true);
+    rig.ctl.sync_offline();
+    rig.ctl.reload_playlists();
+    rig.until("listed p fills side bar offline", |ctl| {
+        ctl.playlists.borrow().iter().any(|p| p.id == "p")
+    });
+    rig.settle();
+    assert!(!rig.ctl.playlists.borrow().iter().any(|p| p.id == "q"), "retired q must not return offline");
 }
 
 /// OFFLINE-PLAYLISTS-DL guards: a non-downloaded playlist menu action does not keep a page, a
