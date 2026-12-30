@@ -5953,6 +5953,9 @@ mod tests {
     fn offer_shown(ctl: &Rc<Controller>) {
         let rig = C50Window::named(ctl, true, "Pocket");
         TEST_LINE_PEER.set(Some(rig.peer));
+        // (A song pressed waits for a look at the phone that it has answered, as the app has had by
+        // then: what the phone tells by itself is not one.)
+        rig.read(Want::Full, 2, 150);
         let ids = ["other".to_owned(), "here".to_owned()];
         let ask = rig.turn(200, |device, turn| device.play_from(&ids, 0, "Evening", None, Nonce::from_bytes([3; 16]), turn))
             .expect("the phone is the host").into_iter()
@@ -5960,6 +5963,7 @@ mod tests {
         rig.reply(ask, serde_json::json!({"refused": "cannot", "state": rig.state(4, true)}), 210);
         rig.paint(210);
         assert_eq!(ctl.ui.global::<ui::Linked>().get_offer().as_str(), OFFER);
+        assert!(ctl.link.music_ask.out.get(), "the server is asked as it appears");
     }
 
     /// WIN-OFFER-ASKS-FIRST: a PC that only follows plays nothing, and doesn't know yet that the
