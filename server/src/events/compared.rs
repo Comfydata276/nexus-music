@@ -138,8 +138,9 @@ impl Comparisons {
                 // (This also says that no copy was put back: the asker's session would be of
                 // another restore number.)
                 let (_, account) = ask(keeper)?;
-                for (number, then) in used {
-                    if Facts::of(keeper.data().connection(), number).map_err(unavailable)? != Some(then) {
+                for (number, _) in used {
+                    let now = Facts::of(keeper.data().connection(), number).map_err(unavailable)?;
+                    if !now.is_some_and(|now| rules::may_be_compared(now.standing)) {
                         return Ok(None);
                     }
                 }
