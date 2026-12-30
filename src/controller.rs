@@ -770,6 +770,9 @@ pub struct Controller {
     cache: RefCell<HashMap<String, (Instant, PageData)>>,
     /// Pages being fetched ahead of a click, so a hover doesn't fetch the same thing twice.
     prefetching: RefCell<HashSet<String>>,
+    /// How often the pages that hold something of Requests were wiped (`requests_changed`), for
+    /// the workers to look at: a page fetched since before a wipe is not left on disk (`store_fetched`).
+    wipes: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Liked songs and the playlists, kept up to date on screen (C59).
     own_lists: own_lists::OwnLists,
     likes: likes::LikeLedger,
@@ -1008,6 +1011,7 @@ impl Controller {
             nav: RefCell::default(),
             cache: RefCell::default(),
             prefetching: RefCell::default(),
+            wipes: std::sync::Arc::default(),
             own_lists: own_lists::OwnLists::default(),
             jam: Default::default(),
             guest: Default::default(),
@@ -2632,7 +2636,10 @@ impl Controller {
         if wipe {
             // (Not Home: nothing of Requests is kept with it. "Artists you might like" is put on it
             // as it is drawn. And its kept copy is what a start without the server has to show.)
-            for key in ["artist:", "search:", "outside-", "requests"] {
+            // Counted before they go: a page still being fetched is written before this, and goes
+            // with the others, or its worker sees the count and takes it away itself.
+            self.wipes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            for key in OF_REQUESTS {
                 self.invalidate(key);
             }
         } else if let Some(connection) = connection.filter(|_| asking) {
@@ -3899,9 +3906,9 @@ impl Controller {
         if !self.prefetching.borrow_mut().insert(key.clone()) {
             return;
         }
-        let turn = self.turn.get();
+        let (turn, wipes) = (self.turn.get(), self.wipes.clone());
         self.api_pool.spawn(move || {
-            let page = fetch_whole(&client, &route, &dir.join(file_name(&key)));
+            let page = fetch_whole(&client, &route, &dir, &wipes);
             post(move |ctl| {
                 ctl.prefetching.borrow_mut().remove(&key);
                 if ctl.turn.get() != turn {
@@ -4129,8 +4136,9 @@ impl Controller {
         let downloads = matches!(route, Route::Artist(_) | Route::ArtistSongs(_))
             .then(|| self.downloads.borrow().songs())
             .unwrap_or_default();
-        let turn = self.turn.get();
+        let (turn, wipes) = (self.turn.get(), self.wipes.clone());
         self.api_pool.spawn(move || {
+            let began = wipes.load(std::sync::atomic::Ordering::SeqCst);
             let mut page = match pages::load_with_downloads(&client, &route, &downloads) {
                 Ok(page) => page,
                 Err(e) => {
@@ -4267,7 +4275,7 @@ impl Controller {
             let unfinished = search && whole.beyond.as_ref().is_some_and(|found| !found.done);
             let keep = !search || (!unfinished && pages::search_current(&key, generation));
             if keep {
-                store_page(&file, &whole);
+                store_fetched(&file, &key, &whole, &wipes, began);
             }
             post(move |ctl| {
                 if ctl.client().is_none() || ctl.turn.get() != turn {
@@ -6499,12 +6507,29 @@ fn card_route(card: &ui::Card) -> Option<Route> {
     })
 }
 
-/// Loads a page with its extras and writes it to the disk cache.
-fn fetch_whole(client: &Client, route: &Route, file: &std::path::Path) -> ApiResult<PageData> {
+/// Loads a page with its extras and writes it to the disk cache, in `dir`.
+fn fetch_whole(client: &Client, route: &Route, dir: &std::path::Path, wipes: &std::sync::atomic::AtomicU64) -> ApiResult<PageData> {
+    let began = wipes.load(std::sync::atomic::Ordering::SeqCst);
     let page = pages::load(client, route)?;
     let whole = pages::enrich(client, route, &page, &mut |_| {}, &crate::requests::always_wanted()).unwrap_or(page);
-    store_page(file, &whole);
+    let key = route.cache_key();
+    store_fetched(&dir.join(file_name(&key)), &key, &whole, wipes, began);
     Ok(whole)
+}
+
+/// The pages that hold something of Requests, by what their cache keys begin with. A wipe
+/// (`Controller::requests_changed`) takes every copy of them.
+const OF_REQUESTS: [&str; 4] = ["artist:", "search:", "outside-", "requests"];
+
+/// Writes a page a worker has fetched. `began` is what `wipes` stood at when the fetch began: if a
+/// wipe has come since, a page it takes is not left behind it.
+fn store_fetched(file: &std::path::Path, key: &str, page: &PageData, wipes: &std::sync::atomic::AtomicU64, began: u64) {
+    store_page(file, page);
+    // Looked at after the writing: before it, a wipe that comes in between would be missed. (The
+    // copy of a fetch begun since the wipe may go with it. It is fetched again when next opened.)
+    if wipes.load(std::sync::atomic::Ordering::SeqCst) != began && OF_REQUESTS.iter().any(|of| key.starts_with(of)) {
+        let _ = std::fs::remove_file(file);
+    }
 }
 
 pub(crate) fn store_page(file: &std::path::Path, page: &PageData) {
