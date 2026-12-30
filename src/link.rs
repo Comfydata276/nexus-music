@@ -179,6 +179,7 @@ pub(crate) struct Link {
     account: Cell<Option<u64>>,
     mark: RefCell<Option<MarkAttempt>>,
     lookup: Cell<bool>,
+    music_ask: MusicAsk,
     applying_continue: Cell<bool>,
     /// What is being carried out is a `start`: this PC tapped in another device's list, with
     /// nobody playing.
@@ -298,6 +299,7 @@ impl Link {
             account: Cell::new(None),
             mark: RefCell::default(),
             lookup: Cell::new(false),
+            music_ask: MusicAsk::default(),
             applying_continue: Cell::new(false),
             starting: Cell::new(false),
             news: RefCell::default(),
@@ -779,6 +781,54 @@ impl Controller {
         self.link_host_step();
     }
 
+    /// Asks the music server whether it is there, for [`LOOK_UP_FOR`] at most, and notes what
+    /// comes of it as the app's other looks do. As "Play on this computer" is offered, as music is
+    /// taken here, and after a press refused because the server is away: the next one works once
+    /// it is back. (Not in Offline mode, nor with a sign-in not yet proven, whose proof takes longer.)
+    pub(crate) fn link_ask_music(self: &Rc<Self>) {
+        let Some(client) = self.client().filter(crate::subsonic::Client::proven) else { return };
+        if self.settings.borrow().offline || self.link.music_ask.out.replace(true) {
+            return;
+        }
+        self.api_pool.spawn(move || {
+            let answer = client.ping_within(LOOK_UP_FOR);
+            post(move |ctl| {
+                ctl.link.music_ask.out.set(false);
+                let asked = ctl.client().is_some_and(|current| current.is(&client));
+                if asked && !ctl.settings.borrow().offline {
+                    match answer {
+                        Ok(()) if ctl.unreachable.get() => {
+                            ctl.set_unreachable(false);
+                            ctl.came_online();
+                        }
+                        Ok(()) => {}
+                        Err(error) => {
+                            // (Noted once: a press while it is known to be away finds nothing new.)
+                            if !ctl.unreachable.get() {
+                                crate::diagnostics::music_connection_failed(&error);
+                            }
+                            ctl.lost_touch(&error);
+                        }
+                    }
+                }
+                let waits = ctl.link.music_ask.waits.take();
+                for then in waits {
+                    then(ctl);
+                }
+            });
+        });
+    }
+
+    /// `then`, once the music server has answered `link_ask_music`: at once when nothing is out,
+    /// and when it is already known to be away.
+    pub(crate) fn link_once_asked(self: &Rc<Self>, then: impl FnOnce(&Rc<Self>) + 'static) {
+        if self.link.music_ask.out.get() && !self.is_offline() {
+            self.link.music_ask.waits.borrow_mut().push(Box::new(then));
+        } else {
+            then(self);
+        }
+    }
+
     fn link_find(self: &Rc<Self>, id: AskId, ids: Vec<String>, purpose: Find) {
         if self.link.lookup.replace(true) {
             return self.link_apply(|device, turn| device.lookup_busy(id, turn));
@@ -792,8 +842,15 @@ impl Controller {
             TEST_LINE_PEER.set(on_line);
             let found = found_songs(index.as_ref(), client, &ids, !matches!(purpose, Find::Add), || authorized(id.peer, crate::nexus::link_now_ms()));
             post(move |ctl| {
-                ctl.link.lookup.set(false);
-                ctl.link_finish(id, purpose, Songs(found));
+                // Music taken here by a press here: it starts once the server has said whether it
+                // is there, unless its song is here.
+                let needs_it = matches!(purpose, Find::Pull)
+                    && ids.first().and_then(|id| found.get(id)).is_some_and(|song| !ctl.plays_offline(song));
+                let finish = move |ctl: &Rc<Controller>| {
+                    ctl.link.lookup.set(false);
+                    ctl.link_finish(id, purpose, Songs(found));
+                };
+                if needs_it { ctl.link_once_asked(finish) } else { finish(ctl) }
             });
         });
     }
@@ -1277,6 +1334,7 @@ impl Controller {
     /// Steer mode's "Play here": the music is taken to this PC.
     fn link_play_here(self: &Rc<Self>) {
         self.clear_host_press_notice();
+        self.link_ask_music();
         self.link_clock_pressed();
         self.link_turn(|device, turn| {
             let Some(nonce) = nonce() else { return vec![LiveEffect::Say(words::no_random(Here::Pc))] };
@@ -1613,6 +1671,7 @@ impl Controller {
             global.set_following_host(steering);
             global.set_awaiting_full(steering && summary.is_none() && view.as_ref().is_none_or(|view| view.stale));
             global.set_partial(summary.is_some());
+            self.link_offer_drawn();
             let waiting = device.borrow().play_here_pending();
             global.set_play_here_waiting(if waiting { "Waiting for the host’s queue.".into() } else { "".into() });
             global.set_transport_waiting("".into());
@@ -2535,6 +2594,7 @@ impl LivePlayer for Player<'_> {
             && adopt.songs.get(adopt.index).and_then(|id| self.songs.0.get(id)).is_some_and(|song| ctl.cant_play_offline(song))
         {
             ctl.not_while_offline();
+            ctl.link_ask_music();
             return Carried::Refused;
         }
         let last = self.to_come().saturating_sub(1);
@@ -2574,7 +2634,9 @@ impl LivePlayer for Player<'_> {
             (Command::Volume { to }, _) => ctl.set_volume_here(*to as f32),
             // As the press here: with no server a song that isn't here can't play. Said on this
             // PC, nothing moves, and the other device is told that it couldn't be done.
-            (Command::Jump { .. }, Ready::Entry(at)) => if !ctl.upcoming_refused_offline(*at) {
+            (Command::Jump { .. }, Ready::Entry(at)) => if ctl.upcoming_refused_offline(*at) {
+                ctl.link_ask_music();
+            } else {
                 ctl.jump_to_upcoming_here(*at);
             },
             (Command::Remove { .. }, Ready::Entry(at)) => ctl.remove_upcoming_here(*at),
@@ -6875,6 +6937,18 @@ mod tests {
     }
 }
 
+/// The music server asked whether it is there, for music offered or taken here
+/// (`Controller::link_ask_music`): a PC that only follows plays nothing, and doesn't notice by
+/// itself that the server has gone.
+#[derive(Default)]
+struct MusicAsk {
+    out: Cell<bool>,
+    /// What waits for the answer (`Controller::link_once_asked`).
+    waits: RefCell<Vec<Box<dyn FnOnce(&Rc<Controller>)>>>,
+    /// The press whose offer was on the screen when it was last asked for one.
+    offered: Cell<Option<Nonce>>,
+}
+
 /// One-host mode's side of the player (design D2, 4.1 to 4.8; slice W20): what the player
 /// did since the last turn, the stop that core ruled and the fence it leaves.
 #[derive(Default)]
@@ -7437,6 +7511,7 @@ impl Controller {
         // (The next press on "This computer" reads a kept notice: F16 M2. In one-host mode
         // every note is a press notice, so this takes any other away too.)
         self.clear_host_press_notice();
+        self.link_ask_music();
         match self.link_host_goes(Pressed::Transport) {
             Goes::Host => self.link_user_host_press(PLAY_HERE, |device, turn, nonce|
                 device.play_here_with_bounded_wait(nonce, turn)),
@@ -7562,6 +7637,18 @@ impl Controller {
         self.link_host_step();
     }
 
+    /// "Play on this computer" is on the screen: the music server is asked once for each press it
+    /// is offered for, so that its answer is here by the time it is taken.
+    fn link_offer_drawn(self: &Rc<Self>) {
+        if self.ui.global::<ui::Linked>().get_offer().is_empty() {
+            return;
+        }
+        let press = self.link.device.as_ref().and_then(|device| device.try_borrow().ok().and_then(|device| device.host_trouble_press()));
+        if press.is_some() && self.link.music_ask.offered.replace(press) != press {
+            self.link_ask_music();
+        }
+    }
+
     /// Nothing to play here for the offer.
     fn link_offer_empty(self: &Rc<Self>) {
         self.link_offer_ends(words::nothing_to_play_on("this computer"));
@@ -7586,35 +7673,43 @@ impl Controller {
             let (before, on) = play.songs.split_at(play.index.min(play.songs.len()));
             let found = found_songs(index.as_ref(), client, &[on, before].concat(), true, || true);
             post(move |ctl| {
-                // Only while that start is still the one here.
-                if ctl.link.host.offer_start.get() != Some(act) {
-                    return;
-                }
-                let songs: Vec<Song> = play.songs.iter().filter_map(|id| found.get(id).cloned()).collect();
-                // The song that was tapped, or none: never another of its list.
-                let Some(begin) = play.songs.get(play.index)
-                    .filter(|id| found.contains_key(*id))
-                    .map(|_| play.songs[..play.index].iter().filter(|id| found.contains_key(*id)).count())
-                else {
-                    ctl.link_offer_ends(words::outcome(Outcome::Refused(Why::Cannot), "This computer"));
-                    return ctl.link_host_step();
-                };
-                // As a song pressed here: with no server one that isn't here can't play. Nothing is
-                // touched, and the start is over.
-                if songs.get(begin).is_some_and(|song| ctl.cant_play_offline(song)) {
-                    ctl.link_offer_ends(crate::playback::NOT_WHILE_OFFLINE.into());
-                    return ctl.link_host_step();
-                }
-                // The songs queued by hand are counted in the list as it was sent: one that wasn't
-                // found must not hand its mark to the song after it.
-                let queued = play.songs.iter().skip(play.index + 1).take(play.queued)
-                    .filter(|id| found.contains_key(*id)).count();
-                ctl.link.host.here_once.set(true);
-                ctl.link_adopt(songs, begin, queued, play.position, &play.context, true, None);
-                ctl.link.host.here_once.set(false);
-                ctl.link_host_step();
+                // It starts once the server has said whether it is there, unless its song is here.
+                let needs_it = play.songs.get(play.index).and_then(|id| found.get(id)).is_some_and(|song| !ctl.plays_offline(song));
+                let start = move |ctl: &Rc<Controller>| ctl.link_offer_start(act, &play, &found);
+                if needs_it { ctl.link_once_asked(start) } else { start(ctl) }
             });
         });
+    }
+
+    fn link_offer_start(self: &Rc<Self>, act: Act, play: &OfferPlay, found: &HashMap<String, Song>) {
+        // Only while that start is still the one here.
+        if self.link.host.offer_start.get() != Some(act) {
+            return;
+        }
+        let songs: Vec<Song> = play.songs.iter().filter_map(|id| found.get(id).cloned()).collect();
+        // The song that was tapped, or none: never another of its list.
+        let Some(begin) = play.songs.get(play.index)
+            .filter(|id| found.contains_key(*id))
+            .map(|_| play.songs[..play.index].iter().filter(|id| found.contains_key(*id)).count())
+        else {
+            self.link_offer_ends(words::outcome(Outcome::Refused(Why::Cannot), "This computer"));
+            return self.link_host_step();
+        };
+        // As a song pressed here: with no server one that isn't here can't play. Nothing is
+        // touched, and the start is over.
+        if songs.get(begin).is_some_and(|song| self.cant_play_offline(song)) {
+            self.link_offer_ends(crate::playback::NOT_WHILE_OFFLINE.into());
+            self.link_ask_music();
+            return self.link_host_step();
+        }
+        // The songs queued by hand are counted in the list as it was sent: one that wasn't
+        // found must not hand its mark to the song after it.
+        let queued = play.songs.iter().skip(play.index + 1).take(play.queued)
+            .filter(|id| found.contains_key(*id)).count();
+        self.link.host.here_once.set(true);
+        self.link_adopt(songs, begin, queued, play.position, &play.context, true, None);
+        self.link.host.here_once.set(false);
+        self.link_host_step();
     }
 
     /// The queue was discarded on this window turn. Its start belongs to that queue,
