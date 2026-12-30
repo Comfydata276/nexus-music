@@ -13,7 +13,7 @@ use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
 use nexus_core::levelling::in_album_order;
 use nexus_core::nexus::quality::{self, Heard, Quality, words::{self, File}};
-use nexus_core::queue::{Lineup, compare_lists, follow_list};
+use nexus_core::queue::{Lineup, Step as QueueStep, StepOutcome, compare_lists, follow_list};
 use nexus_core::queue_keys::{Stands, row_of, stands};
 
 use crate::diagnostics::{self, FaultPlace, FaultShape, SoundOutput};
@@ -1122,6 +1122,89 @@ impl Controller {
         self.is_offline() && !self.plays_offline(song)
     }
 
+    /// Where the queue goes next under `kind`, passing over songs that cannot play while
+    /// offline (WIN-OFFLINE-QUEUE).
+    fn step_in_queue(&self, pb: &Playback, kind: QueueStep) -> StepOutcome {
+        nexus_core::queue::step(pb.order.len(), pb.cursor, pb.repeat, self.is_offline(), kind, |at| {
+            pb.order
+                .get(at)
+                .and_then(|&index| pb.queue.get(index))
+                .is_some_and(|song| self.plays_offline(song))
+        })
+    }
+
+    /// No remaining song in the direction of travel can play without the server:
+    /// in Offline mode, pause with the offline sentence; when the server is only out of reach
+    /// and playback was running, park on `target` waiting for the server to come back.
+    fn blocked_offline(self: &Rc<Self>, target: usize, stop_current: bool) {
+        let manual = self.settings.borrow().offline;
+        if manual {
+            let was_playing = {
+                let mut pb = self.playback.borrow_mut();
+                let was_playing = std::mem::replace(&mut pb.playing, false);
+                pb.waiting_for_server = false;
+                if stop_current {
+                    pb.current_token = 0;
+                    pb.next_token = 0;
+                    pb.position = 0.0;
+                    pb.resume_at = 0.0;
+                }
+                was_playing
+            };
+            if was_playing && !stop_current {
+                journal::pause(true);
+            }
+            self.retry_timer.stop();
+            self.engine.set_playing(false);
+            if stop_current {
+                self.engine.stop();
+            }
+            let player = self.ui.global::<ui::Player>();
+            player.set_buffering(false);
+            player.set_reconnecting(false);
+            if stop_current {
+                self.track_changed();
+            } else {
+                self.sync_transport();
+                self.save_queue();
+            }
+            self.not_while_offline();
+            return;
+        }
+        let playing = self.playback.borrow().playing;
+        if !playing {
+            self.not_while_offline();
+            return;
+        }
+        {
+            let mut pb = self.playback.borrow_mut();
+            if target == pb.cursor {
+                pb.same_entry_again();
+            }
+            pb.cursor = target;
+            let token = pb.new_token();
+            pb.current_token = token;
+            pb.turned();
+            pb.link_sound.start(token);
+            pb.next_token = 0;
+            pb.position = 0.0;
+            pb.resume_at = 0.0;
+            pb.listened = 0.0;
+            pb.last_tick = 0.0;
+            pb.scrobbled = false;
+            pb.reconnects = 0;
+            pb.waiting_for_server = true;
+        }
+        self.retry_timer.stop();
+        self.engine.set_playing(false);
+        self.engine.stop();
+        let player = self.ui.global::<ui::Player>();
+        player.set_buffering(false);
+        player.set_reconnecting(false);
+        self.track_changed();
+        self.toast(self.unreached("Lost the connection to the server. The music will carry on when it's back."));
+    }
+
     /// Has the next few songs fetched ahead of time, so the music carries on if the
     /// connection drops, and makes room among the kept songs when they outgrow their limit.
     /// Called every few seconds while something is playing.
@@ -1178,9 +1261,17 @@ impl Controller {
     /// Tells the engine which track to run into next, so the handover is gapless.
     pub(crate) fn arm_next(self: &Rc<Self>) {
         let Some(client) = self.client() else { return };
+        let StepOutcome::Play(cursor) = ({
+            let pb = self.playback.borrow();
+            self.step_in_queue(&pb, QueueStep::Auto)
+        }) else {
+            return;
+        };
         let request = {
             let mut pb = self.playback.borrow_mut();
-            let Some(cursor) = pb.following().filter(|&cursor| !pb.follows_left(cursor)) else { return };
+            if pb.follows_left(cursor) {
+                return;
+            }
             let Some(song) = pb.order.get(cursor).and_then(|&i| pb.queue.get(i)).cloned() else {
                 return;
             };
@@ -1344,24 +1435,44 @@ impl Controller {
             return;
         }
         let _way = self.way_in(Who::Here, What::Playing);
-        {
-            let mut pb = self.playback.borrow_mut();
+        let step = {
+            let pb = self.playback.borrow();
             if pb.order.is_empty() {
                 return;
             }
-            journal::stop(Stopped::Next);
-            journal::beginning(self.journal_choice());
-            if pb.cursor + 1 < pb.order.len() {
-                pb.cursor += 1;
-            } else {
-                // Past the end: wrap to the top, and only keep playing if repeat is on.
-                pb.cursor = 0;
-                if pb.repeat == 0 {
+            self.step_in_queue(&pb, QueueStep::Next)
+        };
+        match step {
+            StepOutcome::Play(cursor) => {
+                {
+                    let mut pb = self.playback.borrow_mut();
+                    journal::stop(Stopped::Next);
+                    journal::beginning(self.journal_choice());
+                    if cursor == pb.cursor {
+                        pb.same_entry_again();
+                    }
+                    pb.cursor = cursor;
+                }
+                self.start_current(0.0);
+            }
+            StepOutcome::WrapPaused(cursor) => {
+                {
+                    let mut pb = self.playback.borrow_mut();
+                    journal::stop(Stopped::Next);
+                    journal::beginning(self.journal_choice());
+                    pb.cursor = cursor;
                     pb.playing = false;
                 }
+                self.start_current(0.0);
             }
+            StepOutcome::Blocked(target) => {
+                if self.playback.borrow().playing && !self.settings.borrow().offline {
+                    journal::stop(Stopped::Next);
+                }
+                self.blocked_offline(target, false);
+            }
+            StepOutcome::End => {}
         }
-        self.start_current(0.0);
     }
 
     pub fn previous_track(self: &Rc<Self>) {
@@ -1385,13 +1496,28 @@ impl Controller {
             }
         }
         let _way = self.way_in(Who::Here, What::Playing);
-        {
-            let mut pb = self.playback.borrow_mut();
-            journal::stop(Stopped::Previous);
-            journal::beginning(self.journal_choice());
-            pb.cursor = pb.cursor.saturating_sub(1);
+        let step = {
+            let pb = self.playback.borrow();
+            self.step_in_queue(&pb, QueueStep::Previous)
+        };
+        match step {
+            StepOutcome::Play(cursor) => {
+                {
+                    let mut pb = self.playback.borrow_mut();
+                    journal::stop(Stopped::Previous);
+                    journal::beginning(self.journal_choice());
+                    pb.cursor = cursor;
+                }
+                self.start_current(0.0);
+            }
+            StepOutcome::Blocked(target) => {
+                if self.playback.borrow().playing && !self.settings.borrow().offline {
+                    journal::stop(Stopped::Previous);
+                }
+                self.blocked_offline(target, false);
+            }
+            StepOutcome::WrapPaused(_) | StepOutcome::End => {}
         }
-        self.start_current(0.0);
     }
 
     pub fn seek(self: &Rc<Self>, seconds: f64) {
@@ -1937,7 +2063,15 @@ impl Controller {
                 if now { self.sound_changed(); }
             }
             Event::Finished => {
-                let next = {
+                if self.playback.borrow().current_token == 0 {
+                    return;
+                }
+                let step = {
+                    let pb = self.playback.borrow();
+                    self.step_in_queue(&pb, QueueStep::Auto)
+                };
+                let autoplay = !self.is_offline() && self.settings.borrow().autoplay;
+                let outcome = {
                     let mut pb = self.playback.borrow_mut();
                     if pb.current_token == 0 {
                         return;
@@ -1948,30 +2082,48 @@ impl Controller {
                     self.came_in(Who::Nobody, What::Playing);
                     // The sleep timer asked to stop here: line up what's next, paused.
                     if self.sleep_after_song.replace(false) {
-                        pb.cursor = pb.following().unwrap_or(pb.cursor);
                         pb.playing = false;
-                        drop(pb);
-                        self.sync_sleep();
-                        self.toast("Sleep timer: paused");
-                        return self.start_current(0.0);
+                        match step {
+                            StepOutcome::Play(cursor) => {
+                                pb.cursor = cursor;
+                                drop(pb);
+                                self.sync_sleep();
+                                self.toast("Sleep timer: paused");
+                                return self.start_current(0.0);
+                            }
+                            StepOutcome::End | StepOutcome::Blocked(_) | StepOutcome::WrapPaused(_) => {
+                                pb.current_token = 0;
+                                pb.next_token = 0;
+                                pb.position = 0.0;
+                                pb.resume_at = 0.0;
+                                drop(pb);
+                                self.sync_sleep();
+                                self.toast("Sleep timer: paused");
+                                self.engine.set_playing(false);
+                                self.engine.stop();
+                                self.track_changed();
+                                return;
+                            }
+                        }
                     }
-                    match pb.following() {
-                        Some(cursor) => {
+                    match step {
+                        StepOutcome::Play(cursor) => {
                             if cursor == pb.cursor {
                                 pb.same_entry_again();
                             }
                             pb.cursor = cursor;
                             journal::beginning(pb.journal_next());
-                            true
+                            Some(Ok(()))
                         }
-                        None if self.settings.borrow().autoplay => {
+                        StepOutcome::Blocked(target) => Some(Err(target)),
+                        StepOutcome::End | StepOutcome::WrapPaused(_) if autoplay => {
                             // Similar songs are on their way (or about to be asked for);
                             // carry on with them when they land.
                             pb.autoplay_resume = true;
                             drop(pb);
                             return self.load_autoplay();
                         }
-                        None => {
+                        StepOutcome::End | StepOutcome::WrapPaused(_) => {
                             // End of the queue: park on the first track, ready to go again.
                             pb.cursor = 0;
                             pb.turned();
@@ -1979,16 +2131,18 @@ impl Controller {
                             pb.current_token = 0;
                             pb.position = 0.0;
                             pb.resume_at = 0.0;
-                            false
+                            None
                         }
                     }
                 };
-                if next {
-                    self.start_current(0.0);
-                } else {
-                    self.engine.set_playing(false);
-                    self.engine.stop();
-                    self.track_changed();
+                match outcome {
+                    Some(Ok(())) => self.start_current(0.0),
+                    Some(Err(target)) => self.blocked_offline(target, true),
+                    None => {
+                        self.engine.set_playing(false);
+                        self.engine.stop();
+                        self.track_changed();
+                    }
                 }
             }
             Event::Output { status, exclusive, kind } => {
@@ -2224,11 +2378,15 @@ impl Controller {
         journal::stop(Stopped::Error { fault: journal::Fault { place: journal::FaultPlace::Playback, shape } });
         let _way = self.way_in(Who::Nobody, What::Playing);
         self.ui.global::<ui::Player>().set_reconnecting(false);
+        let step = {
+            let pb = self.playback.borrow();
+            self.step_in_queue(&pb, QueueStep::Auto)
+        };
         let (give_up, carry_on, in_a_row) = {
             let mut pb = self.playback.borrow_mut();
             if gone { pb.gone += 1 } else { pb.failures += 1 }
             pb.reconnects = 0;
-            let last = pb.following().is_none();
+            let last = !matches!(step, StepOutcome::Play(_));
             // (The last song: as at the end of any queue, more like it follows with Autoplay on. And
             // whatever that says, a song whose radio was asked for waits for it if it's on its way.)
             let radio = pb.autoplay_loading && pb.current().is_some_and(|song| song.id == pb.autoplay_seed);
@@ -2298,6 +2456,11 @@ impl Controller {
         self.guest_tick();
         self.sampling_tick();
         let Some((token, seconds)) = position else { return };
+        let offline = self.is_offline();
+        let auto = {
+            let pb = self.playback.borrow();
+            self.step_in_queue(&pb, QueueStep::Auto)
+        };
         let lookahead;
         let (arm, submit, checkpoint) = {
             let mut pb = self.playback.borrow_mut();
@@ -2329,11 +2492,12 @@ impl Controller {
             let arm = pb.next_token == 0
                 && near_end
                 && seamless
-                && pb.following().is_some()
+                && matches!(auto, StepOutcome::Play(_))
                 && !self.sleep_after_song.get();
             lookahead = near_end
                 && autoplay
-                && pb.following().is_none()
+                && !offline
+                && matches!(auto, StepOutcome::End)
                 && pb.autoplay_asked != pb.current_token;
             if lookahead {
                 pb.autoplay_asked = pb.current_token;
@@ -2811,6 +2975,22 @@ impl Controller {
     pub fn sync_queue(self: &Rc<Self>) {
         if self.link_steering() {
             return;
+        }
+        if self.is_offline() {
+            let disarm = {
+                let pb = self.playback.borrow();
+                pb.next_token != 0
+                    && self.engine.decoding_token() != pb.next_token
+                    && pb
+                        .order
+                        .get(pb.next_cursor)
+                        .and_then(|&index| pb.queue.get(index))
+                        .is_some_and(|song| !self.plays_offline(song))
+            };
+            if disarm {
+                self.playback.borrow_mut().next_token = 0;
+                self.engine.set_next(None);
+            }
         }
         self.stamp_queue();
         let pb = self.playback.borrow();
