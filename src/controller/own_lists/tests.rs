@@ -60,6 +60,8 @@ struct Library {
     album: Vec<String>,
     /// Popular songs returned by `/rest/getTopSongs`.
     top_songs: Vec<String>,
+    /// Similar songs returned by `/rest/getSimilarSongs`.
+    similar: Vec<String>,
     /// The picture `/rest/getSong` names for a song, by its id (none: it names no picture).
     covers: HashMap<String, String>,
     name: String,
@@ -145,7 +147,7 @@ impl Library {
                 }
                 Reply::Ok(format!(r#""song":{song}"#))
             }
-            "/rest/getSimilarSongs" => Reply::Ok(r#""similarSongs":{"song":[]}"#.into()),
+            "/rest/getSimilarSongs" => Reply::Ok(format!(r#""similarSongs":{{"song":[{}]}}"#, entries(&self.similar, false))),
             "/rest/ping" => Reply::Ok(String::new()),
             _ => return None,
         })
@@ -5582,6 +5584,133 @@ fn offline_playlists_add_in_flight_edit_is_not_overwritten_by_collection_sync() 
     });
     rig.ctl.write_lists_now();
     assert_eq!(rig.on_disk("playlist:p"), Some(ids(&["alder", "birch", "cedar", "elm"])));
+
+    rig.release_all("/rest/stream", Release::Close);
+    rig.stop("/rest/stream");
+}
+
+/// WIN-FIX-9 (W01): a playlist first kept while empty, with songs added later, must load its
+/// Recommended section on the next ordinary open without Ctrl+R, and must not re-ask the server
+/// for offers on subsequent opens once present.
+#[test]
+fn fix9_playlist_kept_while_empty_shows_recommended_once_songs_are_added() {
+    let rig = Rig::new(&[], &[]);
+    rig.lib().similar = ids(&["fern", "gorse"]);
+    let ctl = &rig.ctl;
+
+    // 1. Open while empty -> kept with 0 songs and 0 offers.
+    rig.open(Route::Playlist("p".into()));
+    rig.until("empty playlist kept", |_| rig.kept(PLAYLIST) == Some(Vec::new()));
+    assert_eq!(ctl.ui.global::<ui::View>().get_offers().row_count(), 0);
+    assert_eq!(rig.asked("/rest/getSimilarSongs"), 0);
+
+    // 2. Navigate away and add songs to the playlist.
+    rig.open(Route::Settings);
+    ctl.add_to_playlist("p".into(), vec![song("alder"), song("birch")]);
+    rig.until("songs added on server", |_| rig.lib().playlist == ids(&["alder", "birch"]));
+    rig.settle();
+
+    // 3. Ordinary open (no Ctrl+R): Recommended must appear.
+    rig.open(Route::Playlist("p".into()));
+    rig.until("Recommended appears without Ctrl+R", |ctl| {
+        ctl.ui.global::<ui::View>().get_offers().row_count() == 2
+    });
+    assert_eq!(ctl.ui.global::<ui::View>().get_offers_heading().as_str(), "Recommended");
+
+    // 4. Subsequent ordinary open after FRESH_MS asks getPlaylist once, not getSimilarSongs again.
+    let similar_after = rig.asked("/rest/getSimilarSongs");
+    let gets_after = rig.asked("/rest/getPlaylist");
+    rig.open(Route::Settings);
+    rig.later(6_000);
+    rig.open(Route::Playlist("p".into()));
+    rig.until("second open refreshed list", |_| rig.asked("/rest/getPlaylist") == gets_after + 1);
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getSimilarSongs"), similar_after, "offers already present must not be re-asked on every open");
+    assert_eq!(ctl.ui.global::<ui::View>().get_offers().row_count(), 2);
+}
+
+/// WIN-FIX-9: if the first offers request fails on a server error, the playlist still shows its
+/// songs cleanly and the next ordinary open tries again without Ctrl+R; once offers arrive,
+/// later opens do not re-ask for offers.
+#[test]
+fn fix9_failed_first_offers_try_retries_on_later_ordinary_open() {
+    let rig = Rig::new(&[], &["alder", "birch"]);
+    {
+        let mut lib = rig.lib();
+        lib.similar = ids(&["fern", "gorse"]);
+        lib.refuse.insert("/rest/getSimilarSongs".into(), 0);
+    }
+    let ctl = &rig.ctl;
+
+    // 1. First open: songs load, offers request fails -> 0 offers, songs stay shown cleanly.
+    rig.open_read(Route::Playlist("p".into()), &["alder", "birch"]);
+    assert!(rig.asked("/rest/getSimilarSongs") > 0, "first open tried offers");
+    assert_eq!(ctl.ui.global::<ui::View>().get_offers().row_count(), 0);
+
+    // 2. Server recovers; next ordinary open (no Ctrl+R) retries offers and shows Recommended.
+    rig.lib().refuse.remove("/rest/getSimilarSongs");
+    rig.open(Route::Settings);
+    rig.open(Route::Playlist("p".into()));
+    rig.until("Recommended appears on ordinary reopen after earlier failure", |ctl| {
+        ctl.ui.global::<ui::View>().get_offers().row_count() == 2
+    });
+    assert_eq!(ctl.ui.global::<ui::View>().get_offers_heading().as_str(), "Recommended");
+
+    // 3. Guard: later open does not ask getSimilarSongs again.
+    let similar_after = rig.asked("/rest/getSimilarSongs");
+    let gets_after = rig.asked("/rest/getPlaylist");
+    rig.open(Route::Settings);
+    rig.later(6_000);
+    rig.open(Route::Playlist("p".into()));
+    rig.until("later open refreshed list", |_| rig.asked("/rest/getPlaylist") == gets_after + 1);
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getSimilarSongs"), similar_after, "offers must not be re-asked once present");
+}
+
+/// WIN-FIX-9 (O10 FIX-10 trap): a playlist whose kept page was saved by the download path
+/// (has songs, no offers) must load Recommended on its first ordinary open online without Ctrl+R,
+/// ask for offers only once (not at every open), and ask nothing in Offline mode.
+#[test]
+fn fix9_downloaded_kept_playlist_without_offers_loads_recommended_once_on_first_open() {
+    let rig = Rig::new(&[], &["alder", "birch"]);
+    rig.lib().similar = ids(&["fern", "gorse"]);
+    rig.hold("/rest/stream", usize::MAX);
+    let ctl = &rig.ctl;
+
+    // 1. Keep playlist page via download path without ever opening it.
+    ctl.keep_downloaded("p", true);
+    ctl.sync_collections();
+    rig.until("download path kept playlist page", |_| rig.kept(PLAYLIST) == Some(ids(&["alder", "birch"])));
+    assert_eq!(rig.asked("/rest/getSimilarSongs"), 0, "download path does not fetch offers");
+
+    // 2. First ordinary open online (no Ctrl+R): Recommended appears.
+    rig.open(Route::Playlist("p".into()));
+    rig.until("Recommended appears on first open of downloaded playlist", |ctl| {
+        ctl.ui.global::<ui::View>().get_offers().row_count() == 2
+    });
+    assert_eq!(ctl.ui.global::<ui::View>().get_offers_heading().as_str(), "Recommended");
+
+    // 3. Guard: second open does not re-ask for offers.
+    let similar_after = rig.asked("/rest/getSimilarSongs");
+    let gets_after = rig.asked("/rest/getPlaylist");
+    rig.open(Route::Settings);
+    rig.later(6_000);
+    rig.open(Route::Playlist("p".into()));
+    rig.until("second open refreshed list", |_| rig.asked("/rest/getPlaylist") == gets_after + 1);
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getSimilarSongs"), similar_after, "offers asked once, not at every open");
+
+    // 4. Guard: Offline mode opens the kept page at once and asks nothing.
+    rig.open(Route::Settings);
+    ctl.set_offline_mode(true);
+    let gets_offline = rig.asked("/rest/getPlaylist");
+    let sims_offline = rig.asked("/rest/getSimilarSongs");
+    rig.open(Route::Playlist("p".into()));
+    rig.settle();
+    assert_eq!(rig.shown(), ids(&["alder", "birch"]));
+    assert_eq!(ctl.ui.global::<ui::View>().get_offers().row_count(), 2);
+    assert_eq!(rig.asked("/rest/getPlaylist"), gets_offline, "offline open asks no getPlaylist");
+    assert_eq!(rig.asked("/rest/getSimilarSongs"), sims_offline, "offline open asks no getSimilarSongs");
 
     rig.release_all("/rest/stream", Release::Close);
     rig.stop("/rest/stream");
