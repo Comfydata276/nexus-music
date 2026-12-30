@@ -340,10 +340,10 @@ impl Controller {
         chip(self.settings.borrow().offline, self.retrying.get(), MUSIC_REFUSED.load(std::sync::atomic::Ordering::SeqCst))
     }
 
-    /// C89: the page on screen couldn't be read: said, and kept for when the chip says otherwise.
-    pub(crate) fn page_failed(self: &Rc<Self>, error: &ApiError) {
-        // A slow page alone says nothing about playback. Confirm quietly, at most once
-        // per 15 s across pages. A healthy ping must not reload the failed page.
+    /// A gateway error (502/503/504) means the proxy answered while the music server behind it may
+    /// have stopped. Confirm quietly with a ping, at most once per 15 s; a healthy ping changes
+    /// nothing and reloads no page (WIN-SERVER-502).
+    pub(crate) fn confirm_gateway_error(self: &Rc<Self>, error: &ApiError) {
         if matches!(error, ApiError::Gateway(_)) && !self.is_offline() && Arc::strong_count(&self.server_checks.borrow()) == 1 {
             let now = self.list_now_ms();
             if now >= self.gateway_check_after_ms.get() {
@@ -351,6 +351,11 @@ impl Controller {
                 self.check_server();
             }
         }
+    }
+
+    /// C89: the page on screen couldn't be read: said, and kept for when the chip says otherwise.
+    pub(crate) fn page_failed(self: &Rc<Self>, error: &ApiError) {
+        self.confirm_gateway_error(error);
         let (said, answered) = (error.to_string(), matches!(error, ApiError::Server { .. }) || error.not_accepted());
         self.page_away.replace(if answered { "Can't reach your server." } else { &said }.into());
         self.ui.global::<ui::View>().set_error(said.into());

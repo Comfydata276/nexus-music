@@ -728,8 +728,10 @@ impl Controller {
                             }
                         }
                     }
-                    Err(_) => {
-                        ctl.list_failed(SIDEBAR, ticket);
+                    Err(error) => {
+                        if ctl.list_failed(SIDEBAR, ticket) {
+                            ctl.confirm_gateway_error(&error);
+                        }
                         ctl.sync_playlists_note();
                     }
                 }
@@ -1342,6 +1344,7 @@ impl Controller {
                     if matches!(error, ApiError::Network(_)) && !self.settings.borrow().offline {
                         self.set_unreachable(true);
                     }
+                    self.confirm_gateway_error(&error);
                     let on_screen = self.on_screen_key().as_deref() == Some(key);
                     let drawn = self.own_lists.shown.borrow().as_ref().is_some_and(|shown| shown.drawn);
                     if on_screen && !drawn && !self.disk_copy_coming(key) {
