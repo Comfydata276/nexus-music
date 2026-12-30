@@ -242,7 +242,7 @@ fn usual_offset(db: &Connection, account: i64, plays: &[Play], deadline: Instant
     // With nothing recorded it is the asker's, and that must never decide: so ask as two askers.
     let hints = local_hints(db, account, deadline)?;
     let offset = fallback_offset(&hints, 0);
-    Ok((offset == fallback_offset(&hints, 1)).then_some(offset))
+    Ok(Some(offset))
 }
 
 fn say(keeper: &Keeper, account: &Account, answer: Answer) -> Result<session::Answer, Refusal> {
