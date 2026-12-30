@@ -5646,6 +5646,105 @@ mod tests {
         }
     }
 
+    /// What the phone sends for a song of these tapped there, or its own music moved here.
+    fn sent_songs(songs: &[&str], index: usize) -> Option<serde_json::Value> {
+        Some(serde_json::json!({"songs": songs, "index": index, "queued": 0, "position": 0, "context": "Evening"}))
+    }
+
+    /// WIN-LINK-TAP-OFFLINE: with the music server away, a song tapped on the phone for this PC
+    /// isn't on this PC. As with the same press here nothing is touched: the queue, the song it is
+    /// on, its place, playing or paused; this PC says so, the phone hears "cannot", and nothing
+    /// begins once the server is back. On 50ef9b05 the queue was replaced and the music stopped.
+    #[test]
+    fn a_song_tapped_on_the_phone_that_is_not_here_offline_touches_nothing() {
+        let events = crate::controller::test_loop::take();
+        let missing = Missing::new(&["here", "away", "later", "other"], &[]);
+        for playing in [true, false] {
+            for (songs, index) in [(&["other", "here"][..], 0), (&["here", "other", "away"][..], 1)] {
+                with_lookup_window(&events, &missing, |ctl, settled| {
+                    on_a_downloaded_song(ctl, false);
+                    {
+                        // (As if it sounded: the engine, with no such file, would say it doesn't.)
+                        let mut pb = ctl.playback.borrow_mut();
+                        (pb.playing, pb.current_token) = (playing, 77);
+                    }
+                    ctl.unreachable.set(true);
+                    let stands = || {
+                        let on = {
+                            let pb = ctl.playback.borrow();
+                            (pb.current_token, pb.turn, pb.position, pb.playing)
+                        };
+                        (queue_ids(ctl), ctl.queue_number.get(), on)
+                    };
+                    let before = stands();
+                    let toast = ctl.ui.global::<ui::Toast>();
+                    toast.set_text("".into());
+                    let answer = done_from_the_phone(ctl, "play_this", sent_songs(songs, index), settled);
+                    let how = format!("{songs:?} at {index}, playing: {playing}: {answer}");
+                    assert_eq!(answer["refused"], "cannot", "{how}");
+                    assert_eq!(stands(), before, "{how}");
+                    assert_eq!(toast.get_text(), "That isn't downloaded, so it can't play while you're offline", "{how}");
+                    ctl.unreachable.set(false);
+                    ctl.resume_waiting();
+                    assert_eq!(stands(), before, "nothing begins by itself: {how}");
+                });
+            }
+        }
+    }
+
+    /// WIN-LINK-TAP-OFFLINE: the song tapped is here, and others of its list are not. The queue is
+    /// the one that the same press here makes, those that are not here left out; with the server
+    /// there it is the whole list. On 50ef9b05 those that are not here were in it.
+    #[test]
+    fn a_song_tapped_on_the_phone_offline_makes_the_queue_the_same_press_here_makes() {
+        let events = crate::controller::test_loop::take();
+        let missing = Missing::new(&["here", "away", "later", "other"], &[]);
+        let ready = |ctl: &Rc<Controller>, away: bool| {
+            on_a_downloaded_song(ctl, false);
+            let later = Song { id: "later".into(), title: "Copy later".into(), ..Default::default() };
+            ctl.downloads.borrow_mut().add(crate::downloads::Entry { song: later, file: "later.flac".into(), bytes: 5, at: 1 });
+            ctl.unreachable.set(away);
+        };
+        for (songs, index, queue, cursor) in [
+            (["here", "away", "later"], 0, ["here", "later"], 0),
+            (["away", "here", "later"], 1, ["here", "later"], 0),
+            (["later", "other", "here"], 2, ["later", "here"], 1),
+        ] {
+            let wanted = |ids: &[&str], at: usize| (ids.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>(), at);
+            with_lookup_window(&events, &missing, |ctl, _| {
+                ready(ctl, true);
+                let list = songs.map(|id| Song { id: id.into(), title: format!("Copy {id}"), ..Default::default() });
+                ctl.play_songs(list.to_vec(), index, "Evening", nexus_core::nexus::jam::joined::aims::Asked::Song);
+                assert_eq!(queue_ids(ctl), wanted(&queue, cursor), "pressed here: {songs:?} at {index}");
+            });
+            for away in [true, false] {
+                with_lookup_window(&events, &missing, |ctl, settled| {
+                    ready(ctl, away);
+                    let answer = done_from_the_phone(ctl, "play_this", sent_songs(&songs, index), settled);
+                    assert_eq!(answer["done"], true, "{songs:?} at {index}, server away: {away}: {answer}");
+                    let made = if away { wanted(&queue, cursor) } else { wanted(&songs, index) };
+                    assert_eq!(queue_ids(ctl), made, "{songs:?} at {index}, server away: {away}");
+                    assert!(ctl.playback.borrow().playing);
+                });
+            }
+        }
+    }
+
+    /// The phone's music moved here is no tap, and is taken as before: core gives it its twenty
+    /// seconds to sound, and the phone plays on where it doesn't. (It held on 50ef9b05.)
+    #[test]
+    fn music_moved_here_offline_is_taken_as_before() {
+        let events = crate::controller::test_loop::take();
+        let missing = Missing::new(&["here", "away", "later", "other"], &[]);
+        with_lookup_window(&events, &missing, |ctl, settled| {
+            on_a_downloaded_song(ctl, false);
+            ctl.unreachable.set(true);
+            let answer = done_from_the_phone(ctl, "adopt", sent_songs(&["other", "here", "away"], 0), settled);
+            assert_eq!(answer["done"], true, "{answer}");
+            assert_eq!(queue_ids(ctl), (vec!["other".into(), "here".into(), "away".into()], 0));
+        });
+    }
+
     /// C58c: a seek standing on the bar's clock, as the slider leaves one: asked for 177 s,
     /// drawn at 12 s.
     fn c58c_seek_asked(ctl: &Rc<Controller>) {
