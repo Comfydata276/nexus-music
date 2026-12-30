@@ -5889,6 +5889,8 @@ mod tests {
         Shut,
         /// It takes the connection, and says nothing.
         Silent,
+        /// It is there, and takes longer than a press waits.
+        Slow,
     }
 
     fn music_server(ctl: &Rc<Controller>, is: MusicServer) {
@@ -5896,9 +5898,13 @@ mod tests {
         use std::time::Duration;
         let server = fake::server(move |target, _, stream| match is {
             MusicServer::There if target.starts_with("/rest/ping?") => fake::ok(stream, ""),
-            MusicServer::There => {}
+            MusicServer::Slow if target.starts_with("/rest/ping?") => {
+                std::thread::sleep(Duration::from_millis(4500));
+                fake::ok(stream, "");
+            }
+            MusicServer::There | MusicServer::Slow => {}
             MusicServer::Shut => std::thread::sleep(Duration::from_millis(500)),
-            MusicServer::Silent => std::thread::sleep(Duration::from_secs(9)),
+            MusicServer::Silent => std::thread::sleep(Duration::from_secs(6)),
         });
         ctl.set_test_client(crate::subsonic::Client::new(&server, "fixture", "fixture"));
     }
@@ -5926,13 +5932,19 @@ mod tests {
 
     /// WIN-OFFER-ASKS-FIRST: a PC that only follows plays nothing, and doesn't know yet that the
     /// music server is away. "Play on this computer" for a song that isn't here finds that out
-    /// before anything is touched: this PC says so, what it holds stays, and nothing starts later.
+    /// before anything is touched: what this PC holds stays, it says so, and nothing starts later.
     /// On 2fd9a605 the queue was replaced.
+    ///
+    /// A server that hasn't answered within the press's own limit is not away for that (M1): only
+    /// what waited is refused, and the ordinary look, with the app's own limits, says how it is.
+    /// On 57da5d60 the whole app went to "Can't reach server" for one that was only slow.
     #[test]
     fn the_offer_on_a_pc_that_does_not_know_the_server_is_away_touches_nothing() {
+        const AWAY: &str = "That isn't downloaded, so it can't play while you're offline";
+        const NO_ANSWER: &str = "This computer couldn't do that.";
         let events = crate::controller::test_loop::take();
         let missing = Missing::new(&["other", "here"], &[]);
-        for is in [MusicServer::Shut, MusicServer::Silent] {
+        for (is, words, away) in [(MusicServer::Shut, AWAY, true), (MusicServer::Silent, NO_ANSWER, false), (MusicServer::Slow, NO_ANSWER, false)] {
             with_lookup_window(&events, &missing, |ctl, settled| {
                 music_server(ctl, is);
                 on_the_song_before(ctl, false);
@@ -5942,13 +5954,46 @@ mod tests {
                 let pressed = std::time::Instant::now();
                 let said = sent(ctl, OFFER, &["other", "here"], 0, settled);
                 assert_eq!(stands(ctl), before, "{is:?}");
-                assert_eq!(said, "That isn't downloaded, so it can't play while you're offline", "{is:?}");
+                assert_eq!((said.as_str(), ctl.is_offline()), (words, away), "{is:?}");
                 assert_eq!(ctl.link.host.offer_start.get(), None, "{is:?}: the start is over");
-                assert!(pressed.elapsed() < std::time::Duration::from_secs(8), "{is:?}: it waits no longer than its limit");
+                assert!(pressed.elapsed() < std::time::Duration::from_secs(5), "{is:?}: it waits no longer than its limit");
+                if matches!(is, MusicServer::Slow) {
+                    ordinary_look_answered(ctl, &events);
+                    assert!(!ctl.is_offline(), "it was only slow");
+                }
                 ctl.resume_waiting();
                 assert_eq!(stands(ctl), before, "nothing begins by itself: {is:?}");
             });
         }
+    }
+
+    /// The ordinary look that follows a question with no answer has gone, and come back.
+    fn ordinary_look_answered(ctl: &Rc<Controller>, events: &crate::controller::test_loop::Loop) {
+        let out = || Arc::strong_count(&ctl.server_checks.borrow()) > 1;
+        assert!(out(), "an ordinary look follows");
+        while out() {
+            events.jobs.recv_timeout(std::time::Duration::from_secs(8)).expect("the look's answer")();
+        }
+    }
+
+    /// M1: the offer only appears, and nothing is pressed while the question runs out: the app is
+    /// not away for it. Taken after that, it is asked again, and nothing is touched.
+    #[test]
+    fn an_offer_that_only_appears_puts_nothing_away_and_is_asked_again_when_taken() {
+        let events = crate::controller::test_loop::take();
+        let missing = Missing::new(&["other", "here"], &[]);
+        with_lookup_window(&events, &missing, |ctl, settled| {
+            music_server(ctl, MusicServer::Silent);
+            on_the_song_before(ctl, false);
+            offer_shown(ctl);
+            while ctl.link.music_ask.out.get() {
+                events.jobs.recv_timeout(std::time::Duration::from_secs(8)).expect("the question runs out")();
+            }
+            assert!(!ctl.is_offline(), "nothing was pressed, and nothing has failed");
+            let before = stands(ctl);
+            assert_eq!(sent(ctl, OFFER, &["other", "here"], 0, settled), "This computer couldn't do that.");
+            assert_eq!(stands(ctl), before);
+        });
     }
 
     /// The same for the phone's music taken here ("This computer" in Connect).
