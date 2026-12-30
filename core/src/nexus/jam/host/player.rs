@@ -19,7 +19,7 @@ impl Queue {
         let (mut by_hand, mut more) = (true, 0);
         let ahead = ahead.enumerate().filter_map(|(place, song)| {
             by_hand &= song.queued;
-            if !by_hand && place >= QUEUE_SHOWN && song.request == 0 {
+            if !by_hand && place >= QUEUE_SHOWN {
                 more += 1;
                 return None;
             }
@@ -83,7 +83,7 @@ pub struct Told {
 
 impl Look {
     pub fn told(self) -> Told {
-        let keeps = (self.changing || self.whole) && self.wants && self.loaded;
+        let keeps = self.changing && self.wants && self.loaded;
         Told { whole: self.whole, wants: self.wants, changing: keeps || self.waits_for_more, keeps }
     }
 }
@@ -132,7 +132,7 @@ impl Host {
 pub fn lands(from: usize, after: Option<usize>, queued: usize) -> (usize, bool) {
     match after {
         None => (0, true),
-        Some(after) => (if after < from { after + 1 } else { after }, after < queued),
+        Some(after) => (after, after < queued),
     }
 }
 
@@ -204,7 +204,7 @@ impl Carry {
     /// and is moved, not asked for twice. An entry marked 0 is nobody's request and never one of
     /// these, though `first` is 0 whenever the first song is none.
     pub fn has(&self, mark: Mark) -> bool {
-        mark != 0 && (mark == self.first || self.songs.iter().any(|song| song.request == mark))
+        mark == self.first || self.songs.iter().any(|song| song.request == mark)
     }
 
     /// `song` and these behind it, as they go in before the song the player stands on: `song`

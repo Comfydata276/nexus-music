@@ -20,7 +20,7 @@ pub fn blocked(why: Blocked, read: bool, here: Here) -> &'static str {
         Blocked::NoLibrary if read => "Your library is empty, so there's nothing to search. Add music first, then start a Jam.",
         Blocked::NoLibrary => "Your library isn't ready to search yet. Give it a moment.",
         Blocked::OtherDevice => match here {
-            Here::Pc => "The music is on another device. Bring it to this computer first, then start the Jam.",
+            Here::Pc => "The music is on another device. Bring it to this PC first, then start the Jam.",
             Here::Phone => "The music is on another device. Bring it to this phone first, then start the Jam.",
         },
     }

@@ -60,8 +60,8 @@ impl Host {
                 by: who(row.participant, row.name.as_ref().map(|name| name.as_str())),
             }).collect(),
             asked_for: self.asked_for().map(|(number, name)| who(number, name.map(|name| name.as_str()))),
-            lasts_min: lasts.div_ceil(MINUTE),
-            quiet_min: quiet.map(|left| left.div_ceil(MINUTE)),
+            lasts_min: lasts / MINUTE,
+            quiet_min: quiet.map(|left| left / MINUTE),
         }
     }
 }
