@@ -888,6 +888,22 @@ impl Controller {
 }
 '''
 
+# Mend C (head call): a call made inside the head itself while a cell is borrowed there.
+HEAD_CALL_FAULT = '''
+impl Controller {
+    fn call_in_head(&self) {
+        match self.decide(self.settings.borrow().guests) {
+            _ => {}
+        }
+    }
+
+    fn decide(&self, _: bool) -> bool {
+        self.settings.borrow_mut().guests = false;
+        true
+    }
+}
+'''
+
 # Mend D: confirm_action stores its closure for later (no conflict with downloads), while its own
 # synchronous body (writing `prompt`) still conflicts if `prompt` is held at the call site.
 CONFIRM_ACTION_LATER = '''
@@ -1037,6 +1053,7 @@ def self_test():
             'src/sample.rs:4: `playback` is held for reading by the head of this `if let`, to its end: stop() writes it',
             'src/sample.rs:8: `playback` is held for reading by the head of this `if let`, to its end: stop() writes it',
         ]),
+        (HEAD_CALL_FAULT, ['src/sample.rs:4: `settings` is held for reading by the head of this `match`, to its end: decide() writes it']),
         (CONFIRM_ACTION_LATER, []),
         (CONFIRM_ACTION_SYNC_FAULT, ['src/sample.rs:4: `prompt` is held for reading as `prompt`, to the end of its block: confirm_action() writes it']),
     ]
