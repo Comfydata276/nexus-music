@@ -1307,6 +1307,140 @@ fn a_line_that_comes_back_in_ten_seconds_finds_the_jam_where_it_was() {
     assert_eq!(party.deck.order(), "B D E C", "and plays on");
 }
 
+/// The server knows that the line has gone, and so does the app.
+fn lose_the_line(party: &mut Party) {
+    party.rig.fact(Fact::Closed { device: party.rig.who.device, place: party.rig.who.place, grace: true });
+    party.host.disconnected(party.rig.now);
+}
+
+/// The device's next line, judged.
+fn new_line(party: &mut Party) {
+    party.rig.who.place = place(2);
+    let todo = party.host.connected(party.rig.now);
+    party.perform(todo);
+}
+
+#[test]
+fn a_line_that_comes_back_after_a_minute_finds_the_jam_where_it_was() {
+    let mut party = Party::playing();
+    let mut jo = party.join("Jo");
+    party.add(&mut jo, "D");
+    let (link, sent) = (party.host.link().unwrap().clone(), party.sent.len());
+    lose_the_line(&mut party);
+    let _ = party.host.seated(Place::Nobody, party.rig.now);
+    party.pass(60_000);
+    assert!(party.host.is_on() && party.host.is_away() && party.news.is_empty());
+    party.next();
+    new_line(&mut party);
+    party.pass(3_000);
+    assert!(party.sent[sent].contains(r#""attach""#) && !party.host.is_away());
+    assert_eq!((party.board(&jo).as_str(), party.host.requests().len()), ("B: D(Jo)", 1));
+    assert!(party.host.link() == Some(&link) && party.rig.hall.live(&link.invitation(), party.rig.now));
+
+    lose_the_line(&mut party);
+    party.pass(69_999);
+    assert!(party.host.is_on() && party.news.is_empty());
+    party.pass(1);
+    assert!(matches!(party.news[..], [Do::Over(app::Ending::HostLost)]) && !party.host.is_on() && !party.rig.live());
+}
+
+/// "Everyone leaves it and the link stops working": as soon as there is a line to say it on.
+#[test]
+fn an_end_pressed_with_no_line_is_told_when_there_is_one() {
+    // Once with the first answers on the new line lost: it is asked about again.
+    for lost_ms in [0, 6_000] {
+        let mut party = Party::playing();
+        let jo = party.join("Jo");
+        lose_the_line(&mut party);
+        party.pass(5_000);
+        let todo = party.host.happened(Event::Pressed, party.rig.now);
+        party.perform(todo);
+        assert!(matches!(party.news[..], [Do::Over(app::Ending::Ended)]) && !party.host.is_on());
+        party.pass(15_000);
+        assert!(party.rig.live(), "nobody could tell the server");
+        party.rig.seen.clear();
+        new_line(&mut party);
+        if lost_ms > 0 {
+            party.deaf = true;
+            party.pass(lost_ms);
+            party.deaf = false;
+        }
+        party.pass(7_000);
+        assert_eq!((party.rig.live(), party.rig.closes()), (false, vec![(jo.conn, Closing::Ended)]), "{lost_ms}");
+        assert_eq!(party.news.len(), 1, "nothing more is said of it here");
+        let sent = party.sent.len();
+        party.pass(30_000);
+        assert_eq!(party.sent.len(), sent, "and it is told once");
+        party.news.clear();
+        party.start();
+        assert!(party.host.is_on() && party.news.is_empty());
+    }
+}
+
+/// The line is back, and the server's word that the Jam is on it is not here yet.
+#[test]
+fn an_end_pressed_as_the_line_comes_back_is_told_too() {
+    for heard in [false, true] {
+        let mut party = Party::playing();
+        party.join("Jo");
+        lose_the_line(&mut party);
+        party.pass(5_000);
+        new_line(&mut party);
+        if heard {
+            // The server has it attached, and its answer is lost.
+            party.deaf = true;
+            party.pump();
+            party.deaf = false;
+        }
+        assert!(party.host.is_on() && party.host.is_away() && party.rig.live());
+        let todo = party.host.happened(Event::Pressed, party.rig.now);
+        party.perform(todo);
+        party.pass(3_000);
+        assert!(!party.rig.live() && !party.host.is_on(), "heard: {heard}");
+        assert!(matches!(party.news[..], [Do::Over(app::Ending::Ended)]));
+    }
+}
+
+/// The old one is out of the way of a new one, and what is owed to it is not said of that.
+#[test]
+fn a_start_right_after_an_end_nobody_was_told_of_is_no_failure() {
+    // At once, before the line has said a thing; and a little later.
+    for wait in [None, Some(0), Some(450), Some(1_100)] {
+        let mut party = Party::playing();
+        let jo = party.join("Jo");
+        lose_the_line(&mut party);
+        let todo = party.host.happened(Event::Pressed, party.rig.now);
+        party.perform(todo);
+        party.news.clear();
+        party.pass(5_000);
+        party.rig.seen.clear();
+        new_line(&mut party);
+        if let Some(ms) = wait {
+            party.pass(ms);
+        }
+        party.start();
+        assert!(party.host.is_on() && party.news.is_empty(), "{wait:?}");
+        assert_eq!(party.rig.closes(), [(jo.conn, Closing::Ended)], "{wait:?}");
+        party.pass(30_000);
+        assert!(party.host.is_on() && party.rig.live() && party.news.is_empty(), "{wait:?}");
+    }
+}
+
+/// By then the server has ended it by itself.
+#[test]
+fn an_end_owed_for_too_long_is_not_told() {
+    let mut party = Party::playing();
+    lose_the_line(&mut party);
+    let todo = party.host.happened(Event::Pressed, party.rig.now);
+    party.perform(todo);
+    party.pass(80_000);
+    assert!(!party.rig.live());
+    let sent = party.sent.len();
+    new_line(&mut party);
+    party.pass(10_000);
+    assert_eq!(party.sent.len(), sent);
+}
+
 /// The server takes no state that credits a guest it never had, and attaches nothing with it.
 #[test]
 fn a_credit_the_server_refuses_is_left_out_and_the_jam_attached() {

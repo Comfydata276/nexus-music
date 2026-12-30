@@ -251,6 +251,109 @@ fn the_same_device_comes_back_inside_ten_seconds_and_not_after() {
     assert!(matches!(rig.ask(rig.who, again), ToHost::No(no) if no.why == app::Why::NoJam));
 }
 
+/// Seventy seconds, whole, even for a line that went just before the host's next word was due.
+#[test]
+fn a_host_whose_line_was_lost_a_minute_ago_comes_back_to_its_jam() {
+    let mut rig = Rig::new();
+    let mut guest = rig.join("Sam");
+    let pick = rig.pick(&mut guest, 1);
+    rig.pass(9_999, false);
+    rig.fact(lost_line(&rig));
+    rig.pass(69_999, false);
+    assert!(rig.live() && rig.closes().is_empty());
+    let back = Who { place: place(2), ..rig.who };
+    let again = attach(&rig, rig.proof);
+    let ToHost::Attached(attached) = rig.ask(back, again) else { panic!("its Jam") };
+    assert_eq!((attached.jam.run, attached.jam.generation, attached.jam.people.len()), (rig.run, 1, 1));
+    let view = rig.views(guest.conn).pop().unwrap();
+    assert_eq!((view.state, view.open), (State::Waiting, true));
+    assert_eq!(view.later.iter().map(|entry| entry.entry).collect::<Vec<_>>(), [pick]);
+
+    rig.who = back;
+    rig.fact(lost_line(&rig));
+    rig.pass(69_999, false);
+    assert!(rig.live() && rig.closes().is_empty());
+    rig.pass(1, false);
+    assert_eq!((rig.live(), rig.closes()), (false, vec![(guest.conn, Closing::Ended)]));
+}
+
+/// Its line may be there and nothing come over it, in a lift or a tunnel, and then all go on.
+#[test]
+fn a_host_silent_for_a_minute_on_an_open_line_is_heard_again() {
+    let mut rig = Rig::new();
+    let guest = rig.join("Sam");
+    rig.seen.clear();
+    rig.pass(60_000, false);
+    assert!(rig.live());
+    assert_eq!(rig.views(guest.conn).pop().unwrap().state, State::HostAway);
+    rig.pulse();
+    assert_eq!(rig.views(guest.conn).pop().unwrap().state, State::Waiting);
+    rig.pass(79_999, false);
+    assert!(rig.live());
+    rig.pass(1, false);
+    assert_eq!((rig.over(), rig.live()), (Some(Ending::HostLost), false));
+}
+
+/// What ends a Jam ends one that waits for its host too, and its times go on being counted.
+#[test]
+fn a_jam_that_waits_for_its_host_still_ends_as_any_other() {
+    let begun = || {
+        let mut rig = Rig::begun(who(1), waiting_view(), Some(1));
+        let guest = rig.join("Sam");
+        rig.seen.clear();
+        (rig, guest.conn)
+    };
+    let ended = |rig: &Rig, conn| {
+        assert!(!rig.live());
+        assert_eq!(rig.closes(), [(conn, Closing::Ended)]);
+        let Some(Entry::Over { why, .. }) = rig.kept.last() else { panic!("an end") };
+        *why
+    };
+    let (mut rig, conn) = begun();
+    rig.fact(lost_line(&rig));
+    rig.pass(40_000, false);
+    rig.fact(Fact::Seat(None));
+    assert!(rig.live(), "nobody has the music, and nobody took it");
+    rig.fact(Fact::Seat(Some(seat(2, 1, true))));
+    assert_eq!(ended(&rig, conn), Ending::OtherDevice);
+
+    let (mut rig, conn) = begun();
+    rig.pass(QUIET_MS - 30_000, true);
+    rig.fact(lost_line(&rig));
+    rig.pass(29_999, false);
+    assert!(rig.live());
+    rig.pass(1, false);
+    assert_eq!(ended(&rig, conn), Ending::Quiet);
+}
+
+/// An app that has given its Jam up, or was closed and opened again, has no proof to attach with,
+/// and could start no other until the wait was over.
+#[test]
+fn a_jam_that_waits_for_its_host_may_be_ended_by_it_from_another_line() {
+    let mut rig = Rig::begun(who(1), waiting_view(), Some(1));
+    let guest = rig.join("Sam");
+    rig.seen.clear();
+    let end = |run| FromHost::End(app::EndRun { ask: 8, run, record: None, last: None });
+    let (run, back) = (rig.run, Who { place: place(2), ..rig.who });
+    assert!(matches!(rig.ask(back, end(run)), ToHost::No(no) if no.why == app::Why::NoJam), "its own line is there");
+    rig.fact(lost_line(&rig));
+    for (what, who, run) in [
+        ("another device", Who { device: DeviceId::new(2).unwrap(), ..back }, run),
+        ("another session", Who { session: SessionId::new(2).unwrap(), ..back }, run),
+        ("another account", Who { account: AccountId::new(2).unwrap(), ..back }, run),
+        ("another Jam", back, RunId::from_bytes([99; 16])),
+    ] {
+        assert!(matches!(rig.ask(who, end(run)), ToHost::No(no) if no.why == app::Why::NoJam), "{what}");
+    }
+    assert!(rig.live() && rig.closes().is_empty());
+    assert_eq!(rig.start(back, waiting_view()).err(), Some(app::Why::Already));
+
+    assert!(matches!(rig.ask(back, end(run)), ToHost::Done(done) if (done.ask, done.run) == (8, run)));
+    assert_eq!((rig.live(), rig.closes()), (false, vec![(guest.conn, Closing::Ended)]));
+    assert_eq!(rig.kept.last(), Some(&Entry::Over { why: Ending::HostLost, whole: false }), "which is what had happened to it");
+    assert!(rig.start(back, waiting_view()).is_ok());
+}
+
 #[test]
 fn a_state_out_of_order_or_from_before_is_dropped() {
     let mut rig = Rig::new();
