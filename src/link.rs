@@ -5954,8 +5954,9 @@ mod tests {
         let rig = C50Window::named(ctl, true, "Pocket");
         TEST_LINE_PEER.set(Some(rig.peer));
         // (A song pressed waits for a look at the phone that it has answered, as the app has had by
-        // then: what the phone tells by itself is not one.)
-        rig.read(Want::Full, 2, 150);
+        // then: what the phone tells by itself is not one. A short look: a full one draws the phone's
+        // song, whose heart has Liked songs read, and these servers answer nothing but a ping.)
+        rig.read(Want::Brief, 2, 150);
         let ids = ["other".to_owned(), "here".to_owned()];
         let ask = rig.turn(200, |device, turn| device.play_from(&ids, 0, "Evening", None, Nonce::from_bytes([3; 16]), turn))
             .expect("the phone is the host").into_iter()
