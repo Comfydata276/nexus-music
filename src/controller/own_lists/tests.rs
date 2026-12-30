@@ -5817,6 +5817,7 @@ fn win_fix_10_created_and_added_playlists_are_kept_immediately_before_sidebar_re
     });
     rig.open(Route::Playlist("q".into()));
     assert_eq!(rig.shown(), ids(&["cedar"]));
+    drop(rig);
 
     // Part 2: Add to a listed playlist that has not yet been kept, before getPlaylists answers.
     let rig = Rig::new(&[], &["alder"]);
