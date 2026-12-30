@@ -12,7 +12,7 @@ use tokio::time::{Instant, sleep_until};
 
 use axum::body::Bytes;
 use nexus_core::nexus::account::{AccountId, DeviceId, Refusal, SessionId};
-use nexus_core::nexus::host::{self, HEARD_WITHIN_MS, Happened, Kept, LineId, Time};
+use nexus_core::nexus::host::{self, Happened, Kept, LineId, Time};
 use nexus_core::nexus::jam::hall::Who;
 use nexus_core::nexus::jam::seat::{self, Fact};
 use nexus_core::nexus::kept::Update;
@@ -662,8 +662,10 @@ impl AccountLines {
         let Some(line) = line else { return };
         let heard_at = heard.map_or(Time::MIN, |at| self.clock.at(at));
         let cause = reason.cause();
-        let lately = self.clock.at(Instant::now()).saturating_sub(heard_at) <= HEARD_WITHIN_MS;
-        self.tell(Fact::Closed { device: key.device, place: key.place, grace: cause.gives_ten_seconds() && lately });
+        // How long it was silent before is the judge's to weigh for the seat. A Jam counts its
+        // own time since its host's last word: one back from a lift on a new line, which closes
+        // the old, has its Jam.
+        self.tell(Fact::Closed { device: key.device, place: key.place, grace: cause.gives_ten_seconds() });
         self.judge(Happened::Closed { line, cause, heard_at });
     }
 

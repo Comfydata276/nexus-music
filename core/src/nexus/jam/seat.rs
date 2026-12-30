@@ -22,8 +22,7 @@ pub struct Seat {
 pub enum Fact {
     /// The seat is now this.
     Seat(Option<Seat>),
-    /// A line closed. `grace`: for a reason, and heard from lately enough, that its device may
-    /// come back.
+    /// A line closed. `grace`: for a reason that lets its device come back.
     Closed { device: DeviceId, place: PlaceId, grace: bool },
     /// The device said it is closing its line on purpose.
     Leaving(DeviceId),
