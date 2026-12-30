@@ -4975,6 +4975,115 @@ fn c93_a_ping_reply_belongs_to_the_window_that_asked_even_if_the_turn_is_reused(
     assert!(!rig.ctl.is_offline());
 }
 
+/// The look at the server that follows a list's dropped reading (`/rest/ping` is held): its
+/// number. Until it is answered the server is not taken to be away.
+fn look_after_a_drop(rig: &Rig) -> usize {
+    rig.until("the server asked, or taken to be away", |ctl| ctl.unreachable.get() || rig.waiting("/rest/ping") > 0);
+    assert!(!rig.ctl.unreachable.get(), "taken to be away on the list's word alone");
+    rig.held("/rest/ping")
+}
+
+/// The reading of `path` that is due by itself, and is never answered.
+fn drop_the_next_reading(rig: &Rig, path: &str) {
+    rig.hold(path, 1);
+    rig.later(31_000);
+    rig.ctl.own_list_tick();
+    let reading = rig.held(path);
+    rig.release(reading, Release::Close);
+}
+
+/// WIN-AWAY-ON-ONE-DROP: one reading of Liked songs, or of the playlist on screen, gets no answer
+/// and the server answers when it is asked: nothing is said or dimmed, and the list is read again.
+#[test]
+fn a_dropped_list_reading_with_the_server_there_changes_nothing_and_is_read_again() {
+    let rig = Rig::new(&["alder"], &["birch"]);
+    let ctl = &rig.ctl;
+    for (route, path, had) in [
+        (Route::Liked, "/rest/getStarred2", "alder"),
+        (Route::Playlist("p".into()), "/rest/getPlaylist", "birch"),
+    ] {
+        rig.open_read(route, &[had]);
+        rig.hold("/rest/ping", 1);
+        drop_the_next_reading(&rig, path);
+        let look = look_after_a_drop(&rig);
+        rig.release(look, Release::Answer);
+        rig.settle();
+        assert!(!ctl.is_offline() && !ctl.reconnect_timer.running(), "{path}");
+        assert_eq!((rig.toast().as_str(), ctl.ui.global::<ui::View>().get_error().as_str()), ("", ""), "{path}");
+        assert_eq!(rig.shown(), ids(&[had]), "{path}");
+
+        {
+            let mut library = rig.lib();
+            let list = if had == "alder" { &mut library.liked } else { &mut library.playlist };
+            list.push("cedar".into());
+        }
+        rig.later(31_000);
+        ctl.own_list_tick();
+        rig.until("the list read again", |_| rig.shown() == ids(&[had, "cedar"]));
+        assert_eq!(rig.toast(), "", "{path}");
+    }
+}
+
+/// The server doesn't answer when it is asked either: it is away, and is asked for as ever.
+#[test]
+fn a_dropped_list_reading_with_the_server_gone_marks_it_away_once_it_was_asked() {
+    let rig = Rig::new(&["alder"], &[]);
+    rig.open_read(Route::Liked, &["alder"]);
+    rig.hold("/rest/ping", 1);
+    drop_the_next_reading(&rig, "/rest/getStarred2");
+    let look = look_after_a_drop(&rig);
+    rig.release(look, Release::Close);
+    rig.until("the server away", |ctl| ctl.unreachable.get());
+    assert!(rig.ctl.reconnect_timer.running());
+    assert_eq!(rig.ctl.ui.global::<ui::App>().get_offline_label(), "Can't reach server");
+}
+
+/// Two lists' readings dropped together: the server is asked once.
+#[test]
+fn two_lists_dropped_together_ask_the_server_once() {
+    let rig = Rig::new(&["alder"], &["birch"]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Playlist("p".into()), &["birch"]);
+    let pings = rig.asked("/rest/ping");
+    rig.hold("/rest/ping", usize::MAX);
+    rig.hold("/rest/getPlaylist", 1);
+    rig.hold("/rest/getStarred2", 1);
+    rig.later(31_000);
+    ctl.own_list_tick();
+    assert!(ctl.like_hint_read_list(), "Liked songs read beside it");
+    let (playlist, liked) = (rig.held("/rest/getPlaylist"), rig.held("/rest/getStarred2"));
+    rig.release(playlist, Release::Close);
+    rig.release(liked, Release::Close);
+    let look = look_after_a_drop(&rig);
+    rig.until("both readings failed", |ctl| {
+        let (now, lists) = (ctl.list_now_ms(), ctl.own_lists.lists.borrow());
+        !lists.reading(PLAYLIST, now) && !lists.reading(LIKED, now)
+    });
+    rig.settle();
+    assert_eq!(rig.asked("/rest/ping"), pings + 1);
+    rig.release(look, Release::Answer);
+    rig.settle();
+    assert_eq!(rig.asked("/rest/ping"), pings + 1);
+    assert!(!ctl.is_offline());
+}
+
+/// The account changes while the server is being asked: the last one's answer is not this one's.
+#[test]
+fn a_look_after_a_dropped_list_says_nothing_of_the_next_accounts_server() {
+    let rig = Rig::new(&["alder"], &[]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Liked, &["alder"]);
+    rig.hold("/rest/ping", 1);
+    drop_the_next_reading(&rig, "/rest/getStarred2");
+    let look = look_after_a_drop(&rig);
+    ctl.leave("");
+    ctl.set_test_client(Client::new(&rig.address, "other", "other"));
+    rig.open(Route::Settings);
+    rig.release(look, Release::Close);
+    rig.settle();
+    assert!(!ctl.is_offline() && !ctl.reconnect_timer.running());
+}
+
 /// C102 item 3: songs taken off the playlist the queue plays from, then put back by Undo.
 /// What is to come follows the playlist back, and the song that plays is never listed twice.
 /// On 1e4c3e53 the playing song came back as a second copy among those to come, and after
