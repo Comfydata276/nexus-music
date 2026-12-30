@@ -863,7 +863,7 @@ impl Controller {
         self.sync_page_shuffle();
     }
 
-    fn not_while_offline(&self) {
+    pub(crate) fn not_while_offline(&self) {
         diagnostics::fault(FaultPlace::Playback, FaultShape::Unavailable);
         self.toast("That isn't downloaded, so it can't play while you're offline");
     }
