@@ -5486,6 +5486,56 @@ fn offline_playlists_dl_sync_collections_keeps_and_updates_page_for_unreachable_
     assert!(rig.on_disk("playlist:p").is_none(), "deleted playlist's kept page is retired");
 }
 
+/// WIN-FIX-10 (W20): reading the side bar's playlist list quietly keeps pages for listed
+/// playlists that were never opened or downloaded, so after Offline mode and a restart they stay
+/// listed in the side bar with their name and count and open with their songs, asking no
+/// `getPlaylist` offline.
+#[test]
+fn win_fix_10_listed_unopened_playlists_are_kept_and_open_offline() {
+    let mut rig = Rig::new(&[], &["alder", "birch"]);
+    rig.lib().second_playlist = Some(("Offline Test".into(), ids(&["cedar", "elm"])));
+
+    rig.ctl.reload_playlists();
+    rig.until("listed playlists p and q kept on disk", |_| {
+        rig.on_disk("playlist:p") == Some(ids(&["alder", "birch"]))
+            && rig.on_disk("playlist:q") == Some(ids(&["cedar", "elm"]))
+    });
+
+    rig.ctl.set_offline_mode(true);
+    let get_playlists_before = rig.asked("/rest/getPlaylists");
+    let get_playlist_before = rig.asked("/rest/getPlaylist");
+
+    rig.restart();
+    assert!(rig.ctl.settings.borrow().offline);
+    rig.ctl.client().unwrap().set_offline(true);
+    rig.ctl.sync_offline();
+    rig.ctl.reload_playlists();
+
+    rig.until("unopened playlist q listed in side bar offline", |ctl| {
+        ctl.playlists
+            .borrow()
+            .iter()
+            .any(|p| p.id == "q" && p.name == "Offline Test" && p.song_count == 2)
+    });
+    rig.settle();
+
+    let app = rig.ctl.ui.global::<ui::App>();
+    let row = app
+        .get_playlists()
+        .iter()
+        .find(|row| row.id == "q")
+        .expect("Offline Test row missing from side bar offline");
+    assert_eq!((row.name.as_str(), row.subtitle.as_str()), ("Offline Test", "2 songs"));
+    assert_eq!(rig.asked("/rest/getPlaylists"), get_playlists_before, "no getPlaylists asked offline");
+
+    let view = rig.ctl.ui.global::<ui::View>();
+    rig.open(Route::Playlist("q".into()));
+    assert!(!view.get_loading(), "opens from kept copy at once");
+    assert_eq!(rig.shown(), ids(&["cedar", "elm"]));
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getPlaylist"), get_playlist_before, "no getPlaylist asked offline");
+}
+
 /// OFFLINE-PLAYLISTS-DL guards: a non-downloaded playlist menu action does not keep a page, a
 /// stale collection sync never resurrects a deleted playlist, and turning off a playlist's
 /// download keeps its page (matching an opened playlist).
