@@ -579,7 +579,7 @@ class Source:
                     held = TEMPORARY.findall(head)
                     if held:
                         for cell, how in held:
-                            for conflict in self.conflicts(cell, how, body):
+                            for conflict in self.conflicts(cell, how, head + body):
                                 found.append(f'{where}: `{cell}` is held for {holding(how)} by the head of this `{head_at.group(1)}`, to its end: {conflict}')
                         handled_head = True
                         break
