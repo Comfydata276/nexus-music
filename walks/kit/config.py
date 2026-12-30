@@ -33,6 +33,7 @@ class Run:
     server_image: str = ""
     wine_image: str = "nexus-music-w7b-wine:local"
     jams: bool = False      # the backend offers Jams, and the front passes /jam/ (walks/jam/hosting.py)
+    comparisons: str = ""   # what NEXUS_COMPARISONS says ("on", "off", anything); empty: not given
     run_dir: Path = None    # one run's folder: its servers' logs, controls and evidence go there
 
     # -- ports (all on loopback) -------------------------------------------------------

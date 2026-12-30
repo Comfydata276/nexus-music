@@ -95,6 +95,7 @@ def backend_env(run):
     return ["-e", "NEXUS_DATA=/data", "-e", "NEXUS_STATE=/state", "-e", "NEXUS_PROXY=127.0.0.1",
             "-e", f"NEXUS_LISTEN=127.0.0.1:{run.backend}", "-e", f"NEXUS_MUSIC_SERVER=http://127.0.0.1:{run.gate}",
             "-e", f"NEXUS_PUBLIC_ORIGIN={run.nexus_origin}", *(["-e", "NEXUS_JAMS=on"] if run.jams else []),
+            *(["-e", f"NEXUS_COMPARISONS={run.comparisons}"] if run.comparisons else []),
             "-e", "NEXUS_LINKING=on"]
 
 

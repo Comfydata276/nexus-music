@@ -76,6 +76,7 @@ about 20 seconds, and touches only what it makes itself.
 | `NEXUS_LISTEN` | `0.0.0.0:8080` unless given. Not port 0. The health check asks on this machine's loopback, so listen on every address or on loopback. |
 | `NEXUS_JAMS` | `on` or `off`; **off unless given**. Jams (`docs/JAMS.md`): friends at home add songs from a page the backend serves at `/jam/`, with no login. On needs linking on and `NEXUS_PUBLIC_ORIGIN`, or the backend does not start. Off, the backend says and answers nothing of them. On, each Jam leaves a history in the data unless its host has switched that off (`docs/JAMS.md`, "The history"). |
 | `NEXUS_JAMS_APP` | `on` or `off`; **off unless given**. On, the guests' page offers an Android phone to open the link in the Nexus Music app ("Open in Nexus Music", `docs/JAMS.md`). To be switched on only once an app is out that can join a Jam. It needs nothing else, and does nothing while Jams are off. |
+| `NEXUS_COMPARISONS` | `on` or `off`; **off unless given**. On, an app can ask how its person's listening over a named period, once that is over, compares with that of the others here who take part. Off, the backend says and answers nothing of it, and works nothing out. It needs neither linking nor Jams. **Before a copy of the data is put back, switch it off**: see "Comparisons, when a copy was put back". |
 | `NEXUS_PUBLIC_ORIGIN` | The backend's own HTTPS name, which nothing else shares (below), as a browser has it: `https://` and the name, and `:port` only if it is not 443, nothing after it, for example `https://nexus.example.org`. The admin's page's sign-in and set-up are taken only from it. Unset, they are refused, and the log says so once at the start. |
 
 A setting that is wrong or missing is said by name as it starts, and it stops.
@@ -244,7 +245,7 @@ serves: one program has the folders at a time), with the same settings, for exam
 | `nexus-music-server health` | The container's own check: `hello` answers with the id kept, the writing thread is still running, and the store kept apart and the data each open and are this backend's. If the container becomes unhealthy while still running, check the server log: saving may have stopped after a fault, in which case a restart is needed. |
 | `nexus-music-server set-up <email> [<name>]` | Sets the backend up and makes its first admin, **without printing anything to the log**: a one-time code is said on this command's own terminal, once. Sign in with it from the app, choosing a password there. Refused once set up. |
 | `nexus-music-server recover <email>` | A one-time code for the account with that email, the owner's own included, with no sign-in: every session of it ends, its password stops working until the code is used, and it is an admin's and switched on. With no account by that email (the data was emptied, the last admin deleted) an admin's is made. |
-| `nexus-music-server put-back [<copy>]` | Puts a copy of the data back (with nothing after it, lists the nightly copies). Every session ends; what the store says was taken away since is taken away again. A copy of an older form is brought forward to this server's. If it says that listening data is held, see "Updating, and going back". |
+| `nexus-music-server put-back [<copy>]` | Puts a copy of the data back (with nothing after it, lists the nightly copies). Every session ends; what the store says was taken away since is taken away again. A copy of an older form is brought forward to this server's. If it says that listening data is held, see "Updating, and going back". If `NEXUS_COMPARISONS` is on, read "Comparisons, when a copy was put back" first. |
 | `nexus-music-server take-as-is` | Takes the data as it is when the store kept apart is lost or does not belong with it. Every session ends, and every account then waits for a new one-time code (`recover`). If the store was lost, see also steps 4 and 5 below. **Check the machine's clock first** (`date`): accounts, devices and sessions made from then on are numbered by the time, so that no number is given twice. If the clock is earlier than the data's last write, the command says so and goes on. |
 
 **When the whole machine was put back from a backup**, data folder and state folder together, nothing
@@ -265,6 +266,8 @@ new people the numbers of accounts made after the backup. So, before it serves:
 5. **May request** is on again for everybody: switch it off where it was off. Accounts made after the
    backup are gone; make them again. Accounts deleted or switched off after it are back: delete them or
    switch them off again, and make no code for them.
+6. If `NEXUS_COMPARISONS` was on, start the backend with it off, and see "Comparisons, when a copy was
+   put back" below.
 
 Once all is well, delete `kept-from-the-backup`: it holds the server's keys.
 
@@ -275,7 +278,8 @@ whole, so this is not for `take-as-is`:
 2. In the data folder, make a folder `damaged` and move `nexus.db`, `nexus.db-wal` and `nexus.db-shm`
    into it, those that are there.
 3. Run `put-back`. It lists the nightly copies, the newest last. Run `put-back <copy>` with that one.
-4. Start the backend. Everybody signs in again. What came after that copy is lost here; the apps send
+4. Start the backend, with `NEXUS_COMPARISONS` off if it was on ("Comparisons, when a copy was put
+   back", below). Everybody signs in again. What came after that copy is lost here; the apps send
    again the plays they still hold.
 
 Once all is well, delete `damaged`.
@@ -331,7 +335,8 @@ sends again by itself.
 4. `cp -p copies/before-form-<…>.db nexus.db`. It prints nothing.
 5. `ls -l .`: `nexus.db` is there again, with the same owner as the copy has, and neither `-wal` nor
    `-shm` beside it. Touch nothing in the state folder.
-6. Start the **older** server's image on the same two folders, and read its log. It says: "The data was
+6. Start the **older** server's image on the same two folders, with `NEXUS_COMPARISONS` off if it was on
+   ("Comparisons, when a copy was put back", below), and read its log. It says: "The data was
    found to be older than the store kept apart (its last step was at … ms), or was put back. It now has
    restore number …; every session of every account was ended (… accounts), and what the store says
    was taken away since was taken away again; … accounts' listening data is held until each person
@@ -360,6 +365,17 @@ server does it for them.
   history…" reads the history first, which is refused, and says that the server couldn't complete it.
   The person needs the newer Windows app once; the answer is for the account, so it then holds for
   every device they have.
+
+**Comparisons, when a copy was put back.** That somebody left the comparisons, or switched their recap
+recording off, is kept only in the data. So a copy made before they did so undoes it, whichever way it
+was put back: by `put-back`, by the steps above, or with a backup of the whole machine. **Anybody who
+left after the copy was made is back in**, and the others could see their name again. This server can't
+tell who that is. So, if `NEXUS_COMPARISONS` is on:
+
+1. Switch it off before the copy is put back, or at the latest before the backend starts on it.
+2. Tell everybody who uses this server that what they switched since the copy was made is undone, and
+   that whoever had left the comparisons, or switched their recording off, must do it again.
+3. Switch it on again only once they have been told and have had the time to.
 
 ## Setting it up beside the proxy
 

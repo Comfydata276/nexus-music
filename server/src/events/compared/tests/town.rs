@@ -16,7 +16,6 @@ use nexus_core::nexus::account::{
 use nexus_core::nexus::admin;
 use nexus_core::nexus::events::compared::{self as rules, Answer, Cards};
 use nexus_core::nexus::events::recap::{self, Choice, Credit, LocalTime, NoticeRequest, NoticeStatus, RecapChoice, RecapState, ResultOfUpload, StartFacts, Upload};
-use nexus_core::nexus::wire::Message;
 use nexus_core::nexus::events::{self, Began, EventId, Kind, Outcome, PlayedFrom, Record, Sound, Stopped};
 use rusqlite::OpenFlags;
 
@@ -37,6 +36,8 @@ pub struct Town {
     staff: SignedIn,
     requests: AtomicU64,
 }
+
+type ReadReply<T> = fn(u16, &[u8]) -> Result<Reply<T>, account::BadMessage>;
 
 struct Citizen {
     number: u64,
@@ -147,12 +148,9 @@ impl Town {
         (head.status, bytes)
     }
 
-    fn done<T>(&self, path: &str, key: &str, body: &account::WireBody) -> T
-    where
-        Reply<T>: Message,
-    {
+    fn done<T>(&self, read: ReadReply<T>, path: &str, key: &str, body: &account::WireBody) -> T {
         let (status, answer) = self.post(path, Some(key), body.bytes());
-        match account::read_reply::<T>(status, &answer) {
+        match read(status, &answer) {
             Ok(Reply::Done { result, .. }) => result,
             _ => panic!("{path} refused {key}: {status}, {}", String::from_utf8_lossy(&answer)),
         }
@@ -191,7 +189,7 @@ impl Town {
 
     fn accept(&self, key: &str) {
         let ask = account::encode(&NoticeRequest { head: self.head(key), version: Some(recap::NOTICE_VERSION) }).unwrap();
-        let NoticeStatus { version, .. } = self.done(recap::NOTICE_PATH, key, &ask);
+        let NoticeStatus { version, .. } = self.done(account::read_reply, recap::NOTICE_PATH, key, &ask);
         assert_eq!(version, recap::NOTICE_VERSION);
     }
 
@@ -199,7 +197,7 @@ impl Town {
     pub fn choose(&self, key: &str, choice: Choice) -> RecapState {
         self.bench.advance(1_000);
         let ask = account::encode(&RecapChoice { head: self.head(key), choice: Some(choice) }).unwrap();
-        self.done(recap::CHOICE_PATH, key, &ask)
+        self.done(account::read_reply, recap::CHOICE_PATH, key, &ask)
     }
 
     /// Sends plays of the house for whoever each is of, all of one person's.
@@ -252,7 +250,7 @@ impl Town {
         let mut rest = &rows[..];
         while !rest.is_empty() {
             let upload = Upload::prefix(self.head(key), citizen.life, rest).unwrap();
-            let ResultOfUpload::Events { result } = self.done(recap::PATH, key, &upload.write().unwrap()) else { panic!("{key}'s plays are not taken") };
+            let ResultOfUpload::Events { result } = self.done(account::read_reply, recap::PATH, key, &upload.write().unwrap()) else { panic!("{key}'s plays are not taken") };
             assert!(result.answers().iter().all(|event| event.outcome == Outcome::Taken), "{key}");
             rest = &rest[result.answers().len()..];
         }
@@ -271,10 +269,10 @@ impl Town {
         let (target_revision, request_id) = (page.account_revision.unwrap(), self.request());
         let change = GrantChange::DeleteListeningData { account, target_revision, request_id };
         let ask = account::encode(&GrantRequest { head: head(), change, password: Password::presented(PASSWORD).unwrap() }).unwrap();
-        let GrantIssued { grant } = self.done(account::GRANT, key, &ask);
+        let GrantIssued { grant } = self.done(account::read_reply, account::GRANT, key, &ask);
         let change = DeleteListeningDataTarget { account, target_revision };
         let ask = account::encode(&DeleteListeningData { head: head(), request_id, change, grant }).unwrap();
-        let SignedOut {} = self.done(account::DELETE_LISTENING_DATA, key, &ask);
+        let SignedOut {} = self.done(account::read_reply, account::DELETE_LISTENING_DATA, key, &ask);
     }
 
     /// The admin switches the person's account off or on, by the page's own call.

@@ -149,6 +149,14 @@ fn v1_to_v6_and_e3_by_the_real_calls() {
     check(&town, "v5");
 }
 
+/// The person never accepted the notice, and was told then, or never.
+fn told(town: &Town, person: &str, at_ms: Option<i64>) {
+    town.by_hand(person, move |tx, number| {
+        let change = "UPDATE accounts SET recap_notice_version = 0, recap_notice_accepted_ms = NULL, recap_told_ms = ?2 WHERE number = ?1";
+        tx.execute(change, rusqlite::params![number, at_ms]).map(|_| ())
+    });
+}
+
 /// Everybody but `gone` gets the answer of this table.
 fn check_others(town: &Town, table: &str, gone: &str) {
     for (person, answer) in house::expected(table) {
@@ -186,15 +194,9 @@ fn e5_e9_e10_e11_left_too_few_enough_and_deleted() {
 fn e2_e4_e7_not_told_told_and_held() {
     let town = town("told", &House::a());
     // E-4: neither told nor accepted. E-2: told, and never asked to accept anything.
-    let told = |told: Option<i64>| {
-        town.by_hand("priya", move |tx, number| {
-            let change = "UPDATE accounts SET recap_notice_version = 0, recap_notice_accepted_ms = NULL, recap_told_ms = ?2 WHERE number = ?1";
-            tx.execute(change, rusqlite::params![number, told]).map(|_| ())
-        });
-    };
-    told(None);
+    told(&town, "priya", None);
     check(&town, "v3");
-    told(Some(1));
+    told(&town, "priya", Some(1));
     check(&town, "house_a");
 
     town.hold("priya", true);
@@ -659,12 +661,9 @@ fn how_long_five_people_take() {
     for (what, before) in [("December alone", 0), ("a year before it", YEAR)] {
         let (here, gate) = gated(WAIT, WHOLE);
         let town = Town::new("how-long", &small(before), Some(here));
-        // On again after off: Dana's row says something else, and Dana is still compared.
-        let off_and_on = || {
-            town.choose("dana", Choice::Off);
-            town.choose("dana", Choice::On);
-        };
-        let goes: [(&str, &[&dyn Fn()]); 2] = [("one go", &[&|| {}]), ("two goes", &[&off_and_on, &|| {}])];
+        // Told where it was accepted: Dana's row says something else, and Dana is still compared.
+        let another = || told(&town, "dana", Some(1));
+        let goes: [(&str, &[&dyn Fn()]); 2] = [("one go", &[&|| {}]), ("two goes", &[&another, &|| {}])];
         for (how, changes) in goes {
             // From here on the peak is counted afresh (proc(5), clear_refs).
             std::fs::write("/proc/self/clear_refs", "5").unwrap();
