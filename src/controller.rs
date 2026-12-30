@@ -3016,6 +3016,7 @@ impl Controller {
                         crate::listening::candidates_changed(ctl);
                         ctl.look_for_search_finds(false);
                         ctl.fill_from_library();
+                        ctl.redraw_unavailable();
                     });
                 }
             }
