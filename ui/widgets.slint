@@ -292,6 +292,7 @@ export component LinkText inherits Rectangle {
     in property <bool> enabled: true;
     in property <bool> keyboard;
     callback clicked;
+    callback menu(x: length, y: length);
     callback keys-gained();
     callback keyboard-clicked();
     keyboard-clicked => { root.clicked(); }
@@ -348,6 +349,11 @@ export component LinkText inherits Rectangle {
         enabled: root.enabled;
         mouse-cursor: root.enabled ? pointer : default;
         clicked => { root.clicked(); }
+        pointer-event(event) => {
+            if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
+                root.menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+        }
     }
 }
 
@@ -365,6 +371,7 @@ export component ArtistLinks inherits Rectangle {
     in property <brush> ink: Theme.muted;
     in property <length> font-size: 13px;
     in property <int> font-weight: 400;
+    callback menu(x: length, y: length);
 
     property <bool> multi: self.parts.length > 0;
     property <length> elide-min: ellipsis-measure.preferred-width;
@@ -407,6 +414,7 @@ export component ArtistLinks inherits Rectangle {
                 title: root.fallback-name != "" ? root.fallback-name : root.text,
             });
         }
+        menu(x, y) => { root.menu(x, y); }
     }
 
     for part[idx] in root.parts: seg := Rectangle {
@@ -482,6 +490,11 @@ export component ArtistLinks inherits Rectangle {
             mouse-cursor: part.id != "" ? pointer : default;
             clicked => {
                 View.card-activated({ kind: root.kind, id: part.id, title: part.name });
+            }
+            pointer-event(event) => {
+                if event.button == PointerEventButton.right && event.kind == PointerEventKind.down {
+                    root.menu(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                }
             }
         }
     }
@@ -1879,6 +1892,7 @@ export component TrackRow inherits Rectangle {
                         text: root.track.artist;
                         parts: root.track.artists;
                         fallback-id: root.track.artist-id;
+                        menu(x, y) => { root.menu(x, y); }
                     }
                     if root.track.lyric-match: Text {
                         text: "Lyrics match";
@@ -1920,6 +1934,7 @@ export component TrackRow inherits Rectangle {
                             cover: root.track.cover,
                         });
                     }
+                    menu(x, y) => { root.menu(x, y); }
                 }
             }
 

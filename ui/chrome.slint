@@ -1029,6 +1029,10 @@ component QueueRow inherits Rectangle {
                         parts: root.track.artists;
                         fallback-id: root.track.artist-id;
                         font-size: 13px;
+                        menu(x, y) => {
+                            root.pressed();
+                            root.menu(x, y);
+                        }
                     }
 
                 }
