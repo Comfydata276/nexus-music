@@ -438,7 +438,7 @@ impl Room {
         self.tell(turn, out.waiting.from, refused.why.into());
     }
 
-    /// The host's line came back within its ten seconds.
+    /// The host's line came back while the Jam waited for it.
     pub fn attach(&mut self, turn: &mut Turn<'_>, place: crate::nexus::line::PlaceId, seat: Option<Seat>, view: HostView) {
         self.life.line_back(turn.now);
         self.grant.attach(place, seat);

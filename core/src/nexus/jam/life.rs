@@ -12,7 +12,7 @@ pub struct Life {
     quiet_since: Option<Time>,
     /// The host's last fresh word.
     heard: Time,
-    /// When the host's line was lost, while its ten seconds run.
+    /// When the host's line was lost, while the wait for it runs.
     lost: Option<Time>,
 }
 

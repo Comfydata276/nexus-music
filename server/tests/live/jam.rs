@@ -646,6 +646,13 @@ async fn a_host_the_server_had_to_close_has_no_way_back() {
     assert_eq!(sam.closed().await, Closing::Ended);
 }
 
+/// What has been written to the server is read there, with no time passing.
+async fn all_read() {
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+    }
+}
+
 #[tokio::test]
 async fn time_alone_ends_one_nobody_speaks_for() {
     let rig = Rig::with_jams("jam-silent", &[1]).await;
@@ -654,9 +661,24 @@ async fn time_alone_ends_one_nobody_speaks_for() {
     let sam = Guest::join(&rig, &started, "Sam").await;
     sam.view(|_| true).await;
     tokio::time::pause();
+    // The last word there is of the Jam, on a clock that stands from here on.
+    let last = Pulse { run: started.run, grant: started.grant, revision: host.view.revision, clock: 10 };
+    host.say(&FromHost::Pulse(last)).await;
+    all_read().await;
     tokio::time::advance(Duration::from_millis(limits::FREEZE_MS)).await;
     sam.view(|view| view.state == State::HostAway).await;
-    tokio::time::advance(Duration::from_millis(limits::EXPIRE_MS - limits::FREEZE_MS)).await;
+    // The line goes on speaking for itself, as it would be closed for its silence before that. It
+    // is no word of the Jam's.
+    let (mut gone, before) = (limits::FREEZE_MS, limits::EXPIRE_MS - 1);
+    while gone < before {
+        let step = line::HEARTBEAT_MS.min(before - gone);
+        tokio::time::advance(Duration::from_millis(step)).await;
+        host.line.wire.client(ClientFrame::Heartbeat {}).await.unwrap();
+        all_read().await;
+        gone += step;
+    }
+    assert_eq!((sam.line.closed(), rig.jams().totals()), (None, (1, 1)), "not before its time");
+    tokio::time::advance(Duration::from_millis(1)).await;
     assert_eq!(sam.closed().await, Closing::Ended);
     tokio::time::resume();
     assert_eq!(host.over().await, Ending::HostLost);

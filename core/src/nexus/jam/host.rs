@@ -107,7 +107,7 @@ pub enum Steering {
 pub enum NotStarted {
     Refused(Why),
     /// No answer, or the line went. A Jam that was made all the same has been ended, or ends by
-    /// itself within seconds.
+    /// itself in little more than a minute.
     NoAnswer,
     /// What would end a Jam happened first, or the host thought better of it.
     Over(app::Ending),
@@ -960,7 +960,7 @@ impl Host {
         }
     }
 
-    /// The line is gone. The server gives ten seconds to come back on another.
+    /// The line is gone. The Jam waits [`GRACE_MS`] for another.
     pub fn disconnected(&mut self, now: Time) -> Vec<Do> {
         self.connected = false;
         self.answers.clear();
@@ -1214,7 +1214,7 @@ impl Host {
             Some(What::Prepare | What::Start) => self.not_started(NotStarted::Refused(no.why)),
             Some(What::Check { .. } | What::Clear { .. }) => self.not_started(NotStarted::NoAnswer),
             // Nothing was attached. Once more, crediting only whom the server has told of, and
-            // then nobody, all inside the ten seconds.
+            // then nobody, all inside the wait.
             Some(What::Attach) if no.why == Why::NoOne && self.credit_fewer() => {
                 self.ask(What::Attach, now);
                 Vec::new()
