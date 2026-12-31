@@ -40,6 +40,8 @@ struct World {
     away: bool,
     /// Its answers take so long.
     slow: Duration,
+    /// The one call whose answer takes so long.
+    slow_at: Option<(&'static str, Duration)>,
     /// The one call it does not answer.
     silent: Option<&'static str>,
     /// Whose sign-in it does not take.
@@ -101,7 +103,8 @@ async fn aurral(State(world): State<Arc<Mutex<World>>>, uri: Uri, bytes: Bytes) 
     let form: BTreeMap<String, String> = url::form_urlencoded::parse(&bytes).into_owned().collect();
     let (answer, slow) = {
         let mut world = world.lock().unwrap();
-        (world.answer(uri.path(), &form), world.slow)
+        let slow = world.slow_at.filter(|(call, _)| uri.path().strip_prefix("/rest/") == Some(*call)).map_or(world.slow, |(_, slow)| slow);
+        (world.answer(uri.path(), &form), slow)
     };
     tokio::time::sleep(slow).await;
     answer
@@ -196,6 +199,15 @@ impl Rig {
         let (status, body) = self.call(session, playlist, opening).await;
         assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
         wire::read::<Answer>(&body).unwrap()
+    }
+
+    /// The answer on opening the page, and how long the app waited for it.
+    fn timed(&self, who: usize, playlist: &str) -> (Answer, Duration) {
+        let began = Instant::now();
+        let answer = self.bench.runtime.block_on(self.answered(&self.signed[who], playlist, true));
+        let waited = began.elapsed();
+        self.quiet();
+        (answer, waited)
     }
 
     fn ask(&self, who: usize, playlist: &str, opening: bool) -> Answer {
@@ -405,6 +417,31 @@ fn with_aurral_away_or_slow_the_last_set_is_given_or_none_yet() {
     assert!(began.elapsed() < 2 * ANSWER_WITHIN, "{:?}", began.elapsed());
     rig.world().slow = Duration::ZERO;
     assert_ne!(rig.open(ANA, "41"), first, "the new one that was due");
+}
+
+/// Aurral takes about 2.5 seconds to list 10,000 songs, a little more or a little less.
+#[test]
+fn a_long_playlist_that_aurral_takes_three_seconds_to_list_gets_its_ten() {
+    let rig = Rig::new("long-list");
+    rig.world().slow_at = Some(("getPlaylist", Duration::from_secs(3)));
+    let (answer, waited) = rig.timed(ANA, "41");
+    assert!(matches!(&answer, Answer::Songs(songs) if songs.len() == SHOWN), "{answer:?} after {waited:?}");
+    assert!((Duration::from_secs(3)..ANSWER_WITHIN).contains(&waited), "{waited:?}");
+}
+
+#[test]
+fn a_playlist_has_five_seconds_to_be_listed_and_any_other_question_as_long_as_before() {
+    let rig = Rig::new("limits");
+    let first = rig.open(ANA, "41");
+    rig.world().slow_at = Some(("getPlaylist", Duration::from_secs(60)));
+    let (answer, waited) = rig.timed(ANA, "41");
+    assert_eq!(answer, Answer::Songs(first.clone()), "the last set");
+    assert!((Duration::from_secs(5)..ANSWER_WITHIN).contains(&waited), "{waited:?}");
+    // Whether the library still has the ten: ten questions at once.
+    rig.world().slow_at = Some(("getSong", Duration::from_secs(60)));
+    let (answer, waited) = rig.timed(ANA, "41");
+    assert_eq!(answer, Answer::Songs(first));
+    assert!((Duration::from_millis(2_500)..Duration::from_millis(4_500)).contains(&waited), "{waited:?}");
 }
 
 /// The bound holds whatever it is that takes long: here all places are taken.
