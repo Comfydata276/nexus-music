@@ -4083,6 +4083,15 @@ dialog .choice { border-color: #ffffff24; }
         ", or set " + (appsAddress ? "NEXUS_ADMIN_ORIGIN" : "NEXUS_PUBLIC_ORIGIN") + " to " + here + " and restart the server.");
   }
 
+  /* Set-up is taken at the apps' address, also where the page has an address of its own. */
+  function setupElsewhere() {
+    const what = "Set-up didn’t go through.";
+    if (!appsAddress) return anotherAddress(what);
+    return what + (window.location.origin === appsAddress ? " Check the details and try again." :
+      " A new server is set up at the address the apps use, not here. If this one is new, open " + appsAddress +
+      "/nexus/admin/ at home. If it is already set up, go back and sign in.");
+  }
+
   setupForm.addEventListener("submit", async event => {
     event.preventDefault();
     if (pending || session) return;
@@ -4123,7 +4132,8 @@ dialog .choice { border-color: #ffffff24; }
           reply.done.receipt === undefined && reply.refused === undefined) {
         showSetup(false);
         email.value = address;
-        signinStatus("Your account is ready. Sign in with the password you just chose.");
+        signinStatus(appsAddress ? "Your account is ready. Sign in at this server’s admin address, with the password you just chose. " +
+          "The address is in the server’s NEXUS_ADMIN_ORIGIN setting." : "Your account is ready. Sign in with the password you just chose.");
         message("Administrator account created.");
         byId("password").focus();
         return;
@@ -4136,7 +4146,7 @@ dialog .choice { border-color: #ffffff24; }
       }
       const text = reason === "wrong_login" || reason === "password_not_allowed" ?
         "Set-up didn’t go through: see the message above. Type the code and passwords again." :
-        response.status === 400 && reply?.refused === "malformed" ? anotherAddress("Set-up didn’t go through.") :
+        response.status === 400 && reply?.refused === "malformed" ? setupElsewhere() :
         response.status === 429 ? (waitSeconds(reply?.refused?.busy)
           ? waitWords(waitSeconds(reply.refused.busy), reply.refused.busy.too_many_tries === true)
           : "The Nexus server is busy. Wait a moment and try again.") :

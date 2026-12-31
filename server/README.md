@@ -78,7 +78,7 @@ about 20 seconds, and touches only what it makes itself.
 | `NEXUS_JAMS` | `on` or `off`; **off unless given**. Jams (`docs/JAMS.md`): friends at home add songs from a page the backend serves at `/jam/`, with no login. On needs linking on and `NEXUS_PUBLIC_ORIGIN`, or the backend does not start. Off, the backend says and answers nothing of them. On, each Jam leaves a history in the data unless its host has switched that off (`docs/JAMS.md`, "The history"). |
 | `NEXUS_JAMS_APP` | `on` or `off`; **off unless given**. On, the guests' page offers an Android phone to open the link in the Nexus Music app ("Open in Nexus Music", `docs/JAMS.md`). To be switched on only once an app is out that can join a Jam. It needs nothing else, and does nothing while Jams are off. |
 | `NEXUS_PUBLIC_ORIGIN` | The backend's own HTTPS name, which nothing else shares (below), as a browser has it: `https://` and the name, and `:port` only if it is not 443, nothing after it, for example `https://nexus.example.org`. The admin's page's sign-in and set-up are taken only from it, unless `NEXUS_ADMIN_ORIGIN` is given. Unset, they are refused, and the log says so once at the start. |
-| `NEXUS_ADMIN_ORIGIN` | Optional: an address of the admin page's own, in the same form, for example `https://admin.example.org` ([below](#the-admin-page-at-an-address-of-its-own)). Given, a browser can sign in, set up and administer there and no longer at `NEXUS_PUBLIC_ORIGIN`, which stays the apps' address and that of Jams' links. Needs `NEXUS_PUBLIC_ORIGIN`, and must differ from it, or the backend does not start. Nothing is stored: taken out again, everything is as before. |
+| `NEXUS_ADMIN_ORIGIN` | Optional: an address of the admin page's own, in the same form, for example `https://admin.example.org` ([below](#the-admin-page-at-an-address-of-its-own)). Given, a browser can sign in and administer there and no longer at `NEXUS_PUBLIC_ORIGIN`, which stays the apps' address, that of Jams' links, and the one a new server is set up at. Needs `NEXUS_PUBLIC_ORIGIN`, and must differ from it, or the backend does not start. Nothing is stored: taken out again, everything is as before. |
 
 A setting that is wrong or missing is said by name as it starts, and it stops.
 
@@ -531,8 +531,8 @@ HTTPS name, for example `admin.example.org`, that leads to the same backend, and
 keeps other web pages out, not a program, which can claim any address. If the wall is missing, an admin's
 email and password are all that is left.
 
-1. **Set the server up first**, with `NEXUS_ADMIN_ORIGIN` left out. Given, the first set-up is taken at the
-   admin page's own address too, and no longer at the apps'.
+1. **The first set-up is done at the apps' address**, at home, with or without `NEXUS_ADMIN_ORIGIN`. The backend
+   refuses it at the admin page's own address.
 2. Make the second Proxy Host with the lines above and the wall in front of the whole of it. Four things
    matter to the backend:
    - `proxy_set_header Cookie "";` stays, so that the wall's cookie goes to the wall and not to the backend.
@@ -540,14 +540,14 @@ email and password are all that is left.
      wall must not be given it: it could take it for a sign-in of its own, and refuse it.
    - `proxy_intercept_errors off;` stays. Else the backend's own "your session has ended" becomes the wall's
      sign-in page.
-   - `location = /nexus/api/set-up { return 403; }` keeps the first set-up shut there.
+   - `location = /nexus/api/set-up { return 403; }` keeps the first set-up shut there in the proxy too.
 3. The wall's cookie must be good for this one name, not for your whole domain.
 4. **Before the name can be reached from outside**, ask it without the wall's sign-in for `/`, `/nexus/admin/`,
    `/nexus/api/hello` and `/nexus/api/signin`. The wall must answer every one.
 5. Give the backend `NEXUS_ADMIN_ORIGIN` and start it again. Its log then says where the page works.
 
-At the apps' address the page still opens, takes no sign-in, and says why. Outside your home, leave `/`,
-`/nexus/admin/`, `/nexus/api/set-up` and `/nexus/api/admin/` closed there as before, and refuse a
+At the apps' address the page still opens, for the first set-up. It takes no sign-in there, and says why.
+Outside your home, leave `/`, `/nexus/admin/`, `/nexus/api/set-up` and `/nexus/api/admin/` closed there as before, and refuse a
 `/nexus/api/signin` that carries `Origin` or `X-Nexus-Admin`: the apps send neither, and a program can write any
 `Origin` it likes, the admin page's own too. A one-time code made on
 the admin page names the apps' address, which is where that person signs in.

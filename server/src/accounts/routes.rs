@@ -24,6 +24,8 @@ use super::session::{Accounts, Answer, refused};
 struct Calls {
     accounts: Arc<Accounts>,
     page_origin: Option<Arc<str>>,
+    /// Where the first set-up is taken from ([`crate::settings::PageAt::set_up`]).
+    set_up_origin: Option<Arc<str>>,
 }
 
 /// 7.3: a call from a browser (it says it is the page's, or a browser sent an `Origin`) is
@@ -35,7 +37,7 @@ fn from_a_browser_not_the_page(calls: &Calls, headers: &HeaderMap) -> bool {
 }
 
 /// The routes of S8 added to `base` (`hello`'s and the admin's document).
-pub fn router(base: Router, accounts: Arc<Accounts>, page_origin: Option<Arc<str>>) -> Router {
+pub fn router(base: Router, accounts: Arc<Accounts>, page_origin: Option<Arc<str>>, set_up_origin: Option<Arc<str>>) -> Router {
     let calls: Router = Router::new()
         .route(account::SIGN_IN, post(sign_in))
         .route(account::SET_UP, post(set_up))
@@ -62,7 +64,7 @@ pub fn router(base: Router, accounts: Arc<Accounts>, page_origin: Option<Arc<str
         .route(admin::DELETE_REMOVED_HISTORY, post(delete_removed_history))
         .route(admin::SET_ADMIN, post(set_admin))
         .route(admin::RESET_PASSWORD, post(reset_admin_password))
-        .with_state(Calls { accounts, page_origin });
+        .with_state(Calls { accounts, page_origin, set_up_origin });
     base.merge(calls)
 }
 
@@ -109,10 +111,11 @@ async fn sign_in(State(calls): State<Calls>, headers: HeaderMap, body: Bytes) ->
     }
 }
 
-/// 8.4, 7.3: setting up, from the admin's page only: JSON, marked, from exactly the page's
-/// origin. Anything else (an app, another origin, none set) is malformed.
+/// 8.4, 7.3: setting up, from the admin's page only: JSON, marked, from exactly
+/// `NEXUS_PUBLIC_ORIGIN`, also where the page has an address of its own. Anything else (an
+/// app, another origin, none set) is malformed.
 async fn set_up(State(calls): State<Calls>, headers: HeaderMap, body: Bytes) -> Response<Body> {
-    if !crate::admin::browser_origin_allowed(&headers, calls.page_origin.as_deref()) {
+    if !crate::admin::browser_origin_allowed(&headers, calls.set_up_origin.as_deref()) {
         let _ = read(body, |_| Ok(()));
         return respond(refused(Refusal::Malformed));
     }

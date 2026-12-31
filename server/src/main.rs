@@ -192,7 +192,7 @@ fn run(settings: Settings) -> ExitCode {
         println!("NEXUS_PUBLIC_ORIGIN is not given: the admin's page can neither sign in nor set up until it is.");
     }
     if let (Some(_), Some(apps)) = (&settings.admin_origin, &settings.public_origin) {
-        println!("NEXUS_ADMIN_ORIGIN is given: the admin's page works at that address and no longer at {apps}, which stays the apps' address.");
+        println!("NEXUS_ADMIN_ORIGIN is given: the admin's page works at that address and no longer at {apps}, which stays the apps' address and the one a new server is set up at.");
     }
     let workers = match PasswordWorkers::new(setup::dummy_salt_key(&keeper)) {
         Ok(workers) => workers,

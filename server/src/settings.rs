@@ -26,7 +26,8 @@ pub struct Settings {
     pub public_origin: Option<String>,
     /// An address of the admin's page's own (`NEXUS_ADMIN_ORIGIN`), in the same form, so that a
     /// wall can stand round the whole of it. Given, the page works there and no longer at
-    /// `public_origin`, which stays the apps' address and what Jams' links are made of.
+    /// `public_origin`, which stays the apps' address, what Jams' links are made of, and where a
+    /// new server is set up.
     pub admin_origin: Option<String>,
     /// How large the data may grow, in bytes, before new events wait (`NEXUS_DATA_BUDGET`,
     /// design 19.2; S12's intake). 4 GB unless given.
@@ -55,6 +56,14 @@ pub struct PageAt<'a> {
     /// The apps' address, only where the page is not at it: the page then can't tell a new
     /// person the address it is open at.
     pub apps: Option<&'a str>,
+}
+
+impl<'a> PageAt<'a> {
+    /// The one origin the first set-up is taken from: the apps' address, wherever the page is.
+    /// The page's own may be reached from outside, and setting up is for home.
+    pub fn set_up(self) -> Option<&'a str> {
+        self.apps.or(self.origin)
+    }
 }
 
 /// The page at the apps' own address, or nowhere.
@@ -368,10 +377,12 @@ mod tests {
         // Where the page works and what it is told, without the setting and with it.
         let given = read(&with(&[public])).unwrap();
         assert_eq!(given.page(), PageAt { origin: Some(public.1), apps: None });
+        assert_eq!(given.page().set_up(), Some(public.1));
         assert_eq!(read(BOTH).unwrap().page(), PageAt { origin: None, apps: None });
         let own = "https://admin.example.org:8443";
         let given = read(&with(&[public, ("NEXUS_ADMIN_ORIGIN", own)])).unwrap();
         assert_eq!(given.page(), PageAt { origin: Some(own), apps: Some(public.1) });
+        assert_eq!(given.page().set_up(), Some(public.1), "never at the page's own address");
         assert_eq!(given.public_origin.as_deref(), Some(public.1), "the apps' address and the Jams' stays");
     }
 

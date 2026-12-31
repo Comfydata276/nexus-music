@@ -228,7 +228,7 @@ impl Shell {
             Arc::new(Live { accounts: accounts.clone(), config })
         });
         let origin = page.origin.map(Arc::<str>::from);
-        let router = crate::accounts::routes::router(base_router(hello, accounts.desk.diagnostics.clone(), page.apps), accounts.clone(), origin.clone());
+        let router = crate::accounts::routes::router(base_router(hello, accounts.desk.diagnostics.clone(), page.apps), accounts.clone(), origin.clone(), page.set_up().map(Arc::<str>::from));
         let admit = accounts.admission.clone();
         let writer_alive = Some(accounts.desk.alive_flag());
         let _ = admit.recap_allowance.set(recap_allowance);
