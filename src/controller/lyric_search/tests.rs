@@ -488,6 +488,36 @@ fn lyric_search_ending_the_current_wait_closes_the_empty_popup() {
     });
 }
 
+/// WIN-LYRIC-SEARCH-BUSY: a lookup that came back with no answer (the server was busy, or it was
+/// too late) says nothing of the words. Enter asks again, whether it was pressed after that or
+/// before; one that is still out is waited for.
+/// (No session reaches the lookup's own thread in a test: every lookup ends without an answer.)
+#[test]
+fn lyric_search_enter_asks_again_after_a_lookup_that_had_no_answer() {
+    with_loop(|ctl, event_loop| {
+        event_loop.hold_clock();
+        let no_answer = || {
+            event_loop.pass(QUIET.as_millis() as u64 + 50);
+            slint::platform::update_timers_and_animations();
+            while !WORKER.idle() { std::thread::sleep(Duration::from_millis(5)); }
+            for job in event_loop.jobs.try_iter() { job(); }
+        };
+        let enter = || {
+            ctl.ui.global::<ui::App>().invoke_search("blue lantern".into());
+            ctl.lyric_search.page.borrow().as_ref().expect("a lookup for the page").ticket.clone()
+        };
+        let typed = edit(ctl, "blue lantern");
+        no_answer();
+        let first = enter();
+        assert!(!Arc::ptr_eq(&typed, &first), "the page waits for the lookup that had no answer");
+        assert!(Arc::ptr_eq(&first, &enter()), "still out: not asked twice");
+        no_answer();
+        let second = enter();
+        assert!(!Arc::ptr_eq(&first, &second), "Enter on the same words doesn't ask again");
+        assert!(second.current());
+    });
+}
+
 #[test]
 fn lyric_search_waiting_overlay_absorbs_the_press_that_dismisses_it() {
     with_loop(|ctl, event_loop| {
