@@ -3050,6 +3050,7 @@ fn home_stays_as_it_was_kept_when_requests_goes_off_and_no_server_answers() {
     const LISTS: &str = "/rest/getAlbumList2";
     let mut rig = Rig::new(&[], &[]);
     rig.lib().hold.insert(LISTS.into(), usize::MAX);
+    rig.hold("/rest/ping", usize::MAX);
     // Kept an hour ago.
     let card = |id: &str| CardData { id: id.into(), title: title(id), ..Default::default() };
     let shelf = |name: &str, id: &str| ShelfData { title: name.into(), cards: vec![card(id)], ..Default::default() };
@@ -3058,9 +3059,11 @@ fn home_stays_as_it_was_kept_when_requests_goes_off_and_no_server_answers() {
     crate::controller::store_page(&file, &kept);
     let hour = std::time::SystemTime::now() - Duration::from_secs(3600);
     std::fs::File::options().write(true).open(&file).unwrap().set_modified(hour).unwrap();
-    // Every question for Home's lists that is out, or comes in the next moments, gets no answer.
+    // Every question for Home's lists that is out, or comes in the next moments, gets no answer,
+    // nor does one whether the server is there.
     let none_answers = |rig: &Rig| for _ in 0..4 {
         rig.release_all(LISTS, Release::Close);
+        rig.release_all("/rest/ping", Release::Close);
         rig.settle();
     };
     let stands = |rig: &Rig, when: &str| {
@@ -4010,7 +4013,8 @@ fn c71_m2a_prefetch_during_outage_does_not_cache_fallback_artist_page() {
 }
 
 /// C71 M2(b): a network failure behind an artist fallback still reaches the connection check
-/// (`set_unreachable(true)`), and recovery refreshes the open artist page with Popular.
+/// (which has no answer either: `set_unreachable(true)`), and recovery refreshes the open artist
+/// page with Popular.
 #[test]
 fn c71_m2b_artist_fallback_on_network_error_marks_unreachable_and_recovers_with_popular() {
     let rig = Rig::new(&[], &[]);
@@ -4018,9 +4022,12 @@ fn c71_m2b_artist_fallback_on_network_error_marks_unreachable_and_recovers_with_
     rig.lib().top_songs = ids(&["alder"]);
 
     rig.hold("/rest/getArtist", 1);
+    rig.hold("/rest/ping", 1);
     rig.open(Route::Artist("art-1".into()));
     let held = rig.held("/rest/getArtist");
     rig.release(held, Release::Close);
+    let look = look_after_a_drop(&rig);
+    rig.release(look, Release::Close);
     let view = ctl.ui.global::<ui::View>();
     rig.until("fallback artist shown and server marked unreachable", |_| {
         !view.get_loading() && ctl.page.borrow().local && ctl.unreachable.get()
@@ -4975,11 +4982,11 @@ fn c93_a_ping_reply_belongs_to_the_window_that_asked_even_if_the_turn_is_reused(
     assert!(!rig.ctl.is_offline());
 }
 
-/// The look at the server that follows a list's dropped reading (`/rest/ping` is held): its
-/// number. Until it is answered the server is not taken to be away.
+/// The look at the server that follows a list's or a page's dropped reading (`/rest/ping` is
+/// held): its number. Until it is answered the server is not taken to be away.
 fn look_after_a_drop(rig: &Rig) -> usize {
     rig.until("the server asked, or taken to be away", |ctl| ctl.unreachable.get() || rig.waiting("/rest/ping") > 0);
-    assert!(!rig.ctl.unreachable.get(), "taken to be away on the list's word alone");
+    assert!(!rig.ctl.unreachable.get(), "taken to be away on that reading's word alone");
     rig.held("/rest/ping")
 }
 
@@ -5082,6 +5089,208 @@ fn a_look_after_a_dropped_list_says_nothing_of_the_next_accounts_server() {
     rig.release(look, Release::Close);
     rig.settle();
     assert!(!ctl.is_offline() && !ctl.reconnect_timer.running());
+}
+
+/// Opens a page whose reading of `path` has no answer. The look at the server that follows
+/// (held): its number.
+fn drop_a_page(rig: &Rig, route: Route, path: &str) -> usize {
+    rig.hold("/rest/ping", 1);
+    rig.hold(path, 1);
+    rig.open(route);
+    let reading = rig.held(path);
+    rig.release(reading, Release::Close);
+    look_after_a_drop(rig)
+}
+
+/// What a page says of itself: its title, whether it is still coming, and its error.
+fn page_says(rig: &Rig) -> (String, bool, String) {
+    let view = rig.ctl.ui.global::<ui::View>();
+    (view.get_title().to_string(), view.get_loading(), view.get_error().to_string())
+}
+
+/// WIN-PAGE-ONE-DROP: the one reading of an album's or an artist's page gets no answer, and the
+/// server answers when it is asked. Nothing is said or dimmed, and the page comes by itself.
+#[test]
+fn a_dropped_page_reading_with_the_server_there_is_read_again_by_itself() {
+    let rig = Rig::new(&[], &[]);
+    let ctl = &rig.ctl;
+    rig.lib().album = ids(&["alder"]);
+    rig.lib().top_songs = ids(&["birch"]);
+    for (route, path, title, song) in [
+        (Route::Album("a".into()), "/rest/getAlbum", "Field", "alder"),
+        (Route::Artist("art-1".into()), "/rest/getArtist", "Slow Signal", "birch"),
+    ] {
+        let look = drop_a_page(&rig, route, path);
+        rig.settle();
+        let (_, coming, error) = page_says(&rig);
+        assert_eq!((coming, error.as_str()), (true, ""), "{path}: still coming while the server is asked");
+        rig.release(look, Release::Answer);
+        rig.until("the page by itself", |_| rig.shown() == ids(&[song]));
+        rig.settle();
+        assert_eq!(page_says(&rig), (title.to_owned(), false, String::new()), "{path}");
+        assert!(!ctl.page.borrow().local, "{path}");
+        assert!(!ctl.is_offline() && !ctl.reconnect_timer.running(), "{path}");
+        assert_eq!((rig.toast().as_str(), rig.asked(path)), ("", 2), "{path}");
+    }
+    assert_eq!(ctl.page.borrow().tracks_title, "Popular");
+}
+
+/// The server doesn't answer when it is asked either: it is away, which the page says, and the
+/// page comes with "Back online".
+#[test]
+fn a_dropped_page_reading_with_the_server_gone_says_so_and_comes_back_with_it() {
+    let rig = Rig::new(&[], &[]);
+    let ctl = &rig.ctl;
+    rig.lib().album = ids(&["alder"]);
+    let look = drop_a_page(&rig, Route::Album("a".into()), "/rest/getAlbum");
+    rig.release(look, Release::Close);
+    rig.until("the server away", |ctl| ctl.unreachable.get());
+    let (_, coming, error) = page_says(&rig);
+    assert!(!coming && error.starts_with("Can't reach the server."), "{error}");
+    assert!(ctl.reconnect_timer.running());
+    assert_eq!(ctl.ui.global::<ui::App>().get_offline_label(), "Can't reach server");
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getAlbum"), 1, "not read again while the server is away");
+    ctl.check_connection();
+    rig.until("the page with the server back", |_| rig.shown() == ids(&["alder"]));
+    assert_eq!((rig.toast().as_str(), page_says(&rig).2.as_str()), ("Back online", ""));
+}
+
+/// Read again by itself once for each opening: a page that is lost again says so, with the server
+/// there, and is asked for no more until the person does.
+#[test]
+fn a_page_dropped_twice_is_not_read_a_third_time_by_itself() {
+    let rig = Rig::new(&[], &[]);
+    let ctl = &rig.ctl;
+    rig.lib().album = ids(&["alder"]);
+    let first = drop_a_page(&rig, Route::Album("a".into()), "/rest/getAlbum");
+    rig.hold("/rest/getAlbum", 1);
+    rig.hold("/rest/ping", 1);
+    rig.release(first, Release::Answer);
+    let again = rig.held("/rest/getAlbum");
+    rig.release(again, Release::Close);
+    let second = look_after_a_drop(&rig);
+    rig.release(second, Release::Answer);
+    rig.until("the page's error", |_| !page_says(&rig).2.is_empty());
+    rig.settle();
+    let (_, coming, error) = page_says(&rig);
+    assert!(!coming && error.starts_with("Can't reach the server."), "{error}");
+    assert!(!ctl.is_offline() && !ctl.reconnect_timer.running());
+    assert_eq!((rig.asked("/rest/getAlbum"), rig.asked("/rest/ping")), (2, 2));
+    ctl.refresh_page();
+    rig.until("the page, asked for by the person", |_| rig.shown() == ids(&["alder"]));
+    assert_eq!(page_says(&rig).2, "");
+}
+
+/// A kept copy of the page is on screen: it stays through a lost check, which is made again once,
+/// and through a second one that is lost too.
+#[test]
+fn a_kept_page_stays_through_a_dropped_check_that_is_made_again() {
+    let rig = Rig::new(&[], &[]);
+    let ctl = &rig.ctl;
+    rig.lib().album = ids(&["alder"]);
+    rig.open_read(Route::Album("a".into()), &["alder"]);
+    let kept = ("Field".to_owned(), false, String::new());
+
+    rig.open(Route::Settings);
+    rig.later(31_000);
+    rig.lib().album.push("cedar".into());
+    let look = drop_a_page(&rig, Route::Album("a".into()), "/rest/getAlbum");
+    assert_eq!((rig.shown(), page_says(&rig)), (ids(&["alder"]), kept.clone()));
+    rig.release(look, Release::Answer);
+    rig.until("the page as it is now", |_| rig.shown() == ids(&["alder", "cedar"]));
+    assert_eq!(page_says(&rig), kept);
+
+    rig.open(Route::Settings);
+    rig.later(31_000);
+    let look = drop_a_page(&rig, Route::Album("a".into()), "/rest/getAlbum");
+    rig.hold("/rest/getAlbum", 1);
+    rig.release(look, Release::Answer);
+    let again = rig.held("/rest/getAlbum");
+    rig.release(again, Release::Close);
+    rig.settle();
+    assert_eq!((rig.shown(), page_says(&rig)), (ids(&["alder", "cedar"]), kept));
+    assert!(!ctl.is_offline());
+}
+
+/// Another page was opened before the server answered: the answer reads neither again.
+#[test]
+fn a_dropped_page_that_was_left_is_not_read_again() {
+    let rig = Rig::new(&[], &[]);
+    let ctl = &rig.ctl;
+    rig.lib().album = ids(&["alder"]);
+    let look = drop_a_page(&rig, Route::Album("a".into()), "/rest/getAlbum");
+    rig.open(Route::Artist("art-1".into()));
+    rig.until("the artist's page", |_| page_says(&rig) == ("Slow Signal".into(), false, String::new()));
+    rig.settle();
+    rig.release(look, Release::Answer);
+    rig.settle();
+    assert_eq!((rig.asked("/rest/getAlbum"), rig.asked("/rest/getArtist")), (1, 1));
+    assert_eq!(page_says(&rig), ("Slow Signal".into(), false, String::new()));
+    assert!(!ctl.is_offline());
+}
+
+/// The server gives neither a yes nor a no for 3 s: the page says what it said until now, without
+/// the server being taken to be away. The answer, when it comes, still brings the page.
+#[test]
+fn a_dropped_page_waits_three_seconds_at_most_for_a_slow_server() {
+    let rig = Rig::new(&[], &[]);
+    let ctl = &rig.ctl;
+    rig.lib().album = ids(&["alder"]);
+    rig.event_loop.hold_clock();
+    let look = drop_a_page(&rig, Route::Album("a".into()), "/rest/getAlbum");
+    rig.event_loop.pass(2_900);
+    slint::platform::update_timers_and_animations();
+    assert_eq!(page_says(&rig).2, "");
+    rig.event_loop.pass(200);
+    slint::platform::update_timers_and_animations();
+    let (_, coming, error) = page_says(&rig);
+    assert!(!coming && error.starts_with("Can't reach the server."), "{error}");
+    assert!(!ctl.is_offline());
+    rig.release(look, Release::Answer);
+    rig.until("the page after all", |_| rig.shown() == ids(&["alder"]));
+    assert_eq!((page_says(&rig).2.as_str(), rig.toast().as_str(), rig.asked("/rest/getAlbum")), ("", "", 2));
+}
+
+/// Opens Home, with a song downloaded and nothing kept of Home, whose lists have no answer: the
+/// look at the server that follows (held).
+fn drop_home(rig: &Rig) -> usize {
+    rig.ctl.downloads.borrow_mut().add(crate::downloads::Entry { song: song("alder"), file: "alder.mp3".into(), bytes: 10, at: 1 });
+    rig.hold("/rest/ping", 1);
+    rig.hold("/rest/getAlbumList2", usize::MAX);
+    rig.open(Route::Home);
+    // (Four lists, not all asked at once.)
+    rig.until("the server asked, or taken to be away", |ctl| {
+        rig.release_all("/rest/getAlbumList2", Release::Close);
+        ctl.unreachable.get() || rig.waiting("/rest/ping") > 0
+    });
+    look_after_a_drop(rig)
+}
+
+/// At a start without a server, Home still ends on the downloads.
+#[test]
+fn home_with_the_server_gone_ends_on_downloads() {
+    let rig = Rig::new(&[], &[]);
+    let look = drop_home(&rig);
+    assert_eq!(rig.ctl.current_route(), Some(Route::Home), "the server is asked first");
+    rig.release(look, Release::Close);
+    rig.until("Downloads", |ctl| ctl.current_route() == Some(Route::Downloads));
+    assert!(rig.ctl.is_offline());
+    assert_eq!(rig.toast(), "Can't reach your server. Here are your downloads.");
+}
+
+/// With the server there, one lost reading of Home doesn't take the person to the downloads.
+#[test]
+fn home_dropped_once_with_the_server_there_stays_home_and_is_read_again() {
+    let rig = Rig::new(&[], &[]);
+    let look = drop_home(&rig);
+    rig.stop("/rest/getAlbumList2");
+    let asked = rig.asked("/rest/getAlbumList2");
+    rig.release(look, Release::Answer);
+    rig.until("Home read again", |_| rig.asked("/rest/getAlbumList2") >= asked + 4);
+    rig.settle();
+    assert_eq!((rig.ctl.current_route(), rig.toast().as_str()), (Some(Route::Home), ""));
+    assert!(!rig.ctl.is_offline());
 }
 
 /// C102 item 3: songs taken off the playlist the queue plays from, then put back by Undo.
