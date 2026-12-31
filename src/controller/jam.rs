@@ -1654,6 +1654,69 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// WIN-JAM-BEFORE-ON 1: the host's "Play first request" with the music server away, beside a
+    /// paused list. A request that is on this PC plays, and the list comes after it, from where it
+    /// was paused, as with the server there; one that isn't is refused, and nothing moves. On
+    /// c82afc58 the one that is here took the place of the whole list.
+    #[test]
+    fn play_first_request_with_the_music_server_away_keeps_the_paused_list() {
+        let _loop = crate::controller::test_loop::take();
+        let list = |ids: &[&str]| ids.iter().map(|id| song(id)).collect::<Vec<_>>();
+        for (here, in_the_queue) in [(true, false), (true, true), (false, false), (false, true)] {
+            let how = format!("the request is here: {here}, it waits in the paused queue: {in_the_queue}");
+            let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-jam-first-away")));
+            let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+            ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:9", "made-up", "made-up"));
+            ctl.wire_jam();
+            let _stage = stage::set();
+            let mut server = Server {
+                ctl: &ctl, library: list(&["A", "D", "E", "F"]), view: None, record: None, op: 0, heard: String::new(),
+                link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),
+            };
+            let on = || (ctl.playback.borrow().current().map(|song| song.id.clone()), ctl.playback.borrow().position, ctl.playback.borrow().playing);
+            ctl.jam_seat(Seat::Mine);
+            ctl.play_songs(list(&["D", "E", "F"]), 1, "", Asked::Song);
+            let a = if in_the_queue {
+                server.starts();
+                let a = server.adds("A").expect("added");
+                ctl.seek_here(42.0);
+                ctl.set_playing_here(false);
+                ctl.jam_seat(Seat::Nobody);
+                a
+            } else {
+                ctl.seek_here(42.0);
+                ctl.set_playing_here(false);
+                ctl.jam_seat(Seat::Nobody);
+                server.starts_in(Mode::Waiting);
+                server.adds("A").expect("kept")
+            };
+            assert_eq!(server.board(), (None, vec!["Title A".into()]), "{how}");
+            let paused = if in_the_queue { "E A* F" } else { "E F" };
+            assert_eq!((order(&ctl).as_str(), on()), (paused, (Some("E".to_owned()), 42.0, false)), "{how}");
+            // (E as well, so that the queue comes to it with the server away.)
+            for id in ["E"].into_iter().chain(here.then_some("A")) {
+                ctl.downloads.borrow_mut().add(crate::downloads::Entry { song: song(id), file: format!("{id}.flac"), bytes: 5, at: 1 });
+            }
+            ctl.set_unreachable(true);
+            let toast = ctl.ui.global::<ui::Toast>();
+            toast.set_text("".into());
+            ctl.ui.global::<ui::Jam>().invoke_play_first(a.to_hex().into());
+            if here {
+                assert_eq!((order(&ctl).as_str(), on()), ("A* E F", (Some("A".to_owned()), 0.0, true)), "{how}");
+                ctl.next_track_here();
+                assert_eq!((order(&ctl).as_str(), on()), ("E F", (Some("E".to_owned()), 42.0, true)), "{how}: the list from where it was");
+            } else {
+                assert_eq!((order(&ctl).as_str(), on()), (paused, (Some("E".to_owned()), 42.0, false)), "{how}");
+                assert_eq!(toast.get_text(), NOT_HERE, "{how}");
+                assert_eq!(server.board(), (None, vec!["Title A".into()]), "{how}: it still waits");
+            }
+            ctl.set_unreachable(false);
+            drop(server);
+            ctl.release_test_window();
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
     /// J6: "Guests can steer" switched off before a Jam is started holds from its first view.
     #[test]
     fn steering_off_at_start() {
