@@ -4604,6 +4604,40 @@ fn the_list_of_what_files_hold_is_asked_for_where_it_is_offered() {
     assert_eq!(app_result(&send(&mut rig, 4), 4), Some(AppResult::NotAvailable));
 }
 
+#[test]
+fn recommended_is_asked_for_where_the_server_keeps_it() {
+    use crate::nexus::recommended::{self, Answer, Request, Why};
+    let mut rig = Rig::new(DeviceKind::Pc);
+    let opening = rig.start(kept_signed_in(1));
+    let scope = rig.client.app_session().unwrap().scope;
+    assert!(!rig.client.recommended_supported(), "the server has said nothing yet");
+    let body = account::encode(&Request::new(scope.head(), "shared:0a", true).unwrap()).unwrap();
+    let send = |rig: &mut Rig, number| feature_post(rig, number, scope, recommended::PATH, &body);
+    assert_eq!(app_result(&send(&mut rig, 1), 1), Some(AppResult::NotAvailable));
+    rig.reply(ask_to(&opening, proto::HELLO).id, hello_from(backend(), &[proto::HAS_ACCOUNTS, recommended::CAPABILITY]));
+    assert!(rig.client.recommended_supported());
+    let out = send(&mut rig, 2);
+    let ask = only_ask(&out);
+    assert!(ask.url.ends_with("/nexus/api/recommended"));
+    assert_eq!((ask.within_ms, ask.max_body), (CALL_WITHIN_MS, recommended::ANSWER_BYTES));
+    let id = ask.id;
+    for (number, body, result) in [
+        (2, r#"{"songs":["song:recording:a"]}"#, AppResult::Checked),
+        (3, r#"{"none":"later"}"#, AppResult::Checked),
+        (4, r#"{"songs":[]}"#, AppResult::Invalid),
+    ] {
+        let id = if number == 2 { id } else { only_ask(&send(&mut rig, number)).id };
+        assert_eq!(app_result(&rig.reply(id, (200, body.as_bytes().to_vec())), number), Some(result), "{body}");
+    }
+    assert_eq!(account::read::<Answer>(br#"{"none":"later"}"#), Ok(Answer::None(Why::Later)));
+    // A server that no longer offers it.
+    let id = only_ask(&send(&mut rig, 5)).id;
+    let without = Hello::new(Version { major: 0, minor: 2, patch: 0 }, backend(), SPEAKS, &[proto::HAS_ACCOUNTS]).unwrap();
+    rig.client.heard_search_and_overview_hello(NEXUS, &without);
+    assert!(!rig.client.waits_for(id) && !rig.client.recommended_supported());
+    assert_eq!(app_result(&send(&mut rig, 6), 6), Some(AppResult::NotAvailable));
+}
+
 /// The requests page of both apps asks through here.
 #[test]
 fn a_requests_call_is_sent_and_its_answer_read() {
