@@ -921,10 +921,11 @@ impl Controller {
     }
 
     /// As `start_current`, for a track reached by itself or by Next: if the server is found gone
-    /// before it starts sounding, playback may pass over it to a later song on this PC.
+    /// before it starts sounding, playback may pass over it to a later song on this PC. A song
+    /// resuming from its saved middle (`take_left`) is not unheard, so it waits at its place.
     fn start_current_passable(self: &Rc<Self>, at: f64) {
         let at = if at == 0.0 { self.playback.borrow_mut().take_left().unwrap_or(at) } else { at };
-        self.load_current(at, true, true);
+        self.load_current(at, true, at == 0.0);
     }
 
     fn load_current(self: &Rc<Self>, at: f64, new_entry: bool, passable: bool) {
@@ -1242,6 +1243,7 @@ impl Controller {
             (pb.cursor, self.step_in_queue(&pb, QueueStep::Auto))
         };
         let (cur, step) = check;
+        let _way = self.way_in(Who::Nobody, What::Playing);
         match step {
             StepOutcome::Play(cursor) if cursor != cur => {
                 {
@@ -5700,6 +5702,24 @@ mod tests {
         fail(tok);
         drain_ping(true);
         assert_eq!(current(), "away", "a song handed over from another device must not be passed over");
+
+        // Guard 6 (SHOULD 2): a song resuming from its saved middle (`take_left`) is not unheard
+        // and must wait at its saved place rather than being passed over or reset to 0:00.
+        alive.store(false, Ordering::SeqCst);
+        ctl.unreachable.set(false);
+        ctl.reconnect_timer.stop();
+        ctl.play_songs(["here1", "away", "here2"].map(named).to_vec(), 0, "", Asked::List);
+        {
+            let mut pb = ctl.playback.borrow_mut();
+            let entry = pb.queue[1].entry;
+            pb.left.push((entry, 30.0));
+        }
+        ctl.next_track_here();
+        let tok = ctl.playback.borrow().current_token;
+        fail(tok);
+        drain_ping(true);
+        assert_eq!(current(), "away", "a song resuming from its saved middle must not be passed over");
+        assert_eq!(ctl.playback.borrow().position, 30.0);
 
         ctl.unreachable.set(false);
         ctl.reconnect_timer.stop();
