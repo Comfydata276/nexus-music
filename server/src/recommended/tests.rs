@@ -40,6 +40,8 @@ struct World {
     away: bool,
     /// Its answers take so long.
     slow: Duration,
+    /// The one call it does not answer.
+    silent: Option<&'static str>,
     /// Whose sign-in it does not take.
     refuse: Option<&'static str>,
 }
@@ -62,7 +64,7 @@ impl World {
         let of = form.get("id").cloned().unwrap_or_default();
         let what = path.strip_prefix("/rest/").unwrap().to_owned();
         self.calls.push((who.clone(), what.clone(), of.clone()));
-        if self.away { return (StatusCode::BAD_GATEWAY, "<html>down</html>").into_response(); }
+        if self.away || self.silent == Some(what.as_str()) { return (StatusCode::BAD_GATEWAY, "<html>down</html>").into_response(); }
         let failed = |code: u64| json!({"status": "failed", "version": "1.16.1", "error": {"code": code, "message": "made up"}});
         // (An admin may read everybody's.)
         let sees = |list: &List| list.owner == who || list.shared || who == "operator";
@@ -299,6 +301,33 @@ fn when_the_spare_ones_run_out_more_are_asked_for_and_the_rest_stays() {
     assert!(now[3..].iter().all(|song| !set.songs.contains(song) && !set.spare.contains(song)));
     let after = rig.bench.runtime.block_on(rig.service.0.as_ref().unwrap().get(&rig.row(ANA, "41"))).unwrap().unwrap();
     assert_eq!((after.spare.len(), after.made_ms), (30, set.made_ms), "what is kept is no more than for a new one");
+}
+
+#[test]
+fn a_set_that_is_short_because_aurral_did_not_answer_is_shown_and_not_kept() {
+    let rig = Rig::new("short");
+    let first = rig.open(ANA, "41");
+    let kept = || rig.bench.runtime.block_on(rig.service.0.as_ref().unwrap().get(&rig.row(ANA, "41"))).unwrap().unwrap();
+    let set = kept();
+    let lose = |songs: &[String]| {
+        for song in songs { rig.world().library.remove(&song.trim_start_matches("song:recording:a").parse::<usize>().unwrap()); }
+    };
+    lose(&set.songs[3..]);
+    lose(&set.spare);
+    rig.world().silent = Some("getSimilarSongs");
+    for _ in 0..2 {
+        assert_eq!(rig.open(ANA, "41"), first[..3]);
+        assert_eq!(kept(), set);
+    }
+    // With none left at all there is none for now, which is not that nothing suits the playlist.
+    lose(&set.songs[..3]);
+    assert_eq!(rig.ask(ANA, "41", true), Answer::None(Why::Later));
+    assert_eq!(kept(), set);
+    rig.world().library.extend(set.songs[..3].iter().map(|song| song.trim_start_matches("song:recording:a").parse::<usize>().unwrap()));
+    rig.world().silent = None;
+    let now = rig.open(ANA, "41");
+    assert_eq!((now.len(), &now[..3]), (SHOWN, &first[..3]), "filled up as soon as it answers");
+    assert_eq!(kept().songs, now);
 }
 
 #[test]

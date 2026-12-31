@@ -251,9 +251,15 @@ impl Shared {
         let mut look = Look::new(kept.clone(), &listed);
         aurral.check(&mut look).await;
         if look.short() {
-            let (picks, _) = aurral.picks(&listed, &look.staying()).await;
+            let (picks, all_answered) = aurral.picks(&listed, &look.staying()).await;
             look.add(picks);
             aurral.check(&mut look).await;
+            // Short only because Aurral did not answer. That is shown and not kept: the next
+            // question finds the same places empty, and asks for more again.
+            if look.short() && !all_answered {
+                let set = look.done();
+                return if set.songs.is_empty() { Answer::None(Why::Later) } else { songs(&set) };
+            }
         }
         let set = look.done();
         if set.songs.is_empty() {
