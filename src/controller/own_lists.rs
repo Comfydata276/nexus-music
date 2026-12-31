@@ -2332,8 +2332,11 @@ fn ask_recommended_call(
     request: &nexus_core::nexus::recommended::Request,
 ) -> Option<nexus_core::nexus::recommended::Answer> {
     #[cfg(test)]
-    if let Some(stub) = TEST_RECOMMENDED.lock().unwrap_or_else(|p| p.into_inner()).clone() {
-        return stub(request.playlist.clone(), request.opening);
+    {
+        let stub = TEST_RECOMMENDED.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if let Some(stub) = stub {
+            return stub(request.playlist.clone(), request.opening);
+        }
     }
     let body = nexus_core::nexus::account::encode(request).ok()?;
     let reply = crate::app_nexus_calls::post(context, nexus_core::nexus::recommended::PATH, body.bytes()).ok()?;
