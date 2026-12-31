@@ -103,6 +103,15 @@ pub struct OfferPlay {
     pub queued: usize,
     pub position: f64,
     pub context: String,
+    /// The list was asked for (its Play button), not a song of it.
+    pub any_start: bool,
+}
+
+impl OfferPlay {
+    /// This, begun with another of its songs. `None`: it begins as it says.
+    pub fn begun_where(&self, _can_play: impl Fn(&str) -> bool) -> Option<OfferPlay> {
+        None
+    }
 }
 
 /// A press's command as the fence sees it.
@@ -356,7 +365,7 @@ impl LiveDevice {
             Some(Tapped::Queued { at, id }) => self.kept_queue(shown.notice.host, Some((*at, id)))?,
             None => self.kept_queue(shown.notice.host, None)?,
         };
-        Some(OfferPlay { songs: adopt.songs, index: adopt.index, queued: adopt.queued, position: adopt.position, context: adopt.context })
+        Some(OfferPlay { songs: adopt.songs, index: adopt.index, queued: adopt.queued, position: adopt.position, context: adopt.context, any_start: false })
     }
 
     /// `host`'s queue as last heard here, which is what the screen shows: from the song playing
