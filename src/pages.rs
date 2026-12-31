@@ -2011,8 +2011,8 @@ mod tests {
             artist: "Acacia".into(),
             artist_id: "various".into(),
             album_id: "sampler".into(),
-            artists: vec![Credit { id: "acacia".into(), name: "Acacia".into() }],
-            album_artists: vec![Credit { id: "various".into(), name: "Various Artists".into() }],
+            artists: vec![Credit { id: "acacia".into(), name: "Acacia".into(), music_brainz_id: String::new() }],
+            album_artists: vec![Credit { id: "various".into(), name: "Various Artists".into(), music_brainz_id: String::new() }],
             ..Default::default()
         };
         let offer = recommended_offer(&song);
