@@ -1707,6 +1707,30 @@ fn a_jump_at_a_host_that_keeps_sounding_is_claimed_and_can_be_stopped() {
     assert!(!a.player.facts.playing);
 }
 
+/// WIN-LINK-CORE-2 A: the app may hold a follower's Jump open while it asks the music server, for
+/// 3 s at most, before it finishes it. Core allows that as it stands: meanwhile another command is
+/// told "busy", and then the Jump is carried out; or, where the player here has moved on since,
+/// it is refused as "changed" and nothing is touched.
+#[test]
+fn a_jump_the_app_holds_open_is_carried_out_or_dropped_when_the_player_moved_on() {
+    for moved_on in [false, true] {
+        let mut a = host_node();
+        a.host_here();
+        let (id, _) = work(&a.ask(&phone(), 1, Command::Jump { at: 0, id: "bay".into() }, 3));
+        assert!(a.player.applies.is_empty(), "nothing is done before the app finishes it");
+        assert_eq!(answer(&a.ask(&tablet(), 2, Command::Pause, 3)), Some(LiveAnswer::Refused(Why::Busy)));
+        if moved_on {
+            a.device.counted(crate::ways::Ways::default().touch(Who::Here, crate::ways::What::Playing));
+        }
+        assert_eq!(answer(&a.turn(NOW + 3_000, |device, turn| device.poll(None, turn))), None, "still open");
+        let finished = a.turn(NOW + 3_000, |device, turn| device.finish(id, &LibraryHere, &[], turn));
+        let (wanted, applied) = if moved_on { (LiveAnswer::Refused(Why::Changed), 0) } else { (LiveAnswer::Done, 1) };
+        assert_eq!(answer(&finished), Some(wanted), "moved on: {moved_on}");
+        assert_eq!(a.player.applies.len(), applied, "moved on: {moved_on}");
+        assert!(a.player.facts.playing, "moved on: {moved_on}");
+    }
+}
+
 /// The same for taking the offer on a device that is already sounding: the deliberate start is
 /// sounding from the start.
 #[test]

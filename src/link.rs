@@ -6224,6 +6224,114 @@ mod tests {
         });
     }
 
+    /// A row of this PC's queue, pressed on the phone. `meanwhile` is done as the phone's press has
+    /// been taken in, before anything it waits for has come.
+    fn row_pressed_on_the_phone(ctl: &Rc<Controller>, at: u64, id: &str, meanwhile: &dyn Fn(), settled: &dyn Fn()) -> serde_json::Value {
+        done_from_the_phone(ctl, "jump", Some(serde_json::json!({"at": at, "id": id})), &|| {
+            meanwhile();
+            settled();
+        })
+    }
+
+    /// WIN-LINK-CORE-2 A: the music server has just gone, and this PC hasn't noticed. A row of its
+    /// queue whose song isn't here is pressed on the phone. The server is asked first: this PC says
+    /// why, the phone hears "cannot", what plays goes on, and nothing begins later. On 021888d3 the
+    /// music stopped, and that song began once the server was back.
+    #[test]
+    fn a_row_pressed_on_the_phone_on_a_pc_that_does_not_know_the_server_is_away_stops_nothing() {
+        let events = crate::controller::test_loop::take();
+        let missing = Missing::new(&["here", "away", "later"], &[]);
+        for (at, id, playing) in [(0, "away", true), (0, "away", false), (1, "later", true)] {
+            let how = format!("row {at}, playing: {playing}");
+            with_lookup_window(&events, &missing, |ctl, settled| {
+                music_server(ctl, MusicServer::Shut);
+                on_a_downloaded_song(ctl, false);
+                {
+                    // (As if it sounded: the engine, with no such file, would say it doesn't.)
+                    let mut pb = ctl.playback.borrow_mut();
+                    (pb.playing, pb.current_token) = (playing, 77);
+                }
+                assert!(!ctl.is_offline(), "{how}: it doesn't know yet");
+                let before = stands(ctl);
+                let toast = ctl.ui.global::<ui::Toast>();
+                toast.set_text("".into());
+                let answer = row_pressed_on_the_phone(ctl, at, id, &|| {}, settled);
+                assert_eq!(answer["refused"], "cannot", "{how}: {answer}");
+                assert_eq!(stands(ctl), before, "{how}");
+                assert_eq!(toast.get_text(), "That isn't downloaded, so it can't play while you're offline", "{how}");
+                assert!(ctl.is_offline(), "{how}: it knows now");
+                // (The refusal asks once more: that is answered in its own window.)
+                events.rest(ctl);
+                ctl.unreachable.set(false);
+                ctl.resume_waiting();
+                assert_eq!(stands(ctl), before, "nothing begins by itself: {how}");
+            });
+        }
+    }
+
+    /// The queue here is replaced while a row pressed on the phone waits for the server: the row is
+    /// of the queue before, so the phone hears "changed" and the new queue stands. On 021888d3
+    /// nothing waited: the row was taken at once.
+    #[test]
+    fn a_row_pressed_on_the_phone_is_dropped_when_the_queue_changes_while_it_waits() {
+        let events = crate::controller::test_loop::take();
+        let missing = Missing::new(&["here", "away", "later"], &[]);
+        with_lookup_window(&events, &missing, |ctl, settled| {
+            on_a_downloaded_song(ctl, false);
+            let another = || ctl.replace_queue_at(vec![Song { id: "another".into(), ..Default::default() }], 0, 0.0, 0, "");
+            let answer = row_pressed_on_the_phone(ctl, 0, "away", &another, settled);
+            assert_eq!(answer["refused"], "changed", "{answer}");
+            assert_eq!(queue_ids(ctl), (vec!["another".into()], 0));
+        });
+    }
+
+    /// Asking costs the row nothing: with the server there it is taken at once, and one whose song
+    /// is here asks nothing and waits for nothing. (It held on 021888d3.)
+    #[test]
+    fn a_row_pressed_on_the_phone_is_taken_at_once_where_the_server_is_there_or_its_song_is_here() {
+        let events = crate::controller::test_loop::take();
+        let missing = Missing::new(&["here", "away", "later"], &[]);
+        for (is, at, id) in [(MusicServer::There, 0, "away"), (MusicServer::Silent, 1, "later")] {
+            with_lookup_window(&events, &missing, |ctl, settled| {
+                music_server(ctl, is);
+                on_a_downloaded_song(ctl, false);
+                let later = Song { id: "later".into(), title: "Copy later".into(), ..Default::default() };
+                ctl.downloads.borrow_mut().add(crate::downloads::Entry { song: later, file: "later.flac".into(), bytes: 5, at: 1 });
+                let pressed = std::time::Instant::now();
+                let answer = row_pressed_on_the_phone(ctl, at, id, &|| {}, settled);
+                assert_eq!(answer["done"], true, "{is:?}: {answer}");
+                assert!(pressed.elapsed() < std::time::Duration::from_secs(2), "{is:?}: {:?}", pressed.elapsed());
+                assert_eq!(queue_ids(ctl).1, at as usize + 1, "{is:?}");
+                assert!(id == "away" || !ctl.link.music_ask.out.get(), "asked for a song that is here");
+            });
+        }
+    }
+
+    /// A server that gives no answer in time may only be slow: the row is taken, as before, inside
+    /// the 5 s after which the phone says that this PC isn't answering, and the app is not away for
+    /// it. On 021888d3 it was taken as well, but no look at the server followed.
+    #[test]
+    fn a_row_pressed_on_the_phone_is_taken_where_the_server_gives_no_answer_in_time() {
+        let events = crate::controller::test_loop::take();
+        let missing = Missing::new(&["here", "away", "later"], &[]);
+        for is in [MusicServer::Silent, MusicServer::Slow] {
+            with_lookup_window(&events, &missing, |ctl, settled| {
+                music_server(ctl, is);
+                on_a_downloaded_song(ctl, false);
+                let pressed = std::time::Instant::now();
+                let answer = row_pressed_on_the_phone(ctl, 0, "away", &|| {}, settled);
+                assert_eq!(answer["done"], true, "{is:?}: {answer}");
+                assert!(pressed.elapsed() < std::time::Duration::from_millis(4500), "{is:?}: {:?}", pressed.elapsed());
+                assert_eq!(queue_ids(ctl).1, 1, "{is:?}");
+                assert!(!ctl.is_offline(), "{is:?}: no answer yet is not away");
+                if matches!(is, MusicServer::Slow) {
+                    ordinary_look_answered(ctl, &events);
+                    assert!(!ctl.is_offline(), "it was only slow");
+                }
+            });
+        }
+    }
+
     /// A press refused because the server was away asks at once whether it is back, so that the
     /// next press works: the offer here, and a song tapped on the phone for this PC. On 2fd9a605
     /// this PC went on refusing until its next look, up to 15 s later.
