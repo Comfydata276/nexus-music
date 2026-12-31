@@ -128,3 +128,60 @@ fn fix11_recommended_add_button_hidden_offline_at_820_and_1143() {
         );
     }
 }
+
+#[test]
+fn recommended_section_has_no_refresh_button_at_820_and_1143() {
+    let _loop = crate::controller::test_loop::take();
+    for (width, height) in [(820.0_f32, 560.0_f32), (1143.0, 746.0)] {
+        let shown = Shown::new(&format!("recommended-no-refresh-{}", width as u32), width, height);
+        let (app, view) = (shown.ctl.ui.global::<ui::App>(), shown.ctl.ui.global::<ui::View>());
+        view.set_label("Playlist".into());
+        view.set_title("Harbour Slate".into());
+        view.set_meta("1 song".into());
+        view.set_loading(false);
+        view.set_tracks(ModelRc::new(VecModel::from(vec![ui::Track {
+            id: "alder".into(),
+            title: "Alder".into(),
+            artist: "Wren".into(),
+            ..Default::default()
+        }])));
+        view.set_offers_heading("Recommended".into());
+        view.set_offers_note("Based on what's in this playlist.".into());
+        view.set_offers(ModelRc::new(VecModel::from(vec![ui::Offer {
+            title: "Fern".into(),
+            artist: "Wren".into(),
+            about: "Meadow".into(),
+            song: "fern".into(),
+            unavailable: false,
+            ..Default::default()
+        }])));
+        app.set_route("playlist/p".into());
+        app.set_page(ui::Page::Tracklist);
+        app.set_offline(false);
+        shown.settle();
+
+        const ROW: &str = "Fern, Wren, Meadow";
+        bring_into_sight(&shown, ROW, height);
+        let row = label_rect(&shown, ROW)
+            .unwrap_or_else(|| panic!("{width}x{height}: Recommended row missing"));
+        assert!(
+            row.origin.x >= 0.0 && row.origin.x + row.size.width <= width,
+            "{width}x{height}: Recommended row clipped: {row:?}"
+        );
+        let add = label_rect(&shown, "Add to this playlist")
+            .unwrap_or_else(|| panic!("{width}x{height}: '+' button missing"));
+        assert!(
+            add.origin.x + add.size.width <= width,
+            "{width}x{height}: '+' button clipped: {add:?}"
+        );
+        let root = WindowInner::from_pub(shown.ctl.ui.window()).window_item_rc().unwrap();
+        assert!(
+            find_rect(&root, "Refresh", false).is_none(),
+            "{width}x{height}: Recommended must offer no Refresh button"
+        );
+        assert!(
+            label_rect(&shown, "Refresh").is_none(),
+            "{width}x{height}: Recommended must show no Refresh button"
+        );
+    }
+}
