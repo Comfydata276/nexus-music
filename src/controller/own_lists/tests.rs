@@ -7526,11 +7526,12 @@ fn win_add_no_reask_waits_while_add_is_in_flight_and_reads_once_when_it_ends_or_
     assert_eq!(rig.asked("/rest/getPlaylist"), pl_before_b + 1, "Part B: exactly one playlist read at timeout");
     assert_eq!(rig.shown(), ids(&["alder", "birch"]));
 
-    // Clean up held write2 (late failure triggers a late truth-read; let it finish before Part C).
+    // Clean up held write2 (late failure triggers a late truth-read; wait by count so it cannot
+    // spill into Part C on a busy machine).
     rig.release(write2, Release::Garbage);
-    rig.settle();
-    rig.until("Part B cleanup settled", |ctl| {
-        !ctl.own_lists.lists.borrow().reading(key, ctl.list_now_ms())
+    rig.until("Part B late truth-read settled", |ctl| {
+        rig.asked("/rest/getPlaylist") == pl_before_b + 2
+            && !ctl.own_lists.lists.borrow().reading(key, ctl.list_now_ms())
     });
 
     // Part C: three quick adds on one page -> 0 playlist reads until the third settles, then
@@ -7576,4 +7577,50 @@ fn win_add_no_reask_waits_while_add_is_in_flight_and_reads_once_when_it_ends_or_
     rig.settle();
     assert_eq!(rig.asked("/rest/getPlaylist"), pl_before_c + 1, "Part C: exactly one playlist read after all three settle");
     assert_eq!(rig.shown(), ids(&["alder", "birch", "dogwood", "elm", "fir"]));
+}
+
+/// WIN-ADD-NO-REASK (SHOULD 1): when a Ctrl+R is owed for the side bar while it is backed off
+/// after an earlier failure, settling an own sidebar change still asks at once as `Forced`.
+#[test]
+fn win_add_no_reask_sidebar_changed_honors_owed_ctrl_r_past_backoff() {
+    use nexus_core::own_lists::SIDEBAR;
+
+    let rig = Rig::new(&[], &["alder"]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Playlist("p".into()), &["alder"]);
+    ctl.reload_playlists();
+    rig.until("side bar loaded", |_| ctl.playlists.borrow().len() == 1);
+
+    // Put SIDEBAR into 30 s back-off after a failed periodic read.
+    rig.later(31_000);
+    rig.hold("/rest/getPlaylists", 1);
+    ctl.own_list_tick();
+    let failed = rig.held("/rest/getPlaylists");
+    rig.release(failed, Release::Garbage);
+    rig.until("sidebar failed into back-off", |ctl| {
+        !ctl.own_lists.lists.borrow().reading(SIDEBAR, ctl.list_now_ms())
+    });
+
+    // Ctrl+R #1 starts a read past the back-off; Ctrl+R #2 while it is out marks `forced_owed`.
+    rig.hold("/rest/getPlaylists", 1);
+    ctl.reload_playlists();
+    let first_forced = rig.held("/rest/getPlaylists");
+    ctl.reload_playlists();
+
+    // An own change begins before Ctrl+R #1 answers, so Ctrl+R #1 is passed over and back-off
+    // stays in place with `forced_owed` still set.
+    ctl.sidebar_changing();
+    rig.release(first_forced, Release::Answer);
+    rig.until("first forced read passed over", |ctl| {
+        !ctl.own_lists.lists.borrow().reading(SIDEBAR, ctl.list_now_ms())
+    });
+
+    // Settling the own change must ask immediately as `Forced` despite the back-off.
+    let sb_before = rig.asked("/rest/getPlaylists");
+    ctl.sidebar_changed();
+    rig.until("owed Ctrl+R asked immediately on sidebar_changed", |_| {
+        rig.asked("/rest/getPlaylists") == sb_before + 1
+    });
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getPlaylists"), sb_before + 1);
 }
