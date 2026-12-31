@@ -244,7 +244,7 @@ pub struct Results {
 // How names are folded and how a match is scored are the library's; going through this
 // PC's copy of the library with them is below.
 pub use nexus_core::search::slips;
-use nexus_core::search::{likeness, rate};
+use nexus_core::search::{Name, has_and_sign, joining_ands, likeness, rate};
 pub use nexus_core::text::fold;
 
 impl Index {
@@ -281,13 +281,22 @@ impl Index {
     /// Finds what matches `query`, best first. `liked` says whether a song is liked: those
     /// come ahead of others that match as well.
     pub fn search(&self, query: &str, liked: &dyn Fn(&Song) -> bool, artists: usize, albums: usize, songs: usize) -> Results {
-        let typed: Vec<Vec<char>> = fold(query).split_whitespace().map(|word| word.chars().collect()).collect();
+        let folded = fold(query);
+        let typed: Vec<&str> = folded.split_whitespace().collect();
+        let ands = joining_ands(&typed);
+        let typed: Vec<Vec<char>> = typed.into_iter().map(|word| word.chars().collect()).collect();
         if typed.is_empty() {
             return Results::default();
         }
         // Compare each typed word with each distinct word once, however many songs use it.
         let scores: Vec<Vec<f32>> =
             typed.iter().map(|typed| self.words.iter().map(|word| likeness(typed, word)).collect()).collect();
+
+        // The names are looked through for a sign only when an "and" could be found in it.
+        let joining = ands.contains(&true);
+        fn name<'a>(words: &'a [u32], written: &str, joining: bool) -> Name<'a> {
+            Name { words, and_sign: joining && has_and_sign(written) }
+        }
 
         fn best<T>(mut found: Vec<(f32, usize)>, keep: usize, pick: impl Fn(usize) -> T) -> Vec<T> {
             // Equal matches stay in the library's own order.
@@ -298,9 +307,13 @@ impl Index {
         let mut top_title = 0.0f32;
         let mut found = Vec::new();
         for (index, words) in self.songs.iter().enumerate() {
-            let Some(rated) = rate(&scores, &words.title, &[(&words.artist, 0.9), (&words.album, 0.8)]) else { continue };
+            let song = &self.library.songs[index];
+            let artist = name(&words.artist, song.artist_label(), joining);
+            let album = name(&words.album, &song.album, joining);
+            let title = name(&words.title, &song.title, joining);
+            let Some(rated) = rate(&scores, &ands, title, &[(artist, 0.9), (album, 0.8)]) else { continue };
             top_title = top_title.max(rated.name);
-            let liked = if liked(&self.library.songs[index]) { 0.25 } else { 0.0 };
+            let liked = if liked(song) { 0.25 } else { 0.0 };
             found.push((rated.score + liked, index));
         }
         // One of each recording, where the best of its albums' copies matched.
@@ -310,15 +323,18 @@ impl Index {
         let mut top_artist = 0.0f32;
         let mut found = Vec::new();
         for (index, words) in self.artists.iter().enumerate() {
-            let Some(rated) = rate(&scores, words, &[]) else { continue };
+            let artist = name(words, &self.library.artists[index].title, joining);
+            let Some(rated) = rate(&scores, &ands, artist, &[]) else { continue };
             top_artist = top_artist.max(rated.score);
             found.push((rated.score, index));
         }
         let artist_results = best(found, artists, |index| self.library.artists[index].clone());
 
         let mut found = Vec::new();
-        for (index, (name, artist)) in self.albums.iter().enumerate() {
-            let Some(rated) = rate(&scores, name, &[(artist, 0.85)]) else { continue };
+        for (index, (title, artist)) in self.albums.iter().enumerate() {
+            let album = &self.library.albums[index];
+            let artist = name(artist, &album.subtitle, joining);
+            let Some(rated) = rate(&scores, &ands, name(title, &album.title, joining), &[(artist, 0.85)]) else { continue };
             found.push((rated.score, index));
         }
         let album_results = best(found, albums, |index| self.library.albums[index].clone());
@@ -902,7 +918,8 @@ pub fn set_playlists(playlists: Vec<CardData>) {
     }
 }
 
-/// The playlists whose name has every word that was typed, or the start of it.
+/// The playlists whose name has every word that was typed, or the start of it; an "and" may be
+/// its "&".
 pub fn playlists_matching(query: &str) -> Vec<CardData> {
     PLAYLISTS.read().map(|all| playlists_named(&all, query)).unwrap_or_default()
 }
@@ -912,10 +929,13 @@ fn playlists_named(all: &[CardData], query: &str) -> Vec<CardData> {
     if typed.is_empty() {
         return Vec::new();
     }
+    let ands = joining_ands(&typed);
     all.iter()
         .filter(|playlist| {
             let name = nexus_core::text::words(&playlist.title);
-            typed.iter().all(|word| name.iter().any(|part| part.starts_with(word.as_str())))
+            typed.iter().zip(&ands).all(|(word, &and)| {
+                name.iter().any(|part| part.starts_with(word.as_str())) || and && has_and_sign(&playlist.title)
+            })
         })
         .cloned()
         .collect()
