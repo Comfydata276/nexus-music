@@ -4,7 +4,7 @@ use std::{sync::Arc, time::Duration};
 
 use axum::{Router, body::{Body, Bytes}, extract::State, http::{HeaderMap, Response}, routing::post};
 use nexus_core::nexus::{
-    account::{NotSignedIn, Refusal}, kept::Fingerprint, music::{MusicSalt, OwnRest, SealingKey, own_rest},
+    account::{MusicSalt, NotSignedIn, Refusal}, kept::Fingerprint, music::{OwnRest, SealingKey, own_rest},
     recommended::{self, Request}, wire,
 };
 

@@ -146,7 +146,7 @@ impl Rig {
 
     /// A login at Aurral for everybody, and the address the apps have.
     fn install(&self) {
-        let (address, people) = (self.address.clone(), self.people.clone());
+        let (address, people, now) = (self.address.clone(), self.people.clone(), (self.bench.accounts.clock)());
         self.bench.runtime.block_on(self.bench.accounts.desk.ask(move |keeper| {
             for ((account, _), name) in people.into_iter().zip(NAMES) {
                 let work = Work {
@@ -154,7 +154,7 @@ impl Rig {
                     cutoff: false, retain_user: false, failures: 0, due: 0, cutoff_since: None, last_problem: None,
                     kind: WorkKind::Create { candidate: Vec::new(), user_id: Some(account.to_string()) },
                 };
-                install(keeper, &work, &account.to_string(), "a made-up password", bench::START).unwrap();
+                install(keeper, &work, &account.to_string(), "a made-up password", now).unwrap();
             }
             keeper.data().connection().execute("UPDATE meta SET music_public = 'https://music.example.test' WHERE one = 1", []).unwrap();
         })).unwrap();
