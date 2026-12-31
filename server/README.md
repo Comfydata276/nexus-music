@@ -168,7 +168,7 @@ playlist somebody opened the ten songs, up to 30 spare ones, a number for each s
 Each person's playlists are asked about with their own Aurral login, and those of others are
 refused. Leave the file out of backups. Nobody has to do anything about it:
 
-- Missing, or damaged (it is then set aside as `recommended.db.damaged`): the server starts as
+- Missing, or damaged (it is then deleted, as it has rows of people in it): the server starts as
   ever, no playlist has a set yet, and each gets a new one when it is next opened.
 - Newer than `nexus.db`, after a copy was put back: each set is held against the playlist as it is
   at the next opening. It stays if little changed, and is replaced if a third did or it is a week
