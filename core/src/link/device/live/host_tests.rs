@@ -1587,6 +1587,70 @@ fn a_row_shows_a_move_under_way() {
     assert!(!a.device.host_view(NOW, &|_, _| true).unwrap().play_on.iter().any(|row| row.moving), "arrived");
 }
 
+/// WIN-LINK-CORE-2 B: music that plays on the PC is moved to the phone, which refuses it. The PC
+/// says that it plays on here. Where nothing plays here (paused as it was moved, or since), the
+/// words are a refused press's, as before: "Still playing here" would be untrue.
+#[test]
+fn a_move_the_phone_refuses_says_the_music_stays_here() {
+    const STAYS: &str = "Pocket couldn't play that. Still playing here.";
+    for (paused_before, paused_since) in [(false, false), (true, false), (false, true)] {
+        let how = format!("paused before: {paused_before}, since: {paused_since}");
+        let mut a = host_node();
+        let mut b = Node::new(&phone(), vec![pc()], Mode::OneHost);
+        let a_act = a.host_here();
+        let pause = |a: &mut Node| {
+            a.device.host_paused();
+            a.player.facts.playing = false;
+            a.player.facts.sounding_queue = None;
+        };
+        if paused_before {
+            pause(&mut a);
+        }
+        b.word(Some((pc().device, a_act)), 0);
+        look(&mut a, &mut b, 180);
+        let b_peer = LivePeer { line: LINE, place: phone().place, device: phone().device };
+        let mut moved = a.turn(NOW, |device, turn| device.choose(b_peer, false, nonce(181), turn));
+        let (id, command) = work(&b.receive(&pc(), take_send(&mut moved)));
+        assert!(matches!(command, Command::Adopt(_)), "{how}: {command:?}");
+        // Its player takes nothing by the time the songs are found.
+        b.player.facts.accepts_control = false;
+        let mut refused = b.finish(id);
+        assert_eq!(answer(&refused), Some(LiveAnswer::Refused(Why::Cannot)), "{how}");
+        if paused_since {
+            pause(&mut a);
+        }
+        let result = a.receive(&phone(), take_send(&mut refused));
+        let said = result.iter().find_map(|effect| match effect {
+            LiveEffect::PressNotice(said) => Some(said),
+            _ => None,
+        }).unwrap_or_else(|| panic!("{how}: nothing said: {result:?}"));
+        let plays = !paused_before && !paused_since;
+        let wanted = if plays { STAYS.to_owned() } else { words::pc_press_refused(Why::Cannot, "Pocket", false) };
+        assert_eq!(said.words, wanted, "{how}");
+        assert_eq!(said.reason, Some(crate::link::notice::Reason::device(Why::Cannot)), "{how}");
+        assert_eq!((a.player.facts.playing, a.player.applies.len()), (plays, 0), "{how}: nothing is done here");
+    }
+}
+
+/// Another press the phone refuses is no move: its words are as they were, though the PC's own
+/// player happens to play.
+#[test]
+fn a_refused_press_that_moves_nothing_keeps_its_words() {
+    let mut a = Node::new(&pc(), vec![phone()], Mode::OneHost);
+    let mut b = Node::new(&phone(), vec![pc()], Mode::OneHost);
+    let b_act = b.host_here();
+    a.word(Some((phone().device, b_act)), 0);
+    look(&mut a, &mut b, 182);
+    a.player.facts.playing = true;
+    let mut pressed = a.turn(NOW + 1, |device, turn| device.press(None, Press::Play(false), nonce(183), turn));
+    let (id, _) = work(&b.receive(&pc(), take_send(&mut pressed)));
+    b.player.facts.accepts_control = false;
+    let mut refused = b.finish(id);
+    let result = a.receive(&phone(), take_send(&mut refused));
+    assert!(result.iter().any(|effect| matches!(effect, LiveEffect::PressNotice(said)
+        if said.words == words::pc_press_refused(Why::Cannot, "Pocket", false))), "{result:?}");
+}
+
 /// The lead's ruling on quit and sign-out: one call, safe twice; it sticks until the next socket.
 #[test]
 fn leaving_is_one_call_safe_twice() {
