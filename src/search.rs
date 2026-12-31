@@ -741,6 +741,153 @@ mod tests {
         let found = index.search("psycho maisie", &|_: &Song| false, 5, 5, 10);
         assert_eq!(titles(&found.songs), ["Psycho / Maisie Peters"]);
     }
+
+    /// Names with "&" in them, and names with a real "and".
+    fn joined() -> Library {
+        Library {
+            songs: vec![
+                song("1", "Bookends", "Simon & Garfunkel", "Bookends"),
+                song("2", "Scarborough Fair", "Simon & Garfunkel", "Parsley, Sage, Rosemary and Thyme"),
+                song("3", "Kiss on My List", "Daryl Hall & John Oates", "Voices"),
+                song("4", "And I Love Her", "The Beatles", "A Hard Day's Night"),
+                song("5", "Military Fashion Show", "And One", "Bodypop"),
+                song("6", "You and Me", "Lifehouse", "Lifehouse"),
+                song("7", "You & Me", "The Salt Road", "Lanterns"),
+                song("8", "Me Before You", "The Salt Road", "Lanterns"),
+                song("9", "One & Only", "Amber Rook", "Small Hours"),
+                song("10", "Low Tide", "Harbour and Vale", "Low Tide"),
+            ],
+            albums: vec![
+                card(Kind::Album, "Bookends", "Simon & Garfunkel"),
+                card(Kind::Album, "Parsley, Sage, Rosemary and Thyme", "Simon & Garfunkel"),
+                card(Kind::Album, "Voices", "Daryl Hall & John Oates"),
+                card(Kind::Album, "Bodypop", "And One"),
+            ],
+            artists: vec![
+                card(Kind::Artist, "Amber Rook", ""),
+                card(Kind::Artist, "And One", ""),
+                card(Kind::Artist, "Daryl Hall & John Oates", ""),
+                card(Kind::Artist, "Harbour and Vale", ""),
+                card(Kind::Artist, "Simon & Garfunkel", ""),
+                card(Kind::Artist, "The Beatles", ""),
+            ],
+            ..Default::default()
+        }
+    }
+
+    /// Everything a search finds, in order: the artists' names, the albums' and the songs' ids.
+    fn all_of(index: &Index, query: &str) -> [Vec<String>; 3] {
+        let found = index.search(query, &|_| false, 50, 50, 50);
+        let names = |cards: &[CardData]| cards.iter().map(|card| card.title.clone()).collect::<Vec<_>>();
+        [names(&found.artists), names(&found.albums), found.songs.iter().map(|song| song.id.clone()).collect()]
+    }
+
+    #[test]
+    fn simon_and_garfunkel_finds_the_artist_written_with_the_sign() {
+        let index = Index::new(joined());
+        let [artists, albums, songs] = all_of(&index, "simon and garfunkel");
+        assert_eq!(artists, ["Simon & Garfunkel"]);
+        assert_eq!(songs, ["1", "2"], "both songs, not only the one whose album has an \"and\"");
+        assert_eq!(albums, ["Parsley, Sage, Rosemary and Thyme", "Bookends"]);
+        assert!(index.search("simon and garfunkel", &|_| false, 5, 5, 5).artist_first);
+        // Mistyped, and not all typed yet.
+        assert_eq!(all_of(&index, "simn and garfunkle")[0], ["Simon & Garfunkel"]);
+        assert_eq!(all_of(&index, "simon and")[0], ["Simon & Garfunkel"]);
+    }
+
+    #[test]
+    fn hall_and_oates_finds_the_artist_with_both_first_names() {
+        let index = Index::new(joined());
+        let [artists, albums, songs] = all_of(&index, "hall and oates");
+        assert_eq!(artists, ["Daryl Hall & John Oates"]);
+        assert_eq!(albums, ["Voices"]);
+        assert_eq!(songs, ["3"]);
+    }
+
+    #[test]
+    fn a_title_is_found_by_and_whichever_way_it_is_written() {
+        let index = Index::new(joined());
+        // Both, and not the song that has the other two words but nothing between them.
+        assert_eq!(all_of(&index, "you and me")[2], ["6", "7"]);
+    }
+
+    #[test]
+    fn a_playlist_with_the_sign_is_found_by_and() {
+        let all = [
+            card(Kind::Playlist, "Rock & Roll", ""),
+            card(Kind::Playlist, "Rock Rolling", ""),
+            card(Kind::Playlist, "Rock and Roll Mornings", ""),
+        ];
+        let named = |query: &str| playlists_named(&all, query).into_iter().map(|list| list.title).collect::<Vec<_>>();
+        assert_eq!(named("rock and roll"), ["Rock & Roll", "Rock and Roll Mornings"]);
+        assert_eq!(named("and"), ["Rock and Roll Mornings"], "alone, it is only the word");
+        assert_eq!(named("rock & roll"), ["Rock & Roll", "Rock Rolling", "Rock and Roll Mornings"]);
+    }
+
+    #[test]
+    fn and_alone_finds_only_the_word() {
+        let index = Index::new(joined());
+        for query in ["and", "And", "and and", "and &"] {
+            let [artists, albums, songs] = all_of(&index, query);
+            assert_eq!(artists, ["And One", "Harbour and Vale"], "{query}");
+            assert_eq!(albums, ["Parsley, Sage, Rosemary and Thyme", "Bodypop"], "{query}");
+            let mut songs = songs;
+            songs.sort_unstable();
+            assert_eq!(songs, ["10", "2", "4", "5", "6"], "{query}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_starts_with_and_is_found_by_the_word_alone() {
+        let index = Index::new(joined());
+        assert_eq!(all_of(&index, "and i love her")[2], ["4"]);
+        let [artists, albums, songs] = all_of(&index, "and one");
+        assert_eq!(artists, ["And One"]);
+        assert_eq!(albums, ["Bodypop"]);
+        assert_eq!(songs, ["5"], "not \"One & Only\": an \"and\" typed first joins nothing");
+        assert_eq!(all_of(&index, "harbour and vale")[0], ["Harbour and Vale"]);
+    }
+
+    #[test]
+    fn the_sign_typed_finds_either_spelling() {
+        let index = Index::new(joined());
+        assert_eq!(all_of(&index, "simon & garfunkel")[0], ["Simon & Garfunkel"]);
+        assert_eq!(all_of(&index, "harbour & vale")[0], ["Harbour and Vale"]);
+    }
+
+    /// The same names with commas for the signs fold to the same words and have no sign to be
+    /// found in: what they are found by is what was found before "and" could be a sign.
+    #[test]
+    fn whatever_was_found_before_is_found_in_the_same_order() {
+        let mut plain = joined();
+        let unsigned = |name: &mut String| *name = name.replace('&', ",");
+        for song in &mut plain.songs {
+            [&mut song.title, &mut song.artist, &mut song.album].into_iter().for_each(unsigned);
+        }
+        // (The names stay as they were where the answers are compared by them.)
+        let named = plain.albums.iter().chain(&plain.artists).map(|card| card.title.clone()).collect::<Vec<_>>();
+        for card in plain.albums.iter_mut().chain(&mut plain.artists) {
+            [&mut card.title, &mut card.subtitle].into_iter().for_each(unsigned);
+        }
+        let (now, before) = (Index::new(joined()), Index::new(plain));
+        let ids = |found: &[String]| {
+            found.iter().map(|one| named.iter().find(|name| name.replace('&', ",") == one.replace('&', ",")).unwrap_or(one).clone()).collect::<Vec<_>>()
+        };
+        // Without an "and": the same, to the last one.
+        for query in ["simon garfunkel", "simon & garfunkel", "masie", "one", "you me", "me", "an", "salt road", "hal oates", "low tide"] {
+            assert_eq!(all_of(&now, query), all_of(&before, query).map(|found| ids(&found)), "{query}");
+            let first = |index: &Index| index.search(query, &|_| false, 5, 5, 5).artist_first;
+            assert_eq!(first(&now), first(&before), "{query}");
+        }
+        // With one: more may be found, among them the same ones in the same order.
+        for query in ["simon and garfunkel", "you and me", "and one", "and i love her", "rosemary and thyme", "and", "andy"] {
+            for (now, before) in all_of(&now, query).into_iter().zip(all_of(&before, query)) {
+                let before = ids(&before);
+                let kept: Vec<String> = now.into_iter().filter(|one| before.contains(one)).collect();
+                assert_eq!(kept, before, "{query}");
+            }
+        }
+    }
 }
 
 // ---- playlists ------------------------------------------------------------------------------------
