@@ -177,6 +177,10 @@ pub struct Playback {
     /// connection failed, and whether it's now waiting for the server to come back.
     reconnects: u32,
     waiting_for_server: bool,
+    /// Whether the current unheard track came by itself or by Next (not pressed directly, not
+    /// handed over from another device, not paused), so it may be passed over if the server is
+    /// found gone before it starts sounding (WIN-PASS-OVER-WHEN-JUST-GONE).
+    passable_offline: bool,
     /// The current song's last try ended because its connection went silent, and the load
     /// about to be asked for is its retry: told to the engine as `TrackRequest::after_silence`
     /// (PD1f). Set only by `retry_current`; taken by the next load, whatever it is.
@@ -268,6 +272,7 @@ impl Playback {
             gone: 0,
             reconnects: 0,
             waiting_for_server: false,
+            passable_offline: false,
             retry_after_silence: false,
             ended_silent: false,
             #[cfg(test)]
@@ -912,10 +917,17 @@ impl Controller {
     /// Loads the track at the cursor into the engine.
     fn start_current(self: &Rc<Self>, at: f64) {
         let at = if at == 0.0 { self.playback.borrow_mut().take_left().unwrap_or(at) } else { at };
-        self.load_current(at, true);
+        self.load_current(at, true, false);
     }
 
-    fn load_current(self: &Rc<Self>, at: f64, new_entry: bool) {
+    /// As `start_current`, for a track reached by itself or by Next: if the server is found gone
+    /// before it starts sounding, playback may pass over it to a later song on this PC.
+    fn start_current_passable(self: &Rc<Self>, at: f64) {
+        let at = if at == 0.0 { self.playback.borrow_mut().take_left().unwrap_or(at) } else { at };
+        self.load_current(at, true, true);
+    }
+
+    fn load_current(self: &Rc<Self>, at: f64, new_entry: bool, passable: bool) {
         let Some(client) = self.client() else { return };
         let (request, playing) = {
             let mut pb = self.playback.borrow_mut();
@@ -925,6 +937,7 @@ impl Controller {
             if new_entry {
                 pb.turned();
                 pb.link_sound.start(token);
+                pb.passable_offline = passable && pb.playing;
             } else {
                 pb.link_sound.reload(token);
             }
@@ -962,7 +975,7 @@ impl Controller {
             let pb = self.playback.borrow();
             (pb.listened, pb.scrobbled)
         };
-        self.load_current(at, false);
+        self.load_current(at, false, false);
         let mut pb = self.playback.borrow_mut();
         pb.listened = listened;
         pb.scrobbled = scrobbled;
@@ -1146,6 +1159,7 @@ impl Controller {
                 let mut pb = self.playback.borrow_mut();
                 let was_playing = std::mem::replace(&mut pb.playing, false);
                 pb.waiting_for_server = false;
+                pb.passable_offline = false;
                 if stop_current {
                     pb.current_token = 0;
                     pb.next_token = 0;
@@ -1197,6 +1211,7 @@ impl Controller {
             pb.scrobbled = false;
             pb.reconnects = 0;
             pb.waiting_for_server = true;
+            pb.passable_offline = false;
         }
         self.retry_timer.stop();
         self.engine.set_playing(false);
@@ -1206,6 +1221,45 @@ impl Controller {
         player.set_reconnecting(false);
         self.track_changed();
         self.toast(self.unreached("Lost the connection to the server. The music will carry on when it's back."));
+    }
+
+    /// When the server is known to be away and the current unheard song came by itself or by Next
+    /// (not pressed directly, not handed over from another device, not paused), move on to the
+    /// next song on this PC — or, if nothing further on is here, stop reconnecting and pause (in
+    /// Offline mode) or wait right here for the server (WIN-PASS-OVER-WHEN-JUST-GONE).
+    fn try_pass_over_offline(self: &Rc<Self>, token: u64) -> bool {
+        if !self.is_offline() {
+            return false;
+        }
+        let check = {
+            let pb = self.playback.borrow();
+            if pb.current_token != token || !pb.passable_offline || !pb.playing {
+                return false;
+            }
+            if pb.current().is_some_and(|song| self.plays_offline(song)) {
+                return false;
+            }
+            (pb.cursor, self.step_in_queue(&pb, QueueStep::Auto))
+        };
+        let (cur, step) = check;
+        match step {
+            StepOutcome::Play(cursor) if cursor != cur => {
+                {
+                    let mut pb = self.playback.borrow_mut();
+                    if pb.current_token != token {
+                        return false;
+                    }
+                    pb.cursor = cursor;
+                    pb.reconnects = 0;
+                }
+                self.start_current_passable(0.0);
+                true
+            }
+            _ => {
+                self.blocked_offline(cur, true);
+                true
+            }
+        }
     }
 
     /// Has the next few songs fetched ahead of time, so the music carries on if the
@@ -1456,7 +1510,7 @@ impl Controller {
                     }
                     pb.cursor = cursor;
                 }
-                self.start_current(0.0);
+                self.start_current_passable(0.0);
             }
             StepOutcome::WrapPaused(cursor) => {
                 {
@@ -1532,6 +1586,7 @@ impl Controller {
             pb.position = seconds;
             pb.last_tick = seconds;
             pb.resume_at = seconds;
+            pb.passable_offline = false;
             (pb.current_token != 0, pb.current_token, duration)
         };
         let seconds = seconds.clamp(0.0, (duration - 1.0).max(0.0));
@@ -1565,6 +1620,7 @@ impl Controller {
             pb.playing = false;
             pb.current_token = 0;
             pb.next_token = 0;
+            pb.passable_offline = false;
             pb.position = 0.0;
             // Similar songs asked for to follow the queue that has just gone are for no
             // queue now: an answer still on its way must not add them to whatever is in
@@ -2011,8 +2067,10 @@ impl Controller {
                         pb.listened = 0.0;
                         pb.last_tick = 0.0;
                         pb.scrobbled = false;
+                        pb.passable_offline = false;
                         true
                     } else if token == pb.current_token {
+                        pb.passable_offline = false;
                         false
                     } else {
                         return;
@@ -2147,7 +2205,7 @@ impl Controller {
                     }
                 };
                 match outcome {
-                    Some(Ok(())) => self.start_current(0.0),
+                    Some(Ok(())) => self.start_current_passable(0.0),
                     Some(Err(target)) => {
                         self.blocked_offline(target, true);
                         journal::beginning(self.playback.borrow().journal_next());
@@ -2272,6 +2330,9 @@ impl Controller {
     /// (A song the server says it no longer has isn't asked for again: only the server is.)
     fn reconnect(self: &Rc<Self>, token: u64, attempt: u32, song: &Song, message: String, shape: FaultShape) {
         const WAITS: [u64; 4] = [1, 2, 4, 8];
+        if self.is_offline() && self.try_pass_over_offline(token) {
+            return;
+        }
         let player = self.ui.global::<ui::Player>();
         player.set_reconnecting(true);
         // Asked for too much at once (429): the server is there, and says how long it does nothing.
@@ -2284,6 +2345,9 @@ impl Controller {
             return self.retry_current(token);
         }
         if shape != FaultShape::Unavailable && let Some(&wait) = WAITS.get(attempt as usize) {
+            if attempt == 0 && !self.is_offline() {
+                self.look_at_server();
+            }
             self.retry_timer.start(slint::TimerMode::SingleShot, Duration::from_secs(wait), move || {
                 with(|ctl| ctl.retry_current(token));
             });
@@ -2310,6 +2374,9 @@ impl Controller {
                             // Downloaded on another album: it carries on from that.
                             return ctl.resume_waiting();
                         }
+                        if ctl.try_pass_over_offline(token) {
+                            return;
+                        }
                         ctl.toast(crate::offline::unreached(false, error.not_accepted(), "Lost the connection to the server. The music will carry on when it's back."));
                     }
                 }
@@ -2331,6 +2398,9 @@ impl Controller {
 
     /// Asks for the current song's stream again, from where it had got to.
     fn retry_current(self: &Rc<Self>, token: u64) {
+        if self.is_offline() && self.try_pass_over_offline(token) {
+            return;
+        }
         let position = {
             let mut pb = self.playback.borrow_mut();
             if pb.current_token != token {
@@ -2659,7 +2729,7 @@ impl Controller {
             if resume {
                 self.playback.borrow_mut().cursor += 1;
                 journal::beginning(Began::AddedByItself);
-                self.start_current(0.0);
+                self.start_current_passable(0.0);
             }
         } else if resume {
             // Nothing to continue with: stop, parked on the first track, in a turn of its own as
@@ -2988,19 +3058,31 @@ impl Controller {
             return;
         }
         if self.is_offline() {
-            let disarm = {
+            let (disarm, pass_over) = {
                 let pb = self.playback.borrow();
-                pb.next_token != 0
+                let disarm = pb.next_token != 0
                     && self.engine.decoding_token() != pb.next_token
                     && pb
                         .order
                         .get(pb.next_cursor)
                         .and_then(|&index| pb.queue.get(index))
-                        .is_some_and(|song| !self.plays_offline(song))
+                        .is_some_and(|song| !self.plays_offline(song));
+                let pass_over = (self.retry_timer.running()
+                    && pb.current_token != 0
+                    && pb.passable_offline
+                    && pb.playing
+                    && !pb.current().is_some_and(|song| self.plays_offline(song)))
+                    .then_some(pb.current_token);
+                (disarm, pass_over)
             };
             if disarm {
                 self.playback.borrow_mut().next_token = 0;
                 self.engine.set_next(None);
+            }
+            if let Some(token) = pass_over {
+                crate::controller::post(move |ctl| {
+                    ctl.try_pass_over_offline(token);
+                });
             }
         }
         self.stamp_queue();
@@ -3548,6 +3630,7 @@ impl Controller {
             pb.playing = false;
             pb.current_token = 0;
             pb.next_token = 0;
+            pb.passable_offline = false;
         }
         self.whole_queue();
         self.queue_quiet.set(true);
