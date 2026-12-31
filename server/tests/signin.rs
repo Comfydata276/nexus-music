@@ -581,11 +581,11 @@ fn with_an_address_of_its_own_the_admin_page_is_taken_there_alone_and_the_apps_g
         assert_eq!(backend.post_with(path, Some(&page.session), &there, &body).0, 200, "{path}");
     }
 
-    // Setting up is over, whichever address asks.
+    // Setting up is over: asked at the apps' address, where it belongs, and not taken at the page's.
     let again = account::encode(&account::SetUp { code: OneTimeCode::from_random(7), email: Email::new("sam@example.org").unwrap(), name: Name::new("Sam").unwrap(), password: Password::new(PASSWORD).unwrap() }).unwrap();
     std::thread::sleep(Duration::from_millis(150));
-    assert_eq!(backend.post_with(account::SET_UP, None, &at_the_apps, again.bytes()).0, 400);
-    assert_eq!(backend.post_with(account::SET_UP, None, &there, again.bytes()).0, 403);
+    assert_eq!(backend.post_with(account::SET_UP, None, &at_the_apps, again.bytes()).0, 403);
+    assert_eq!(backend.post_with(account::SET_UP, None, &there, again.bytes()).0, 400);
 
     let out = |restore| account::encode(&SignOut { head: speaks(restore), request_id: RequestId::new(9).unwrap(), revoke: None }).unwrap().bytes().to_vec();
     assert_eq!(backend.post_with(account::SIGN_OUT, Some(&page.session), &at_the_apps, &out(page.restore)).0, 400);
@@ -747,6 +747,50 @@ fn the_page_sets_up_once_with_the_code_in_the_log_and_from_its_own_origin_only()
     assert_eq!(backend.post_with(account::SET_UP, None, &page, &body(&code)).0, 403);
     // The admin signs in at the page with the password chosen.
     let (status, body) = backend.post_with(account::SIGN_IN, None, &page, &sign_in(with_password(EMAIL, PASSWORD), 7, "Nexus admin browser", DeviceKind::Pc));
+    assert!(signed_in(status, &body).person.admin);
+}
+
+/// With `NEXUS_ADMIN_ORIGIN` a new server is set up at the apps' address all the same, and never
+/// at the admin page's own, which may be reached from outside: there even the right code is
+/// refused, and not spent. (Without the setting: the test above, as it always was.)
+#[test]
+fn a_new_server_is_set_up_at_the_apps_address_and_never_at_the_admin_pages_own() {
+    use std::io::BufRead;
+    const APPS: &str = "https://nexus.example.test";
+    const ADMIN: &str = "https://admin.example.test";
+    let folders = Folders::new("admin-origin-set-up");
+    let (_lease, listen) = loopback::child();
+    let mut settings = folders.settings(listen);
+    settings.push(("NEXUS_PUBLIC_ORIGIN", APPS.into()));
+    settings.push(("NEXUS_ADMIN_ORIGIN", ADMIN.into()));
+    let mut child = store_lock::launch(|| program(&settings, &[]).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()).unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let said = "Its set-up code, good for fifteen minutes from now and once, is ";
+    let code = loop {
+        let line = lines.next().expect("the log ended before a set-up code").unwrap();
+        if let Some(at) = line.find(said) {
+            break OneTimeCode::typed(&line[at + said.len()..at + said.len() + 13]).unwrap();
+        }
+    };
+    let mut backend = Serving { child: Some(child), at: listen, written: String::new() };
+    let start = Instant::now();
+    while TcpStream::connect(listen).is_err() {
+        assert!(start.elapsed() < Duration::from_secs(20), "the server never listened after logging its set-up code");
+        assert!(backend.child.as_mut().unwrap().try_wait().unwrap().is_none(), "the server ended before listening after logging its set-up code");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let [there, at_the_apps] = [ADMIN, APPS].map(|origin| format!("Origin: {origin}\r\nX-Nexus-Admin: 1\r\n"));
+    let set_up = account::encode(&account::SetUp { code, email: Email::new(EMAIL).unwrap(), name: Name::new("Robin").unwrap(), password: Password::new(PASSWORD).unwrap() }).unwrap();
+    assert_eq!(backend.post_with(account::SET_UP, None, &there, set_up.bytes()).0, 400);
+    let (status, reply) = backend.post_with(account::SET_UP, None, &at_the_apps, set_up.bytes());
+    match account::SetUpReply::read(status, &reply).unwrap() {
+        account::SetUpReply::Done { result } => assert!(result.admin && result.email.as_str() == EMAIL),
+        other => panic!("not set up: {other:?}"),
+    }
+    // Signing in as the admin is the page's, at its own address.
+    let page_sign_in = || sign_in(with_password(EMAIL, PASSWORD), 7, "Nexus admin browser", DeviceKind::Pc);
+    assert_eq!(backend.post_with(account::SIGN_IN, None, &at_the_apps, &page_sign_in()).0, 400);
+    let (status, body) = backend.post_with(account::SIGN_IN, None, &there, &page_sign_in());
     assert!(signed_in(status, &body).person.admin);
 }
 

@@ -2490,6 +2490,33 @@ test("opened at the wrong address, the page of a server with an admin address na
     /expects its admin page at another address: open the page there\. The address is in the server’s NEXUS_ADMIN_ORIGIN setting\.$/);
 });
 
+test("where the admin page has an address of its own, set-up sends the person to the apps' address and back", async () => {
+  const apps = "https://nexus.example.test";
+  const own = "https://admin.example.test";
+  const setUpAt = async (origin, reply, status) => {
+    const page = loadPage(async path => {
+      assert.equal(path, "/nexus/api/set-up");
+      return new Response(JSON.stringify(reply), { status });
+    }, { origin, apps });
+    await page.submit("setup-form", {
+      "setup-code": "01AB-234C-DE56", "setup-email": "owner@example.test", "setup-name": "Owner",
+      "setup-password": "example setup password for tests", "setup-confirm": "example setup password for tests",
+    });
+    return page;
+  };
+  const refused = { refused: "malformed" };
+  for (const origin of [own, "https://other.example.test"]) {
+    assert.equal((await setUpAt(origin, refused, 400)).from("setup-error").textContent,
+      "Set-up didn’t go through. A new server is set up at the address the apps use, not here. If this one is new, open https://nexus.example.test/nexus/admin/ at home. If it is already set up, go back and sign in.");
+  }
+  /* At the right address the address is not what is wrong. */
+  assert.equal((await setUpAt(apps, refused, 400)).from("setup-error").textContent,
+    "Set-up didn’t go through. Check the details and try again.");
+  const done = await setUpAt(apps, { done: { result: { admin: true } } }, 200);
+  assert.equal(done.from("status").textContent,
+    "Your account is ready. Sign in at this server’s admin address, with the password you just chose. The address is in the server’s NEXUS_ADMIN_ORIGIN setting.");
+});
+
 test("an Aurral user is made only for a person who never had one", async () => {
   for (const [state, made] of [["none_set", true], ["type_again", false], ["managed_unavailable", false]]) {
     const mock = adminStandIn();
