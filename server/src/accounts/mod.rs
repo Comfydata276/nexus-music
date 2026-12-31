@@ -19,6 +19,7 @@ pub mod music;
 pub(crate) mod listening;
 pub(crate) mod lyrics;
 pub(crate) mod quality;
+pub(crate) mod recommended;
 pub mod routes;
 pub mod rows;
 pub mod session;
