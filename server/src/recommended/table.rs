@@ -61,7 +61,7 @@ impl Table {
     }
 
     pub fn get(&self, account: u64, playlist: &str) -> Result<Option<Set>> {
-        self.0.prepare_cached("SELECT songs,spare,basis,made FROM sets WHERE account=?1 AND playlist=?2")?
+        self.0.prepare("SELECT songs,spare,basis,made FROM sets WHERE account=?1 AND playlist=?2")?
             .query_row(params![sql(account)?, playlist], set).optional().map(Option::flatten)
     }
 
