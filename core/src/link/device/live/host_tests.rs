@@ -4650,3 +4650,52 @@ fn a_pressed_list_says_so_and_a_tapped_song_does_not() {
     assert_eq!(list["with"].as_object_mut().unwrap().remove("any_start"), Some(serde_json::json!(true)));
     assert_eq!(list, song);
 }
+
+/// Play on an album goes to a host that doesn't answer: the offer to play it here says too that
+/// the list was asked for, in the view and as it is taken, also with a plain Play pressed after
+/// it. For a song tapped in that list, or in the host's queue, it doesn't.
+#[test]
+fn the_offer_of_a_pressed_list_says_that_the_list_was_asked_for() {
+    for (own, there) in [(phone(), pc()), (pc(), phone())] {
+        for (press, says) in [("list", true), ("list, then Play", true), ("song", false), ("row", false)] {
+            let (_, mut follower, _) = silent_host(&own, &there);
+            let songs = ids(&["lake", "moor"]);
+            let shown = follower.device.view(NOW, &|_, _| true).unwrap();
+            follower.turn(NOW, |device, turn| match press {
+                "song" => device.play_from(&songs, 0, "Evening", None, nonce(204), turn).unwrap(),
+                "row" => device.press_on_player(Some(&shown), Press::Jump(0), nonce(204), turn),
+                _ => device.play_list(&songs, 0, "Evening", None, nonce(204), turn).unwrap(),
+            });
+            if press == "list, then Play" {
+                follower.turn(NOW + 1_000, |device, turn| device.press(None, Press::Play(true), nonce(205), turn));
+            }
+            follower.turn(NOW + 6_000, |device, turn| device.poll(None, turn));
+            let case = format!("{press}, on {:?}", own.kind);
+            let named = follower.device.host_view(NOW + 6_000, &|_, _| true).unwrap().offer_play.expect("what was pressed");
+            let taken = follower.turn(NOW + 6_000, |device, turn| device.host_take_offer(turn.now_ms)).expect("the offer stands").play.unwrap();
+            assert_eq!((named.any_start, taken.any_start), (says, says), "{case}");
+            assert_eq!(taken.songs, named.songs, "{case}");
+        }
+    }
+}
+
+/// Which song it begins with here is chosen as for a list that comes from another device.
+#[test]
+fn an_offered_list_begins_with_the_next_song_that_can_play_else_the_first() {
+    use super::one_host::OfferPlay;
+    let offer = |index: usize, any_start: bool| OfferPlay {
+        songs: ids(&["a", "b", "c", "d"]), index, queued: 0, position: 0.0, context: "Evening".into(), any_start,
+    };
+    let cases: [(usize, &[&str], Option<usize>); 5] = [(0, &["a", "b"], None), (0, &["c", "d"], Some(2)), (2, &["a", "b"], Some(0)), (3, &["b"], Some(1)), (1, &[], None)];
+    for (index, here, begins) in cases {
+        let can_play = |id: &str| here.contains(&id);
+        let begun = offer(index, true).begun_where(can_play);
+        assert_eq!(begun.as_ref().map(|play| play.index), begins, "at {index}, {here:?} here");
+        if let Some(begun) = begun {
+            assert_eq!((begun.songs, begun.context.as_str(), begun.any_start), (offer(index, true).songs, "Evening", true), "the list stays whole");
+        }
+        assert!(offer(index, false).begun_where(can_play).is_none(), "a song that was tapped begins, or nothing does");
+    }
+    let begun = OfferPlay { queued: 2, position: 41.0, ..offer(0, true) }.begun_where(|id| id == "d").expect("begins with d");
+    assert_eq!((begun.index, begun.queued, begun.position), (3, 0, 0.0));
+}
