@@ -411,10 +411,11 @@ fn with_aurral_away_or_slow_the_last_set_is_given_or_none_yet() {
     assert_eq!(rig.open(ANA, "41"), first);
     rig.world().away = false;
     rig.world().slow = Duration::from_secs(60);
-    let began = Instant::now();
-    assert_eq!(rig.open(ANA, "41"), first);
-    assert_eq!(rig.ask(ANA, "42", true), Answer::None(Why::Later));
-    assert!(began.elapsed() < 2 * ANSWER_WITHIN, "{:?}", began.elapsed());
+    for (playlist, last) in [("41", Answer::Songs(first.clone())), ("42", Answer::None(Why::Later))] {
+        let (answer, waited) = rig.timed(ANA, playlist);
+        assert_eq!(answer, last);
+        assert!(waited < ANSWER_WITHIN + Duration::from_millis(1_400), "{playlist}: {waited:?}");
+    }
     rig.world().slow = Duration::ZERO;
     assert_ne!(rig.open(ANA, "41"), first, "the new one that was due");
 }
