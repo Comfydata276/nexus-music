@@ -327,3 +327,17 @@ fn what_the_music_server_says_is_told_apart() {
     }
     assert_eq!((heard::song(None), heard::song(Some((200, None)))), (Heard::Later, Heard::Later));
 }
+
+#[test]
+fn a_set_that_was_filled_up_has_no_more_spare_ones_than_a_new_one() {
+    let listed = songs("p", 20);
+    let set = Set { songs: ids("a", 0..10), spare: Vec::new(), basis: basis(&listed), made_ms: NOW };
+    let mut look = Look::new(set, &listed);
+    check(&mut look, &["a3"]);
+    assert!(look.short());
+    let picks = pick(&listed, &look.staying(), &[songs("b", 60)], &[]);
+    assert_eq!(picks.len(), SHOWN + SPARE);
+    look.add(picks);
+    let set = look.done();
+    assert_eq!((set.songs.len(), &*set.songs[3], set.spare.len()), (SHOWN, "song:recording:b0", SPARE));
+}

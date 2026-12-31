@@ -272,7 +272,9 @@ impl Look {
     }
 
     /// The set as it goes on. It is as old as it was, and still of the playlist it was made for.
-    pub fn done(self) -> Set {
+    /// It has never more spare ones than a new one ([`SPARE`]).
+    pub fn done(mut self) -> Set {
+        self.spare.truncate(SPARE);
         Set { songs: self.places.into_iter().flatten().collect(), spare: self.spare.into(), basis: self.basis, made_ms: self.made_ms }
     }
 }
