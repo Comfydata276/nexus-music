@@ -1623,7 +1623,7 @@ mod tests {
         server.board();
         ctl.set_unreachable(true);
         toast.set_text("".into());
-        assert_eq!(server.steers(Change::Skip(server.on())), Ok(()));
+        assert_eq!(server.steers(Change::Skip(server.on())), Err(WhyNot::Unavailable));
         assert_eq!((toast.get_text().as_str(), order(&ctl).as_str(), on()), (NOT_HERE, "A D* B", (Some("A".to_owned()), 42.0, false)));
         ctl.set_unreachable(false);
         ctl.resume_waiting();
