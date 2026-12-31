@@ -102,8 +102,9 @@ pub const FREEZE_MS: Time = 20_000;
 /// one that went just before the next word was due.
 pub const EXPIRE_MS: Time = GRACE_MS + PULSE_MS;
 /// How long a Jam waits for its host once the line has gone. The app and the server both count it.
-/// It takes in the sixth try of a line opened again after 1, 2, 4, 8, 16 and 32 seconds. (How long
-/// the music stays the device's own is another rule, and shorter: `nexus::host::AWAY_MS`.)
+/// A line that is refused outright is tried again at least every eight seconds of it
+/// (`nexus::line::REOPEN_JAM_MS`). (How long the music stays the device's own is another rule, and
+/// shorter: `nexus::host::AWAY_MS`.)
 pub const GRACE_MS: Time = 70_000;
 pub const PULSE_MS: Time = 10_000;
 

@@ -813,7 +813,8 @@ anyone is told.
 The seventy seconds are the Jam's own. The account's judge still keeps the seat for ten, so a host
 back later than that takes it again with its next report, and another device that plays meanwhile
 ends the Jam. The app counts the same seventy (`GRACE_MS`), and an older one its own ten: it does not
-attach after that, and its guests wait for nothing. While a Jam waits for its host, `end` is taken
+attach after that, and its guests wait for nothing. A line opened for Jams that is refused outright is
+tried again at least every eight seconds of the seventy (`REOPEN_JAM_MS`). While a Jam waits for its host, `end` is taken
 from that device and session on any line, for that run only, and is written as `host_lost`. The app
 says it on its next line when the host pressed End and no answer came (`Host::owed`).
 

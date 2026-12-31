@@ -4,7 +4,7 @@
 use super::*;
 use crate::link::host::{ClaimHold, RivalRetirements, REPORT_WATCHDOG_MS as REPORT_WITHIN_MS, REPORT_WRITE_MS};
 use crate::link::message::{LikeHint, LiveState, PlaylistHint};
-use crate::nexus::jam::{HAS_JAMS, JAM_HEADER, JAM_VALUE, app::ToHost};
+use crate::nexus::jam::{HAS_JAMS, JAM_HEADER, JAM_VALUE, app::ToHost, limits::GRACE_MS};
 use crate::nexus::line::{self, ClientFrame, FromPeer, Kind, Nonce, PeerKind, PlaceId, PlaceList, Ready, ServerFrame, ToPeer};
 use serde::Deserialize;
 use std::collections::{HashMap, VecDeque};
@@ -746,6 +746,8 @@ pub(super) struct LiveLine {
     young_at: u64,
     // The series is of refusals that will not change by themselves (C28): its ceiling is long.
     refused: bool,
+    // Until when a Jam could be waiting for this line: it was Ready, and opened for Jams.
+    jam_waits_until: u64,
     serial: u64,
     generation: u64,
     cancelled: Option<LineId>,
@@ -786,6 +788,7 @@ impl LiveLine {
         self.cancel();
         self.rival_retirements = RivalRetirements::default();
         self.young = 0;
+        self.jam_waits_until = 0;
         // A refusal belongs to the account and session it was made under (R5).
         self.last_refusal = None;
         self.policy = None;
@@ -805,11 +808,15 @@ impl LiveLine {
                 self.rival_retirements.retire(self.policy.as_ref().and_then(|policy| policy.report)
                     .is_some_and(|report| report.sounding && !report.leaving));
             }
-            // A line that held Ready a minute clears the damping, however it ended (C28).
-            if let ConnState::Ready { ready_since, .. } = connection.state
-                && self.at_ms.saturating_sub(ready_since) >= line::REOPEN_STABLE_MS
-            {
-                self.young = 0;
+            if let ConnState::Ready { ready_since, .. } = connection.state {
+                // A line that held Ready a minute clears the damping, however it ended (C28).
+                if self.at_ms.saturating_sub(ready_since) >= line::REOPEN_STABLE_MS {
+                    self.young = 0;
+                }
+                // However it ended here too: a change of the network closes it without `lost`.
+                if connection.jams {
+                    self.jam_waits_until = self.at_ms.saturating_add(GRACE_MS);
+                }
             }
             self.cancelled = Some(connection.id);
         }
@@ -1020,6 +1027,10 @@ impl LiveLine {
         if self.at_ms.saturating_sub(self.young_at) >= line::REOPEN_QUIET_MS {
             self.young = 0;
         }
+        // While a Jam could be waiting, a server that is not there is asked for in short steps.
+        // (Core does not know whether there is one, only that the line was open for them.)
+        let short = why == Lost::Failed && lived.is_none() && self.at_ms < self.jam_waits_until;
+        let most = if short { line::REOPEN_JAM_MS } else { line::REOPEN_MAX_MS };
         self.retry_delay = match why {
             // This client's own five-second report watchdog closed a stuck line (a host in the
             // middle of a move has ten seconds at the judge): back in a second, not counted.
@@ -1035,10 +1046,10 @@ impl LiveLine {
             // A refusal that will not change by itself: the series goes on, up to the long ceiling.
             Lost::Refused => series,
             // Failed before Ready, or dropped at once: the series goes on, within a minute.
-            Lost::Failed => series.map(|delay| delay.min(line::REOPEN_MAX_MS)),
+            Lost::Failed => series.map(|delay| delay.min(most)),
         };
         self.refused = why == Lost::Refused;
-        let ceiling = if self.refused { line::REOPEN_REFUSED_MAX_MS } else { line::REOPEN_MAX_MS };
+        let ceiling = if self.refused { line::REOPEN_REFUSED_MAX_MS } else { most };
         self.retry(given, ceiling, retry_after_ms.min(line::REOPEN_REFUSED_MAX_MS));
     }
 

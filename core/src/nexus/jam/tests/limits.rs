@@ -422,11 +422,12 @@ fn the_host_is_never_asked_more_than_it_may_answer() {
     assert!(busy > 0, "a search past it is told so at once");
 }
 
-/// A line that is lost is opened again after 1, 2, 4, 8, 16 and 32 seconds: the sixth try is
-/// inside the wait, with five seconds to open and attach. And a line that goes just before the
-/// host's next word was due has the whole of it.
+/// The first six steps of a line that doubles them, 1 to 32 seconds, are inside the wait, with
+/// five seconds to open and attach. (A host's own line takes shorter ones while its Jam waits:
+/// `client/jam_line_tests.rs`.) And a line that goes just before the host's next word was due has
+/// the whole of it.
 #[test]
-fn a_jam_waits_for_the_sixth_try_of_its_hosts_line() {
+fn a_jam_waits_longer_than_six_doubling_steps_of_a_line() {
     let tries: Time = (0..6).map(|n| (REOPEN_FIRST_MS << n).min(REOPEN_MAX_MS)).sum();
     assert!(tries + 5_000 <= GRACE_MS);
     assert_eq!(EXPIRE_MS, GRACE_MS + PULSE_MS);
