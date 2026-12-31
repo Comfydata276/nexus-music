@@ -809,7 +809,13 @@ impl Controller {
         } else {
             start
         };
-        if self.link_play(&songs, selected, context, SourceList::from_route_key(&source)) {
+        let page = SourceList::from_route_key(&source);
+        let elsewhere = if any_start {
+            self.link_play_list(&songs, selected, context, page)
+        } else {
+            self.link_play(&songs, selected, context, page)
+        };
+        if elsewhere {
             return;
         }
         // The song that was pressed can't play: no other starts in its place, and what is here stays.

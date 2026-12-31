@@ -13,7 +13,7 @@ use slint::{ComponentHandle, Model, ModelRc, VecModel};
 use nexus_core::link::{
     bind::MarkedPeer,
     command::{Command, SourceList},
-    device::{AskId, Brief, Carried, HostRow, HostView, LiveDevice, OfferPlay, LiveEffect, LiveFacts, PressFailure, PressRefusalReason, PressResult, RemotePlayerFacts, LivePeer, LivePlayer, LiveTurn, Ready, SteeringFullDelay, SteeringSummary, SummaryOverFull, KeptFull, WindowClock},
+    device::{known, AskId, Brief, Carried, HostRow, HostView, LiveDevice, OfferPlay, LiveEffect, LiveFacts, PressFailure, PressRefusalReason, PressResult, RemotePlayerFacts, LivePeer, LivePlayer, LiveTurn, Ready, SteeringFullDelay, SteeringSummary, SummaryOverFull, KeptFull, WindowClock},
     host::{Asked, Heard, Pressed, Route, Rule as HostRule, Shown},
     message::{Against, Entry, Full, Handed, LiveAsk, SoundSample, Want, Why},
     news::News,
@@ -710,7 +710,7 @@ impl Controller {
                     // (The song to start with is looked for first.)
                     let first = adopt.index.min(adopt.songs.len());
                     adopt.songs.rotate_left(first);
-                    self.link_find(id, adopt.songs, Find::Adopt);
+                    self.link_find(id, adopt.songs, if adopt.any_start { Find::List } else { Find::Adopt });
                 }
                 LiveEffect::Work { id, command: Command::Jump { id: song, .. } } => self.link_jump(id, &song),
                 LiveEffect::Work { id, .. } => self.link_finish(id, Find::Add, Songs::default()),
@@ -772,7 +772,7 @@ impl Controller {
     fn link_finish(self: &Rc<Self>, id: AskId, purpose: Find, songs: Songs) {
         self.link.applying_continue.set(matches!(purpose, Find::Pull) && self.shared_queue_continuing() == Some(id.nonce));
         let effects = self.link_with(&songs, |device, turn| match purpose {
-            Find::Add | Find::Adopt => {
+            Find::Add | Find::Adopt | Find::List => {
                 // (Core hands a `start` on as a Play. With nobody the host it lets nothing else by.)
                 self.link.starting.set(device.host_rule().is_some_and(|rule| rule.admits(Asked::Start).is_ok()));
                 device.finish(id, &songs, &[], turn)
@@ -887,7 +887,7 @@ impl Controller {
         // A list from another device, whose starting song isn't known to be here: the music server
         // is asked beside the look-up, not after it (the other device waits 5 s for both). Not
         // where it is known to be away: the refusal asks then.
-        if matches!(purpose, Find::Adopt) && !self.is_offline()
+        if matches!(purpose, Find::Adopt | Find::List) && !self.is_offline()
             && let Some(first) = ids.first()
             && index.as_ref().and_then(|index| index.song(first)).is_none_or(|song| !self.plays_offline(song))
         {
@@ -903,8 +903,13 @@ impl Controller {
             post(move |ctl| {
                 // Music taken here, by a press here or on another device: it starts once the server
                 // has said whether it is there, unless its song is here.
-                let needs_it = matches!(purpose, Find::Pull | Find::Adopt)
-                    && ids.first().and_then(|id| found.get(id)).is_some_and(|song| !ctl.plays_offline(song));
+                // (Of a list that was asked for, the first song known here is the one to begin.)
+                let first = match purpose {
+                    Find::Add => None,
+                    Find::Adopt | Find::Pull => ids.first().and_then(|id| found.get(id)),
+                    Find::List => ids.iter().find_map(|id| found.get(id)),
+                };
+                let needs_it = first.is_some_and(|song| !ctl.plays_offline(song));
                 let finish = move |ctl: &Rc<Controller>| {
                     ctl.link.lookup.set(false);
                     ctl.link_finish(id, purpose, Songs(found));
@@ -1335,7 +1340,6 @@ impl Controller {
     }
 
     /// The same for a list's Play button: the list was asked for, not a song of it.
-    #[allow(dead_code)] // (Used from the change that follows its tests.)
     pub(crate) fn link_play_list(self: &Rc<Self>, songs: &[Song], start: usize, context: &str, list: Option<SourceList>) -> bool {
         #[cfg(test)]
         TEST_LISTS.set(TEST_LISTS.get() + 1);
@@ -2763,6 +2767,8 @@ fn found_songs(index: Option<&Arc<crate::search::Index>>, client: Option<crate::
 enum Find {
     Add,
     Adopt,
+    /// An `Adopt` whose list was asked for, not a song of it (`any_start`).
+    List,
     Pull,
 }
 
@@ -2876,8 +2882,19 @@ impl LivePlayer for Player<'_> {
         if matches!(command, Command::Moved) && stop_refused_for_walks() {
             return Carried::Refused;
         }
-        // A list from elsewhere starts with the song it names or not at all: core leaves out what
-        // this PC doesn't have, and would start with a neighbour.
+        // Play on a list, pressed elsewhere: where the song it names can't play here now, the next
+        // one that can begins, else the first that can, as for this PC's own Play button. With
+        // none that can it is refused below, for the song it names.
+        let begun = match command {
+            Command::Adopt(adopt) => adopt.begun_where(|id| self.songs.0.get(id).is_some_and(|song| !ctl.cant_play_offline(song))),
+            _ => None,
+        }.map(|adopt| {
+            let (songs, begin) = known(self.songs, &adopt.songs, adopt.index, adopt.queued);
+            (Command::Adopt(adopt), Ready::Queue(songs, begin))
+        });
+        let (command, ready) = begun.as_ref().map_or((command, ready), |(command, ready)| (command, ready));
+        // A list from elsewhere otherwise starts with the song it names or not at all: core leaves
+        // out what this PC doesn't have, and would start with a neighbour.
         if let Command::Adopt(adopt) | Command::AdoptPaused(adopt) = command
             && adopt.songs.get(adopt.index).is_none_or(|id| !self.songs.0.contains_key(id))
         {
@@ -8781,21 +8798,26 @@ impl Controller {
 
     /// A tapped song, album or list goes to the host or starts here under the held-view rule.
     fn link_host_play(self: &Rc<Self>, songs: &[Song], start: usize, context: &str, list: Option<SourceList>) -> bool {
+        self.link_host_starts(songs, |ids, device, turn, nonce| device.play_from(ids, start, context, list, nonce, turn))
+    }
+
+    fn link_host_starts(self: &Rc<Self>, songs: &[Song],
+        starts: impl FnOnce(&[String], &mut LiveDevice, &mut LiveTurn<'_>, Nonce) -> Option<Vec<LiveEffect>>) -> bool
+    {
         self.clear_host_press_notice();
         if self.link_host_goes(Pressed::Song) != Goes::Host {
             return false;
         }
         self.link.host.sent_to_host();
         let ids: Vec<_> = songs.iter().map(|song| song.id.clone()).collect();
-        self.link_user_host_press("Play song", |device, turn, nonce| device.play_from(&ids, start, context, list, nonce, turn)
+        self.link_user_host_press("Play song", |device, turn, nonce| starts(&ids, device, turn, nonce)
             .unwrap_or_else(|| vec![LiveEffect::Say(words::NOT_HERE.into())]));
         true
     }
 
     /// The same for a list's Play button: the list was asked for, not a song of it.
-    #[allow(dead_code)] // (Used from the change that follows its tests.)
     fn link_host_play_list(self: &Rc<Self>, songs: &[Song], start: usize, context: &str, list: Option<SourceList>) -> bool {
-        self.link_host_play(songs, start, context, list)
+        self.link_host_starts(songs, |ids, device, turn, nonce| device.play_list(ids, start, context, list, nonce, turn))
     }
 
     fn link_host_add(self: &Rc<Self>, songs: &[Song], next: bool) -> bool {
