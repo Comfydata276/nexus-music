@@ -7041,3 +7041,171 @@ fn recommended_keeps_only_one_call_in_flight_and_drops_stale_page_answer() {
         "p's answer arriving after leaving p must be dropped"
     );
 }
+
+/// WIN-RECOMMENDED-FROM-SERVER (MUST 1): after "+", the music server's playlist reading normally
+/// arrives before Nexus's Recommended answer; while Recommended is in flight for this playlist,
+/// the rows must stay where they were with the added row ticked (no jump up then down). Once
+/// Nexus answers with a replacement, only that row changes; if Nexus gives no answer, the
+/// ticked row is tidied cleanly then.
+#[test]
+fn recommended_add_keeps_ticked_row_in_place_until_nexus_answers() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc::channel;
+    use nexus_core::nexus::recommended::Answer as RecAnswer;
+
+    let rig = Rig::new(&[], &["alder"]);
+    let ctl = &rig.ctl;
+    let _lib = LibraryGuard::set(vec![song("fern"), song("gorse"), song("hazel"), song("ivy")]);
+
+    let call_n = Arc::new(AtomicUsize::new(0));
+    let call2_entered = Arc::new(AtomicBool::new(false));
+    let call3_entered = Arc::new(AtomicBool::new(false));
+    let (release2_tx, release2_rx) = channel::<()>();
+    let (release3_tx, release3_rx) = channel::<()>();
+    let release2_rx = Arc::new(Mutex::new(release2_rx));
+    let release3_rx = Arc::new(Mutex::new(release3_rx));
+
+    let _rec = {
+        let call_n = call_n.clone();
+        let call2_entered = call2_entered.clone();
+        let call3_entered = call3_entered.clone();
+        let release2_rx = release2_rx.clone();
+        let release3_rx = release3_rx.clone();
+        RecommendedTest::install(true, move |_playlist, _opening| {
+            match call_n.fetch_add(1, Ordering::SeqCst) {
+                0 => Some(RecAnswer::Songs(ids(&["fern", "gorse", "hazel"]))),
+                1 => {
+                    call2_entered.store(true, Ordering::SeqCst);
+                    let _ = release2_rx.lock().unwrap().recv_timeout(Duration::from_secs(10));
+                    Some(RecAnswer::Songs(ids(&["ivy", "gorse", "hazel"])))
+                }
+                _ => {
+                    call3_entered.store(true, Ordering::SeqCst);
+                    let _ = release3_rx.lock().unwrap().recv_timeout(Duration::from_secs(10));
+                    None
+                }
+            }
+        })
+    };
+
+    // 1. Open playlist and get initial three Recommended rows.
+    rig.open(Route::Playlist("p".into()));
+    rig.until("initial three Recommended rows", |ctl| shown_offer_ids(ctl) == ids(&["fern", "gorse", "hazel"]));
+
+    // 2. Press "+" on row 0 ("fern") while Nexus is held: getPlaylist arrives first,
+    // and the three rows must stay in place with row 0 ticked (no jump up).
+    let gets_before = rig.asked("/rest/getPlaylist");
+    ctl.add_suggestion(0);
+    rig.until("playlist read arrived while Nexus call 2 is held", |_| {
+        call2_entered.load(Ordering::SeqCst)
+            && rig.asked("/rest/getPlaylist") > gets_before
+            && rig.shown() == ids(&["alder", "fern"])
+    });
+    rig.settle();
+    assert_eq!(
+        shown_offer_ids(ctl),
+        ids(&["fern", "gorse", "hazel"]),
+        "rows must not jump while Recommended replacement is in flight"
+    );
+    assert!(ctl.ui.global::<ui::View>().get_offers().row_data(0).unwrap().requested, "added row stays ticked");
+    assert!(!ctl.ui.global::<ui::View>().get_offers().row_data(1).unwrap().requested);
+
+    // 3. Release Nexus: only row 0 changes ("fern" -> "ivy"); rows 1 and 2 stayed put.
+    release2_tx.send(()).unwrap();
+    rig.until("first row replaced in place", |ctl| shown_offer_ids(ctl) == ids(&["ivy", "gorse", "hazel"]));
+    assert!(!ctl.ui.global::<ui::View>().get_offers().row_data(0).unwrap().requested);
+
+    // 4. Press "+" on row 0 ("ivy") with Nexus returning no answer: stays in place while in
+    // flight, then the ticked row is tidied once Nexus ends with None.
+    let gets_before_2 = rig.asked("/rest/getPlaylist");
+    ctl.add_suggestion(0);
+    rig.until("second playlist read arrived while Nexus call 3 is held", |_| {
+        call3_entered.load(Ordering::SeqCst)
+            && rig.asked("/rest/getPlaylist") > gets_before_2
+            && rig.shown() == ids(&["alder", "fern", "ivy"])
+    });
+    rig.settle();
+    assert_eq!(
+        shown_offer_ids(ctl),
+        ids(&["ivy", "gorse", "hazel"]),
+        "rows must stay in place until Nexus call ends"
+    );
+    assert!(ctl.ui.global::<ui::View>().get_offers().row_data(0).unwrap().requested);
+
+    release3_tx.send(()).unwrap();
+    rig.until("ticked row tidied after Nexus no-answer", |ctl| shown_offer_ids(ctl) == ids(&["gorse", "hazel"]));
+}
+
+/// WIN-RECOMMENDED-FROM-SERVER (MUST 1): two quick "+" presses on the same playlist must not
+/// draw the first Recommended answer while the second question for the same playlist is waiting.
+#[test]
+fn recommended_two_quick_adds_do_not_jump_on_first_answer() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc::channel;
+    use nexus_core::nexus::recommended::Answer as RecAnswer;
+
+    let rig = Rig::new(&[], &["alder"]);
+    let ctl = &rig.ctl;
+    let _lib = LibraryGuard::set(vec![song("fern"), song("gorse"), song("hazel"), song("ivy"), song("juniper")]);
+
+    let call_n = Arc::new(AtomicUsize::new(0));
+    let call2_entered = Arc::new(AtomicBool::new(false));
+    let call3_entered = Arc::new(AtomicBool::new(false));
+    let (release2_tx, release2_rx) = channel::<()>();
+    let (release3_tx, release3_rx) = channel::<()>();
+    let release2_rx = Arc::new(Mutex::new(release2_rx));
+    let release3_rx = Arc::new(Mutex::new(release3_rx));
+
+    let _rec = {
+        let call_n = call_n.clone();
+        let call2_entered = call2_entered.clone();
+        let call3_entered = call3_entered.clone();
+        let release2_rx = release2_rx.clone();
+        let release3_rx = release3_rx.clone();
+        RecommendedTest::install(true, move |_playlist, _opening| {
+            match call_n.fetch_add(1, Ordering::SeqCst) {
+                0 => Some(RecAnswer::Songs(ids(&["fern", "gorse", "hazel"]))),
+                1 => {
+                    call2_entered.store(true, Ordering::SeqCst);
+                    let _ = release2_rx.lock().unwrap().recv_timeout(Duration::from_secs(10));
+                    Some(RecAnswer::Songs(ids(&["ivy", "gorse", "hazel"])))
+                }
+                _ => {
+                    call3_entered.store(true, Ordering::SeqCst);
+                    let _ = release3_rx.lock().unwrap().recv_timeout(Duration::from_secs(10));
+                    Some(RecAnswer::Songs(ids(&["ivy", "juniper", "hazel"])))
+                }
+            }
+        })
+    };
+
+    rig.open(Route::Playlist("p".into()));
+    rig.until("initial rows drawn", |ctl| shown_offer_ids(ctl) == ids(&["fern", "gorse", "hazel"]));
+
+    // Press "+" on row 0 ("fern"), wait for call 2 to enter, then press "+" on row 1 ("gorse").
+    ctl.add_suggestion(0);
+    rig.until("call 2 in flight", |_| call2_entered.load(Ordering::SeqCst));
+    ctl.add_suggestion(1);
+    rig.until("second add queued call 3 behind call 2", |ctl| {
+        rig.shown() == ids(&["alder", "fern", "gorse"])
+            && ctl.own_lists.recommended_pending.borrow().is_some()
+    });
+    rig.settle();
+    assert_eq!(shown_offer_ids(ctl), ids(&["fern", "gorse", "hazel"]));
+    assert!(ctl.ui.global::<ui::View>().get_offers().row_data(0).unwrap().requested);
+    assert!(ctl.ui.global::<ui::View>().get_offers().row_data(1).unwrap().requested);
+
+    // Release call 2: call 3 starts, and call 2's older answer must NOT be drawn meanwhile.
+    release2_tx.send(()).unwrap();
+    rig.until("call 3 started", |_| call3_entered.load(Ordering::SeqCst));
+    rig.settle();
+    assert_eq!(
+        shown_offer_ids(ctl),
+        ids(&["fern", "gorse", "hazel"]),
+        "older answer must not be drawn while a newer question for the same playlist is waiting"
+    );
+
+    // Release call 3: both rows update cleanly in place.
+    release3_tx.send(()).unwrap();
+    rig.until("final rows drawn", |ctl| shown_offer_ids(ctl) == ids(&["ivy", "juniper", "hazel"]));
+}
