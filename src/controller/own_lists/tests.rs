@@ -6978,7 +6978,7 @@ fn recommended_preload_prefetch_and_read_only_ask_nothing() {
 /// newer page behind it and drops the older page's answer when it arrives.
 #[test]
 fn recommended_keeps_only_one_call_in_flight_and_drops_stale_page_answer() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc::channel;
     use nexus_core::nexus::recommended::Answer as RecAnswer;
 
@@ -6990,7 +6990,7 @@ fn recommended_keeps_only_one_call_in_flight_and_drops_stale_page_answer() {
     let in_flight = Arc::new(AtomicUsize::new(0));
     let max_in_flight = Arc::new(AtomicUsize::new(0));
     let calls: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
-    let (p_entered_tx, p_entered_rx) = channel::<()>();
+    let p_entered = Arc::new(AtomicBool::new(false));
     let (release_p_tx, release_p_rx) = channel::<()>();
     let release_p_rx = Arc::new(Mutex::new(release_p_rx));
 
@@ -6998,13 +6998,14 @@ fn recommended_keeps_only_one_call_in_flight_and_drops_stale_page_answer() {
         let in_flight = in_flight.clone();
         let max_in_flight = max_in_flight.clone();
         let calls = calls.clone();
+        let p_entered = p_entered.clone();
         let release_p_rx = release_p_rx.clone();
         RecommendedTest::install(true, move |playlist, opening| {
             let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             max_in_flight.fetch_max(now, Ordering::SeqCst);
             calls.lock().unwrap().push((playlist.clone(), opening));
             let answer = if playlist == "p" {
-                let _ = p_entered_tx.send(());
+                p_entered.store(true, Ordering::SeqCst);
                 let _ = release_p_rx.lock().unwrap().recv_timeout(Duration::from_secs(10));
                 Some(RecAnswer::Songs(ids(&["fern", "gorse"])))
             } else {
@@ -7015,9 +7016,10 @@ fn recommended_keeps_only_one_call_in_flight_and_drops_stale_page_answer() {
         })
     };
 
-    // 1. Open "p" and wait until its Recommended call is held in flight.
+    // 1. Open "p" and wait (pumping the event loop so `kept_read` completes and starts the call)
+    // until its Recommended call is held in flight.
     rig.open(Route::Playlist("p".into()));
-    p_entered_rx.recv_timeout(Duration::from_secs(10)).expect("p's Recommended call started");
+    rig.until("p's Recommended call started", |_| p_entered.load(Ordering::SeqCst));
 
     // 2. While "p" is in flight, switch to "q": "q" must NOT start a second concurrent call.
     rig.open(Route::Playlist("q".into()));
@@ -7286,11 +7288,12 @@ fn recommended_late_answer_after_account_change_is_dropped() {
     rig.open(Route::Playlist("p".into()));
     rig.until("account 1 call started", |_| call1_entered.load(Ordering::SeqCst));
 
-    // 2. Switch to account 2 (`turn` advances, `new_list_turn()` clears in-flight/answers/pending)
-    // and open "p": account 2 gets its own Recommended set.
+    // 2. Switch to account 2 (`turn` advances, `new_list_turn()` clears in-flight/answers/pending,
+    // and `nav` resets as in `Controller::enter`) and open "p": account 2 gets its own Recommended set.
     ctl.turn.set(ctl.turn.get() + 1);
     ctl.new_list_turn();
     ctl.cache.borrow_mut().clear();
+    *ctl.nav.borrow_mut() = crate::controller::Nav::default();
     rig.open(Route::Playlist("p".into()));
     rig.until("account 2 Recommended drawn", |ctl| shown_offer_ids(ctl) == ids(&["hazel", "ivy"]));
 
