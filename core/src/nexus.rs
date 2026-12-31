@@ -25,6 +25,7 @@ pub mod music;
 pub mod proto;
 pub mod quality;
 pub mod queue;
+pub mod recommended;
 pub mod record;
 pub mod transport;
 pub mod wire;

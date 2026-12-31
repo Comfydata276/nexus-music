@@ -499,3 +499,32 @@ fn the_server_may_ask_as_a_person_only_while_the_login_is_theirs_and_only_there(
     state.music_login = 2;
     assert!(own_login(&state, Some(&login), &key, internal).is_none());
 }
+
+/// The same tests as for the header; what is made is a form with a salt and a token of its own,
+/// and the password is not in it.
+#[test]
+fn the_server_reads_as_a_person_with_a_token_and_only_there() {
+    let (backend, account) = (BackendId::from_bytes([5; 16]), AccountId::new(1).unwrap());
+    let internal = "http://aurral.example.test:3001";
+    let key = SealingKey::new([9; 32]);
+    let binding = CredentialBinding { backend, account, internal: internal.into(), name: Name::new("mira+one").unwrap(), count: 1 };
+    let login = MusicInstallation { sealed: key.seal(&binding, b"Example password", [7; 24]).unwrap(), binding };
+    let salt = || MusicSalt::from_random([0x2b; SALT_BYTES]);
+    let mut state = AccountState::new(backend, 1, account, crate::nexus::account::Email::new("mira@example.test").unwrap(), None);
+    assert!(own_rest(&state, Some(&login), &key, internal, salt()).is_none(), "none set yet");
+    state.music_login = 1;
+    let own = own_rest(&state, Some(&login), &key, internal, salt()).unwrap();
+    let form = own.form(internal, &[("id", "shared:0a&u=x"), ("count", "30")]).unwrap();
+    let pair = pair();
+    assert_eq!(*form, format!("v=1.16.1&c=nexus-music&f=json&u=mira%2Bone&s={}&id=shared%3A0a%26u%3Dx&count=30&t={}",
+        pair.salt().as_str(), *pair.token().expose_hex()));
+    assert!(own.form("http://aurral.example.test", &[]).is_none());
+    assert!(own.is("mira+one") && own.is("Mira+One") && !own.is("mira"));
+    assert_eq!(format!("{own:?}"), "OwnRest(..)");
+    assert!(own_rest(&state, Some(&login), &key, "http://other.example.test", salt()).is_none());
+    assert!(own_rest(&state, None, &key, internal, salt()).is_none());
+    state.status = Status::Off;
+    assert!(own_rest(&state, Some(&login), &key, internal, salt()).is_none());
+    (state.status, state.music_login) = (Status::On, 2);
+    assert!(own_rest(&state, Some(&login), &key, internal, salt()).is_none(), "replaced since");
+}

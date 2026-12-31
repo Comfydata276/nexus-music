@@ -202,6 +202,59 @@ impl fmt::Debug for OwnLogin {
     }
 }
 
+/// The means to ask Aurral's `/rest` as one person: whose playlist it is, and what is like the
+/// songs in it. It holds the name with a salt and a token of its own, as an app does, and never
+/// the password. Made as [`OwnLogin`] is, by the same tests, and for as short a time: the few
+/// calls that answer one question of that person's.
+pub struct OwnRest {
+    internal: String,
+    name: Name,
+    pair: SaltedToken,
+}
+
+pub fn own_rest(state: &AccountState, install: Option<&MusicInstallation>, key: &SealingKey, internal: &str, salt: MusicSalt) -> Option<OwnRest> {
+    let (login, password) = opened(state, install, key, internal)?;
+    Some(OwnRest { internal: internal.to_owned(), name: login.binding.name.clone(), pair: SaltedToken::from_password(&password, salt) })
+}
+
+impl OwnRest {
+    /// The form of a call to `address`, which is the configured address of the music server and
+    /// nothing else, with these names and values besides who asks.
+    pub fn form(&self, address: &str, more: &[(&str, &str)]) -> Option<Zeroizing<String>> {
+        if address != self.internal {
+            return None;
+        }
+        let token = self.pair.token().expose_hex();
+        let mut parts = vec![("u", crate::text::encode(self.name.as_str())), ("s", self.pair.salt().as_str().to_owned())];
+        parts.extend(more.iter().map(|&(name, value)| (name, crate::text::encode(value))));
+        // Made once at its whole length: the token is in it, and is wiped with it.
+        let length = parts.iter().map(|(name, value)| name.len() + value.len() + 2).sum::<usize>();
+        let mut form = Zeroizing::new(String::with_capacity(FORM.len() + length + 3 + token.len()));
+        form.push_str(FORM);
+        for (name, value) in &parts {
+            form.push('&');
+            form.push_str(name);
+            form.push('=');
+            form.push_str(value);
+        }
+        form.push_str("&t=");
+        form.push_str(&token);
+        Some(form)
+    }
+
+    /// Whether this is the name the person signs in to the music server with. (It keeps every
+    /// name in small letters.)
+    pub fn is(&self, name: &str) -> bool {
+        self.name.as_str().eq_ignore_ascii_case(name)
+    }
+}
+
+impl fmt::Debug for OwnRest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("OwnRest(..)")
+    }
+}
+
 /// The only input kept accepts to install a typed-in login. It requires a
 /// successful ping and an exact user reply from the configured internal address.
 pub struct VerifiedLogin {
