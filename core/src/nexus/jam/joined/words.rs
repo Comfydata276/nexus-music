@@ -7,7 +7,7 @@
 //! is [`FIXED`]: they cross to the phone once, by these names.
 
 use super::shown::End;
-use crate::nexus::jam::guest::{Outcome, State};
+use crate::nexus::jam::guest::{Act, Outcome, State};
 
 // ----- The page's ----------------------------------------------------------------------------
 
@@ -39,6 +39,8 @@ pub const SONG_ENDED: &str = "That song has ended.";
 pub const AWAY: &str = "The host is away. Try again when they're back.";
 pub const CHANGED: &str = "The queue changed. Have another look.";
 pub const SKIPPED: &str = "Already skipped.";
+/// Of a Play, a Play now or a Skip. (Of a song to be added: [`outcome`].)
+pub const NOT_PLAYED: &str = "That can't be played just now. Nothing was changed.";
 pub const SOMEBODY_FIRST: &str = "Somebody else was first.";
 
 pub const FIND_A_SONG: &str = "Find a song";
@@ -115,6 +117,15 @@ pub fn outcome(outcome: Outcome) -> &'static str {
         Outcome::Busy | Outcome::TooFast => TRIED,
         Outcome::Already => SOMEBODY_FIRST,
         Outcome::Added | Outcome::Withdrawn | Outcome::Moved | Outcome::Removed | Outcome::Skipped | Outcome::Done => "",
+    }
+}
+
+/// The same, of a steer. The answer is the same whatever was pressed, and only an Add's is of a
+/// song to be added.
+pub fn steered(act: &Act, outcome: Outcome) -> &'static str {
+    match (act, outcome) {
+        (Act::Play(_) | Act::Jump(_) | Act::Skip(_), Outcome::Unavailable) => NOT_PLAYED,
+        _ => self::outcome(outcome),
     }
 }
 

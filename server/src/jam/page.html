@@ -249,6 +249,7 @@ const CHANGE = {
   not_yours: "Only who asked for a song can take it back.",
   host_away: "The host is away. Try again when they're back.",
   unavailable: "That song can't be played just now, so it wasn't added. The list is up to date.",
+  not_played: "That can't be played just now. Nothing was changed.",
   search_again: "Those results were too old. Here they are again: tap the song once more.",
   unknown: "The host's player didn't say whether that was done. Look at the list before you try again.",
   tried: "The host's player is busy, and nothing was changed. Try again in a moment."
@@ -1122,6 +1123,8 @@ function changed(n, outcome) {
     if (outcome === "added") songs.set(job.handle, "added"); else songs.delete(job.handle);
   }
   if (outcome === "unavailable" || outcome === "unknown") read(null);
+  // The answer is the same whatever was pressed, and only an Add's is of a song to be added.
+  if (outcome === "unavailable" && (job.change?.play || job.change?.jump || job.change?.skip)) outcome = "not_played";
   if (outcome === "search_again" && want) { [askTries, owed] = [0, true]; find(); }
   if (outcome === "done" && job.change?.pause && job.change.pause.song !== null) {
     hushed = true;

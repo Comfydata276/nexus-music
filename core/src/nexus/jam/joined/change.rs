@@ -692,7 +692,7 @@ impl Joined {
             (None, What::Add(add)) => self.answered_add(add, outcome),
             (refusal, What::Steer { act, playing: Some(playing), .. }) if !matches!(outcome, Outcome::Done) => {
                 let own = refusal.is_none() && matches!(outcome, Outcome::Gone | Outcome::Playing);
-                let words = refusal.unwrap_or(words::outcome(outcome));
+                let words = refusal.unwrap_or(words::steered(act, outcome));
                 let words = if own { words.to_owned() } else { self.not_played(act, *playing, words) };
                 if words.is_empty() { self.settled(Outcome::Done) } else { self.say(words) }
             }
@@ -709,6 +709,7 @@ impl Joined {
                 match outcome {
                     Outcome::Already if matches!(act, Act::Skip(_)) => self.say(words::SKIPPED),
                     Outcome::Cleared if self.jam.seen <= job.seen => self.jam.cleared = true,
+                    Outcome::Unavailable => self.say(words::steered(act, outcome)),
                     _ => self.settled(outcome),
                 }
             }
