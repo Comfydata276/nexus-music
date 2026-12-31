@@ -566,6 +566,11 @@ fn after_an_older_copy_of_the_data_is_put_back_each_set_is_held_against_what_is_
         world.lists.remove("43");
     }
     rig.bench.put_back_and_reopen(&copy.path, bench::START + 60_000);
+    rig.bench.read_anew();
+    // A session from before is told so, as after any put-back: the app asks for a new sign-in.
+    let (status, said) = rig.bench.runtime.block_on(rig.call(&rig.signed[ANA], "41", true));
+    assert_eq!((status, String::from_utf8_lossy(&said).contains("data_put_back")), (401, true));
+    // (The logins at Aurral are renewed after it.)
     rig.install();
     rig.signed = rig.people.iter().zip(1..).map(|(&(_, email), device)| bench::signed_in(&rig.bench.sign_in(bench::with_password(email, PASSWORD), device))).collect();
     rig.service = Recommended::at(rig.dir());
