@@ -9008,7 +9008,14 @@ impl Controller {
             let found = found_songs(index.as_ref(), client, &[on, before].concat(), true, || true);
             post(move |ctl| {
                 // It starts once the server has said whether it is there, unless its song is here.
-                let needs_it = play.songs.get(play.index).and_then(|id| found.get(id)).is_some_and(|song| !ctl.plays_offline(song));
+                // (Of a list that was asked for, the first song known here is the one to begin.)
+                let (before, on) = play.songs.split_at(play.index.min(play.songs.len()));
+                let first = if play.any_start {
+                    on.iter().chain(before).find_map(|id| found.get(id))
+                } else {
+                    on.first().and_then(|id| found.get(id))
+                };
+                let needs_it = first.is_some_and(|song| !ctl.plays_offline(song));
                 let start = move |ctl: &Rc<Controller>| ctl.link_offer_start(act, &play, &found);
                 if needs_it { ctl.link_once_asked(start) } else { start(ctl) }
             });
@@ -9020,8 +9027,14 @@ impl Controller {
         if self.link.host.offer_start.get() != Some(act) {
             return;
         }
+        // Play on a list: where the song it names can't play here now, the next one that can
+        // begins, else the first that can, as for this PC's own Play button. A server that gave no
+        // answer is not waited for. With none that can it ends below, for the song it names.
+        let no_server = self.is_offline() || self.link_no_answer();
+        let begun = play.begun_where(|id| found.get(id).is_some_and(|song| !no_server || self.plays_offline(song)));
+        let play = begun.as_ref().unwrap_or(play);
         let songs: Vec<Song> = play.songs.iter().filter_map(|id| found.get(id).cloned()).collect();
-        // The song that was tapped, or none: never another of its list.
+        // Otherwise the song that was tapped, or none: never another of its list.
         let Some(begin) = play.songs.get(play.index)
             .filter(|id| found.contains_key(*id))
             .map(|_| play.songs[..play.index].iter().filter(|id| found.contains_key(*id)).count())
