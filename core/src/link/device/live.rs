@@ -3341,6 +3341,13 @@ impl LiveDevice {
         Some(out)
     }
 
+    /// The same for a list that was asked for (its Play button), not a song of it.
+    pub fn play_list(&mut self, ids: &[String], start: usize, context: &str, list: Option<SourceList>,
+        nonce: Nonce, turn: &LiveTurn<'_>) -> Option<Vec<LiveEffect>>
+    {
+        self.play_from(ids, start, context, list, nonce, turn)
+    }
+
     fn ask_selection(&mut self, command: Command, purpose: Purpose, nonce: Nonce, turn: &LiveTurn<'_>) -> Vec<LiveEffect> {
         let Some(target) = self.selected_peer() else {
             self.unsendable(nonce, Reply::NotDelivered, starts(&command), Tapped::of(&command));
@@ -4657,7 +4664,7 @@ impl LiveDevice {
         let adopt = Adopt {
             songs: pull.handed.songs.clone(), index: 0, queued: pull.handed.queued,
             position: pull.handed.position, context: pull.handed.context.clone(),
-            list: pull.list.clone(),
+            list: pull.list.clone(), any_start: false,
         };
         let command = if self.one_host_mode() && pull.paused { Command::AdoptPaused(adopt) } else { Command::Adopt(adopt) };
         turn.player.carry_out(&command, &Ready::Queue(songs, begin), Who::Here);

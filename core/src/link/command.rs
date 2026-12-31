@@ -130,6 +130,8 @@ pub struct Adopt {
     pub position: f64,
     pub context: String,
     pub list: Option<SourceList>,
+    /// The list was asked for, not a song of it. Only `play_this` can say so.
+    pub any_start: bool,
 }
 
 impl Adopt {
@@ -139,6 +141,16 @@ impl Adopt {
     /// cut from its far end. Also returns how many songs were left behind.
     pub fn fitted(songs: &[String], index: usize, queued: usize, position: f64, context: &str) -> Option<(Adopt, usize)> {
         Adopt::fitted_within(songs, index, queued, position, context, MOST_MESSAGE)
+    }
+
+    /// The same, for a list that was asked for (its Play button), not a song of it.
+    pub fn fitted_list(songs: &[String], index: usize, context: &str) -> Option<(Adopt, usize)> {
+        Adopt::fitted(songs, index, 0, 0.0, context)
+    }
+
+    /// This queue, begun with another of its songs. `None`: it begins as it says.
+    pub fn begun_where(&self, _can_play: impl Fn(&str) -> bool) -> Option<Adopt> {
+        None
     }
 
     /// The same, for a queue that has to fit in `most` bytes: a tell that carries one has
@@ -174,7 +186,7 @@ impl Adopt {
         // Those queued by hand are the ones straight after the song to start with: no more
         // of them than are still there.
         let queued = queued.min(kept.len() - at - 1);
-        Some((Adopt { songs: kept, index: at, queued, position, context, list: None }, left))
+        Some((Adopt { songs: kept, index: at, queued, position, context, list: None, any_start: false }, left))
     }
 }
 
@@ -232,7 +244,7 @@ fn adopt(with: &Map<String, Value>) -> Option<Adopt> {
     let songs = ids(with, "songs", MOST_MESSAGE / 4)?;
     let index = with.get("index")?.as_u64().filter(|index| (*index as usize) < songs.len())? as usize;
     let queued = with.get("queued")?.as_u64().filter(|queued| (*queued as usize) < songs.len() - index)? as usize;
-    Some(Adopt { songs, index, queued, position: number(with, "position", 86_400.0)?, context: text::cut(with.get("context")?.as_str()?, MOST_CONTEXT), list: None })
+    Some(Adopt { songs, index, queued, position: number(with, "position", 86_400.0)?, context: text::cut(with.get("context")?.as_str()?, MOST_CONTEXT), list: None, any_start: false })
 }
 
 fn ids(with: &Map<String, Value>, name: &str, most: usize) -> Option<Vec<String>> {

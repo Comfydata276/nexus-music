@@ -423,6 +423,10 @@ thread_local! {
     /// How many presses were made into commands for another device, and how many commands were
     /// sent (a look at one is none).
     static TEST_SENT: Cell<usize> = const { Cell::new(0) };
+    /// The last command that was sent, as it was written.
+    static TEST_LAST_ASK: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// How many presses of a list's Play button were made into one for another device.
+    static TEST_LISTS: Cell<usize> = const { Cell::new(0) };
 }
 
 #[derive(Default)]
@@ -697,6 +701,7 @@ impl Controller {
                     #[cfg(test)]
                     if peer.kind == nexus_core::nexus::line::PeerKind::Ask && !String::from_utf8_lossy(peer.payload.bytes()).contains(r#""t":"look""#) {
                         TEST_SENT.set(TEST_SENT.get() + 1);
+                        TEST_LAST_ASK.replace(String::from_utf8_lossy(peer.payload.bytes()).into_owned());
                     }
                     crate::nexus::send_link(LineEvent::Peer { line, peer, until_ms });
                 }
@@ -1327,6 +1332,17 @@ impl Controller {
             |nonce| device.play_from(&ids, start, context, list, nonce, turn).unwrap_or_default(),
         ));
         true
+    }
+
+    /// The same for a list's Play button: the list was asked for, not a song of it.
+    #[allow(dead_code)] // (Used from the change that follows its tests.)
+    pub(crate) fn link_play_list(self: &Rc<Self>, songs: &[Song], start: usize, context: &str, list: Option<SourceList>) -> bool {
+        #[cfg(test)]
+        TEST_LISTS.set(TEST_LISTS.get() + 1);
+        if one_host() {
+            return self.link_host_play_list(songs, start, context, list);
+        }
+        self.link_play(songs, start, context, list)
     }
 
     /// A refusal core said (C36): one line in the trace, and kept for Diagnostics' linking
@@ -8604,6 +8620,12 @@ impl Controller {
         self.link_user_host_press("Play song", |device, turn, nonce| device.play_from(&ids, start, context, list, nonce, turn)
             .unwrap_or_else(|| vec![LiveEffect::Say(words::NOT_HERE.into())]));
         true
+    }
+
+    /// The same for a list's Play button: the list was asked for, not a song of it.
+    #[allow(dead_code)] // (Used from the change that follows its tests.)
+    fn link_host_play_list(self: &Rc<Self>, songs: &[Song], start: usize, context: &str, list: Option<SourceList>) -> bool {
+        self.link_host_play(songs, start, context, list)
     }
 
     fn link_host_add(self: &Rc<Self>, songs: &[Song], next: bool) -> bool {
