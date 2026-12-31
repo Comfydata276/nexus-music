@@ -112,6 +112,16 @@ impl Bench {
         });
     }
 
+    /// After [`Bench::put_back_and_reopen`]: what a start of the server does besides. A copy is
+    /// put back while the server is stopped, so each start opens the file that is there then. The
+    /// admission of this bench still reads the one the copy took the place of, and by that every
+    /// session from after it is one of data that was put back.
+    pub fn read_anew(&mut self) {
+        let clock = self.accounts.clock.clone();
+        let admission = self.runtime.block_on(self.accounts.desk.ask(move |keeper| super::admit::Admission::open(keeper, clock))).unwrap().unwrap();
+        Arc::get_mut(&mut self.accounts).expect("all test operations have returned").admission = Arc::new(admission);
+    }
+
     pub fn root(&self) -> &std::path::Path {
         &self.root
     }
