@@ -280,7 +280,7 @@ fn run(settings: Settings) -> ExitCode {
             }
         });
         let hello = Hello::new(hello.nexus, hello.id, hello.speaks, &capabilities).expect("valid backend capabilities");
-        let shell = serve::Shell::with_reader(settings.proxy, &hello, accounts.clone(), settings.page(),
+        let shell = serve::Shell::with_reader(settings.proxy.clone(), &hello, accounts.clone(), settings.page(),
             settings.data_budget, settings.recap_allowance, live, (lyrics, quality, recommended));
         serve::serve(listener, shell, true).await;
         ExitCode::SUCCESS
