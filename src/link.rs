@@ -2068,13 +2068,35 @@ impl Controller {
         let old_queue = kept == (SummaryOverFull::Moved { row: None }) && summary.as_ref().zip(shown.as_ref())
             .is_some_and(|(summary, view)| summary.against.queue_number != view.against.queue_number);
         self.show_window_flags(in_window, song_shown, like_known, old_queue);
+        let view = shown.as_ref().filter(|_| summary.is_none() || in_window).map(|view| &view.player);
+        let full = view.map(|view| &view.full);
         let library = (track_changed || queue_changed || (in_window && like_known))
             .then(crate::search::current)
             .flatten();
+        let lookup = library.as_deref().map(|index| {
+            let mut ids: Vec<&str> = Vec::new();
+            if in_window && like_known && let Some(entry) = window_entry {
+                ids.push(entry.id.as_str());
+            }
+            if track_changed {
+                if let Some(entry) = match kept {
+                    SummaryOverFull::Moved { row } => row.and_then(|row| full.and_then(|full| full.queue.get(row))),
+                    _ => full.and_then(|full| full.now.as_ref()),
+                } {
+                    ids.push(entry.id.as_str());
+                }
+                if let Some(id) = facts.song.as_deref() {
+                    ids.push(id);
+                }
+            }
+            if queue_changed && let Some(full) = full {
+                ids.extend(full.queue.iter().map(|entry| entry.id.as_str()));
+            }
+            LibraryLookup::for_ids(index, ids)
+        });
         *self.link.window_song.borrow_mut() = window_entry
             .filter(|_| in_window && like_known)
-            .map(|entry| song_of_in(entry, library.as_deref()));
-        let view = shown.as_ref().filter(|_| summary.is_none() || in_window).map(|view| &view.player);
+            .map(|entry| song_of_with(entry, lookup.as_ref()));
         let player = self.ui.global::<ui::Player>();
         let legacy_playing = summary.as_ref().map_or_else(|| view.is_some_and(|view| view.playing), |summary| summary.playing);
         let playing = facts.sound.map_or(legacy_playing, |sample| sample.status.play_wanted(legacy_playing));
@@ -2103,7 +2125,6 @@ impl Controller {
         };
         let prev_position = f64::from(player.get_position());
         self.link.window_clock.borrow_mut().drew(position, now_ms);
-        let full = view.map(|view| &view.full);
         self.link.tray_playing.set(Some(playing));
         self.show_playing(playing);
         player.set_position(position as f32);
@@ -2123,12 +2144,12 @@ impl Controller {
         };
         if track_changed {
             let song = match kept {
-                SummaryOverFull::Moved { row } => row.and_then(|row| full.and_then(|full| full.queue.get(row))).map(|entry| song_of_in(entry, library.as_deref())),
-                _ => full.and_then(|full| full.now.as_ref()).map(|entry| song_of_in(entry, library.as_deref())),
+                SummaryOverFull::Moved { row } => row.and_then(|row| full.and_then(|full| full.queue.get(row))).map(|entry| song_of_with(entry, lookup.as_ref())),
+                _ => full.and_then(|full| full.now.as_ref()).map(|entry| song_of_with(entry, lookup.as_ref())),
             }.map(|song| self.pictured(song));
             let track = match &summary {
                 Some(_) if song.is_some() => song.as_ref().map_or_else(ui::Track::default, |song| self.link_track(song)),
-                Some(summary) => self.summary_track(summary, facts.song.as_deref(), library.as_deref()),
+                Some(summary) => self.summary_track(summary, facts.song.as_deref(), lookup.as_ref()),
                 None => song.as_ref().map_or_else(ui::Track::default, |song| self.link_track(song)),
             };
             player.set_has_track(song.is_some() || summary.as_ref().is_some_and(|summary| !summary.title.is_empty()));
@@ -2158,7 +2179,7 @@ impl Controller {
         );
         if queue_changed {
             let (rows, queued) = full.map_or_else(|| (Vec::new(), 0), |full| (
-                full.queue.iter().map(|entry| self.link_track(&song_of_in(entry, library.as_deref()))).collect(),
+                full.queue.iter().map(|entry| self.link_track(&song_of_with(entry, lookup.as_ref()))).collect(),
                 full.queue.iter().take_while(|entry| entry.queued).count(),
             ));
             let songs = full.map_or_else(Vec::new, |full| crate::playback::song_numbers(
@@ -2206,7 +2227,7 @@ impl Controller {
         &self,
         summary: &SteeringSummary,
         song_id: Option<&str>,
-        index: Option<&crate::search::Index>,
+        lookup: Option<&LibraryLookup<'_>>,
     ) -> ui::Track {
         let mut track = ui::Track {
             title: summary.title.as_str().into(),
@@ -2215,7 +2236,7 @@ impl Controller {
             ..Default::default()
         };
         if let Some(id) = song_id.filter(|id| !id.is_empty())
-            && let Some(found) = index.and_then(|index| index.song(id))
+            && let Some(found) = lookup.and_then(|lookup| lookup.song(id))
         {
             let (artist, parts) = crate::artists::for_song(found);
             track.artist = artist.into();
@@ -2247,28 +2268,45 @@ impl Controller {
             let in_window = summary.is_some() && kept != SummaryOverFull::Not;
             let view = shown.as_ref().filter(|_| summary.is_none() || in_window).map(|view| &view.player);
             let full = view.map(|view| &view.full);
+            let shown_id = self.link.shown_song.borrow().clone();
+            let mut window_song = self.link.window_song.borrow_mut();
+            let lookup = {
+                let mut ids: Vec<&str> = Vec::new();
+                if let Some(entry) = window_song.as_ref() {
+                    ids.push(entry.id.as_str());
+                }
+                if let Some(id) = shown_id.as_deref() {
+                    ids.push(id);
+                }
+                if let Some(full) = full {
+                    if let Some(entry) = full.now.as_ref() {
+                        ids.push(entry.id.as_str());
+                    }
+                    ids.extend(full.queue.iter().map(|entry| entry.id.as_str()));
+                }
+                LibraryLookup::for_ids(index, ids)
+            };
+            if let Some(song) = window_song.as_mut()
+                && let Some(found) = lookup.song(&song.id)
+            {
+                apply_library_credits(song, found);
+            }
+            drop(window_song);
             let song = match kept {
                 SummaryOverFull::Moved { row } if summary.is_some() => {
                     row.and_then(|row| full.and_then(|full| full.queue.get(row)))
-                        .map(|entry| song_of_in(entry, Some(index)))
+                        .map(|entry| song_of_with(entry, Some(&lookup)))
                 }
-                _ => full.and_then(|full| full.now.as_ref()).map(|entry| song_of_in(entry, Some(index))),
+                _ => full.and_then(|full| full.now.as_ref()).map(|entry| song_of_with(entry, Some(&lookup))),
             }
             .map(|song| self.pictured(song));
-            if let Some(window_song) = self.link.window_song.borrow_mut().as_mut()
-                && !window_song.id.is_empty()
-                && let Some(found) = index.song(&window_song.id)
-            {
-                apply_library_credits(window_song, found);
-            }
-            let shown_id = self.link.shown_song.borrow().clone();
             let track = match &summary {
                 Some(_) if song.is_some() => song.as_ref().map_or_else(ui::Track::default, |song| self.link_track(song)),
-                Some(summary) => self.summary_track(summary, shown_id.as_deref(), Some(index)),
+                Some(summary) => self.summary_track(summary, shown_id.as_deref(), Some(&lookup)),
                 None => song.as_ref().map_or_else(ui::Track::default, |song| self.link_track(song)),
             };
             let queue = full.map(|full| {
-                let rows: Vec<ui::Track> = full.queue.iter().map(|entry| self.link_track(&song_of_in(entry, Some(index)))).collect();
+                let rows: Vec<ui::Track> = full.queue.iter().map(|entry| self.link_track(&song_of_with(entry, Some(&lookup)))).collect();
                 let queued = full.queue.iter().take_while(|entry| entry.queued).count();
                 let songs = crate::playback::song_numbers(
                     full.now.iter().chain(&full.queue).map(|entry| entry.id.as_str()),
@@ -2541,6 +2579,66 @@ fn report_full_times(name: &str, times: &VecDeque<SteeringFullDelay>) -> String 
     format!("\n{name}: time from a command’s answer to the Full that completed the player view.\n  Last {} (oldest first): {entries}. Median: {median}. Worst: {worst}.", times.len())
 }
 
+/// One-pass lookup over this PC's copy of the library (by exact id and by recording id) for a
+/// known set of song ids, matching `Index::song`'s tie-breaking without walking the library once
+/// per queue row.
+struct LibraryLookup<'a> {
+    by_id: HashMap<&'a str, &'a Song>,
+    by_recording: HashMap<std::borrow::Cow<'a, str>, &'a Song>,
+}
+
+impl<'a> LibraryLookup<'a> {
+    fn for_ids<'b>(index: &'a crate::search::Index, ids: impl IntoIterator<Item = &'b str>) -> Self {
+        let mut wanted_ids: HashSet<&'b str> = HashSet::new();
+        let mut wanted_recordings: HashSet<std::borrow::Cow<'b, str>> = HashSet::new();
+        for id in ids {
+            if !id.is_empty() {
+                wanted_ids.insert(id);
+                wanted_recordings.insert(crate::ids::recording(id));
+            }
+        }
+        if wanted_ids.is_empty() {
+            return Self { by_id: HashMap::new(), by_recording: HashMap::new() };
+        }
+        let mut by_id: HashMap<&'a str, &'a Song> = HashMap::with_capacity(wanted_ids.len());
+        let mut by_recording: HashMap<std::borrow::Cow<'a, str>, &'a Song> = HashMap::with_capacity(wanted_recordings.len());
+        for song in &index.library.songs {
+            if wanted_ids.contains(song.id.as_str()) {
+                by_id.entry(song.id.as_str()).or_insert(song);
+            }
+            let recording = crate::ids::recording(&song.id);
+            if wanted_recordings.contains(&*recording) {
+                match by_recording.entry(recording) {
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(song);
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut slot) => {
+                        let replace = {
+                            let key: &str = slot.key();
+                            let kept = *slot.get();
+                            (song.id.as_str() != key, song.id.as_str()) < (kept.id.as_str() != key, kept.id.as_str())
+                        };
+                        if replace {
+                            slot.insert(song);
+                        }
+                    }
+                }
+            }
+        }
+        Self { by_id, by_recording }
+    }
+
+    fn song(&self, id: &str) -> Option<&'a Song> {
+        if id.is_empty() {
+            return None;
+        }
+        self.by_id.get(id).copied().or_else(|| {
+            let recording = crate::ids::recording(id);
+            self.by_recording.get(&*recording).copied()
+        })
+    }
+}
+
 fn apply_library_credits(song: &mut Song, found: &Song) {
     song.artist_id = found.artist_id.clone();
     song.display_artist = found.display_artist.clone();
@@ -2549,11 +2647,11 @@ fn apply_library_credits(song: &mut Song, found: &Song) {
     if !found.artist.is_empty() {
         song.artist = found.artist.clone();
     }
-    if song.id == found.id || song.album.is_empty() || song.album == found.album {
+    if song.id == found.id {
         song.album_id = found.album_id.clone();
-    }
-    if song.album.is_empty() {
-        song.album = found.album.clone();
+        if song.album.is_empty() {
+            song.album = found.album.clone();
+        }
     }
     if song.size == 0 {
         song.size = found.size;
@@ -2561,19 +2659,27 @@ fn apply_library_credits(song: &mut Song, found: &Song) {
 }
 
 fn song_of(entry: &Entry) -> Song {
-    let index = crate::search::current();
-    song_of_in(entry, index.as_deref())
-}
-
-fn song_of_in(entry: &Entry, index: Option<&crate::search::Index>) -> Song {
     let mut song = Song {
         id: entry.id.clone(), title: entry.title.clone(), artist: entry.artist.clone(),
         album: entry.album.clone(), duration: entry.duration, queued: entry.queued,
         cover_art: entry.id.clone(), ..Default::default()
     };
     if !entry.id.is_empty()
-        && let Some(found) = index.and_then(|index| index.song(&entry.id))
+        && let Some(index) = crate::search::current()
+        && let Some(found) = index.song(&entry.id)
     {
+        apply_library_credits(&mut song, found);
+    }
+    song
+}
+
+fn song_of_with(entry: &Entry, lookup: Option<&LibraryLookup<'_>>) -> Song {
+    let mut song = Song {
+        id: entry.id.clone(), title: entry.title.clone(), artist: entry.artist.clone(),
+        album: entry.album.clone(), duration: entry.duration, queued: entry.queued,
+        cover_art: entry.id.clone(), ..Default::default()
+    };
+    if let Some(found) = lookup.and_then(|lookup| lookup.song(&entry.id)) {
         apply_library_credits(&mut song, found);
     }
     song
@@ -7818,6 +7924,39 @@ mod tests {
 
         ctl.release_test_window();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// WIN-FOLLOWING-ARTIST-LINKS (SHOULD): one-pass `LibraryLookup::for_ids` agrees with
+    /// `Index::song` on exact id, recording-id fallback tie-breaking, unknown id, and empty id.
+    #[test]
+    fn library_lookup_matches_index_song_by_id_and_recording() {
+        let make = |id: &str| Song { id: id.into(), title: id.into(), ..Default::default() };
+        let index = crate::search::Index::new(crate::search::Library {
+            songs: vec![
+                make("album-song:99:recording:rec-a"),
+                make("song:recording:rec-a"),
+                make("album-song:12:recording:rec-a"),
+                make("album-song:20:recording:rec-b"),
+                make("album-song:10:recording:rec-b"),
+            ],
+            ..Default::default()
+        });
+        let queries = [
+            "album-song:12:recording:rec-a",
+            "album-song:42:recording:rec-a",
+            "song:recording:rec-b",
+            "album-song:99:recording:rec-b",
+            "song:recording:missing",
+            "",
+        ];
+        let lookup = LibraryLookup::for_ids(&index, queries);
+        for query in queries {
+            let expected = (!query.is_empty()).then(|| index.song(query)).flatten().map(|s| s.id.as_str());
+            let got = lookup.song(query).map(|s| s.id.as_str());
+            assert_eq!(got, expected, "mismatch for {query:?}");
+        }
+        assert_eq!(lookup.song("album-song:42:recording:rec-a").map(|s| s.id.as_str()), Some("song:recording:rec-a"));
+        assert_eq!(lookup.song("song:recording:rec-b").map(|s| s.id.as_str()), Some("album-song:10:recording:rec-b"));
     }
 }
 
