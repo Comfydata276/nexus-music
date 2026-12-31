@@ -939,6 +939,7 @@ impl Controller {
                 pb.turned();
                 pb.link_sound.start(token);
                 pb.passable_offline = passable && pb.playing;
+                pb.reconnects = 0;
             } else {
                 pb.link_sound.reload(token);
             }
