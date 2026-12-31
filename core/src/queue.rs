@@ -286,6 +286,14 @@ pub enum StepOutcome {
     Blocked(usize),
 }
 
+impl StepOutcome {
+    /// Whether a press that comes to this is refused: nothing it could go to can play, and with
+    /// nothing `playing` nothing changes. (While music plays, `Blocked` leaves the song it is on.)
+    pub fn is_refused(self, playing: bool) -> bool {
+        !playing && matches!(self, Self::Blocked(_))
+    }
+}
+
 /// Decides the next position in `order` from `cursor` (`len = order.len()`, `repeat`: `0` off,
 /// `1` all, `2` one). When `offline` is `false`, `can_play` is never called and the queue moves
 /// strictly in order. When `offline` is `true`, entries for which `can_play(at)` is `false` are
@@ -726,5 +734,24 @@ mod tests {
         });
         assert_eq!(outcome, StepOutcome::Blocked(2));
         assert_eq!(seen, vec![2, 0, 1], "repeat-all checks each entry once at most");
+    }
+
+    /// WIN-JAM-BEFORE-ON 2: a press is refused where there is something to go to, none of it can
+    /// play, and nothing plays that the press would leave.
+    #[test]
+    fn a_press_is_refused_only_where_nothing_changes() {
+        for (outcome, playing, refused) in [
+            (StepOutcome::Blocked(1), false, true),
+            (StepOutcome::Blocked(1), true, false),
+            (StepOutcome::Play(1), false, false),
+            (StepOutcome::WrapPaused(0), false, false),
+            (StepOutcome::End, false, false),
+        ] {
+            assert_eq!(outcome.is_refused(playing), refused, "{outcome:?}, playing: {playing}");
+        }
+        // Paused on the first of two, the other not here: refused; with it here, or online, not.
+        for (offline, other_here, refused) in [(true, false, true), (true, true, false), (false, false, false)] {
+            assert_eq!(step(2, 0, 0, offline, Step::Next, |at| at == 0 || other_here).is_refused(false), refused);
+        }
     }
 }

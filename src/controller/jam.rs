@@ -408,7 +408,14 @@ impl Controller {
         match steering {
             Steering::Play => self.set_playing_here(true),
             Steering::Pause => self.set_playing_here(false),
-            Steering::Skip => self.next_track_here(),
+            Steering::Skip => {
+                // (Asked before it is made: said here either way, and answered as a Jump is.)
+                let refused = self.next_is_refused();
+                self.next_track_here();
+                if refused {
+                    return Err(WhyNot::Unavailable);
+                }
+            }
             Steering::Back => self.previous_track_here(),
             Steering::Seek { to_ms } => self.seek_here(to_ms as f64 / 1_000.0),
             Steering::Jump { entry } => {

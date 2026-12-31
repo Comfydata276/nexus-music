@@ -1549,6 +1549,12 @@ impl Controller {
         }
     }
 
+    /// Whether Next, pressed now, would change nothing here but say why (`next_track_here`).
+    pub(crate) fn next_is_refused(&self) -> bool {
+        let pb = self.playback.borrow();
+        self.step_in_queue(&pb, QueueStep::Next).is_refused(pb.playing)
+    }
+
     pub fn previous_track(self: &Rc<Self>) {
         if !self.link_press(LinkPress::Previous) {
             self.previous_track_here();
