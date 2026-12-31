@@ -95,6 +95,9 @@ pub struct OwnLists {
     /// True after a network error stops the current round until the next `playlists_arrived`
     /// (or account switch / Clear cache).
     keep_stopped: std::cell::Cell<bool>,
+    /// The playlist whose reading ended the last round with an error: the next begins after it,
+    /// so one that always times out doesn't hold up the others.
+    keep_after: RefCell<Option<String>>,
     /// The reads of copies on disk under way, by list.
     cold: RefCell<HashMap<String, Cold>>,
     /// Callers waiting on a read in `cold` (for example a playlist menu action), by list.
@@ -241,6 +244,7 @@ impl Default for OwnLists {
             keep_tried: RefCell::default(),
             keep_busy: std::cell::Cell::new(false),
             keep_stopped: std::cell::Cell::new(false),
+            keep_after: RefCell::default(),
             cold: RefCell::default(),
             cold_waiters: RefCell::default(),
             edit_limits: RefCell::default(),
@@ -392,6 +396,7 @@ impl Controller {
         self.own_lists.keep_tried.borrow_mut().clear();
         self.own_lists.keep_busy.set(false);
         self.own_lists.keep_stopped.set(false);
+        self.own_lists.keep_after.take();
         // (A read of the last account's copies still under way is not taken: `turn`.)
         self.own_lists.cold.borrow_mut().clear();
         self.own_lists.cold_waiters.borrow_mut().clear();
@@ -1602,7 +1607,8 @@ impl Controller {
     }
 
     /// Quietly reads the next listed playlist that needs a kept page, one at a time, never in
-    /// Offline mode, stopping the round at the first network error (WIN-FIX-10).
+    /// Offline mode, stopping the round at the first network error (WIN-FIX-10). The one that
+    /// ended the last round so is tried last.
     fn keep_listed_playlists(self: &Rc<Self>) {
         if self.is_offline()
             || !self.own_lists.sidebar_listed.get()
@@ -1619,18 +1625,26 @@ impl Controller {
             let cold = self.own_lists.cold.borrow();
             let lists = self.own_lists.lists.borrow();
             let tried = self.own_lists.keep_tried.borrow();
-            playlists.iter().find_map(|listed| {
+            let after = self.own_lists.keep_after.borrow();
+            let first = playlists.iter().position(|listed| Some(&listed.id) == after.as_ref()).map_or(0, |at| at + 1);
+            let (last, begin) = playlists.split_at(first);
+            begin.iter().chain(last).find_map(|listed| {
                 let key = format!("playlist:{}", listed.id);
-                if cold.contains_key(&key) || lists.is_gone(&key) || lists.reading(&key, now) {
+                // (Its copy on this PC is being read: its turn comes when that is in, `kept_read`. Were
+                // it passed over, one that failed would be before it again at every round.)
+                if cold.contains_key(&key) {
+                    return Some(None);
+                }
+                if lists.is_gone(&key) || lists.reading(&key, now) {
                     return None;
                 }
                 let kept = cache.get(&key).and_then(|(_, page)| page.playlist.as_ref());
                 if rule::playlist_needs_keep(listed, kept, tried.get(&listed.id)) {
-                    Some((listed.id.clone(), rule::ListedMark::of(listed)))
+                    Some(Some((listed.id.clone(), rule::ListedMark::of(listed))))
                 } else {
                     None
                 }
-            })
+            }).flatten()
         };
         let Some((id, listed_mark)) = next else { return };
         let turn = self.turn.get();
@@ -1677,6 +1691,7 @@ impl Controller {
                             tried.remove(&id);
                         }
                         ctl.own_lists.keep_stopped.set(true);
+                        ctl.own_lists.keep_after.replace(Some(id));
                     }
                     Err(_) => {
                         ctl.keep_listed_playlists();
