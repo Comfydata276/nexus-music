@@ -707,6 +707,7 @@ impl Controller {
                     adopt.songs.rotate_left(first);
                     self.link_find(id, adopt.songs, Find::Adopt);
                 }
+                LiveEffect::Work { id, command: Command::Jump { id: song, .. } } => self.link_jump(id, &song),
                 LiveEffect::Work { id, .. } => self.link_finish(id, Find::Add, Songs::default()),
                 LiveEffect::LoadPull { id, queue } => self.link_find(id, queue.songs, Find::Pull),
                 LiveEffect::ContinueSaved(id) => self.shared_queue_continued(id.nonce, true),
@@ -782,9 +783,10 @@ impl Controller {
     }
 
     /// Asks the music server whether it is there, for [`LOOK_UP_FOR`] at most. As "Play on this
-    /// computer" is offered, as music is taken here or sent here by another device, and after a
-    /// press refused because the server is away: the next one works once it is back. (Not in
-    /// Offline mode, nor with a sign-in not yet proven, whose proof takes longer.)
+    /// computer" is offered, as music is taken here or sent here by another device, as a row of the
+    /// queue here is pressed there, and after a press refused because the server is away: the next
+    /// one works once it is back. (Not in Offline mode, nor with a sign-in not yet proven, whose
+    /// proof takes longer.)
     ///
     /// Its answer, and a failure, are noted as the app's other looks note them. No answer in that
     /// time is neither: a slow server is there. What a press here has waiting is refused, and
@@ -850,6 +852,26 @@ impl Controller {
     /// that isn't here is not started for a press here.
     pub(crate) fn link_no_answer(&self) -> bool {
         self.link.music_ask.refusing.get()
+    }
+
+    /// A row of the queue here, pressed on another device. Where its song isn't here, the music
+    /// server is asked before the row is taken, as for a list from there (`link_find`): core keeps
+    /// the command open meanwhile, and drops it if the player here has moved on by then. With no
+    /// answer in time the row is taken: the server may only be slow.
+    fn link_jump(self: &Rc<Self>, id: AskId, song: &str) {
+        let row = self.playback.borrow().queue.iter().find(|queued| queued.id == song).cloned();
+        if self.is_offline() || row.is_none_or(|row| self.plays_offline(&row)) {
+            return self.link_finish(id, Find::Add, Songs::default());
+        }
+        // (It waits where a look-up does: one at a time.)
+        if self.link.lookup.replace(true) {
+            return self.link_apply(|device, turn| device.lookup_busy(id, turn));
+        }
+        self.link_ask_music();
+        self.link_once_asked(move |ctl| {
+            ctl.link.lookup.set(false);
+            ctl.link_finish(id, Find::Add, Songs::default());
+        });
     }
 
     fn link_find(self: &Rc<Self>, id: AskId, ids: Vec<String>, purpose: Find) {
