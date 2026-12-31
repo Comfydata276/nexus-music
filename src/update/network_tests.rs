@@ -75,7 +75,12 @@ impl Server {
                         Ok(stream) => stream,
                         Err(err) => {
                             if stop.load(Ordering::Acquire) { break }
-                            errors.lock().unwrap().push(format!("tcp-accept: {err} ({err:?})"));
+                            // (Said once, however long it lasts; and a moment before the next go.)
+                            let said = format!("tcp-accept: {err} ({err:?})");
+                            let mut errors = errors.lock().unwrap();
+                            if errors.last() != Some(&said) { errors.push(said) }
+                            drop(errors);
+                            thread::sleep(Duration::from_millis(10));
                             continue;
                         }
                     };
@@ -176,8 +181,15 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        let _ = TcpStream::connect(self.address); // Wake accept so the worker can finish.
-        self.worker.take().unwrap().join().unwrap();
+        let worker = self.worker.take().unwrap();
+        // Wake accept so the worker can finish. With no file to spare for the connection it is tried
+        // again, for 5 s: a worker that couldn't be woken is left, not waited for without end.
+        for _ in 0..250 {
+            if worker.is_finished() || TcpStream::connect(self.address).is_ok() {
+                return worker.join().unwrap();
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
