@@ -82,10 +82,16 @@ impl Table {
     }
 
     /// These are all the playlists this person has: the others' rows go.
-    pub fn playlists(&self, _: u64, _: &[String]) -> Result<()> { Ok(()) }
+    pub fn playlists(&self, account: u64, all: &[String]) -> Result<()> {
+        self.0.execute("DELETE FROM sets WHERE account=?1 AND playlist NOT IN (SELECT value FROM json_each(?2))", params![sql(account)?, text(all)?]).map(drop)
+    }
 
     /// These are all the people there are: the others' rows go, and whatever is too old.
-    pub fn people(&self, _: &[u64], _: u64) -> Result<()> { Ok(()) }
+    pub fn people(&self, all: &[u64], now_ms: u64) -> Result<()> {
+        let all = serde_json::to_string(all).map_err(|error| Error::ToSqlConversionFailure(error.into()))?;
+        self.0.execute("DELETE FROM sets WHERE account NOT IN (SELECT value FROM json_each(?1)) OR made<?2",
+            params![all, sql(now_ms.saturating_sub(KEPT_MS))?]).map(drop)
+    }
 }
 
 #[cfg(test)]
