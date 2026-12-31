@@ -593,7 +593,8 @@ fn paused_song_hides_reconnecting_until_play_returns() {
     use crate::jam_guest::aims::Asked;
     use crate::subsonic::Song;
 
-    let _loop = crate::controller::test_loop::take();
+    let events = crate::controller::test_loop::take();
+    events.hold_clock();
     let (width, height) = (1143.0_f32, 746.0_f32);
     let shown = Shown::new("paused-no-reconnecting", width, height);
     shown.ctl.engine.silence_for_test();
