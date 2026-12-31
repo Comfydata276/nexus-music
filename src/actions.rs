@@ -1870,7 +1870,12 @@ impl Controller {
         let id = playlist_id.clone();
         // The add ends in words by the limit from this press, check and add together (C66).
         let name = self.listening_playlist_name(&playlist_id).unwrap_or_else(|| "playlist".into());
-        let number = self.edit_waits(Box::new(move |ctl| ctl.toast(format!("Not added to “{name}”. {}", crate::controller::own_lists::NO_ANSWER))));
+        let untick_id = playlist_id.clone();
+        let untick_songs: Vec<String> = songs.iter().map(|song| song.id.clone()).collect();
+        let number = self.edit_waits(Box::new(move |ctl| {
+            ctl.untick_recommended(&untick_id, &untick_songs);
+            ctl.toast(format!("Not added to “{name}”. {}", crate::controller::own_lists::NO_ANSWER));
+        }));
         let asked = std::time::Instant::now();
         let mark = self.list_mark();
         self.request(
@@ -1907,6 +1912,8 @@ impl Controller {
     /// words (C66).
     fn add_songs_to_playlist(self: &Rc<Self>, playlist_id: String, songs: Vec<Song>, left_out: bool, read: Option<Vec<String>>, limit: Option<u64>) {
         if self.refuse_playlist_edit_offline() {
+            let untick: Vec<String> = songs.iter().map(|song| song.id.clone()).collect();
+            self.untick_recommended(&playlist_id, &untick);
             if let Some(number) = limit {
                 self.edit_answered(number, &format!("playlist:{playlist_id}"));
             }
@@ -2000,6 +2007,7 @@ impl Controller {
     /// meanwhile; the copy as it was stays, and is read again when it can be (if the add was
     /// done after all, that reading shows it).
     pub(crate) fn not_added(self: &Rc<Self>, playlist_id: &str, ids: Vec<String>, key: &str, name: &str, why: &str) {
+        self.untick_recommended(playlist_id, &ids);
         self.playlist_edited_here(playlist_id, crate::controller::own_lists::ListEdit::Unappend(ids));
         self.list_changed(key);
         self.list_outdated(key);

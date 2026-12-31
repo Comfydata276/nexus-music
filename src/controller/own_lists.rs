@@ -1334,7 +1334,7 @@ impl Controller {
                         })
                         && self.page.borrow().songs.is_empty();
                     if let Some(id) = key.strip_prefix("playlist:") {
-                        if drawn && self.recommended_busy_for(id) {
+                        if drawn && self.recommended_hold_for(id, key) {
                             let current = self.page.borrow();
                             page.offers = current.offers.clone();
                             page.offers_heading = current.offers_heading.clone();
@@ -2024,6 +2024,57 @@ impl Controller {
             || self.own_lists.recommended_pending.borrow().as_ref().is_some_and(|(pend_id, _)| pend_id == id)
     }
 
+    /// Whether Recommended rows for playlist `id` (`key`) must stay as drawn until in-flight
+    /// Recommended questions and in-flight own playlist changes settle.
+    fn recommended_hold_for(&self, id: &str, key: &str) -> bool {
+        self.recommended_busy_for(id) || self.own_lists.lists.borrow().in_flight(key) > 0
+    }
+
+    /// Clears the `requested` tick on any Recommended offer matching `ids` for `playlist_id`
+    /// (both on screen and in the kept copy) when an add fails or times out.
+    pub(crate) fn untick_recommended(&self, playlist_id: &str, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        let key = format!("playlist:{playlist_id}");
+        let on_screen = self.on_screen_key().as_deref() == Some(key.as_str())
+            && self.page.borrow().playlist.as_ref().is_some_and(|playlist| playlist.id == playlist_id);
+        if on_screen {
+            let mut changed = Vec::new();
+            {
+                let mut page = self.page.borrow_mut();
+                for (index, offer) in page.offers.iter_mut().enumerate() {
+                    if offer.requested && ids.iter().any(|id| crate::ids::same(&offer.song, id)) {
+                        offer.requested = false;
+                        changed.push(index);
+                    }
+                }
+            }
+            if !changed.is_empty() {
+                let view = self.ui.global::<ui::View>();
+                let offers = view.get_offers();
+                for index in changed {
+                    if let Some(mut row) = offers.row_data(index) {
+                        row.requested = false;
+                        offers.set_row_data(index, row);
+                    }
+                }
+            }
+        }
+        let mut cache_changed = false;
+        if let Some((_, kept)) = self.cache.borrow_mut().get_mut(&key) {
+            for offer in &mut kept.offers {
+                if offer.requested && ids.iter().any(|id| crate::ids::same(&offer.song, id)) {
+                    offer.requested = false;
+                    cache_changed = true;
+                }
+            }
+        }
+        if cache_changed {
+            self.kept_in_memory(&key);
+        }
+    }
+
     /// Called when the Nexus server becomes ready to serve Recommended (`hello` arrived / session
     /// verified): if a playlist is already open on screen whose opening was never asked, asks once
     /// with `opening: true` (SHOULD 1).
@@ -2114,10 +2165,12 @@ impl Controller {
                     Answer::None(Why::Later) => {}
                 }
             }
-            // If a newer question for the same playlist is waiting (e.g. two quick "+" presses),
-            // remember this answer above but do not draw it; the newer answer will draw cleanly.
+            // If a newer question for the same playlist is waiting or an own change is still in
+            // flight (e.g. a second "+" pressed before answer 1 arrives), remember this answer
+            // above but do not draw it; the settled reading or newer answer will draw cleanly.
             // Otherwise always tidy/update the rows on screen, also on Later or no answer.
-            if !same_playlist_waiting {
+            let hold = same_playlist_waiting || self.own_lists.lists.borrow().in_flight(&key) > 0;
+            if !hold {
                 self.apply_recommended_on_screen(&key, id, answer.as_ref());
             }
         }
@@ -2139,10 +2192,14 @@ impl Controller {
     }
 
     /// Re-runs `recommended::shown` on the open playlist page when a new copy of the library
-    /// arrives, without making any server call (9.7).
+    /// arrives, without making any server call (9.7). Held while a Recommended question or an
+    /// own playlist change is in flight so rows do not jump mid-add.
     pub(super) fn refresh_recommended_from_library(self: &Rc<Self>) {
         let Some(key) = self.on_screen_key() else { return };
         let Some(id) = key.strip_prefix("playlist:") else { return };
+        if self.recommended_hold_for(id, &key) {
+            return;
+        }
         self.apply_recommended_on_screen(&key, id, None);
     }
 
