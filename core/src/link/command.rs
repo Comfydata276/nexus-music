@@ -620,4 +620,99 @@ mod tests {
         assert_eq!(Adopt::fitted(&mixed, 1, 0, 0.0, ""), None);
         assert_eq!(Adopt::fitted(&[], 0, 0, 0.0, ""), None);
     }
+
+    fn named(songs: &[&str]) -> Vec<String> {
+        songs.iter().map(|id| (*id).to_owned()).collect()
+    }
+
+    /// PLAY-ANY-START: Play on a list says that the list was asked for; a song of it doesn't, and
+    /// its message is as it always was. One that says "no" is read as one that says nothing.
+    #[test]
+    fn a_pressed_list_is_written_as_one_and_read_back() {
+        let songs = named(&["hill", "bay", "lake"]);
+        let (list, left) = Adopt::fitted_list(&songs, 1, "Evening").unwrap();
+        assert_eq!((&list.songs, list.index, list.queued, list.position, left), (&songs, 1, 0, 0.0, 0));
+        let list = Command::PlayThis(list);
+        let with = list.with().unwrap();
+        assert_eq!(with, json!({"songs": songs, "index": 1, "queued": 0, "position": 0.0, "context": "Evening", "any_start": true}));
+        assert_eq!(Command::read_speaking("play_this", Some(&with), SPEAKS_ONE_HOST), Some(list.clone()));
+        assert_eq!(Command::from_value_one_host(&list.value()), Some(list));
+
+        let song = Command::PlayThis(Adopt::fitted(&songs, 1, 0, 0.0, "Evening").unwrap().0);
+        let mut with = song.with().unwrap();
+        assert_eq!(with, json!({"songs": songs, "index": 1, "queued": 0, "position": 0.0, "context": "Evening"}));
+        assert_eq!(Command::read_speaking("play_this", Some(&with), SPEAKS_ONE_HOST), Some(song.clone()));
+        with["any_start"] = json!(false);
+        assert_eq!(Command::read_speaking("play_this", Some(&with), SPEAKS_ONE_HOST), Some(song));
+    }
+
+    /// Anything but yes or no was made for something else, as for `paused`.
+    #[test]
+    fn a_wrong_any_start_breaks_the_message() {
+        for wrong in [json!("true"), json!(1), json!(0), json!(null), json!([true]), json!({})] {
+            let with = json!({"songs": ["hill", "bay"], "index": 0, "queued": 0, "position": 0, "context": "", "any_start": wrong});
+            assert_eq!(Command::read_speaking("play_this", Some(&with), SPEAKS_ONE_HOST), None, "{wrong}");
+        }
+    }
+
+    /// A move of music means the song that plays. It never says that any will do, and one that
+    /// came with it says something this version doesn't know there, which is passed over.
+    #[test]
+    fn a_move_never_carries_any_start() {
+        let adopt = Adopt { any_start: true, ..Adopt::fitted(&named(&["hill", "bay"]), 0, 1, 12.0, "Evening").unwrap().0 };
+        for command in [Command::Adopt(adopt.clone()), Command::AdoptPaused(adopt)] {
+            let mut with = command.with().unwrap();
+            assert_eq!(with.get("any_start"), None, "{with}");
+            for said in [json!(true), json!("yes")] {
+                with["any_start"] = said;
+                for read in [Command::read_speaking("adopt", Some(&with), SPEAKS_ONE_HOST), Command::read("adopt", Some(&with))] {
+                    let Some(Command::Adopt(moved) | Command::AdoptPaused(moved)) = &read else { panic!("{with}: {read:?}") };
+                    assert!(!moved.any_start, "{with}");
+                }
+            }
+        }
+    }
+
+    /// What it says is counted: a list as long as a message takes still fits, and a song more
+    /// would not have. (Ids of these lengths leave every remainder up to a whole id.)
+    #[test]
+    fn the_longest_pressed_list_still_fits() {
+        for length in 60..=80 {
+            let songs: Vec<String> = (0..3_600).map(|n| format!("{n:0length$}")).collect();
+            let (list, left) = Adopt::fitted_list(&songs, 0, "Evening").unwrap();
+            assert!(left > 0 && list.any_start, "{length}");
+            let written = json!({"t": "do", "do": "play_this", "speaks": SPEAKS_ONE_HOST, "at": [u64::MAX, u64::MAX], "with": Command::PlayThis(list).with()}).to_string().len();
+            assert!(written <= MOST_MESSAGE, "ids of {length}: {written} bytes");
+            assert!(written + length + 4 > MOST_MESSAGE, "ids of {length}: only {written} bytes");
+        }
+    }
+
+    /// Where a list that was asked for begins: with the song it names, else the next that can
+    /// play, else the first that can. The list stays whole. `None`: as it says.
+    #[test]
+    fn a_pressed_list_begins_with_the_next_song_that_can_play_else_the_first() {
+        let songs = named(&["a", "b", "c", "d"]);
+        let cases: [(usize, &[&str], Option<usize>); 7] = [
+            (0, &["a", "b"], None),
+            (0, &["c", "d"], Some(2)),
+            (1, &["a", "d"], Some(3)),
+            (2, &["a", "b"], Some(0)),
+            (3, &["b"], Some(1)),
+            (1, &["a", "b", "c"], None),
+            (1, &[], None),
+        ];
+        for (index, here, begins) in cases {
+            let (list, _) = Adopt::fitted_list(&songs, index, "Evening").unwrap();
+            let can_play = |id: &str| here.contains(&id);
+            let begun = list.begun_where(can_play);
+            assert_eq!(begun, begins.map(|at| Adopt { index: at, ..list.clone() }), "at {index}, {here:?} here");
+            // A song of it that was tapped begins, or nothing does.
+            assert_eq!(Adopt::fitted(&songs, index, 0, 0.0, "Evening").unwrap().0.begun_where(can_play), None);
+        }
+        // What was meant for the song it named (a place in it, what was queued after it) is not
+        // another's.
+        let list = Adopt { any_start: true, ..Adopt::fitted(&songs, 0, 2, 41.0, "").unwrap().0 };
+        let begun = list.begun_where(|id| id == "d").expect("begins with d");
+        assert_eq!((begun.index, begun.queued, begun.position), (3, 0, 0.0));
+    }
 }
