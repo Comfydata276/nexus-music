@@ -86,8 +86,9 @@ pub struct OwnLists {
     /// (`playlist:<id>`), so library-copy or playlist-song updates can re-run
     /// `recommended::shown` without another server call (9.7).
     recommended_answers: RefCell<HashMap<String, nexus_core::nexus::recommended::Answer>>,
-    /// Token of the single Recommended call currently in flight, if any (single-in-flight rule).
-    recommended_in_flight: std::cell::Cell<Option<u64>>,
+    /// Token and playlist id of the single Recommended call currently in flight, if any
+    /// (single-in-flight rule).
+    recommended_in_flight: RefCell<Option<(u64, String)>>,
     /// At most one queued `(playlist_id, opening)` waiting behind `recommended_in_flight`.
     recommended_pending: RefCell<Option<(String, bool)>>,
     /// Monotonic token generator for Recommended calls.
@@ -140,6 +141,8 @@ struct Shown {
     scroll: f32,
     /// Its copy on disk is being read: the server is asked once that is in.
     waiting: bool,
+    /// Whether this opening has sent (or queued) its `opening: true` Recommended ask.
+    recommended_asked: bool,
 }
 
 /// A read of a copy on disk under way.
@@ -247,7 +250,7 @@ impl Default for OwnLists {
             sidebar_wake_ms: Default::default(),
             sidebar_listed: std::cell::Cell::new(false),
             recommended_answers: RefCell::default(),
-            recommended_in_flight: std::cell::Cell::new(None),
+            recommended_in_flight: RefCell::default(),
             recommended_pending: RefCell::default(),
             recommended_next: std::cell::Cell::new(0),
             keep_tried: RefCell::default(),
@@ -392,7 +395,7 @@ impl Controller {
         self.own_lists.sidebar_wake_ms.set(None);
         self.own_lists.sidebar_listed.set(false);
         self.own_lists.recommended_answers.borrow_mut().clear();
-        self.own_lists.recommended_in_flight.set(None);
+        *self.own_lists.recommended_in_flight.borrow_mut() = None;
         *self.own_lists.recommended_pending.borrow_mut() = None;
         self.own_lists.keep_tried.borrow_mut().clear();
         self.own_lists.keep_busy.set(false);
@@ -1193,7 +1196,13 @@ impl Controller {
                     }
                     // A copy on disk only: drawn once read, and the server asked then.
                     if self.read_kept(&key, None) {
-                        *self.own_lists.shown.borrow_mut() = Some(Shown { key, drawn: false, scroll, waiting: true });
+                        *self.own_lists.shown.borrow_mut() = Some(Shown {
+                            key,
+                            drawn: false,
+                            scroll,
+                            waiting: true,
+                            recommended_asked: false,
+                        });
                         return;
                     }
                 }
@@ -1202,7 +1211,8 @@ impl Controller {
         // A Ctrl+R while its copy is still being read from the disk: the copy is drawn when it
         // comes, and the reading asked for goes out meanwhile (R3).
         let waiting = !drawn && self.own_lists.cold.borrow().contains_key(&key);
-        *self.own_lists.shown.borrow_mut() = Some(Shown { key: key.clone(), drawn, scroll, waiting });
+        let recommended_asked = force && was.as_ref().is_some_and(|shown| shown.recommended_asked);
+        *self.own_lists.shown.borrow_mut() = Some(Shown { key: key.clone(), drawn, scroll, waiting, recommended_asked });
         self.ask_shown(route, key, force, drawn);
     }
 
@@ -1323,15 +1333,22 @@ impl Controller {
                             self.page.borrow().playlist.as_ref().is_some_and(|playlist| playlist.id == id)
                         })
                         && self.page.borrow().songs.is_empty();
-                    if key.starts_with("playlist:") {
-                        let before_offers = if drawn {
-                            self.page.borrow().offers.clone()
-                        } else if let Some((_, kept)) = self.cache.borrow().get(key) {
-                            kept.offers.clone()
+                    if let Some(id) = key.strip_prefix("playlist:") {
+                        if drawn && self.recommended_busy_for(id) {
+                            let current = self.page.borrow();
+                            page.offers = current.offers.clone();
+                            page.offers_heading = current.offers_heading.clone();
+                            page.offers_note = current.offers_note.clone();
                         } else {
-                            Vec::new()
-                        };
-                        self.apply_recommended_offers(key, &mut page, &before_offers, None);
+                            let before_offers = if drawn {
+                                self.page.borrow().offers.clone()
+                            } else if let Some((_, kept)) = self.cache.borrow().get(key) {
+                                kept.offers.clone()
+                            } else {
+                                Vec::new()
+                            };
+                            self.apply_recommended_offers(key, &mut page, &before_offers, None);
+                        }
                         if let Some(spare) = spare.as_mut() {
                             spare.offers = page.offers.clone();
                             spare.offers_heading = page.offers_heading.clone();
@@ -1341,7 +1358,7 @@ impl Controller {
                     let ask_empty_filled = was_drawn_empty
                         && !page.songs.is_empty()
                         && page.offers.is_empty()
-                        && self.own_lists.recommended_in_flight.get().is_none();
+                        && self.own_lists.recommended_in_flight.borrow().is_none();
                     self.take_reading(key, page, spare);
                     if ask_empty_filled && let Some(id) = key.strip_prefix("playlist:") {
                         self.ask_recommended(id, false);
@@ -2001,6 +2018,29 @@ impl Controller {
         (places.len() == chosen.len()).then_some(places)
     }
 
+    /// Whether a Recommended question for playlist `id` is currently in flight or queued.
+    fn recommended_busy_for(&self, id: &str) -> bool {
+        self.own_lists.recommended_in_flight.borrow().as_ref().is_some_and(|(_, in_id)| in_id == id)
+            || self.own_lists.recommended_pending.borrow().as_ref().is_some_and(|(pend_id, _)| pend_id == id)
+    }
+
+    /// Called when the Nexus server becomes ready to serve Recommended (`hello` arrived / session
+    /// verified): if a playlist is already open on screen whose opening was never asked, asks once
+    /// with `opening: true` (SHOULD 1).
+    pub(crate) fn recommended_became_offered(self: &Rc<Self>) {
+        let id = {
+            let shown = self.own_lists.shown.borrow();
+            let Some(shown) = shown.as_ref() else { return };
+            if shown.waiting || shown.recommended_asked {
+                return;
+            }
+            shown.key.strip_prefix("playlist:").map(str::to_owned)
+        };
+        if let Some(id) = id {
+            self.ask_recommended(&id, true);
+        }
+    }
+
     /// Asks the Nexus server for playlist `id`'s Recommended set (`POST /nexus/api/recommended`),
     /// keeping at most one Recommended question out at a time so feature-call slots stay free
     /// for queue saving and Requests (9.7, 9.8).
@@ -2014,7 +2054,10 @@ impl Controller {
         }
         let Some(context) = recommended_context() else { return };
         let Some(request) = nexus_core::nexus::recommended::Request::new(context.head(), id, opening) else { return };
-        if self.own_lists.recommended_in_flight.get().is_some() {
+        if opening && let Some(shown) = self.own_lists.shown.borrow_mut().as_mut().filter(|shown| shown.key == key) {
+            shown.recommended_asked = true;
+        }
+        if self.own_lists.recommended_in_flight.borrow().is_some() {
             let mut pending = self.own_lists.recommended_pending.borrow_mut();
             let keep_opening = match pending.as_ref() {
                 Some((same, was_opening)) if same == id => *was_opening || opening,
@@ -2025,7 +2068,7 @@ impl Controller {
         }
         let token = self.own_lists.recommended_next.get().wrapping_add(1);
         self.own_lists.recommended_next.set(token);
-        self.own_lists.recommended_in_flight.set(Some(token));
+        *self.own_lists.recommended_in_flight.borrow_mut() = Some((token, id.to_string()));
         let turn = self.turn.get();
         let playlist_id = id.to_string();
         self.api_pool.spawn(move || {
@@ -2049,15 +2092,19 @@ impl Controller {
         if self.turn.get() != turn {
             return;
         }
-        if self.own_lists.recommended_in_flight.get() == Some(token) {
-            self.own_lists.recommended_in_flight.set(None);
+        {
+            let mut in_flight = self.own_lists.recommended_in_flight.borrow_mut();
+            if in_flight.as_ref().is_some_and(|(active, _)| *active == token) {
+                *in_flight = None;
+            }
         }
         let pending = self.own_lists.recommended_pending.borrow_mut().take();
+        let same_playlist_waiting = pending.as_ref().is_some_and(|(next_id, _)| next_id == id);
         let key = format!("playlist:{id}");
         let still_here = self.on_screen_key().as_deref() == Some(key.as_str());
         if still_here && recommended_owns(context) && !self.is_offline() && !self.own_lists.lists.borrow().is_gone(&key) {
-            if let Some(answer) = answer {
-                match &answer {
+            if let Some(answer) = answer.as_ref() {
+                match answer {
                     Answer::Songs(_) => {
                         self.own_lists.recommended_answers.borrow_mut().insert(key.clone(), answer.clone());
                     }
@@ -2066,21 +2113,12 @@ impl Controller {
                     }
                     Answer::None(Why::Later) => {}
                 }
-                if !matches!(answer, Answer::None(Why::Later)) {
-                    let drawn = self.own_lists.shown.borrow().as_ref().is_some_and(|shown| shown.key == key && shown.drawn)
-                        && self.page.borrow().playlist.as_ref().is_some_and(|playlist| playlist.id == id);
-                    if drawn {
-                        let (mut page, before_offers) = {
-                            let current = self.page.borrow();
-                            (current.clone(), current.offers.clone())
-                        };
-                        self.apply_recommended_offers(&key, &mut page, &before_offers, Some(&answer));
-                        if page != *self.page.borrow() {
-                            self.keep_list(&key, &page);
-                            self.take_list_in(page);
-                        }
-                    }
-                }
+            }
+            // If a newer question for the same playlist is waiting (e.g. two quick "+" presses),
+            // remember this answer above but do not draw it; the newer answer will draw cleanly.
+            // Otherwise always tidy/update the rows on screen, also on Later or no answer.
+            if !same_playlist_waiting {
+                self.apply_recommended_on_screen(&key, id, answer.as_ref());
             }
         }
         if let Some((next_id, next_opening)) = pending {
@@ -2105,20 +2143,36 @@ impl Controller {
     pub(super) fn refresh_recommended_from_library(self: &Rc<Self>) {
         let Some(key) = self.on_screen_key() else { return };
         let Some(id) = key.strip_prefix("playlist:") else { return };
+        self.apply_recommended_on_screen(&key, id, None);
+    }
+
+    /// Computes the Recommended rows for the playlist on screen first and only clones `PageData`
+    /// when the rows, heading, or note actually changed (SHOULD 2, B6).
+    fn apply_recommended_on_screen(
+        self: &Rc<Self>,
+        key: &str,
+        id: &str,
+        incoming: Option<&nexus_core::nexus::recommended::Answer>,
+    ) {
         let drawn = self.own_lists.shown.borrow().as_ref().is_some_and(|shown| shown.key == key && shown.drawn)
             && self.page.borrow().playlist.as_ref().is_some_and(|playlist| playlist.id == id);
         if !drawn {
             return;
         }
-        let (mut page, before_offers) = {
+        let next = {
             let current = self.page.borrow();
-            (current.clone(), current.offers.clone())
+            let (offers, heading, note) = self.compute_recommended_offers(key, &current.songs, &current.offers, incoming);
+            if offers == current.offers && heading == current.offers_heading && note == current.offers_note {
+                return;
+            }
+            let mut page = current.clone();
+            page.offers = offers;
+            page.offers_heading = heading;
+            page.offers_note = note;
+            page
         };
-        self.apply_recommended_offers(&key, &mut page, &before_offers, None);
-        if page != *self.page.borrow() {
-            self.keep_list(&key, &page);
-            self.take_list_in(page);
-        }
+        self.keep_list(key, &next);
+        self.take_list_in(next);
     }
 
     /// Updates `page.offers`, `page.offers_heading`, and `page.offers_note` from the Nexus
@@ -2130,23 +2184,50 @@ impl Controller {
         before_offers: &[crate::pages::OfferData],
         incoming: Option<&nexus_core::nexus::recommended::Answer>,
     ) {
-        use nexus_core::nexus::recommended;
+        let (offers, heading, note) = self.compute_recommended_offers(key, &page.songs, before_offers, incoming);
+        page.offers = offers;
+        page.offers_heading = heading;
+        page.offers_note = note;
+    }
 
-        let Some(id) = key.strip_prefix("playlist:") else { return };
+    /// Computes `(offers, heading, note)` for playlist `key` using `recommended::shown`, looking
+    /// each candidate song up in the library copy at most once (SHOULD 2).
+    fn compute_recommended_offers(
+        &self,
+        key: &str,
+        songs: &[Song],
+        before_offers: &[crate::pages::OfferData],
+        incoming: Option<&nexus_core::nexus::recommended::Answer>,
+    ) -> (Vec<crate::pages::OfferData>, String, String) {
+        use nexus_core::nexus::recommended::{self, Answer, Why};
+
+        let Some(id) = key.strip_prefix("playlist:") else {
+            return (Vec::new(), String::new(), String::new());
+        };
         if !recommended::may_have(id) {
-            page.offers.clear();
-            page.offers_heading.clear();
-            page.offers_note.clear();
-            return;
+            return (Vec::new(), String::new(), String::new());
         }
         let remembered = self.own_lists.recommended_answers.borrow().get(key).cloned();
         let answer = incoming.or(remembered.as_ref());
         let before_ids: Vec<String> = before_offers.iter().map(|offer| offer.song.clone()).collect();
-        let listed: Vec<&str> = page.songs.iter().map(|song| song.id.as_str()).collect();
+        let listed: Vec<&str> = songs.iter().map(|song| song.id.as_str()).collect();
         let index = crate::search::current();
+        let candidates: &[String] = match answer {
+            Some(Answer::Songs(ids)) => ids.as_slice(),
+            Some(Answer::None(Why::Nothing | Why::NotYours)) => &[],
+            Some(Answer::None(Why::Later)) | None => before_ids.as_slice(),
+        };
+        let found: Vec<(&str, Option<&Song>)> = if let Some(index) = index.as_ref() {
+            candidates.iter().map(|song_id| (song_id.as_str(), index.song(song_id))).collect()
+        } else {
+            Vec::new()
+        };
+        let lookup = |song_id: &str| -> Option<&Song> {
+            found.iter().find(|(candidate, _)| *candidate == song_id).and_then(|(_, song)| *song)
+        };
         let ids = recommended::shown(&before_ids, answer, &listed, |song_id| {
-            if let Some(index) = index.as_ref() {
-                index.song(song_id).is_some()
+            if index.is_some() {
+                lookup(song_id).is_some()
             } else {
                 before_offers.iter().any(|offer| crate::ids::same(&offer.song, song_id))
             }
@@ -2154,7 +2235,7 @@ impl Controller {
         let offers: Vec<crate::pages::OfferData> = ids
             .iter()
             .filter_map(|song_id| {
-                if let Some(song) = index.as_ref().and_then(|index| index.song(song_id)) {
+                if let Some(song) = lookup(song_id) {
                     let mut offer = crate::pages::recommended_offer(song);
                     if let Some(prev) = before_offers.iter().find(|prev| crate::ids::same(&prev.song, song_id)) {
                         offer.requested = prev.requested;
@@ -2166,13 +2247,9 @@ impl Controller {
             })
             .collect();
         if offers.is_empty() {
-            page.offers.clear();
-            page.offers_heading.clear();
-            page.offers_note.clear();
+            (Vec::new(), String::new(), String::new())
         } else {
-            page.offers = offers;
-            page.offers_heading = crate::pages::RECOMMENDED_HEADING.into();
-            page.offers_note = crate::pages::RECOMMENDED_NOTE.into();
+            (offers, crate::pages::RECOMMENDED_HEADING.into(), crate::pages::RECOMMENDED_NOTE.into())
         }
     }
 }

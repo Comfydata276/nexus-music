@@ -54,6 +54,8 @@ pub(crate) fn sounds_offered() -> bool {
 
 /// Whether the server keeps Recommended sets for playlists (`hello` has `recommended`).
 static RECOMMENDED: AtomicBool = AtomicBool::new(false);
+/// Whether Recommended is ready to ask right now (signed in, verified, online, and offered).
+static RECOMMENDED_READY: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn recommended_offered() -> bool {
     #[cfg(test)]
@@ -166,7 +168,9 @@ pub(super) fn publish() {
     let stats_changed = STATS.swap(capabilities, Ordering::AcqRel) != capabilities;
     let lyrics = state.is_some() && machine.client.lyrics_search_supported();
     SOUNDS.store(state.is_some() && machine.client.song_quality_supported(), Ordering::Release);
-    RECOMMENDED.store(state.is_some() && machine.client.recommended_supported(), Ordering::Release);
+    let recommended = state.is_some() && machine.client.recommended_supported();
+    RECOMMENDED.store(recommended, Ordering::Release);
+    let recommended_ready = recommended && state.is_some_and(|app| app.verified && !app.offline);
     let previously = LYRICS.swap(lyrics, Ordering::AcqRel);
     let more = state.is_some() && machine.client.asks_more_supported();
     drop(machine);
@@ -179,6 +183,9 @@ pub(super) fn publish() {
         *prior = (state, supported);
         republish
     };
+    if !RECOMMENDED_READY.swap(recommended_ready, Ordering::AcqRel) && recommended_ready {
+        crate::controller::post(|ctl| ctl.recommended_became_offered());
+    }
     if previously && (!lyrics || matches!(republish, Republish::All { changed: true, .. })) {
         crate::controller::post(|ctl| ctl.discard_stale_lyrics());
     }
