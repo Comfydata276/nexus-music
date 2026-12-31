@@ -1580,22 +1580,87 @@ fn network_hint(err: &ureq::Error) -> String {
 /// A pretend music server for tests.
 #[cfg(test)]
 pub(crate) mod fake {
+    use std::cell::RefCell;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{SocketAddr, TcpListener, TcpStream};
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, Once};
+    use std::time::Duration;
 
-    /// Stops a [`stoppable_server`] accept thread when dropped.
-    pub struct StopServer {
-        stop: Arc<AtomicBool>,
-        addr: SocketAddr,
+    /// A stand-in's listener. It is closed when nobody has it any more: neither the thread that
+    /// accepts, nor the test, nor the one that wakes that thread to end it (whose connection can
+    /// so never reach a later listener on the same port).
+    struct Listening {
+        listener: TcpListener,
+        stop: AtomicBool,
     }
 
+    /// Ends the accept thread of a stand-in when dropped, and closes its listener.
+    pub struct StopServer(Arc<Listening>);
+
     impl Drop for StopServer {
+        /// Only says so, and waits for nothing: a test's thread drops these as it ends, where
+        /// Windows lets a thread do little. [`wake_the_stopped`] does the rest.
         fn drop(&mut self) {
-            self.stop.store(true, Ordering::SeqCst);
-            let _ = TcpStream::connect_timeout(&self.addr, std::time::Duration::from_millis(50));
+            self.0.stop.store(true, Ordering::SeqCst);
+            STOPPED.0.lock().unwrap().push(self.0.clone());
+            STOPPED.1.notify_one();
         }
+    }
+
+    static STOPPED: (Mutex<Vec<Arc<Listening>>>, Condvar) = (Mutex::new(Vec::new()), Condvar::new());
+
+    thread_local! {
+        /// The stand-ins this test started with [`server`]: they end as its thread does.
+        static KEPT: RefCell<Vec<StopServer>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Connects once to each stand-in that was stopped, so that its accept thread sees it.
+    fn wake_the_stopped() {
+        loop {
+            let mut stopped = STOPPED.0.lock().unwrap();
+            while stopped.is_empty() {
+                stopped = STOPPED.1.wait(stopped).unwrap();
+            }
+            let now = std::mem::take(&mut *stopped);
+            drop(stopped);
+            for one in now {
+                let address = one.listener.local_addr().unwrap();
+                // (Not at the first go if the test program has no file to spare just then.)
+                for _ in 0..250 {
+                    if TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_ok() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+    }
+
+    /// Listens on a port of its own, and gives `each` every connection, until the guard is dropped.
+    fn listen(mut each: impl FnMut(TcpStream) + Send + 'static) -> (SocketAddr, StopServer) {
+        static WAKER: Once = Once::new();
+        WAKER.call_once(|| {
+            std::thread::spawn(wake_the_stopped);
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let listening = Arc::new(Listening { listener, stop: AtomicBool::new(false) });
+        let guard = StopServer(listening.clone());
+        std::thread::spawn(move || {
+            loop {
+                let taken = listening.listener.accept();
+                if listening.stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                match taken {
+                    Ok((stream, _)) => each(stream),
+                    // (No file to spare, say: a moment, not at once again.)
+                    Err(_) => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+        });
+        (address, guard)
     }
 
     fn handle_stream(mut stream: TcpStream, answer: &(dyn Fn(&str, Option<u64>, &mut TcpStream) + Send + Sync)) {
@@ -1632,38 +1697,42 @@ pub(crate) mod fake {
 
     /// Starts a web server for one test and gives its address. `answer` is given each request:
     /// its path and query (as in "/rest/ping?u=..."), where a byte range asked for starts,
-    /// and the connection to answer on.
+    /// and the connection to answer on. It ends with the thread that started it: the test's.
     pub fn server(answer: impl Fn(&str, Option<u64>, &mut TcpStream) + Send + Sync + 'static) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = format!("http://{}", listener.local_addr().unwrap());
-        let answer = Arc::new(answer);
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                let answer = answer.clone();
-                std::thread::spawn(move || handle_stream(stream, &*answer));
-            }
-        });
+        let (address, guard) = stoppable_server(answer);
+        KEPT.with(|kept| kept.borrow_mut().push(guard));
         address
     }
 
     /// Like [`server`], returning a guard whose drop ends the accept thread.
     pub fn stoppable_server(answer: impl Fn(&str, Option<u64>, &mut TcpStream) + Send + Sync + 'static) -> (String, StopServer) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let address = format!("http://{addr}");
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopping = stop.clone();
         let answer = Arc::new(answer);
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                if stopping.load(Ordering::SeqCst) {
-                    break;
-                }
-                let answer = answer.clone();
-                std::thread::spawn(move || handle_stream(stream, &*answer));
-            }
+        let (address, guard) = listen(move |stream| {
+            let answer = answer.clone();
+            std::thread::spawn(move || handle_stream(stream, &*answer));
         });
-        (address, StopServer { stop, addr })
+        (format!("http://{address}"), guard)
+    }
+
+    /// A stand-in answers for as long as its test runs, and is gone after it: its thread ended and
+    /// its listener closed. (Left behind, each takes two of the 1,024 files that a program may
+    /// have open on Linux: some 500 of them, and no test after those could open one.)
+    #[test]
+    fn a_stand_in_ends_with_its_test() {
+        let listening = std::thread::spawn(|| {
+            let address = server(|_, _, stream| ok(stream, ""));
+            let client = crate::subsonic::Client::new(&address, "walker", "made-up");
+            assert!(client.ping().is_ok());
+            assert!(client.ping().is_ok(), "it goes on after one answer");
+            KEPT.with(|kept| Arc::downgrade(&kept.borrow()[0].0))
+        })
+        .join()
+        .unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        while listening.strong_count() > 0 {
+            assert!(std::time::Instant::now() < until, "the stand-in is still there after its test");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     /// Answers with a Subsonic response holding `fields` (a JSON object's insides).
