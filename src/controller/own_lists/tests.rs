@@ -76,6 +76,8 @@ struct Library {
     held: Vec<Held>,
     /// Every request to these paths is refused with this code, until taken out.
     refuse: HashMap<String, i64>,
+    /// The playlist whose every reading ends without an answer, as one too big to be made in time.
+    lost: Option<String>,
 }
 
 fn title(id: &str) -> String {
@@ -258,6 +260,9 @@ impl Rig {
             let (path, query) = target.split_once('?').unwrap_or((target, ""));
             let mut library = served.lock().unwrap();
             *library.asked.entry(path.to_string()).or_default() += 1;
+            if path == "/rest/getPlaylist" && library.lost.as_deref().is_some_and(|lost| params(query, "id").contains(&lost)) {
+                return;
+            }
             // A reading answers as the server stood when it came in.
             let reading = library.read(path, query);
             let held = match library.hold.get_mut(path) {
@@ -6001,6 +6006,38 @@ fn win_fix_10_network_error_stops_quiet_keep_round_and_resumes_next_look() {
         rig.on_disk("playlist:p") == Some(ids(&["alder"]))
             && rig.on_disk("playlist:q") == Some(ids(&["cedar"]))
     });
+}
+
+/// WIN-KEPT-LIST-TIMEOUT: the first playlist listed never answers in time. The one after it is
+/// kept for Offline mode all the same, from the next look on; the first is still tried, once a look.
+#[test]
+fn a_playlist_that_never_answers_does_not_keep_those_after_it_from_being_kept() {
+    let rig = Rig::new(&[], &["alder"]);
+    rig.lib().second_playlist = Some(("Harbour".into(), ids(&["cedar"])));
+    rig.lib().lost = Some("p".into());
+    let look = || {
+        rig.later(31_000);
+        rig.ctl.reload_playlists();
+    };
+    look();
+    rig.until("the first look's reading is lost", |ctl| rig.asked("/rest/getPlaylist") == 1 && !ctl.own_lists.keep_busy.get());
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getPlaylist"), 1, "a lost answer still ends the look's readings");
+
+    look();
+    rig.until("the playlist after it kept", |_| rig.on_disk("playlist:q") == Some(ids(&["cedar"])));
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getPlaylist"), 3, "and the first tried once more, after it");
+    look();
+    rig.until("the first tried at the next look", |_| rig.asked("/rest/getPlaylist") >= 4);
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getPlaylist"), 4, "once a look");
+
+    rig.lib().lost = None;
+    look();
+    rig.until("the first kept once it answers", |_| rig.on_disk("playlist:p") == Some(ids(&["alder"])));
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getPlaylist"), 5, "nothing kept is read again");
 }
 
 /// WIN-FIX-10: an in-flight quiet playlist answer that lands after a change of account is not
