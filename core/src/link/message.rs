@@ -267,9 +267,9 @@ impl Entry {
     fn value(&self) -> Value {
         let mut fields = Map::new();
         fields.insert("id".into(), json!(self.id));
-        fields.insert("title".into(), json!(text::cut(&self.title, MOST_TEXT)));
-        fields.insert("artist".into(), json!(text::cut(&self.artist, MOST_TEXT)));
-        fields.insert("album".into(), json!(text::cut(&self.album, MOST_TEXT)));
+        fields.insert("title".into(), json!(text::cut_dots(&self.title, MOST_TEXT)));
+        fields.insert("artist".into(), json!(text::cut_dots(&self.artist, MOST_TEXT)));
+        fields.insert("album".into(), json!(text::cut_dots(&self.album, MOST_TEXT)));
         fields.insert("duration".into(), json!(self.duration));
         if self.queued {
             fields.insert("queued".into(), json!(true));
@@ -281,7 +281,7 @@ impl Entry {
         let fields = value.as_object()?;
         let words = |name: &str| match fields.get(name) {
             None => Some(String::new()),
-            Some(value) => value.as_str().map(|text| text::cut(text, MOST_TEXT)),
+            Some(value) => value.as_str().map(|text| text::cut_dots(text, MOST_TEXT)),
         };
         Some(Entry {
             id: fields.get("id")?.as_str().filter(|id| id_ok(id))?.to_string(),
@@ -476,8 +476,8 @@ impl Tell {
             fields.insert("done".into(), json!(true));
         }
         fields.insert("playing".into(), json!(self.playing));
-        fields.insert("title".into(), json!(text::cut(&self.title, MOST_TEXT)));
-        fields.insert("artist".into(), json!(text::cut(&self.artist, MOST_TEXT)));
+        fields.insert("title".into(), json!(text::cut_dots(&self.title, MOST_TEXT)));
+        fields.insert("artist".into(), json!(text::cut_dots(&self.artist, MOST_TEXT)));
         if !self.steering.is_empty() {
             fields.insert("steering".into(), json!(text::cut(&self.steering, MOST_TEXT)));
         }
@@ -523,6 +523,10 @@ pub fn read_tell(message: &[u8]) -> Option<Tell> {
         None => Some(String::new()),
         Some(value) => value.as_str().map(|text| text::cut(text, MOST_TEXT)),
     };
+    let dots = |name: &str| match fields.get(name) {
+        None => Some(String::new()),
+        Some(value) => value.as_str().map(|text| text::cut_dots(text, MOST_TEXT)),
+    };
     let why = match fields.get("why") {
         None => None,
         Some(value) => Some(Why::read(value.as_str()?)?),
@@ -547,8 +551,8 @@ pub fn read_tell(message: &[u8]) -> Option<Tell> {
         by: nonce("by")?,
         done: flag("done")?.unwrap_or(false),
         playing: fields.get("playing")?.as_bool()?,
-        title: words("title")?,
-        artist: words("artist")?,
+        title: dots("title")?,
+        artist: dots("artist")?,
         steering: words("steering")?,
         full,
         queue,

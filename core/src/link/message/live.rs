@@ -384,8 +384,8 @@ impl LiveState {
             "can_set_volume": self.can_set_volume,
             "busy": self.busy,
             "playing": self.playing,
-            "title": text::cut(&self.title, MOST_TEXT),
-            "artist": text::cut(&self.artist, MOST_TEXT),
+            "title": text::cut_dots(&self.title, MOST_TEXT),
+            "artist": text::cut_dots(&self.artist, MOST_TEXT),
             "steering": text::cut(&self.steering, MOST_TEXT),
         });
         if let Some(full) = &self.full {
@@ -469,8 +469,8 @@ impl LiveState {
             },
             busy: fields.get("busy")?.as_bool()?,
             playing: fields.get("playing")?.as_bool()?,
-            title: text::cut(fields.get("title")?.as_str()?, MOST_TEXT),
-            artist: text::cut(fields.get("artist")?.as_str()?, MOST_TEXT),
+            title: text::cut_dots(fields.get("title")?.as_str()?, MOST_TEXT),
+            artist: text::cut_dots(fields.get("artist")?.as_str()?, MOST_TEXT),
             steering: text::cut(fields.get("steering")?.as_str()?, MOST_TEXT),
             can_set_volume: fields.get("can_set_volume")?.as_bool()?,
             full: match fields.get("full") {

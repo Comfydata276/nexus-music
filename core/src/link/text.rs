@@ -89,12 +89,31 @@ pub fn read_id(text: &str) -> Option<[u8; 16]> {
     from_base64(text)?.try_into().ok()
 }
 
+fn is_hidden(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')
+}
+
 /// A name or a title as it is sent and as it is shown: one line, nothing invisible, and at
 /// most `most` characters. Done by the sender, and again by the receiver, which has no
 /// reason to believe the sender did.
 pub fn cut(text: &str, most: usize) -> String {
-    let hidden = |c: char| c.is_control() || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}');
-    text.chars().filter(|c| !hidden(*c)).take(most).collect()
+    text.chars().filter(|c| !is_hidden(*c)).take(most).collect()
+}
+
+/// Like [`cut`], and if anything visible had to be dropped after `most` characters, ends with
+/// `'…'` as the last of those `most` characters (still at most `most` characters, never cutting
+/// inside a character).
+pub fn cut_dots(text: &str, most: usize) -> String {
+    if most == 0 {
+        return String::new();
+    }
+    let mut visible = text.chars().filter(|c| !is_hidden(*c));
+    let mut out: String = visible.by_ref().take(most).collect();
+    if visible.next().is_some() {
+        out.pop();
+        out.push('…');
+    }
+    out
 }
 
 #[cfg(test)]
@@ -140,5 +159,19 @@ mod tests {
         assert_eq!(cut(&"é".repeat(100), 80).chars().count(), 80);
         assert_eq!(cut("a\nb\u{202E}c\u{0}d", 80), "abcd");
         assert_eq!(cut("🎵🎵🎵", 2), "🎵🎵");
+    }
+
+    #[test]
+    fn cuts_with_dots_only_when_visible_text_is_dropped() {
+        assert_eq!(cut_dots("abc", 0), "");
+        assert_eq!(cut_dots("a", 1), "a");
+        assert_eq!(cut_dots("ab", 1), "…");
+        assert_eq!(cut_dots("🎵🎵", 2), "🎵🎵");
+        assert_eq!(cut_dots("🎵🎵🎵", 2), "🎵…");
+        assert_eq!(cut_dots("éé\u{202E}\n", 2), "éé");
+        let cut_once = cut_dots(&"é".repeat(100), 80);
+        assert_eq!(cut_once.chars().count(), 80);
+        assert!(cut_once.ends_with('…'));
+        assert_eq!(cut_dots(&cut_once, 80), cut_once);
     }
 }
