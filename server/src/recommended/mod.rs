@@ -143,7 +143,7 @@ impl Recommended {
 }
 
 impl Shared {
-    /// Something done with the file. A damaged one is put aside, and a new one begun: nothing in
+    /// Something done with the file. A damaged one is deleted, and a new one begun: nothing in
     /// it is worth more than asking again.
     async fn with<T: Send + 'static>(self: &Arc<Self>, work: impl Fn(&mut Table) -> rusqlite::Result<T> + Send + 'static) -> Result<T, NotNow> {
         let shared = self.clone();
@@ -162,7 +162,7 @@ impl Shared {
                     Ok(done) => return Ok(done),
                     Err(error) if damaged(&error) => {
                         *slot = None;
-                        if cache::set_aside(&shared.dir, table::FILE).is_err() { break; }
+                        if cache::remove(&shared.dir, table::FILE).is_err() { break; }
                     }
                     Err(_) => break,
                 }

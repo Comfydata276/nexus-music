@@ -45,6 +45,18 @@ pub fn open(dir: &Path, name: &str, mark: i64) -> Result<(Connection, bool)> {
     Ok((db, found == mark))
 }
 
+/// A damaged one is deleted, and the next `open` makes a new one: for a file with rows of people,
+/// which nothing would clear any more from one that is only out of the way.
+pub fn remove(dir: &Path, name: &str) -> std::io::Result<()> {
+    for end in ["-wal", "-shm", "-journal", ""] {
+        match fs::remove_file(dir.join(format!("{name}{end}"))) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// A damaged one goes out of the way, in the place of the last that did, and the next `open`
 /// makes a new one.
 pub fn set_aside(dir: &Path, name: &str) -> std::io::Result<()> {

@@ -506,8 +506,11 @@ fn without_the_file_or_with_a_damaged_one_every_playlist_has_no_set_yet() {
         let made = rig.open(ANA, "41");
         assert_eq!((made.len(), rig.open(ANA, "41")), (SHOWN, made.clone()), "{damage}");
         assert_eq!(rig.rows(), [rig.row(ANA, "41")], "{damage}");
+        // A damaged one is not kept beside it: nothing would ever clear the rows in that.
+        let others: Vec<String> = std::fs::read_dir(rig.dir()).unwrap().map(|file| file.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.starts_with("recommended") && ![table::FILE, "recommended.db-wal", "recommended.db-shm"].contains(&name.as_str())).collect();
+        assert!(others.is_empty(), "{damage}: {others:?}");
     }
-    assert!(rig.dir().join(format!("{}.damaged", table::FILE)).exists());
 }
 
 /// The file is not in the nightly copies: after one is put back it is the newer of the two.
