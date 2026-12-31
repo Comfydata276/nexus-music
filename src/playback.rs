@@ -3087,6 +3087,27 @@ impl Controller {
                     ctl.try_pass_over_offline(token);
                 });
             }
+        } else {
+            let rearm = {
+                let pb = self.playback.borrow();
+                pb.next_token != 0
+                    && self.engine.decoding_token() != pb.next_token
+                    && self.step_in_queue(&pb, QueueStep::Auto) != StepOutcome::Play(pb.next_cursor)
+            };
+            if rearm {
+                self.playback.borrow_mut().next_token = 0;
+                self.engine.set_next(None);
+                let arm = {
+                    let pb = self.playback.borrow();
+                    let settings = self.settings.borrow();
+                    pb.playing
+                        && (settings.gapless || settings.crossfade > 0.0)
+                        && !self.sleep_after_song.get()
+                };
+                if arm {
+                    self.arm_next();
+                }
+            }
         }
         self.stamp_queue();
         let pb = self.playback.borrow();
