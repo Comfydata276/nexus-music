@@ -2949,3 +2949,243 @@ fn an_arrival_that_never_comes_into_the_copy_reads_once_and_presses_read_no_more
     events.finish();
     crate::search::set_current(None);
 }
+
+/// WIN-RECOMMENDED-MENU (T4): right-clicking the title, artist name, or album name of a library
+/// song under Recommended opens the full song menu (fitting inside both 1143x746 and 820x560,
+/// with Add to queue working, and also finding downloaded songs when no library copy is loaded),
+/// while a song from outside the library keeps its own outside menu.
+#[test]
+fn recommended_library_song_opens_song_menu_and_queues_while_outside_keeps_outside_menu() {
+    use std::cell::RefCell;
+    use slint::ComponentHandle;
+    use slint::platform::PointerEventButton;
+    use slint::private_unstable_api::re_exports::{
+        AccessibleStringProperty, ItemRc, LogicalRect, WindowInner,
+    };
+    use crate::pages::{OfferData, playlist_page};
+    use crate::subsonic::{Credit, Playlist, Song};
+
+    fn find_rect(item: &ItemRc, label: &str, in_sight: bool) -> Option<LogicalRect> {
+        if in_sight && !item.is_visible() {
+            return None;
+        }
+        if item
+            .accessible_string_property(AccessibleStringProperty::Label)
+            .is_some_and(|name| name == label)
+            && item.geometry().size.width > 0.0
+            && item.geometry().size.height > 0.0
+        {
+            let own = item.geometry();
+            return Some(LogicalRect::new(item.map_to_window(own.origin), own.size));
+        }
+        let mut child = item.first_child();
+        while let Some(at) = child {
+            if let Some(found) = find_rect(&at, label, in_sight) {
+                return Some(found);
+            }
+            child = at.next_sibling();
+        }
+        None
+    }
+
+    let _loop = test_loop::take();
+    let page = Page::new("nexus-recommended-menu");
+    let ctl = &page.ctl;
+    page.leave();
+
+    let suggested = Song {
+        id: "s-fern".into(),
+        title: "Fern Song".into(),
+        artist: "Fern".into(),
+        artist_id: "ar-fern".into(),
+        artists: vec![Credit { id: "ar-fern".into(), name: "Fern".into(), ..Default::default() }],
+        album: "Meadow".into(),
+        album_id: "al-meadow".into(),
+        size: 700,
+        duration: 200,
+        ..Default::default()
+    };
+    let downloaded_only = Song {
+        id: "s-moss".into(),
+        title: "Moss Song".into(),
+        artist: "Moss".into(),
+        artist_id: "ar-moss".into(),
+        artists: vec![Credit { id: "ar-moss".into(), name: "Moss".into(), ..Default::default() }],
+        album: "Heath".into(),
+        album_id: "al-heath".into(),
+        size: 700,
+        duration: 180,
+        ..Default::default()
+    };
+    crate::search::set_current(Some(crate::search::Index::new(crate::search::Library {
+        songs: vec![suggested.clone()],
+        ..Default::default()
+    })));
+    ctl.downloads.borrow_mut().add(crate::downloads::Entry {
+        song: downloaded_only.clone(),
+        file: "s-moss.flac".into(),
+        bytes: 700,
+        at: 1,
+    });
+
+    let navigated = Rc::new(RefCell::new(Vec::<String>::new()));
+    let view = ctl.ui.global::<ui::View>();
+    let app = ctl.ui.global::<ui::App>();
+    let seen = navigated.clone();
+    view.on_card_activated(move |card| seen.borrow_mut().push(card.id.to_string()));
+    let ctl_weak = Rc::downgrade(ctl);
+    view.on_offer_menu(move |index, x, y| {
+        if let Some(ctl) = ctl_weak.upgrade() {
+            let Some(offer) = ctl.page.borrow().offers.get(index as usize).cloned() else { return };
+            ctl.open_offer_menu(offer, x, y);
+        }
+    });
+
+    let mut data = playlist_page(Playlist {
+        id: "p".into(),
+        name: "Pier Hall".into(),
+        song_count: 1,
+        songs: vec![Song {
+            id: "s-1".into(),
+            title: "Pier One".into(),
+            artist: "Alder".into(),
+            artist_id: "ar-alder".into(),
+            size: 700,
+            duration: 200,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    data.offers_heading = "Recommended".into();
+    data.offers_note = "Based on what's in this playlist.".into();
+    data.offers = vec![OfferData {
+        title: "Fern Song".into(),
+        artist: "Fern".into(),
+        artist_id: "ar-fern".into(),
+        artist_name: "Fern".into(),
+        about: "Meadow".into(),
+        album: "al-meadow".into(),
+        album_title: "Meadow".into(),
+        song: "s-fern".into(),
+        ..Default::default()
+    }];
+
+    app.set_queue_open(false);
+    app.set_queue_over(false);
+    ctl.nav.borrow_mut().history[0].route = Route::Playlist("p".into());
+    ctl.apply_page(data, 0.0);
+    app.set_route("playlist/p".into());
+    app.set_page(ui::Page::Tracklist);
+    view.set_loading(false);
+    page.settle();
+
+    let menu_labels = || -> Vec<String> {
+        let menu = ctl.ui.global::<ui::Menu>();
+        assert!(menu.get_open(), "expected context menu to be open");
+        menu.get_entries().iter().map(|entry| entry.label.to_string()).collect()
+    };
+    let close_menu = || {
+        ctl.ui.global::<ui::Menu>().set_open(false);
+        page.settle();
+    };
+    let label_rect = |label: &str| -> Option<LogicalRect> {
+        page.settle();
+        let root = WindowInner::from_pub(ctl.ui.window()).window_item_rc().unwrap();
+        find_rect(&root, label, true)
+    };
+    let right_click = |x: f32, y: f32| {
+        let (position, button) = (slint::LogicalPosition::new(x, y), PointerEventButton::Right);
+        ctl.ui.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+        ctl.ui.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+        page.settle();
+    };
+
+    // Baseline: the existing song menu as opened for this song in Songs.
+    ctl.open_song_menu(suggested.clone(), 100.0, 100.0);
+    let expected_menu = menu_labels();
+    assert!(expected_menu.contains(&"Add to queue".to_owned()), "{expected_menu:?}");
+    assert!(!expected_menu.iter().any(|l| l == "Play next" || l == "Rate"), "{expected_menu:?}");
+    close_menu();
+
+    // T4-1 & T4-2: right-clicking title, artist name, and album name at 1143x746 and 820x560.
+    for (width, height) in [(1143.0_f32, 746.0_f32), (820.0, 560.0)] {
+        ctl.ui.window().set_size(slint::LogicalSize::new(width, height));
+        page.settle();
+        let root = WindowInner::from_pub(ctl.ui.window()).window_item_rc().unwrap();
+        let at = find_rect(&root, "Fern Song, Fern, Meadow", false).expect("OfferRow missing");
+        view.set_scroll_y((view.get_scroll_y() + height / 2.0 - at.center().y).min(0.0));
+        page.settle();
+
+        let row_rect = label_rect("Fern Song, Fern, Meadow").expect("OfferRow not visible");
+        let artist_rect = label_rect("Fern").expect("OfferRow artist link missing");
+        let album_rect = label_rect("Meadow").expect("OfferRow album link missing");
+
+        for (where_clicked, x, y) in [
+            ("title", artist_rect.origin.x + 6.0, row_rect.origin.y + 12.0),
+            ("artist", artist_rect.origin.x + 6.0, artist_rect.center().y),
+            ("album", album_rect.origin.x + 6.0, album_rect.center().y),
+        ] {
+            right_click(x, y);
+            assert_eq!(
+                menu_labels(),
+                expected_menu,
+                "{width}x{height}: right-click on Recommended {where_clicked} must open the song menu"
+            );
+            let add_q = label_rect("Add to queue").expect("Add to queue entry not visible");
+            assert!(
+                add_q.origin.x >= 0.0
+                    && add_q.origin.x + add_q.size.width <= width
+                    && add_q.origin.y >= 0.0
+                    && add_q.origin.y + add_q.size.height <= height,
+                "{width}x{height}: menu entry fell outside window on {where_clicked}: {add_q:?}"
+            );
+            assert!(navigated.borrow().is_empty(), "{width}x{height}: right-click on {where_clicked} must not navigate");
+            close_menu();
+        }
+    }
+
+    // T4-3: Add to queue from the Recommended song menu puts the song in the queue.
+    let artist_rect = label_rect("Fern").expect("OfferRow artist link missing");
+    right_click(artist_rect.origin.x + 6.0, artist_rect.center().y);
+    assert!(ctl.ui.global::<ui::Menu>().get_open());
+    ctl.act_on_menu("add-queue");
+    let queued: Vec<String> = ctl.playback.borrow().queue.iter().map(|s| s.id.clone()).collect();
+    assert_eq!(queued, vec!["s-fern".to_owned()], "Add to queue from Recommended menu must queue the song");
+
+    // Downloaded-only fallback when no library copy is loaded yet (matches play_suggestion).
+    crate::search::set_current(None);
+    ctl.open_offer_menu(
+        OfferData {
+            title: "Moss Song".into(),
+            artist: "Moss".into(),
+            artist_id: "ar-moss".into(),
+            artist_name: "Moss".into(),
+            about: "Heath".into(),
+            album: "al-heath".into(),
+            album_title: "Heath".into(),
+            song: "s-moss".into(),
+            ..Default::default()
+        },
+        100.0,
+        100.0,
+    );
+    let moss_menu = menu_labels();
+    assert!(moss_menu.contains(&"Add to queue".to_owned()), "downloaded-only Recommended song must open song menu: {moss_menu:?}");
+    close_menu();
+
+    // Guard: a song from outside the library keeps its existing outside menu.
+    ctl.open_offer_menu(
+        OfferData {
+            title: "Outside Tune".into(),
+            what: Some(What::Song(song(7, "Outside Tune"))),
+            mark: Mark::Free,
+            ..Default::default()
+        },
+        100.0,
+        100.0,
+    );
+    let outside_menu = menu_labels();
+    assert!(outside_menu.contains(&"Request song".to_owned()), "outside song keeps its menu: {outside_menu:?}");
+    assert!(!outside_menu.contains(&"Add to queue".to_owned()), "outside song must not get library menu: {outside_menu:?}");
+    close_menu();
+}
