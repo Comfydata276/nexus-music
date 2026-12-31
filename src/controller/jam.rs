@@ -1654,6 +1654,57 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// WIN-JAM-BEFORE-ON 2: a guest's Skip in a paused Jam, with the music server away and nothing
+    /// else of the queue on this PC. Nothing moves here, and the guest is answered so. On c82afc58
+    /// it was answered as done. A Skip that does something is done, as before: to a song that is
+    /// here, or, while music plays, to the next one, which waits for the server.
+    #[test]
+    fn a_guests_skip_that_changes_nothing_is_answered_as_refused() {
+        let _loop = crate::controller::test_loop::take();
+        let list = |ids: &[&str]| ids.iter().map(|id| song(id)).collect::<Vec<_>>();
+        for (playing, here, answered, stands) in [
+            (false, false, Err(WhyNot::Unavailable), "A D* B"),
+            (false, true, Ok(()), "B"),
+            (true, false, Ok(()), "D* B"),
+        ] {
+            let how = format!("playing: {playing}, B is here: {here}");
+            let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-jam-skip-refused")));
+            let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+            ctl.set_test_client(crate::subsonic::Client::new("http://127.0.0.1:9", "made-up", "made-up"));
+            ctl.wire_jam();
+            let _stage = stage::set();
+            let mut server = Server {
+                ctl: &ctl, library: list(&["A", "B", "D"]), view: None, record: None, op: 0, heard: String::new(),
+                link: Link::parse(&format!("https://nexus.example.test/jam/{}", "a1".repeat(24))).unwrap(),
+            };
+            ctl.jam_seat(Seat::Mine);
+            ctl.play_songs(list(&["A", "B"]), 0, "", Asked::Song);
+            server.starts();
+            server.adds("D").expect("added");
+            ctl.seek_here(42.0);
+            if !playing {
+                assert_eq!(server.steers(Change::Pause(server.on())), Ok(()), "{how}");
+            }
+            server.board();
+            if here {
+                ctl.downloads.borrow_mut().add(crate::downloads::Entry { song: song("B"), file: "B.flac".into(), bytes: 5, at: 1 });
+            }
+            ctl.set_unreachable(true);
+            let toast = ctl.ui.global::<ui::Toast>();
+            toast.set_text("".into());
+            assert_eq!(server.steers(Change::Skip(server.on())), answered, "{how}");
+            assert_eq!(order(&ctl), stands, "{how}");
+            assert_eq!(ctl.waits_for_server(), playing, "{how}");
+            if answered.is_err() {
+                assert_eq!((toast.get_text().as_str(), ctl.playback.borrow().position, ctl.playback.borrow().playing), (NOT_HERE, 42.0, false), "{how}");
+            }
+            ctl.set_unreachable(false);
+            drop(server);
+            ctl.release_test_window();
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
     /// WIN-JAM-BEFORE-ON 1: the host's "Play first request" with the music server away, beside a
     /// paused list. A request that is on this PC plays, and the list comes after it, from where it
     /// was paused, as with the server there; one that isn't is refused, and nothing moves. On
