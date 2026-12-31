@@ -37,6 +37,18 @@ const UP_NEXT_ROWS: usize = 6;
 const LEFT_KEPT: usize = 8;
 use crate::sync::HISTORY_LENGTH;
 use crate::ways::{What, Who};
+/// What to say when the reconnect tries end and the song waits for the server: left out while
+/// paused, because the music will stay paused when the server returns (WIN-PAUSED-NO-RECONNECTING).
+fn reconnect_lost_notice(playing: bool, refused: bool) -> Option<&'static str> {
+    playing.then(|| {
+        crate::offline::unreached(
+            false,
+            refused,
+            "Lost the connection to the server. The music will carry on when it's back.",
+        )
+    })
+}
+
 /// Songs' ids as numbers: enough to see which of a queue is which (`show_queue`).
 pub(crate) fn song_numbers<'a>(ids: impl Iterator<Item = &'a str>) -> Vec<u64> {
     ids.map(|id| {
@@ -2380,7 +2392,9 @@ impl Controller {
                         if ctl.try_pass_over_offline(token) {
                             return;
                         }
-                        ctl.toast(crate::offline::unreached(false, error.not_accepted(), "Lost the connection to the server. The music will carry on when it's back."));
+                        if let Some(words) = reconnect_lost_notice(ctl.playback.borrow().playing, error.not_accepted()) {
+                            ctl.toast(words);
+                        }
                     }
                 }
             },
@@ -5949,6 +5963,17 @@ mod tests {
         ctl.release_test_window();
         drop(ctl);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconnect_lost_notice_is_omitted_while_paused() {
+        assert_eq!(reconnect_lost_notice(false, false), None);
+        assert_eq!(reconnect_lost_notice(false, true), None);
+        assert_eq!(
+            reconnect_lost_notice(true, false),
+            Some("Lost the connection to the server. The music will carry on when it's back.")
+        );
+        assert_eq!(reconnect_lost_notice(true, true), Some(crate::subsonic::REFUSED));
     }
 
     /// WIN-PAUSED-NO-RECONNECTING (PR-3): when reconnect tries end while the song is paused, the

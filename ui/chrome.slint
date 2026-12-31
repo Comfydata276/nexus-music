@@ -2173,7 +2173,7 @@ export component PlayerBar inherits Rectangle {
                 }
 
                 now-format := Text {
-                    property <string> waiting: Player.reconnecting ? "Reconnecting…" : Player.stalled ? "Buffering…" : "";
+                    property <string> waiting: Player.playing && Player.reconnecting ? "Reconnecting…" : Player.stalled ? "Buffering…" : "";
                     // Keep the wait visible here while the strip is showing the press outcome.
                     property <bool> elsewhere: Linked.one-host && Linked.host-name != "";
                     property <bool> show-link-line: Linked.no-strip || (Linked.held-reason != "" && Linked.trouble != "");
