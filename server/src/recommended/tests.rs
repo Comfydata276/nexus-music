@@ -297,6 +297,8 @@ fn when_the_spare_ones_run_out_more_are_asked_for_and_the_rest_stays() {
     let now = rig.open(ANA, "41");
     assert_eq!((now.len(), &now[..3]), (SHOWN, &first[..3]));
     assert!(now[3..].iter().all(|song| !set.songs.contains(song) && !set.spare.contains(song)));
+    let after = rig.bench.runtime.block_on(rig.service.0.as_ref().unwrap().get(&rig.row(ANA, "41"))).unwrap().unwrap();
+    assert_eq!((after.spare.len(), after.made_ms), (30, set.made_ms), "what is kept is no more than for a new one");
 }
 
 #[test]
