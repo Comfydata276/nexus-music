@@ -5951,6 +5951,112 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// WIN-PAUSED-NO-RECONNECTING (PR-3): when reconnect tries end while the song is paused, the
+    /// app must not show "Lost the connection to the server. The music will carry on when it's
+    /// back.", and when the server returns the song is reopened and stays paused until Play is
+    /// pressed. While playing, that sentence still shows as before.
+    #[test]
+    fn paused_song_omits_will_carry_on_toast_and_reopens_paused_when_server_returns() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const LOST_SAID: &str = "Lost the connection to the server. The music will carry on when it's back.";
+        let events = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-paused-no-carry-on")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.engine.silence_for_test();
+        let alive = Arc::new(AtomicBool::new(false));
+        let served = alive.clone();
+        let (address, _server) = crate::subsonic::fake::stoppable_server(move |target, _, stream| {
+            if served.load(Ordering::SeqCst) && target.starts_with("/rest/ping") {
+                crate::subsonic::fake::ok(stream, "");
+            }
+        });
+        ctl.set_test_client(crate::subsonic::Client::new(&address, "walker", "made-up"));
+        ctl.settings.borrow_mut().cache_limit_mb = 0;
+        for id in ["here1", "here2"] {
+            ctl.downloads.borrow_mut().add(crate::downloads::Entry {
+                song: named(id),
+                file: format!("{id}.flac"),
+                bytes: 5,
+                at: 1,
+            });
+        }
+
+        let current = || ctl.playback.borrow().current().map(|song| song.id.clone()).unwrap_or_default();
+        let fail = |token: u64| {
+            ctl.on_engine_event(Event::Failed {
+                token,
+                message: "The connection to the server went quiet.".into(),
+                unsupported: false,
+                network: true,
+                silent: false,
+                shape: FaultShape::Connection,
+            });
+        };
+        let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !done() {
+                let left = deadline.saturating_duration_since(Instant::now());
+                assert!(!left.is_zero(), "timed out waiting for: {what}");
+                let job = events.jobs.recv_timeout(left).unwrap_or_else(|_| panic!("no event while waiting for: {what}"));
+                job();
+            }
+        };
+
+        // PR-3 part 1: Next to away, Pause at once, tries end while paused -> no "will carry on" toast.
+        ctl.play_songs(["here1", "away", "here2"].map(named).to_vec(), 0, "", Asked::List);
+        ctl.next_track_here();
+        ctl.set_playing_here(false);
+        ctl.ui.global::<ui::Toast>().set_visible(false);
+        ctl.ui.global::<ui::Toast>().set_text("".into());
+        let tok = {
+            let mut pb = ctl.playback.borrow_mut();
+            pb.reconnects = 4;
+            pb.current_token
+        };
+        fail(tok);
+        wait_for("paused song waits for server after tries end", &|| ctl.waits_for_server());
+        assert!(ctl.is_offline());
+        assert_eq!(current(), "away", "paused song must not be passed over");
+        assert!(!ctl.playback.borrow().playing, "must stay paused");
+        assert!(!ctl.ui.global::<ui::Toast>().get_visible(), "PR-3: no toast while paused");
+        assert_ne!(ctl.ui.global::<ui::Toast>().get_text().as_str(), LOST_SAID, "PR-3: no 'will carry on' while paused");
+
+        // PR-3 part 2: server returns while still paused -> song reopens, stays paused, Play plays it.
+        alive.store(true, Ordering::SeqCst);
+        ctl.check_connection();
+        wait_for("server returns and reopens paused song", &|| !ctl.is_offline() && !ctl.waits_for_server());
+        assert_eq!(current(), "away");
+        assert_ne!(ctl.playback.borrow().current_token, tok, "song is opened again when server returns");
+        assert!(!ctl.playback.borrow().playing, "PR-3: stays paused after server returns");
+        assert!(!ctl.ui.global::<ui::Player>().get_reconnecting(), "reconnecting clears once reopened");
+        ctl.set_playing_here(true);
+        assert!(ctl.playback.borrow().playing, "PR-3: Play plays the song");
+
+        // Guard: while playing, exhausting tries still shows "will carry on".
+        alive.store(false, Ordering::SeqCst);
+        ctl.play_songs(["away"].map(named).to_vec(), 0, "", Asked::Song);
+        ctl.ui.global::<ui::Toast>().set_visible(false);
+        ctl.ui.global::<ui::Toast>().set_text("".into());
+        let tok = {
+            let mut pb = ctl.playback.borrow_mut();
+            pb.reconnects = 4;
+            pb.current_token
+        };
+        fail(tok);
+        wait_for("playing song waits for server after tries end", &|| ctl.waits_for_server());
+        assert!(ctl.playback.borrow().playing);
+        assert!(ctl.ui.global::<ui::Toast>().get_visible());
+        assert_eq!(ctl.ui.global::<ui::Toast>().get_text().as_str(), LOST_SAID);
+
+        ctl.unreachable.set(false);
+        ctl.reconnect_timer.stop();
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// MARK: with another device the host, the row of its song is marked on the page of the list
     /// it names, found by id; not when the song is listed twice, not on another list's page, not
     /// once the host has no song; it moves with the host's song. Playing here, the place the

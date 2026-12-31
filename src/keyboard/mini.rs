@@ -582,3 +582,70 @@ fn mini_player_shows_short_playback_notice_on_artist_line_without_clipping_or_ju
         *ctl.mini.borrow_mut() = None;
     }
 }
+
+/// WIN-PAUSED-NO-RECONNECTING (PR-1, PR-2): when a song paused after Next is reconnecting,
+/// PlayerBar must not show "Reconnecting…" under the paused song; pressing Play while retries
+/// are still running brings "Reconnecting…" back immediately.
+#[test]
+fn paused_song_hides_reconnecting_until_play_returns() {
+    use crate::audio::engine::Event;
+    use crate::diagnostics::FaultShape;
+    use crate::jam_guest::aims::Asked;
+    use crate::subsonic::Song;
+
+    let _loop = crate::controller::test_loop::take();
+    let (width, height) = (1143.0_f32, 746.0_f32);
+    let shown = Shown::new("paused-no-reconnecting", width, height);
+    shown.ctl.engine.silence_for_test();
+    let address = crate::subsonic::fake::server(|_, _, stream| crate::subsonic::fake::ok(stream, ""));
+    shown.ctl.set_test_client(crate::subsonic::Client::new(&address, "walker", "made-up"));
+
+    let song = |id: &str| Song {
+        id: id.into(),
+        title: id.into(),
+        artist: "Slow Signal".into(),
+        duration: 240,
+        ..Default::default()
+    };
+    shown.ctl.play_songs(["here1", "away", "here2"].map(song).to_vec(), 0, "", Asked::List);
+    shown.ctl.next_track_here();
+    shown.ctl.ui.global::<ui::Player>().set_format("FLAC · 44.1 kHz · 16-bit".into());
+
+    let tok = shown.ctl.playback.borrow().current_token;
+    shown.ctl.on_engine_event(Event::Failed {
+        token: tok,
+        message: "The connection to the server went quiet.".into(),
+        unsupported: false,
+        network: true,
+        silent: false,
+        shape: FaultShape::Connection,
+    });
+
+    let bar_top = height - 84.5;
+    assert!(shown.ctl.ui.global::<ui::Player>().get_reconnecting());
+    assert!(
+        bar_rect(&shown, "Reconnecting…", bar_top).is_some(),
+        "while playing and reconnecting, PlayerBar shows Reconnecting…"
+    );
+
+    // PR-1: Pause hides "Reconnecting…" while tries continue in the background.
+    shown.ctl.set_playing_here(false);
+    assert!(shown.ctl.ui.global::<ui::Player>().get_reconnecting(), "tries keep running while paused");
+    assert!(
+        bar_rect(&shown, "Reconnecting…", bar_top).is_none(),
+        "PR-1: Reconnecting… must not show under a paused song"
+    );
+    assert!(
+        bar_rect(&shown, "Audio format: FLAC · 44.1 kHz · 16-bit", bar_top).is_some(),
+        "PR-1: paused song shows its format line instead"
+    );
+
+    // PR-2: Pressing Play while still reconnecting brings "Reconnecting…" back at once.
+    shown.ctl.set_playing_here(true);
+    assert!(
+        bar_rect(&shown, "Reconnecting…", bar_top).is_some(),
+        "PR-2: pressing Play while still reconnecting restores Reconnecting…"
+    );
+
+    shown.ctl.retry_timer.stop();
+}
