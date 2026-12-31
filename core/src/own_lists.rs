@@ -571,7 +571,8 @@ impl Lists {
     }
 
     /// When the app is next to check whether `key` is due ([`Moment::Tick`]), if at all: never
-    /// while it is not on screen in a shown window, offline, or gone.
+    /// while it is not on screen in a shown window, offline, gone, nor while an own change is
+    /// on its way.
     pub fn next_check_ms(&self, key: &str, now_ms: u64, seen: Seen) -> Option<u64> {
         if seen.offline || !seen.on_screen || !seen.window_shown {
             return None;

@@ -718,8 +718,12 @@ impl Controller {
     /// every side bar reading asked before now is passed over, and the side bar is read again
     /// in a shown window (or on coming back to it), at once or as soon as the reading out ends.
     pub(crate) fn sidebar_changed(self: &Rc<Self>) {
-        self.own_lists.lists.borrow_mut().changed(SIDEBAR);
-        if let Some(ticket) = self.list_ask(SIDEBAR, Moment::Changed) {
+        let moment = {
+            let mut lists = self.own_lists.lists.borrow_mut();
+            lists.changed(SIDEBAR);
+            if lists.owed_forced(SIDEBAR) { Moment::Forced } else { Moment::Changed }
+        };
+        if let Some(ticket) = self.list_ask(SIDEBAR, moment) {
             self.read_sidebar(ticket);
         } else {
             self.arm_sidebar_wake();
