@@ -7451,3 +7451,126 @@ fn recommended_failed_add_clears_tick_and_allows_retry() {
     ctl.add_suggestion(0);
     rig.until("second press adds fern", |_| rig.lib().playlist == ids(&["alder", "fern"]));
 }
+
+/// WIN-ADD-NO-REASK: while an add to an open playlist waits for the server (even when the page
+/// is already due for a periodic check), ticks ask nothing for the playlist; once the add ends
+/// (by answering or by hitting the 20 s limit) the playlist is read once; three quick adds
+/// settle cleanly with one read at the end.
+#[test]
+fn win_add_no_reask_waits_while_add_is_in_flight_and_reads_once_when_it_ends_or_times_out() {
+    use nexus_core::own_lists::{EDIT_LIMIT_MS, LOOK_EVERY_MS};
+
+    let rig = Rig::new(&[], &["alder"]);
+    let ctl = &rig.ctl;
+    let key = "playlist:p";
+    rig.open_read(Route::Playlist("p".into()), &["alder"]);
+    ctl.reload_playlists();
+    rig.until("side bar loaded", |_| ctl.playlists.borrow().len() == 1);
+
+    // Part A: add waits while page is due for a check -> 0 playlist reads during ticks, then
+    // exactly 1 when the add answers.
+    rig.later(LOOK_EVERY_MS - 1_000);
+    rig.hold("/rest/updatePlaylist", 1);
+    ctl.add_to_playlist("p".into(), vec![song("birch")]);
+    let write1 = rig.held("/rest/updatePlaylist");
+    rig.later(1_500);
+    let pl_before_a = rig.asked("/rest/getPlaylist");
+    let sb_before_a = rig.asked("/rest/getPlaylists");
+    for _ in 0..5 {
+        rig.later(300);
+        ctl.own_list_tick();
+        rig.settle();
+    }
+    assert_eq!(rig.asked("/rest/getPlaylist"), pl_before_a, "Part A: no playlist reads while add waits");
+    assert_eq!(rig.asked("/rest/getPlaylists"), sb_before_a, "Part A: no sidebar reads while add waits");
+
+    rig.release(write1, Release::Answer);
+    rig.until("Part A settled and read once", |ctl| {
+        ctl.own_lists.lists.borrow().in_flight(key) == 0
+            && !ctl.own_lists.lists.borrow().reading(key, ctl.list_now_ms())
+            && rig.asked("/rest/getPlaylist") >= pl_before_a + 1
+    });
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getPlaylist"), pl_before_a + 1, "Part A: exactly one playlist read on settlement");
+    assert_eq!(rig.shown(), ids(&["alder", "birch"]));
+
+    // Part B: add that never answers (hits EDIT_LIMIT_MS) -> 0 playlist reads while waiting,
+    // then exactly 1 when the limit ends it.
+    rig.later(LOOK_EVERY_MS - 1_000);
+    rig.hold("/rest/updatePlaylist", 1);
+    ctl.add_to_playlist("p".into(), vec![song("cedar")]);
+    let write2 = rig.held("/rest/updatePlaylist");
+    rig.later(1_500);
+    let pl_before_b = rig.asked("/rest/getPlaylist");
+    let sb_before_b = rig.asked("/rest/getPlaylists");
+    for _ in 0..5 {
+        rig.later(300);
+        ctl.own_list_tick();
+        rig.settle();
+    }
+    assert_eq!(rig.asked("/rest/getPlaylist"), pl_before_b, "Part B: no playlist reads while unanswered add waits");
+    assert_eq!(rig.asked("/rest/getPlaylists"), sb_before_b, "Part B: no sidebar reads while unanswered add waits");
+
+    rig.later(EDIT_LIMIT_MS);
+    ctl.edits_due();
+    rig.until("Part B timeout read once", |ctl| {
+        rig.toast().contains("Not added to")
+            && ctl.own_lists.lists.borrow().in_flight(key) == 0
+            && !ctl.own_lists.lists.borrow().reading(key, ctl.list_now_ms())
+            && rig.asked("/rest/getPlaylist") >= pl_before_b + 1
+    });
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getPlaylist"), pl_before_b + 1, "Part B: exactly one playlist read at timeout");
+    assert_eq!(rig.shown(), ids(&["alder", "birch"]));
+
+    // Clean up held write2 (late failure triggers a late truth-read; let it finish before Part C).
+    rig.release(write2, Release::Garbage);
+    rig.settle();
+    rig.until("Part B cleanup settled", |ctl| {
+        !ctl.own_lists.lists.borrow().reading(key, ctl.list_now_ms())
+    });
+
+    // Part C: three quick adds on one page -> 0 playlist reads until the third settles, then
+    // exactly 1 read and all three songs present.
+    rig.hold("/rest/updatePlaylist", 3);
+    ctl.add_to_playlist("p".into(), vec![song("dogwood")]);
+    rig.until("quick add 1 held", |_| rig.waiting("/rest/updatePlaylist") == 1);
+    ctl.add_to_playlist("p".into(), vec![song("elm")]);
+    rig.until("quick add 2 held", |_| rig.waiting("/rest/updatePlaylist") == 2);
+    ctl.add_to_playlist("p".into(), vec![song("fir")]);
+    rig.until("quick add 3 held", |_| rig.waiting("/rest/updatePlaylist") == 3);
+    let writes: Vec<usize> = rig
+        .lib()
+        .held
+        .iter()
+        .enumerate()
+        .filter(|(_, held)| held.path == "/rest/updatePlaylist" && held.release.is_none())
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(writes.len(), 3);
+
+    let pl_before_c = rig.asked("/rest/getPlaylist");
+    rig.release(writes[0], Release::Answer);
+    rig.until("quick add 1 settled", |ctl| ctl.own_lists.lists.borrow().in_flight(key) == 2);
+    rig.later(300);
+    ctl.own_list_tick();
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getPlaylist"), pl_before_c, "Part C: no read while adds 2 and 3 still wait");
+
+    rig.release(writes[1], Release::Answer);
+    rig.until("quick add 2 settled", |ctl| ctl.own_lists.lists.borrow().in_flight(key) == 1);
+    rig.later(300);
+    ctl.own_list_tick();
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getPlaylist"), pl_before_c, "Part C: no read while add 3 still waits");
+
+    rig.release(writes[2], Release::Answer);
+    rig.until("Part C all three adds settled and read once", |ctl| {
+        ctl.own_lists.lists.borrow().in_flight(key) == 0
+            && !ctl.own_lists.lists.borrow().reading(key, ctl.list_now_ms())
+            && rig.asked("/rest/getPlaylist") >= pl_before_c + 1
+    });
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getPlaylist"), pl_before_c + 1, "Part C: exactly one playlist read after all three settle");
+    assert_eq!(rig.shown(), ids(&["alder", "birch", "dogwood", "elm", "fir"]));
+}

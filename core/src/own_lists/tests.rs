@@ -930,3 +930,47 @@ fn playlist_needs_keep_checks_missing_name_and_changed_without_comparing_counts(
     let link = Playlist { comment: r#"{"nexus_music_link":2,"key":"later"}"#.into(), ..pl("link", "Link", "t1", 1) };
     assert!(!playlist_needs_keep(&link, None, None));
 }
+
+#[test]
+fn no_check_or_tick_while_an_own_change_waits_and_checked_again_when_it_ends() {
+    // Page on screen: an in-flight read passed over during an own change marks `again`, and the
+    // page is past `LOOK_EVERY_MS` — while `changing > 0`, neither `next_check_ms`, `Tick`, nor
+    // `Changed` asks again. Once the change settles, `next_check_ms` is due at once and one
+    // read goes out and is taken.
+    let mut lists = read_at(0);
+    let stale = lists.ask(L, Moment::Forced, 1_000, IN_VIEW).unwrap();
+    lists.changing(L);
+    assert!(!lists.answered(L, stale));
+    let due = LOOK_EVERY_MS + 5_000;
+    assert_eq!(lists.next_check_ms(L, due, IN_VIEW), None, "no check while own change waits");
+    assert!(lists.ask(L, Moment::Tick, due, IN_VIEW).is_none(), "no Tick while own change waits");
+    assert!(lists.ask(L, Moment::Changed, due, IN_VIEW).is_none(), "no Changed while own change waits");
+
+    // Two overlapping changes: still quiet after the first settles.
+    lists.changing(L);
+    lists.changed(L);
+    assert_eq!(lists.in_flight(L), 1);
+    assert_eq!(lists.next_check_ms(L, due + 500, IN_VIEW), None);
+    assert!(lists.ask(L, Moment::Tick, due + 500, IN_VIEW).is_none());
+
+    // Final change settles: due at once, one read goes out and is taken.
+    lists.changed(L);
+    assert_eq!(lists.in_flight(L), 0);
+    assert_eq!(lists.next_check_ms(L, due + 1_000, IN_VIEW), Some(due + 1_000));
+    let fresh = lists.ask(L, Moment::Tick, due + 1_000, IN_VIEW).expect("read once after settlement");
+    assert!(lists.answered(L, fresh));
+
+    // Side bar follows the same rule while a playlist edit is in flight.
+    let mut bar = Lists::new();
+    let first = bar.ask(SIDEBAR, Moment::Front, 0, IN_VIEW).unwrap();
+    assert!(bar.answered(SIDEBAR, first));
+    bar.changing(SIDEBAR);
+    let bar_due = SIDEBAR_EVERY_MS + 5_000;
+    assert_eq!(bar.next_check_ms(SIDEBAR, bar_due, IN_VIEW), None);
+    assert!(bar.ask(SIDEBAR, Moment::Tick, bar_due, IN_VIEW).is_none());
+    assert!(bar.ask(SIDEBAR, Moment::Changed, bar_due, IN_VIEW).is_none());
+    bar.changed(SIDEBAR);
+    assert_eq!(bar.next_check_ms(SIDEBAR, bar_due + 100, IN_VIEW), Some(bar_due + 100));
+    let after = bar.ask(SIDEBAR, Moment::Tick, bar_due + 100, IN_VIEW).expect("sidebar read after settlement");
+    assert!(bar.answered(SIDEBAR, after));
+}
