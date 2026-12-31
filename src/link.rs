@@ -6290,6 +6290,95 @@ mod tests {
         }
     }
 
+    /// As `offer_taken`, for Play on that list: the list was asked for, not a song. What is said.
+    fn list_offer_taken(ctl: &Rc<Controller>, songs: &[&str], index: usize, settled: &dyn Fn()) -> String {
+        let act = Act::new(7).unwrap();
+        ctl.link.host.offer_start.set(Some(act));
+        let toast = ctl.ui.global::<ui::Toast>();
+        toast.set_visible(false);
+        OFFERED.set(true);
+        ctl.link_offer_play(act, OfferPlay { songs: named_ids(songs), index, queued: 0, position: 0.0, context: "Evening".into(), any_start: true });
+        settled();
+        OFFERED.set(false);
+        if toast.get_visible() { toast.get_text().into() } else { String::new() }
+    }
+
+    /// Play on an album, on another device, was refused, and "Play on this computer" is taken,
+    /// with the music server away: it begins here with the next song of it that is here, else the
+    /// first, as this PC's own Play button does. The whole list goes in, but for a song this PC
+    /// doesn't know at all. On ead535e2 it was refused.
+    #[test]
+    fn the_offer_to_play_here_an_album_offline_begins_with_the_first_song_here() {
+        let events = crate::controller::test_loop::take();
+        let missing = Missing::new(&["here", "away", "later", "other"], &[]);
+        let presses: [(bool, &[&str], usize, &[&str], usize); 5] = [
+            (true, &["other", "here", "away"], 0, &["other", "here", "away"], 1),
+            (false, &["other", "away", "here"], 0, &["other", "away", "here"], 2),
+            (false, &["here", "other"], 1, &["here", "other"], 0),
+            (false, &["gone", "here", "away"], 0, &["here", "away"], 0),
+            (false, &["here", "gone"], 1, &["here"], 0),
+        ];
+        for (playing, songs, index, queue, begins) in presses {
+            let how = format!("{songs:?} at {index}, playing: {playing}");
+            with_lookup_window(&events, &missing, |ctl, settled| {
+                while let Ok(job) = events.jobs.try_recv() { job(); }
+                on_the_song_before(ctl, playing);
+                ctl.unreachable.set(true);
+                assert_eq!(list_offer_taken(ctl, songs, index, settled), "", "{how}");
+                assert_eq!(queue_ids(ctl), (named_ids(queue), begins), "{how}");
+                let pb = ctl.playback.borrow();
+                assert_eq!((pb.playing, pb.position), (true, 0.0), "{how}");
+            });
+        }
+    }
+
+    /// With none of it here nothing is touched, the start is over, and what is said is what was
+    /// said before.
+    #[test]
+    fn the_offer_to_play_here_an_album_offline_with_none_of_it_here_touches_nothing() {
+        let events = crate::controller::test_loop::take();
+        let missing = Missing::new(&["here", "away", "later", "other"], &[]);
+        for (songs, words) in [
+            (["other", "away"], "That isn't downloaded, so it can't play while you're offline"),
+            // (A first song this PC doesn't know at all.)
+            (["gone", "away"], "This computer couldn't do that."),
+        ] {
+            with_lookup_window(&events, &missing, |ctl, settled| {
+                while let Ok(job) = events.jobs.try_recv() { job(); }
+                on_the_song_before(ctl, false);
+                ctl.unreachable.set(true);
+                let before = stands(ctl);
+                assert_eq!(list_offer_taken(ctl, &songs, 0, settled), words, "{songs:?}");
+                assert_eq!(stands(ctl), before, "{songs:?}");
+                assert_eq!(ctl.link.host.offer_start.get(), None, "{songs:?}: the start is over");
+                ctl.unreachable.set(false);
+                ctl.resume_waiting();
+                assert_eq!(stands(ctl), before, "nothing begins by itself: {songs:?}");
+            });
+        }
+    }
+
+    /// The same on a PC that doesn't know yet how the music server is. There: the album begins
+    /// with its first song. Gone, or with no answer in time: with the first that is here, and one
+    /// that gave no answer is not said to be away.
+    #[test]
+    fn the_offer_to_play_here_an_album_asks_how_the_server_is_before_it_chooses() {
+        let events = crate::controller::test_loop::take();
+        let missing = Missing::new(&["other", "here"], &[]);
+        for (is, begins, away) in [(MusicServer::There, 0, false), (MusicServer::Shut, 1, true), (MusicServer::Silent, 1, false)] {
+            with_lookup_window(&events, &missing, |ctl, settled| {
+                music_server(ctl, is);
+                on_the_song_before(ctl, false);
+                offer_shown(ctl);
+                assert!(!ctl.is_offline(), "{is:?}: it doesn't know yet");
+                let pressed = std::time::Instant::now();
+                assert_eq!(list_offer_taken(ctl, &["other", "here"], 0, settled), "", "{is:?}");
+                assert!(pressed.elapsed() < std::time::Duration::from_secs(5), "{is:?}: {:?}", pressed.elapsed());
+                assert_eq!((queue_ids(ctl), ctl.is_offline()), ((named_ids(&["other", "here"]), begins), away), "{is:?}");
+            });
+        }
+    }
+
     /// A music server as a PC that only follows may find it, before it knows.
     #[derive(Clone, Copy, Debug)]
     enum MusicServer {
