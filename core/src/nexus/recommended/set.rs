@@ -47,7 +47,8 @@ pub struct Set {
 impl Set {
     /// Of what [`pick`] picked.
     pub fn of(mut picks: Vec<String>, listed: &[Song], now_ms: u64) -> Self {
-        todo!()
+        let spare = picks.split_off(picks.len().min(SHOWN));
+        Self { songs: picks, spare, basis: basis(listed), made_ms: now_ms }
     }
 }
 
@@ -55,7 +56,13 @@ impl Set {
 /// tell how much of it has changed, and no more. Its order, and a second copy of a song, are not
 /// in it.
 pub fn basis(listed: &[Song]) -> Vec<u64> {
-    todo!()
+    let number = |song: &Song| {
+        Sha256::digest(ids::recording(&song.id).as_bytes()).iter().take(8).fold(0u64, |number, &byte| (number << 8) | u64::from(byte))
+    };
+    let mut numbers: Vec<u64> = listed.iter().map(number).collect();
+    numbers.sort_unstable();
+    numbers.dedup();
+    numbers
 }
 
 /// Whether so much came or went, whichever is more, that the set no longer fits. Both as
@@ -70,24 +77,36 @@ fn changed(before: &[u64], now: &[u64]) -> bool {
 /// Whether a new set is to be made. While the page stays open (`opening` is false) only where
 /// there is none at all.
 pub fn due(set: Option<&Set>, listed: &[Song], opening: bool, now_ms: u64) -> bool {
-    todo!()
+    // (Made a week ahead of the clock: the clock was wrong then, or is now.)
+    set.is_none_or(|set| opening && (now_ms.abs_diff(set.made_ms) >= LASTS_MS || changed(&set.basis, &basis(listed))))
 }
 
 /// Whether what was picked is to be the set for a week: not a short one that is short only
 /// because a question had no answer.
 pub fn worth_keeping(picks: usize, all_answered: bool) -> bool {
-    todo!()
+    picks >= SHOWN || picks > 0 && all_answered
 }
 
 /// The songs of the playlist to ask about: [`SEEDS`] of those the library has, drawn. `draw(n)`
 /// gives a number below `n`.
 pub fn seeds(listed: &[Song], mut draw: impl FnMut(usize) -> usize) -> Vec<&str> {
-    todo!()
+    let there: Vec<&Song> = listed.iter().filter(|song| offered(song)).collect();
+    let mut left = ids::one_of_each(there, |song| &song.id);
+    let mut drawn = Vec::with_capacity(SEEDS);
+    while drawn.len() < SEEDS && !left.is_empty() {
+        let at = draw(left.len()).min(left.len() - 1);
+        drawn.push(left.swap_remove(at).id.as_str());
+    }
+    drawn
 }
 
 /// The genre most of the playlist is of; of two alike the first by name.
 pub fn genre(listed: &[Song]) -> Option<&str> {
-    todo!()
+    let mut genres: HashMap<&str, usize> = HashMap::new();
+    for song in listed.iter().filter(|song| !song.genre.is_empty()) {
+        *genres.entry(&song.genre).or_default() += 1;
+    }
+    genres.into_iter().max_by_key(|&(name, songs)| (songs, Reverse(name))).map(|(name, _)| name)
 }
 
 /// A song that can be offered at all: one the library has, and with something to hear.
@@ -142,7 +161,30 @@ impl Songs {
 /// Then `of_genre`. Never a song that is in the playlist, nor one of `taken` (rows that stay),
 /// nor any twice, nor more than two by one artist.
 pub fn pick(listed: &[Song], taken: &[Song], alike: &[Vec<Song>], of_genre: &[Song]) -> Vec<String> {
-    todo!()
+    let mut known = Songs::of(listed);
+    let mut by: HashMap<String, usize> = HashMap::new();
+    for song in taken {
+        known.add(song);
+        *by.entry(artist(song)).or_default() += 1;
+    }
+    let mut picks = Vec::new();
+    let longest = alike.iter().map(Vec::len).max().unwrap_or(0);
+    let in_turn = (0..longest).flat_map(|place| alike.iter().filter_map(move |list| list.get(place)));
+    for song in in_turn.chain(of_genre) {
+        if picks.len() == SHOWN + SPARE {
+            break;
+        }
+        if !offered(song) || known.has(song) {
+            continue;
+        }
+        let of_theirs = by.entry(artist(song)).or_default();
+        if *of_theirs < BY_ONE {
+            *of_theirs += 1;
+            known.add(song);
+            picks.push(song.id.clone());
+        }
+    }
+    picks
 }
 
 /// A set that goes on, looked over against the playlist as it is now and against the library:
@@ -167,7 +209,13 @@ pub struct Look {
 
 impl Look {
     pub fn new(set: Set, listed: &[Song]) -> Self {
-        todo!()
+        let listed = Songs::of(listed);
+        let places = set.songs.into_iter().map(|id| (!listed.has_id(&id)).then_some(id)).collect();
+        let mut look = Self {
+            places, spare: set.spare.into(), listed, asked: HashSet::new(), there: Vec::new(), basis: set.basis, made_ms: set.made_ms,
+        };
+        look.fill();
+        look
     }
 
     fn fill(&mut self) {
@@ -184,32 +232,47 @@ impl Look {
 
     /// Of the songs to be shown, those the library has not been asked for in this look.
     pub fn to_check(&self) -> Vec<String> {
-        todo!()
+        self.places.iter().flatten().filter(|id| !self.asked.contains(*id)).cloned().collect()
     }
 
     /// What was said of one of [`Look::to_check`]. One nothing was said of stays: that the music
     /// server does not answer does not take a song away.
     pub fn checked(&mut self, id: &str, said: Heard<Song>) {
-        todo!()
+        self.asked.insert(id.to_owned());
+        let goes = match said {
+            Heard::Gone => true,
+            // (By its name: another recording of it may have been put in the playlist.)
+            Heard::There(song) if self.listed.has(&song) => true,
+            Heard::There(song) => {
+                self.there.push((id.to_owned(), song));
+                false
+            }
+            Heard::Refused | Heard::Later => false,
+        };
+        if goes {
+            self.places.iter_mut().filter(|place| place.as_deref() == Some(id)).for_each(|place| *place = None);
+            self.fill();
+        }
     }
 
     /// A row went, and nothing is left to take its place. (A set that was short from the start
     /// is not: it is asked about once a week, not at every opening.)
     pub fn short(&self) -> bool {
-        todo!()
+        self.places.iter().any(Option::is_none)
     }
 
     /// The rows that stay, for [`pick`].
     pub fn staying(&self) -> Vec<Song> {
-        todo!()
+        self.there.iter().filter(|(id, _)| self.places.iter().flatten().any(|shown| shown == id)).map(|(_, song)| song.clone()).collect()
     }
 
     pub fn add(&mut self, picks: Vec<String>) {
-        todo!()
+        self.spare.extend(picks);
+        self.fill();
     }
 
     /// The set as it goes on. It is as old as it was, and still of the playlist it was made for.
     pub fn done(self) -> Set {
-        todo!()
+        Set { songs: self.places.into_iter().flatten().collect(), spare: self.spare.into(), basis: self.basis, made_ms: self.made_ms }
     }
 }
