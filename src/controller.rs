@@ -5684,9 +5684,10 @@ impl Controller {
         // (By the server's own counts, before those of the playlists as read take their place.)
         self.reload_changed_playlist();
         self.follow_playing_playlist();
-        self.start_keep_listed_playlists();
         self.counts_as_read();
         self.show_playlists();
+        // (In the side bar's order, which `show_playlists` puts them in, as it goes on in.)
+        self.start_keep_listed_playlists();
     }
 
     /// A playlist renamed here, taken by the server: the side bar shows the new name at once
