@@ -280,6 +280,21 @@ fn a_jump_refused_leaves_the_song_next_and_says_so() {
     assert_eq!((app.steers().len(), app.steers()[1].r#do.clone(), app.adds().len()), (2, jump("One"), 1));
 }
 
+/// The add of a Play now and its jump are answered apart, and each has its own words.
+#[test]
+fn a_jump_that_cannot_be_done_says_nothing_was_changed_only_where_nothing_was() {
+    // It waited already: the jump is all there was.
+    let mut app = tapped(&["Cloud"]);
+    app.outcome(1, Outcome::AlreadyWaiting);
+    app.pass(GAP);
+    app.outcome(2, Outcome::Unavailable);
+    assert_eq!(app.said(), "That can't be played just now. Nothing was changed.");
+    // It was added for this, and is up next.
+    let mut app = jumping();
+    app.outcome(2, Outcome::Unavailable);
+    assert_eq!((app.said().as_str(), app.stands()[0]), (UP_NEXT, Stands::Added));
+}
+
 /// Half a minute after the tap the host's song is not cut off any more, however busy the host was:
 /// with the add, or with the jump.
 #[test]

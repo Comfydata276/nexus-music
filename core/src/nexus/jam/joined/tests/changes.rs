@@ -1060,6 +1060,38 @@ fn stale_songs_a_missing_entry_and_refusals_have_the_exact_outcome_words() {
 }
 
 #[test]
+fn a_play_a_play_now_or_a_skip_that_cannot_be_done_is_not_said_to_be_a_song_that_was_not_added() {
+    const NOT_PLAYED: &str = "That can't be played just now. Nothing was changed.";
+    let paused = || View { now: Some(Now { sounding: false, ..song("Tune") }), ..shared(2) };
+    for (press, view) in [
+        (Press::Skip, shared(2)),
+        (Press::Jump(id("Cloud")), shared(2)),
+        (Press::Play, paused()),
+        (Press::Play, waiting(2, two())),
+        (Press::Jump(id("Cloud")), waiting(2, two())),
+    ] {
+        let mut app = App::steering_in(view);
+        app.press(press);
+        app.pass(GAP);
+        app.outcome(1, Outcome::Unavailable);
+        assert_eq!(app.said(), NOT_PLAYED);
+        // The list is read again, as after every such answer, and the press is not made again.
+        app.pass(2 * GAP);
+        assert_eq!((app.reads(), app.said().as_str()), (vec![None], NOT_PLAYED));
+        app.answered(60_000);
+        assert_eq!(app.steers().len(), 1);
+    }
+    // One that was unknown at first, too.
+    let mut late = App::steering();
+    late.press(Press::Skip);
+    late.pass(GAP);
+    late.outcome(1, Outcome::Unknown);
+    late.answered(5_000);
+    late.outcome(1, Outcome::Unavailable);
+    assert_eq!(late.said(), NOT_PLAYED);
+}
+
+#[test]
 fn unknown_is_read_never_resent_and_a_late_answer_settles_it_once_even_after_another_action() {
     let mut app = App::steering();
     app.press(Press::Clear);

@@ -2579,6 +2579,34 @@ test("stale songs, a missing entry and refusals have the exact outcome words", (
   assert.equal(b.rows("found")[0][0], "Add");
 });
 
+const NOT_PLAYED = "That can't be played just now. Nothing was changed.";
+
+test("a Play, a Play now or a Skip that can't be done is not said to be a song that wasn't added", () => {
+  const silent = { state: "waiting", now: null, queue: [pick("Dawn"), pick("Cloud", 2)] };
+  for (const [id, extra] of [["skip", {}], ["Play now", {}], ["play", { now: playing({ sounding: false }) }], ["play", silent], ["Play now", silent]]) {
+    const b = steering(extra);
+    if (id === "Play now") action(menu(b, 1), id).onclick();
+    else press(b, id);
+    b.pass(GAP);
+    b.told(result(1, "unavailable"));
+    assert.equal(b.said, NOT_PLAYED, id);
+    // The list is read again, as after every such answer, and the press is not made again.
+    b.pass(2 * GAP);
+    assert.deepEqual(b.all("read"), [{ n: null }], id);
+    assert.equal(b.said, NOT_PLAYED, id);
+    b.answered(60_000);
+    assert.equal(b.all("steer").length, 1, id);
+  }
+  // One that was unknown at first, too.
+  const late = steering();
+  press(late, "skip");
+  late.pass(GAP);
+  late.told(result(1, "unknown"));
+  late.answered(5_000);
+  late.told(result(1, "unavailable"));
+  assert.equal(late.said, NOT_PLAYED);
+});
+
 test("unknown is read, never resent, and a late answer settles it once even after another action", () => {
   const b = steering();
   clearQueue(b);
