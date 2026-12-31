@@ -485,7 +485,7 @@ mod tests {
             Command::Shuffle { on: true },
             Command::Repeat { mode: 2 },
             Command::Add { ids: vec!["a".into(), "b".into()], next: true },
-            Command::Adopt(Adopt { songs: vec!["a".into(), "b".into(), "c".into()], index: 1, queued: 1, position: 12.25, context: "Harbour Lights".into(), list: None }),
+            Command::Adopt(Adopt { songs: vec!["a".into(), "b".into(), "c".into()], index: 1, queued: 1, position: 12.25, context: "Harbour Lights".into(), list: None, any_start: false }),
         ]
     }
 
