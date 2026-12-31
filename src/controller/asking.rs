@@ -630,9 +630,22 @@ impl Controller {
 
     // ---- menus -----------------------------------------------------------------------------------
 
-    /// The menu of a song that is not in the library. (One of the library's own, suggested for
-    /// a playlist, has none.)
+    /// The menu of a song suggested under Recommended (the library's own song menu) or of a song
+    /// that is not in the library.
     pub(super) fn open_offer_menu(self: &Rc<Self>, offer: pages::OfferData, x: f32, y: f32) {
+        if !offer.song.is_empty() {
+            let found = crate::search::current()
+                .and_then(|index| index.song(&offer.song).cloned())
+                .or_else(|| {
+                    let downloads = self.downloads.borrow();
+                    let id = downloads.plays_for(&offer.song, self.is_offline())?;
+                    downloads.entry(id).map(|entry| entry.song.clone())
+                });
+            if let Some(song) = found {
+                self.open_song_menu(song, x, y);
+            }
+            return;
+        }
         let Some(what) = offer.what.clone() else { return };
         self.outside_menu(what, offer.mark, self.page_of(&offer).map(|(route, _)| route), "Request song", x, y);
     }
