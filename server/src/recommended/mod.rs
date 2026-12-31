@@ -42,6 +42,9 @@ pub(crate) const ANSWER_WITHIN: Duration = Duration::from_secs(8);
 /// to 2.5 seconds.
 const ASK_WITHIN: Duration = Duration::from_millis(2_500);
 const ALIKE_WITHIN: Duration = Duration::from_secs(5);
+/// The playlist itself: the longer it is, the longer Aurral takes, some 2.5 seconds for 10,000
+/// songs. What then takes longer than an app waits is there at the next opening.
+const PLAYLIST_WITHIN: Duration = Duration::from_secs(5);
 /// All of it, answered in time or not.
 const WORK_WITHIN: Duration = Duration::from_secs(30);
 /// So many playlists are looked at at once, for everybody. The others wait.
@@ -311,7 +314,7 @@ impl Aurral<'_> {
     }
 
     async fn playlist(&self, id: &str) -> Heard<heard::Playlist> {
-        heard::playlist(reply(&self.ask(&Question { path: "/rest/getPlaylist", with: &[("id", id)], bytes: PLAYLIST_BYTES, within: ASK_WITHIN }).await))
+        heard::playlist(reply(&self.ask(&Question { path: "/rest/getPlaylist", with: &[("id", id)], bytes: PLAYLIST_BYTES, within: PLAYLIST_WITHIN }).await))
     }
 
     async fn playlists(&self) -> Heard<Vec<String>> {
