@@ -489,6 +489,7 @@ impl Controller {
             if !Arc::ptr_eq(&check, &ctl.server_checks.borrow()) { return; }
             drop(check);
             done(ctl, result);
+            ctl.page_looked();
         });
     }
 

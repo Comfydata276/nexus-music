@@ -661,6 +661,22 @@ struct Nav {
     artist_names: HashMap<String, String>,
 }
 
+/// A page whose reading had no answer, while the server is asked whether it is there.
+struct LostPage {
+    /// The opening it was read for (`Nav::generation`).
+    generation: u64,
+    /// A stored copy is on screen, and stays.
+    shown: bool,
+    /// It had been read again by itself already: not another time.
+    again: bool,
+    scroll: f32,
+    /// What the page shows with the server away. (Gone once it was said.)
+    says: Option<Box<dyn FnOnce(&Rc<Controller>)>>,
+}
+
+/// A page whose reading had no answer waits this long for the server to say whether it is there.
+const LOST_PAGE_WAIT: Duration = Duration::from_secs(3);
+
 /// A cached page younger than this is shown as is. Older copies are still shown at once, and
 /// checked against the server in the background.
 const FRESH_FOR: Duration = Duration::from_secs(30);
@@ -827,6 +843,10 @@ pub struct Controller {
     /// Music checks in this account turn, and the earliest next check prompted by a failed page.
     pub server_checks: RefCell<std::sync::Arc<()>>,
     pub gateway_check_after_ms: Cell<u64>,
+    /// The page on screen, its reading lost, while the server is asked (`page_lost`).
+    lost_page: RefCell<Option<LostPage>>,
+    /// Set for the one `show` that reads a lost page again: whether a stored copy is on screen.
+    reread: Cell<Option<bool>>,
     /// Waits before asking again for a song whose stream stopped arriving.
     pub retry_timer: slint::Timer,
     /// Search: what's on offer under the search box, a count that tells a late answer from
@@ -1076,6 +1096,8 @@ impl Controller {
             busy_timer: slint::Timer::default(),
             server_checks: RefCell::default(),
             gateway_check_after_ms: Cell::new(0),
+            lost_page: RefCell::new(None),
+            reread: Cell::new(None),
             retry_timer: slint::Timer::default(),
             import_report: RefCell::new(None),
             importing: Default::default(),
@@ -2530,6 +2552,7 @@ impl Controller {
         self.reset_lyrics_ahead();
         self.server_checks.replace(Default::default());
         self.gateway_check_after_ms.set(0);
+        self.lost_page.replace(None);
         self.new_list_turn();
         self.preload_lists();
         // The songs kept from streaming are this person's and this music server's alone.
@@ -3699,7 +3722,7 @@ impl Controller {
     /// Forward, the refresh buttons) and by the few navigations that follow one answer: the
     /// first page after a start or a sign-in (`enter`), Home falling back to Downloads, the
     /// import's report, a deleted playlist's page. So once per press or sign-in; never from a
-    /// timer or a redraw.
+    /// timer or a redraw (but for that Home, once, when the server is slow: `LOST_PAGE_WAIT`).
     pub(crate) fn person_waits(&self) {
         crate::nexus::person_waiting();
     }
@@ -3818,6 +3841,65 @@ impl Controller {
                 self.show(route, scroll, true, None);
             }
         }
+    }
+
+    /// The page read for `lost.generation` had no answer. That alone doesn't say the server is
+    /// away: it is asked. The page goes on waiting meanwhile, for `LOST_PAGE_WAIT` at most.
+    fn page_lost(self: &Rc<Self>, mut lost: LostPage) {
+        // (Another page is on screen: only the server matters.)
+        if self.nav.borrow().generation != lost.generation {
+            return self.look_at_server();
+        }
+        if self.is_offline() {
+            if let Some(says) = lost.says.take() {
+                says(self);
+            }
+            return;
+        }
+        let generation = lost.generation;
+        self.lost_page.replace(Some(lost));
+        self.look_at_server();
+        slint::Timer::single_shot(LOST_PAGE_WAIT, move || {
+            with(|ctl| ctl.say_lost_page(generation));
+        });
+    }
+
+    /// The server is slow to say whether it is there: the page says what it can. An answer that
+    /// comes later still brings the page (`page_looked`).
+    fn say_lost_page(self: &Rc<Self>, generation: u64) {
+        if self.client().is_none() || self.nav.borrow().generation != generation {
+            return;
+        }
+        let says = match self.lost_page.borrow_mut().as_mut() {
+            Some(lost) if lost.generation == generation => lost.says.take(),
+            _ => None,
+        };
+        if let Some(says) = says {
+            says(self);
+        }
+    }
+
+    /// The server was asked whether it is there, and what came of it is known. A page that was
+    /// lost is read once more by itself if it is, and says what it can if not.
+    pub(crate) fn page_looked(self: &Rc<Self>) {
+        let Some(mut lost) = self.lost_page.take() else { return };
+        if self.client().is_none() || self.nav.borrow().generation != lost.generation {
+            return;
+        }
+        if self.is_offline() || lost.again {
+            if let Some(says) = lost.says.take() {
+                says(self);
+            }
+            return;
+        }
+        let Some(route) = self.current_route() else { return };
+        let view = self.ui.global::<ui::View>();
+        // (It said that it couldn't be read: it is on its way again.)
+        if !view.get_error().is_empty() {
+            view.set_loading(true);
+        }
+        self.reread.set(Some(lost.shown));
+        self.show(route, lost.scroll, true, None);
     }
 
     /// Drops cached copies of pages whose content an action just changed.
@@ -3977,6 +4059,8 @@ impl Controller {
     }
 
     pub(crate) fn show(self: &Rc<Self>, route: Route, scroll: f32, force: bool, hint: Option<PageData>) {
+        // Whether this reads a lost page again by itself (`page_looked`).
+        let reread = self.reread.take();
         if route == Route::Requests && crate::requests::current().is_none() && !self.requests_kept() {
             return self.leave_requests();
         }
@@ -4157,6 +4241,8 @@ impl Controller {
                 false
             }
         };
+        // A lost page that is read again: the stored copy it was opened on is still there.
+        let (shown, again) = (shown || reread == Some(true), reread.is_some());
         view.set_error("".into());
         let (Some(client), Some(dir)) = (self.client(), self.pages_dir()) else {
             crate::journal::search_results(search_ticket, 0, None);
@@ -4205,11 +4291,11 @@ impl Controller {
                             }
                         }
                         crate::journal::search_results(search_ticket, 0, None);
-                        if network && !ctl.settings.borrow().offline {
-                            ctl.set_unreachable(true);
-                        }
-                        // A failed background check leaves the stored copy on screen.
-                        if ctl.nav.borrow().generation == generation && !shown {
+                        let says = move |ctl: &Rc<Controller>| {
+                            // A failed background check leaves the stored copy on screen.
+                            if ctl.nav.borrow().generation != generation || shown {
+                                return;
+                            }
                             let view = ctl.ui.global::<ui::View>();
                             view.set_loading(false);
                             // Home was to be read again, so its kept copy wasn't drawn: it is what stays.
@@ -4223,6 +4309,11 @@ impl Controller {
                                 ctl.navigate(Route::Downloads);
                                 ctl.toast(format!("{} Here are your downloads.", crate::offline::unreached(false, e.not_accepted(), "Can't reach your server.")));
                             }
+                        };
+                        if network {
+                            ctl.page_lost(LostPage { generation, shown, again, scroll, says: Some(Box::new(says)) });
+                        } else {
+                            says(ctl);
                         }
                     });
                 }
@@ -4236,11 +4327,15 @@ impl Controller {
                     if ctl.client().is_none() || ctl.turn.get() != turn {
                         return;
                     }
-                    if !busy && !ctl.settings.borrow().offline {
-                        ctl.set_unreachable(true);
-                    }
-                    if !shown && ctl.nav.borrow().generation == generation {
-                        ctl.apply_page(page, scroll);
+                    let says = move |ctl: &Rc<Controller>| {
+                        if !shown && ctl.nav.borrow().generation == generation {
+                            ctl.apply_page(page, scroll);
+                        }
+                    };
+                    if busy {
+                        says(ctl);
+                    } else {
+                        ctl.page_lost(LostPage { generation, shown, again, scroll, says: Some(Box::new(says)) });
                     }
                 });
                 return;
