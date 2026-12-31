@@ -309,6 +309,22 @@ mod tests {
     }
 
     #[test]
+    fn the_admin_pages_own_address_is_held_to_the_same_form_and_stands_beside_the_apps_one() {
+        let public = ("NEXUS_PUBLIC_ORIGIN", "https://nexus.example.org");
+        for wrong in ["http://admin.example.org", "admin.example.org", "https://admin.example.org/", "https://admin.example.org/nexus/admin/", "https://Admin.example.org", "https://admin.example.org:443", "https://admin.example.org\"x"] {
+            let said = read(&with(&[public, ("NEXUS_ADMIN_ORIGIN", wrong)])).unwrap_err();
+            assert!(said.starts_with("NEXUS_ADMIN_ORIGIN is wrong: give "), "{wrong}: {said}");
+        }
+        // Without the apps' address it couldn't tell a new person where to sign in.
+        let alone = read(&with(&[("NEXUS_ADMIN_ORIGIN", "https://admin.example.org")])).unwrap_err();
+        assert!(alone.starts_with("NEXUS_ADMIN_ORIGIN is given and NEXUS_PUBLIC_ORIGIN is missing"), "{alone}");
+        let same = read(&with(&[public, ("NEXUS_ADMIN_ORIGIN", public.1)])).unwrap_err();
+        assert!(same.starts_with("NEXUS_ADMIN_ORIGIN is wrong: it is the same as NEXUS_PUBLIC_ORIGIN"), "{same}");
+        // Empty is not given, as with every setting that isn't a switch.
+        assert!(read(&with(&[("NEXUS_ADMIN_ORIGIN", "  ")])).is_ok());
+    }
+
+    #[test]
     fn the_page_offers_the_app_only_if_that_is_said() {
         let origin = ("NEXUS_PUBLIC_ORIGIN", "https://nexus.example.org");
         for (word, on) in [(None, false), (Some("off"), false), (Some("on"), true)] {

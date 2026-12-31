@@ -539,6 +539,60 @@ fn the_admin_page_signs_in_from_its_own_origin_only_and_is_handed_no_music_login
     assert!(backend.stop().contains("NEXUS_PUBLIC_ORIGIN is not given"));
 }
 
+/// `NEXUS_ADMIN_ORIGIN`: the admin's page at an address of its own. Its sign-in, its calls and
+/// its sign-out are taken from a browser there and nowhere else, the apps' address included;
+/// the apps, which send no `Origin`, notice nothing.
+#[test]
+fn with_an_address_of_its_own_the_admin_page_is_taken_there_alone_and_the_apps_go_on() {
+    use nexus_core::nexus::admin::{self, listening};
+    const APPS: &str = "https://nexus.example.test";
+    const ADMIN: &str = "https://admin.example.test";
+    let folders = Folders::new("admin-origin");
+    let (_lease, listen) = loopback::child();
+    let mut settings = folders.settings(listen);
+    settings.push(("NEXUS_PUBLIC_ORIGIN", APPS.into()));
+    settings.push(("NEXUS_ADMIN_ORIGIN", ADMIN.into()));
+    let code = set_up(&settings, EMAIL);
+    let backend = Serving::start(&settings, listen);
+    // An app: a one-time code redeemed, then a sign-in with the password, as ever.
+    let (status, body) = backend.post(account::SIGN_IN, None, &sign_in(Credential::Code { code, new_password: Password::new(PASSWORD).unwrap() }, 1, "Robin's PC", DeviceKind::Pc));
+    signed_in(status, &body);
+    let (status, body) = backend.post(account::SIGN_IN, None, &sign_in(with_password(EMAIL, PASSWORD), 2, "Robin's phone", DeviceKind::Phone));
+    let app = signed_in(status, &body);
+
+    let [there, at_the_apps] = [ADMIN, APPS].map(|origin| format!("Origin: {origin}\r\nX-Nexus-Admin: 1\r\n"));
+    let page_sign_in = || sign_in(with_password(EMAIL, PASSWORD), 7, "Nexus admin browser", DeviceKind::Pc);
+    let (status, body) = backend.post_with(account::SIGN_IN, None, &there, &page_sign_in());
+    let page = signed_in(status, &body);
+    assert!(page.person.admin);
+    assert_eq!(backend.post_with(account::SIGN_IN, None, &at_the_apps, &page_sign_in()).0, 400);
+
+    // A read of each family of the page's calls, with its session.
+    let plain = || admin::encode(&admin::GetMusicServer { head: speaks(page.restore) }).unwrap().bytes().to_vec();
+    let listened = listening::Request { head: speaks(page.restore), account: None, days: listening::Days::new(7).unwrap(), page: None };
+    for (path, body) in [
+        (admin::GET_MUSIC_SERVER, plain()),
+        (admin::GET_MUSIC_ADMIN, plain()),
+        ("/nexus/api/admin/lyrics", plain()),
+        (admin::LIST_ACCOUNTS, admin::encode(&admin::ListAccounts { head: speaks(page.restore), after: None }).unwrap().bytes().to_vec()),
+        (listening::PATH, admin::encode(&listened).unwrap().bytes().to_vec()),
+    ] {
+        assert_eq!(backend.post_with(path, Some(&page.session), &at_the_apps, &body).0, 400, "{path}");
+        assert_eq!(backend.post_with(path, Some(&page.session), &there, &body).0, 200, "{path}");
+    }
+
+    // Setting up is over, whichever address asks.
+    let again = account::encode(&account::SetUp { code: OneTimeCode::from_random(7), email: Email::new("sam@example.org").unwrap(), name: Name::new("Sam").unwrap(), password: Password::new(PASSWORD).unwrap() }).unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(backend.post_with(account::SET_UP, None, &at_the_apps, again.bytes()).0, 400);
+    assert_eq!(backend.post_with(account::SET_UP, None, &there, again.bytes()).0, 403);
+
+    let out = |restore| account::encode(&SignOut { head: speaks(restore), request_id: RequestId::new(9).unwrap(), revoke: None }).unwrap().bytes().to_vec();
+    assert_eq!(backend.post_with(account::SIGN_OUT, Some(&page.session), &at_the_apps, &out(page.restore)).0, 400);
+    assert_eq!(backend.post_with(account::SIGN_OUT, Some(&page.session), &there, &out(page.restore)).0, 200);
+    assert_eq!(backend.post(account::SIGN_OUT, Some(&app.session), &out(app.restore)).0, 200);
+}
+
 /// What S8b asked of S8 (bulletin 14:10): 8.3's "one answer, the same work" over HTTP, for a
 /// wrong password on an account switched on, an email with no account, and a wrong password
 /// on an account switched off, interleaved, each account with its own salt. Run by hand:

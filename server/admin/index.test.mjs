@@ -19,7 +19,7 @@ function memoryStorage(initial = {}) {
   };
 }
 
-function loadPage(fetch, { origin = "https://owner.example.test:8443", sessionStorage, localStorage } = {}) {
+function loadPage(fetch, { origin = "https://owner.example.test:8443", sessionStorage, localStorage, apps } = {}) {
   const elements = new Map();
   const windowEvents = new Map();
   const documentEvents = new Map();
@@ -100,6 +100,8 @@ function loadPage(fetch, { origin = "https://owner.example.test:8443", sessionSt
   };
   const instrumentation = "globalThis.forTest = { parseReply, typedCode, hasDraft: () => draft !== null, control: key => controls.get(key) };";
   from("delete-aurral").checked = false;
+  /* What a server with NEXUS_ADMIN_ORIGIN writes into the page: the apps' address. */
+  from("apps-address").content = apps ?? "";
   from("listening-days").value = "30";
   from("listening-top").value = "artists";
   runInNewContext(script.replace(/\}\)\(\);\s*$/, instrumentation + "})();"), context);
@@ -2437,6 +2439,55 @@ test("a page opened at another address than the server's says so, at set-up and 
   const away = loadPage(async () => new Response("", { status: 502 }));
   await away.signIn("owner@example.test", adminPassword);
   assert.match(away.from("status").textContent, /Check your connection/);
+});
+
+test("at an address of its own the page sends that address's cookies, and hands new people the apps' address", async () => {
+  /* As the file is, no address is written in it: that is the page of a server without NEXUS_ADMIN_ORIGIN. */
+  assert.equal(html.split('<meta id="apps-address" name="nexus-apps-address" content="">').length, 2);
+  const apps = "https://nexus.example.test";
+  const own = "https://admin.example.test";
+  const mock = adminStandIn();
+  const signedInAt = async (origin, written) => {
+    const sent = new Set();
+    /* The stand-in holds the page of an ordinary server to "omit"; here it is looked at first. */
+    const page = loadPage((path, options) => {
+      sent.add(options.credentials);
+      return mock.fetch(path, { ...options, credentials: "omit" });
+    }, { origin, apps: written });
+    await page.signIn("owner@example.test", adminPassword);
+    await settle();
+    return { page, sent };
+  };
+  const { page, sent } = await signedInAt(own, apps);
+  assert.deepEqual([...sent], ["same-origin"], "sign-in and every read");
+  page.press("accounts-list", "Reset password");
+  await page.submit("grant-form", { "grant-password": adminPassword });
+  await settle();
+  assert.equal(page.from("new-code").open, true);
+  assert.equal(page.from("code-origin").textContent, apps);
+  await page.click("code-copy-all");
+  assert.match(page.copied.at(-1), /^Nexus Music: your sign-in\nNexus server: https:\/\/nexus\.example\.test\n/);
+  assert.equal(page.copied.at(-1).includes(own), false);
+
+  /* No cookies anywhere else: not from a server without the setting, nor at the apps' own address. */
+  for (const [origin, written] of [[apps, undefined], [apps, apps]]) {
+    assert.deepEqual([...(await signedInAt(origin, written)).sent], ["omit"], origin + ", " + written);
+  }
+});
+
+test("opened at the wrong address, the page of a server with an admin address names that setting", async () => {
+  const refusing = async () => new Response(JSON.stringify({ refused: "malformed" }), { status: 400 });
+  const apps = "https://nexus.example.test";
+  const said = async origin => {
+    const page = loadPage(refusing, { origin, apps });
+    await page.signIn("owner@example.test", adminPassword);
+    return page.from("status").textContent;
+  };
+  assert.match(await said("https://other.example.test"),
+    /expects its admin page at another address: open the page there, or set NEXUS_ADMIN_ORIGIN to https:\/\/other\.example\.test and restart the server\.$/);
+  /* At the apps' address the setting must not be pointed here: the page is somewhere else on purpose. */
+  assert.match(await said(apps),
+    /expects its admin page at another address: open the page there\. The address is in the server’s NEXUS_ADMIN_ORIGIN setting\.$/);
 });
 
 test("an Aurral user is made only for a person who never had one", async () => {

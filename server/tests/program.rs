@@ -276,6 +276,59 @@ fn hello_says_jams_only_where_they_are_switched_on() {
     assert_ne!(said[2], said[0]);
 }
 
+/// `NEXUS_ADMIN_ORIGIN`. Not given, the admin's page is the file to the byte and the log says
+/// what it always said. Given, the page also holds the apps' address, and never its own; what
+/// the apps read and where a Jam's guests may come from stay as they were.
+#[test]
+fn the_admins_page_is_told_the_apps_address_only_where_it_has_one_of_its_own() {
+    const FILE: &str = include_str!("../admin/index.html");
+    const UNSAID: &str = "name=\"nexus-apps-address\" content=\"\"";
+    let folders = Folders::new("admin-origin");
+    let (_lease, at) = loopback::child();
+    let mut settings = settings_with_proxy(&folders, at, "127.0.0.2");
+    settings.push(("NEXUS_PUBLIC_ORIGIN", "https://nexus.example.org".into()));
+    settings.push(("NEXUS_JAMS", "on".into()));
+    let guest_from = |origin: &str| {
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        socket.bind(&"127.0.0.2:0".parse::<SocketAddr>().unwrap().into()).unwrap();
+        socket.connect(&at.into()).unwrap();
+        let mut stream: TcpStream = socket.into();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        write!(stream, "GET /jam/{}/live HTTP/1.1\r\nHost: nexus.example.org\r\nX-Nexus-Scheme: https\r\nOrigin: {origin}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n", "0".repeat(48)).unwrap();
+        let mut start = [0; 12];
+        stream.read_exact(&mut start).unwrap();
+        String::from_utf8_lossy(&start[9..]).into_owned()
+    };
+    let mut hellos = Vec::new();
+    for value in [None, Some(""), Some("https://admin.example.org")] {
+        settings.extend(value.map(|value| ("NEXUS_ADMIN_ORIGIN", value.into())));
+        let child = serve(&settings);
+        healthy(&settings);
+        let (status, page) = proxy_call(at, "GET", "/nexus/admin/");
+        hellos.push(proxy_call(at, "GET", proto::HELLO));
+        let guests = [guest_from("https://nexus.example.org"), guest_from("https://admin.example.org")];
+        let written = stop(child);
+        assert_eq!(status, 200);
+        assert_eq!(guests, ["101", "403"], "{value:?}: a Jam's guests, at the apps' address alone");
+        let page = String::from_utf8(page).unwrap();
+        if value.is_some_and(|value| !value.is_empty()) {
+            assert_eq!(FILE.matches(UNSAID).count(), 1);
+            assert!(page == FILE.replace(UNSAID, "name=\"nexus-apps-address\" content=\"https://nexus.example.org\""), "the file and the apps' address, nothing else");
+            assert!(!page.contains("admin.example.org"), "its own address is not in a page anybody can read");
+            assert!(written.contains("the admin's page only at https://admin.example.org;"), "{written}");
+            assert!(written.contains("NEXUS_ADMIN_ORIGIN is given"), "{written}");
+        } else {
+            assert!(page == FILE, "{value:?}: the file to the byte");
+            assert!(written.contains("the admin's page only at https://nexus.example.org;"), "{written}");
+            assert!(!written.contains("NEXUS_ADMIN_ORIGIN"), "{written}");
+        }
+        if value.is_some() {
+            settings.pop();
+        }
+    }
+    assert!(hellos.iter().all(|hello| hello == &hellos[0]), "the apps are told nothing new");
+}
+
 #[test]
 fn it_serves_its_id_kept_across_starts_and_says_it_is_healthy() {
     let folders = Folders::new("serves");
