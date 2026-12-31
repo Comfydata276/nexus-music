@@ -1596,14 +1596,17 @@ pub(crate) mod fake {
     }
 
     /// Ends the accept thread of a stand-in when dropped, and closes its listener.
-    pub struct StopServer(Arc<Listening>);
+    /// (`None` only from then on.)
+    pub struct StopServer(Option<Arc<Listening>>);
 
     impl Drop for StopServer {
         /// Only says so, and waits for nothing: a test's thread drops these as it ends, where
-        /// Windows lets a thread do little. [`wake_the_stopped`] does the rest.
+        /// Windows lets a thread do little. [`wake_the_stopped`] does the rest. (What is held here is
+        /// handed over, not a copy of it: the last one closes the listener, which is not for here.)
         fn drop(&mut self) {
-            self.0.stop.store(true, Ordering::SeqCst);
-            STOPPED.0.lock().unwrap().push(self.0.clone());
+            let Some(listening) = self.0.take() else { return };
+            listening.stop.store(true, Ordering::SeqCst);
+            STOPPED.0.lock().unwrap().push(listening);
             STOPPED.1.notify_one();
         }
     }
@@ -1654,7 +1657,7 @@ pub(crate) mod fake {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let listening = Arc::new(Listening { listener, stop: AtomicBool::new(false) });
-        let guard = StopServer(listening.clone());
+        let guard = StopServer(Some(listening.clone()));
         std::thread::spawn(move || {
             loop {
                 let taken = listening.listener.accept();
@@ -1732,7 +1735,7 @@ pub(crate) mod fake {
             let client = crate::subsonic::Client::new(&address, "walker", "made-up");
             assert!(client.ping().is_ok());
             assert!(client.ping().is_ok(), "it goes on after one answer");
-            KEPT.with(|kept| Arc::downgrade(&kept.borrow()[0].0))
+            KEPT.with(|kept| Arc::downgrade(kept.borrow()[0].0.as_ref().unwrap()))
         })
         .join()
         .unwrap();
