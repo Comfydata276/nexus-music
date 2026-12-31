@@ -931,6 +931,85 @@ mod tests {
         assert!(news.news() && !tell().news());
         assert_eq!(read_tell(news.text().as_bytes()), Some(news));
     }
+
+    #[test]
+    fn long_titles_end_with_ellipsis_within_the_wire_limit() {
+        let cases = [
+            ("79 ascii", "a".repeat(79), "a".repeat(79)),
+            ("80 ascii", "a".repeat(80), "a".repeat(80)),
+            ("80 visible plus hidden", format!("{}\u{202E}\n", "a".repeat(80)), "a".repeat(80)),
+            ("81 ascii", "a".repeat(81), format!("{}…", "a".repeat(79))),
+            ("200 ascii", "a".repeat(200), format!("{}…", "a".repeat(79))),
+            ("accent at cut", format!("{}ééé", "a".repeat(78)), format!("{}é…", "a".repeat(78))),
+            ("emoji at cut", format!("{}🎵🎵🎵", "a".repeat(78)), format!("{}🎵…", "a".repeat(78))),
+            ("emoji on 80th char", format!("{}🎵🎶", "a".repeat(79)), format!("{}…", "a".repeat(79))),
+        ];
+        for (label, input, want) in cases {
+            assert!(want.chars().count() <= MOST_TEXT, "{label}");
+            let song = Entry {
+                id: "song-1".into(),
+                title: input.clone(),
+                artist: input.clone(),
+                album: input.clone(),
+                duration: 180,
+                queued: false,
+            };
+            let full = Full::fitted(0.0, Some(song.clone()), [song].into_iter(), 1, "", false, 0, 1.0);
+
+            // Tell (summary + full now + full queue entry)
+            let told = Tell { title: input.clone(), artist: input.clone(), full: Some(full.clone()), ..tell() };
+            let read = read_tell(told.text().as_bytes()).unwrap();
+            assert_eq!(read.title, want, "{label}: Tell.title");
+            assert_eq!(read.artist, want, "{label}: Tell.artist");
+            let now = read.full.as_ref().and_then(|f| f.now.as_ref()).unwrap();
+            assert_eq!(now.title, want, "{label}: Tell.full.now.title");
+            assert_eq!(now.artist, want, "{label}: Tell.full.now.artist");
+            assert_eq!(now.album, want, "{label}: Tell.full.now.album");
+            let queued = &read.full.as_ref().unwrap().queue[0];
+            assert_eq!(queued.title, want, "{label}: Tell.full.queue[0].title");
+            assert_eq!(queued.artist, want, "{label}: Tell.full.queue[0].artist");
+            assert_eq!(queued.album, want, "{label}: Tell.full.queue[0].album");
+            // Idempotent when re-written after cutting.
+            assert_eq!(read_tell(read.text().as_bytes()).unwrap().title, want, "{label}: idempotent");
+
+            // LiveState (one-host wire payload: summary + full must match)
+            let live = LiveState {
+                speaks: SPEAKS,
+                against: Against { at: At { generation: 1, minute: 2 }, queue_number: 1 },
+                busy: false,
+                playing: true,
+                title: input.clone(),
+                artist: input.clone(),
+                steering: String::new(),
+                can_set_volume: true,
+                full: Some(full),
+                queue: None,
+                can_start: None,
+                intends: None,
+                clock: None,
+                applied: None,
+                player_applied: None,
+            };
+            let payload = live.payload().unwrap();
+            let read_live = LiveState::read(&payload).unwrap();
+            assert_eq!(read_live.title, want, "{label}: LiveState.title");
+            assert_eq!(read_live.artist, want, "{label}: LiveState.artist");
+            let live_now = read_live.full.as_ref().and_then(|f| f.now.as_ref()).unwrap();
+            assert_eq!(live_now.title, read_live.title, "{label}: LiveState.full.now.title matches summary");
+            assert_eq!(live_now.artist, read_live.artist, "{label}: LiveState.full.now.artist matches summary");
+            assert_eq!(live_now.album, want, "{label}: LiveState.full.now.album");
+        }
+
+        // Receiver-side cut when an uncut message arrives on the wire.
+        let uncut = format!(
+            r#"{{"device":"gYGBgYGBgYGBgYGBgYGBgQ","name":"Phone","at":[1,0],"playing":true,"title":"{}","artist":"{}"}}"#,
+            "b".repeat(81),
+            "c".repeat(81),
+        );
+        let from_uncut = read_tell(uncut.as_bytes()).unwrap();
+        assert_eq!(from_uncut.title, format!("{}…", "b".repeat(79)));
+        assert_eq!(from_uncut.artist, format!("{}…", "c".repeat(79)));
+    }
 }
 
 pub use live::{Against, AppliedState, LikeHint, LiveAnswer, LiveAsk, LiveState, MAX_HINT_IDS, MOST_LIKE_HINT, PlaylistHint, SoundSample, SoundStatus};
