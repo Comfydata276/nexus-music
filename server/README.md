@@ -161,6 +161,22 @@ as `song-quality.db.damaged` and made again without anybody's help. The page sho
 under the lyric search. Apps ask with `POST /nexus/api/song-quality` where `hello` has
 `song_quality`.
 
+**Recommended songs.** Under a playlist of their own a person sees ten songs. Aurral would give
+others each time it is asked, so Nexus keeps them in `recommended.db` beside `nexus.db`: for each
+playlist somebody opened the ten songs, up to 30 spare ones, a number for each song the playlist had
+(to tell how much of it has changed) and when that was. Nothing about what anybody played is in it.
+Each person's playlists are asked about with their own Aurral login, and those of others are
+refused. Leave the file out of backups. Nobody has to do anything about it:
+
+- Missing, or damaged (it is then set aside as `recommended.db.damaged`): the server starts as
+  ever, no playlist has a set yet, and each gets a new one when it is next opened.
+- Newer than `nexus.db`, after a copy was put back: each set is held against the playlist as it is
+  at the next opening. It stays if little changed, and is replaced if a third did or it is a week
+  old. Rows of accounts there are not go at the start and every ten minutes, and rows of playlists
+  there are not when their owner next opens one.
+- With another version of Nexus: one from before this leaves it alone. One that keeps other
+  things in it begins it anew.
+
 Exclude `lyric-search.db` and its SQLite companions from backups. They live beside
 `nexus.db` and contain song IDs, lyric text, search postings and refresh state. The files
 can be recreated. Removing the reader mount stops lookups but leaves the cache on disk.

@@ -211,12 +211,155 @@ impl Shared {
         held(&self.away).insert(person.account, (person.login, now_ms.saturating_add(TURNED_AWAY_MS)));
     }
 
-    // The stub the tests were written against.
-    async fn look(self: &Arc<Self>, _: &Accounts, _: &Person, _: &Key, _: bool) -> Answer { Answer::None(Why::Later) }
+    async fn look(self: &Arc<Self>, accounts: &Accounts, person: &Person, key: &Key, opening: bool) -> Answer {
+        let turn = self.turn(key);
+        let _turn = turn.lock().await;
+        let Ok(_place) = self.places.acquire().await else { return Answer::None(Why::Later) };
+        let now_ms = (accounts.clock)();
+        let Some(rest) = person.rest.as_ref().filter(|_| !self.turned_away(person, now_ms)) else { return self.last(key).await };
+        let aurral = Aurral { accounts, rest };
+        let listed = match aurral.playlist(&key.1).await {
+            Heard::There(playlist) if rest.is(&playlist.owner) => playlist.songs,
+            Heard::There(_) | Heard::Gone => {
+                self.forget(key).await;
+                return Answer::None(Why::NotYours);
+            }
+            Heard::Refused => {
+                self.turn_away(person, now_ms);
+                return self.last(key).await;
+            }
+            Heard::Later => return self.last(key).await,
+        };
+        if listed.is_empty() {
+            self.forget(key).await;
+            return Answer::None(Why::Nothing);
+        }
+        // (Not now is not "none": a new set would take the place of one that is there.)
+        let Ok(kept) = self.get(key).await else { return Answer::None(Why::Later) };
+        let mut nothing = Why::Later;
+        if due(kept.as_ref(), &listed, opening, now_ms) {
+            let (picks, all_answered) = aurral.picks(&listed, &[]).await;
+            if worth_keeping(picks.len(), all_answered) {
+                let set = Set::of(picks, &listed, now_ms);
+                // One that is not kept would be another at the next opening.
+                if self.put(key, &set, now_ms).await.is_ok() { return songs(&set); }
+            } else if all_answered {
+                nothing = Why::Nothing;
+            }
+        }
+        let Some(kept) = kept else { return Answer::None(nothing) };
+        let mut look = Look::new(kept.clone(), &listed);
+        aurral.check(&mut look).await;
+        if look.short() {
+            let (picks, _) = aurral.picks(&listed, &look.staying()).await;
+            look.add(picks);
+            aurral.check(&mut look).await;
+        }
+        let set = look.done();
+        if set.songs.is_empty() {
+            self.forget(key).await;
+        } else if set != kept {
+            // (If it cannot be kept, the next opening comes to the same.)
+            let _ = self.put(key, &set, now_ms).await;
+        }
+        songs(&set)
+    }
 
-    async fn go_through(self: &Arc<Self>, _: &Accounts, _: &Person) {}
+    /// The first time after a start, and then once a day for each person who asks: the rows of
+    /// playlists they no longer have go.
+    async fn go_through(self: &Arc<Self>, accounts: &Accounts, person: &Person) {
+        let now_ms = (accounts.clock)();
+        let account = person.account;
+        if held(&self.gone_through).get(&account).is_some_and(|last| now_ms.abs_diff(*last) < DAY_MS) { return; }
+        let Some(rest) = person.rest.as_ref().filter(|_| !self.turned_away(person, now_ms)) else { return };
+        if let Heard::There(all) = (Aurral { accounts, rest }).playlists().await
+            && self.with(move |table| table.playlists(account, &all)).await.is_ok()
+        {
+            held(&self.gone_through).insert(account, now_ms);
+        }
+    }
 
-    async fn sweep(self: &Arc<Self>, _: &Accounts) {}
+    async fn sweep(self: &Arc<Self>, accounts: &Accounts) {
+        let now_ms = (accounts.clock)();
+        if let Ok(Ok(all)) = accounts.desk.ask(|keeper| rows::account_numbers(keeper.data().connection())).await {
+            let _ = self.with(move |table| table.people(&all, now_ms)).await;
+        }
+    }
+}
+
+/// Aurral, asked as one person.
+struct Aurral<'a> { accounts: &'a Accounts, rest: &'a OwnRest }
+
+/// A question: the call, its names and values, and how much may be read of the answer.
+struct Question<'q> { path: &'static str, with: &'q [(&'q str, &'q str)], bytes: usize, within: Duration }
+
+fn reply(answer: &Detailed) -> heard::Reply<'_> { answer.as_ref().map(|(status, body, _)| (*status, body.as_deref())) }
+
+impl Aurral<'_> {
+    /// The answer, asked for on its own task: several go at once.
+    fn ask(&self, question: &Question<'_>) -> impl Future<Output = Detailed> + Send + use<> {
+        let music = &self.accounts.music;
+        let (client, internal, form) = (music.client.clone(), music.internal.clone(), self.rest.form(&music.internal, question.with));
+        let (path, bytes, within) = (question.path, question.bytes, question.within);
+        async move { client.rest(&internal, path, form?.as_bytes(), bytes, within).await }
+    }
+
+    async fn playlist(&self, id: &str) -> Heard<heard::Playlist> {
+        heard::playlist(reply(&self.ask(&Question { path: "/rest/getPlaylist", with: &[("id", id)], bytes: PLAYLIST_BYTES, within: ASK_WITHIN }).await))
+    }
+
+    async fn playlists(&self) -> Heard<Vec<String>> {
+        heard::playlists(reply(&self.ask(&Question { path: "/rest/getPlaylists", with: &[], bytes: PLAYLISTS_BYTES, within: ASK_WITHIN }).await))
+    }
+
+    /// Picks for a playlist besides the rows that stay, and whether every question for them was
+    /// answered.
+    async fn picks(&self, listed: &[Song], staying: &[Song]) -> (Vec<String>, bool) {
+        let draw = |below: usize| random::<8>().map_or(0, |bytes| (u64::from_le_bytes(*bytes) % below.max(1) as u64) as usize);
+        let count = ALIKE.to_string();
+        let mut asked = JoinSet::new();
+        for (at, seed) in seeds(listed, draw).into_iter().enumerate() {
+            let answer = self.ask(&Question { path: "/rest/getSimilarSongs", with: &[("id", seed), ("count", count.as_str())], bytes: SONGS_BYTES, within: ALIKE_WITHIN });
+            asked.spawn(async move { (at, answer.await) });
+        }
+        let mut all_answered = true;
+        let mut alike = Vec::new();
+        while let Some(answer) = asked.join_next().await {
+            match answer.map(|(at, answer)| (at, heard::songs(reply(&answer)))) {
+                Ok((at, Heard::There(songs))) => alike.push((at, songs)),
+                // (A song that went meanwhile has none like it.)
+                Ok((_, Heard::Gone)) => {}
+                _ => all_answered = false,
+            }
+        }
+        alike.sort_unstable_by_key(|(at, _)| *at);
+        let alike: Vec<Vec<Song>> = alike.into_iter().map(|(_, songs)| songs).collect();
+        let picks = pick(listed, staying, &alike, &[]);
+        let Some(genre) = genre(listed).filter(|_| picks.len() < SHOWN) else { return (picks, all_answered) };
+        let size = OF_GENRE.to_string();
+        let answer = self.ask(&Question { path: "/rest/getRandomSongs", with: &[("genre", genre), ("size", size.as_str())], bytes: SONGS_BYTES, within: ASK_WITHIN }).await;
+        match heard::songs(reply(&answer)) {
+            Heard::There(of_genre) => (pick(listed, staying, &alike, &of_genre), all_answered),
+            _ => (picks, false),
+        }
+    }
+
+    /// Whether the library still has what is to be shown.
+    async fn check(&self, look: &mut Look) {
+        loop {
+            let mut asked = JoinSet::new();
+            for id in look.to_check() {
+                let answer = self.ask(&Question { path: "/rest/getSong", with: &[("id", id.as_str())], bytes: SONG_BYTES, within: ASK_WITHIN });
+                asked.spawn(async move { (id, answer.await) });
+            }
+            if asked.is_empty() { return; }
+            while let Some(answer) = asked.join_next().await {
+                // (A question that broke off would be asked for ever.)
+                let Ok((id, answer)) = answer else { return };
+                look.checked(&id, heard::song(reply(&answer)));
+            }
+        }
+    }
 }
 
 #[cfg(test)]
