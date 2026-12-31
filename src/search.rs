@@ -757,11 +757,14 @@ pub fn set_playlists(playlists: Vec<CardData>) {
 
 /// The playlists whose name has every word that was typed, or the start of it.
 pub fn playlists_matching(query: &str) -> Vec<CardData> {
+    PLAYLISTS.read().map(|all| playlists_named(&all, query)).unwrap_or_default()
+}
+
+fn playlists_named(all: &[CardData], query: &str) -> Vec<CardData> {
     let typed = nexus_core::text::words(query);
     if typed.is_empty() {
         return Vec::new();
     }
-    let Ok(all) = PLAYLISTS.read() else { return Vec::new() };
     all.iter()
         .filter(|playlist| {
             let name = nexus_core::text::words(&playlist.title);
