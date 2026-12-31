@@ -2068,7 +2068,12 @@ impl Controller {
         let old_queue = kept == (SummaryOverFull::Moved { row: None }) && summary.as_ref().zip(shown.as_ref())
             .is_some_and(|(summary, view)| summary.against.queue_number != view.against.queue_number);
         self.show_window_flags(in_window, song_shown, like_known, old_queue);
-        *self.link.window_song.borrow_mut() = window_entry.filter(|_| in_window && like_known).map(song_of);
+        let library = (track_changed || queue_changed || (in_window && like_known))
+            .then(crate::search::current)
+            .flatten();
+        *self.link.window_song.borrow_mut() = window_entry
+            .filter(|_| in_window && like_known)
+            .map(|entry| song_of_in(entry, library.as_deref()));
         let view = shown.as_ref().filter(|_| summary.is_none() || in_window).map(|view| &view.player);
         let player = self.ui.global::<ui::Player>();
         let legacy_playing = summary.as_ref().map_or_else(|| view.is_some_and(|view| view.playing), |summary| summary.playing);
@@ -2118,15 +2123,12 @@ impl Controller {
         };
         if track_changed {
             let song = match kept {
-                SummaryOverFull::Moved { row } => row.and_then(|row| full.and_then(|full| full.queue.get(row))).map(song_of),
-                _ => full.and_then(|full| full.now.as_ref()).map(song_of),
+                SummaryOverFull::Moved { row } => row.and_then(|row| full.and_then(|full| full.queue.get(row))).map(|entry| song_of_in(entry, library.as_deref())),
+                _ => full.and_then(|full| full.now.as_ref()).map(|entry| song_of_in(entry, library.as_deref())),
             }.map(|song| self.pictured(song));
             let track = match &summary {
                 Some(_) if song.is_some() => song.as_ref().map_or_else(ui::Track::default, |song| self.link_track(song)),
-                Some(summary) => ui::Track {
-                    title: summary.title.as_str().into(), artist: summary.artist.as_str().into(),
-                    cover: self.picture_of(facts.song.as_deref().unwrap_or_default()).into(), ..Default::default()
-                },
+                Some(summary) => self.summary_track(summary, facts.song.as_deref(), library.as_deref()),
                 None => song.as_ref().map_or_else(ui::Track::default, |song| self.link_track(song)),
             };
             player.set_has_track(song.is_some() || summary.as_ref().is_some_and(|summary| !summary.title.is_empty()));
@@ -2156,7 +2158,7 @@ impl Controller {
         );
         if queue_changed {
             let (rows, queued) = full.map_or_else(|| (Vec::new(), 0), |full| (
-                full.queue.iter().map(|entry| self.link_track(&song_of(entry))).collect(),
+                full.queue.iter().map(|entry| self.link_track(&song_of_in(entry, library.as_deref()))).collect(),
                 full.queue.iter().take_while(|entry| entry.queued).count(),
             ));
             let songs = full.map_or_else(Vec::new, |full| crate::playback::song_numbers(
@@ -2198,6 +2200,90 @@ impl Controller {
         let mut track = self.track_row(song);
         track.unavailable = false;
         track
+    }
+
+    fn summary_track(
+        &self,
+        summary: &SteeringSummary,
+        song_id: Option<&str>,
+        index: Option<&crate::search::Index>,
+    ) -> ui::Track {
+        let mut track = ui::Track {
+            title: summary.title.as_str().into(),
+            artist: summary.artist.as_str().into(),
+            cover: self.picture_of(song_id.unwrap_or_default()).into(),
+            ..Default::default()
+        };
+        if let Some(id) = song_id.filter(|id| !id.is_empty())
+            && let Some(found) = index.and_then(|index| index.song(id))
+        {
+            let (artist, parts) = crate::artists::for_song(found);
+            track.artist = artist.into();
+            track.artists = crate::artists::to_ui_parts(&parts);
+            track.artist_id = found.artist_link().into();
+            if found.id == id {
+                track.album = found.album.as_str().into();
+                track.album_id = found.album_id.as_str().into();
+            }
+        }
+        track
+    }
+
+    /// Re-paints the followed device's track and queue rows once this PC's copy of the library
+    /// loads or updates, so artist links appear without waiting for the phone to change songs.
+    pub(crate) fn refresh_link_tracks(&self) {
+        if !self.link_steering() || self.in_a_jam() {
+            return;
+        }
+        let Some(index) = crate::search::current() else { return };
+        let index = index.as_ref();
+        let (track, queue) = {
+            let shown = self.link.shown.borrow();
+            let summary = self.link.shown_summary.borrow().clone();
+            if shown.is_none() && summary.is_none() {
+                return;
+            }
+            let kept = self.link.kept_over.get();
+            let in_window = summary.is_some() && kept != SummaryOverFull::Not;
+            let view = shown.as_ref().filter(|_| summary.is_none() || in_window).map(|view| &view.player);
+            let full = view.map(|view| &view.full);
+            let song = match kept {
+                SummaryOverFull::Moved { row } if summary.is_some() => {
+                    row.and_then(|row| full.and_then(|full| full.queue.get(row)))
+                        .map(|entry| song_of_in(entry, Some(index)))
+                }
+                _ => full.and_then(|full| full.now.as_ref()).map(|entry| song_of_in(entry, Some(index))),
+            }
+            .map(|song| self.pictured(song));
+            if let Some(window_song) = self.link.window_song.borrow_mut().as_mut()
+                && !window_song.id.is_empty()
+                && let Some(found) = index.song(&window_song.id)
+            {
+                apply_library_credits(window_song, found);
+            }
+            let shown_id = self.link.shown_song.borrow().clone();
+            let track = match &summary {
+                Some(_) if song.is_some() => song.as_ref().map_or_else(ui::Track::default, |song| self.link_track(song)),
+                Some(summary) => self.summary_track(summary, shown_id.as_deref(), Some(index)),
+                None => song.as_ref().map_or_else(ui::Track::default, |song| self.link_track(song)),
+            };
+            let queue = full.map(|full| {
+                let rows: Vec<ui::Track> = full.queue.iter().map(|entry| self.link_track(&song_of_in(entry, Some(index)))).collect();
+                let queued = full.queue.iter().take_while(|entry| entry.queued).count();
+                let songs = crate::playback::song_numbers(
+                    full.now.iter().chain(&full.queue).map(|entry| entry.id.as_str()),
+                );
+                (songs, rows, queued)
+            });
+            (track, queue)
+        };
+        let player = self.ui.global::<ui::Player>();
+        if player.get_has_track() {
+            player.set_track(track);
+        }
+        if let Some((songs, rows, queued)) = queue {
+            self.show_queue(songs, rows, queued);
+        }
     }
 }
 
@@ -2455,12 +2541,42 @@ fn report_full_times(name: &str, times: &VecDeque<SteeringFullDelay>) -> String 
     format!("\n{name}: time from a command’s answer to the Full that completed the player view.\n  Last {} (oldest first): {entries}. Median: {median}. Worst: {worst}.", times.len())
 }
 
+fn apply_library_credits(song: &mut Song, found: &Song) {
+    song.artist_id = found.artist_id.clone();
+    song.display_artist = found.display_artist.clone();
+    song.artists = found.artists.clone();
+    song.album_artists = found.album_artists.clone();
+    if !found.artist.is_empty() {
+        song.artist = found.artist.clone();
+    }
+    if song.id == found.id || song.album.is_empty() || song.album == found.album {
+        song.album_id = found.album_id.clone();
+    }
+    if song.album.is_empty() {
+        song.album = found.album.clone();
+    }
+    if song.size == 0 {
+        song.size = found.size;
+    }
+}
+
 fn song_of(entry: &Entry) -> Song {
-    Song {
+    let index = crate::search::current();
+    song_of_in(entry, index.as_deref())
+}
+
+fn song_of_in(entry: &Entry, index: Option<&crate::search::Index>) -> Song {
+    let mut song = Song {
         id: entry.id.clone(), title: entry.title.clone(), artist: entry.artist.clone(),
         album: entry.album.clone(), duration: entry.duration, queued: entry.queued,
         cover_art: entry.id.clone(), ..Default::default()
+    };
+    if !entry.id.is_empty()
+        && let Some(found) = index.and_then(|index| index.song(&entry.id))
+    {
+        apply_library_credits(&mut song, found);
     }
+    song
 }
 
 /// The most songs of a list sent here (or taken by "Play here") that are asked of the music
@@ -7491,6 +7607,86 @@ mod tests {
         assert!(go_artist_rows(&ctl).is_empty(), "unmatched song has no Go to artist row");
         events.rest(&ctl);
         assert_eq!(server_hits.load(Ordering::SeqCst), hits_before, "unmatched song must not ask the server");
+
+        ctl.release_test_window();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// WIN-FOLLOWING-ARTIST-LINKS: if the PC starts following before its library copy loads,
+    /// `refresh_link_tracks` fills in the artist links once the library copy arrives.
+    #[test]
+    fn followed_phone_artist_links_refresh_when_library_copy_loads() {
+        use crate::subsonic::Credit;
+        use nexus_core::{link::{message::At, view::View}, nexus::{client::LineId, line::PlaceId}};
+        use slint::Model as _;
+
+        struct ClearLibrary;
+        impl Drop for ClearLibrary {
+            fn drop(&mut self) {
+                crate::search::set_current(None);
+            }
+        }
+
+        let _events = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(config::temp_for(std::path::Path::new("nexus-following-artist-refresh")));
+        let ctl = Controller::test_window(config::Paths::in_dir(&dir));
+        let _clear = ClearLibrary;
+        crate::search::set_current(None);
+
+        let peer = LivePeer {
+            line: LineId { account_generation: 1, line_generation: 1 },
+            device: DeviceId::new(2).unwrap(),
+            place: PlaceId::from_bytes([2; 16]),
+        };
+        let entry = Entry {
+            id: "s-late".into(),
+            title: "Pier Duet".into(),
+            artist: "Alder Reed & Birch Vale".into(),
+            album: "Quayside".into(),
+            duration: 210,
+            ..Entry::default()
+        };
+        let view = RemoteView {
+            peer,
+            against: Against { at: At { generation: 1, minute: 0 }, queue_number: 1 },
+            can_set_volume: true, stale: false, confirmed_playing: true, pending: false,
+            player: View {
+                full: Full { now: Some(entry.clone()), queue: vec![entry], ..Full::default() },
+                playing: true, heard_ms: 0,
+            },
+        };
+        let player = ctl.ui.global::<ui::Player>();
+        ctl.set_link_steering(true);
+        ctl.show_link_rest(Some(view), None, SummaryOverFull::Not, None, RemotePlayerFacts::default(), 0, true, false);
+        assert_eq!(player.get_track().artist_id.as_str(), "", "no links before library copy loads");
+
+        let credit = |id: &str, name: &str| Credit { id: id.into(), name: name.into(), ..Default::default() };
+        let collab = Song {
+            id: "s-late".into(),
+            title: "Pier Duet".into(),
+            artist: "Alder Reed".into(),
+            display_artist: "Alder Reed & Birch Vale".into(),
+            artist_id: "alder".into(),
+            artists: vec![credit("alder", "Alder Reed"), credit("birch", "Birch Vale")],
+            album: "Quayside".into(),
+            album_id: "alb-quayside".into(),
+            duration: 210,
+            size: 100,
+            ..Default::default()
+        };
+        crate::search::set_current(Some(crate::search::Index::new(crate::search::Library {
+            songs: vec![collab.clone()],
+            ..Default::default()
+        })));
+        ctl.refresh_link_tracks();
+
+        let ids_of = |track: &ui::Track| -> Vec<String> {
+            track.artists.iter().map(|part| part.id.to_string()).collect()
+        };
+        assert_eq!(ids_of(&player.get_track()), ids_of(&ctl.track_row(&collab)));
+        assert_eq!(player.get_track().artist_id.as_str(), "alder");
+        let q0 = ctl.queue_model.row_data(0).expect("queue row 0");
+        assert_eq!(ids_of(&q0), ids_of(&ctl.track_row(&collab)));
 
         ctl.release_test_window();
         let _ = std::fs::remove_dir_all(&dir);

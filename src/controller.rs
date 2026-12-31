@@ -3122,6 +3122,7 @@ impl Controller {
                         crate::listening::candidates_changed(ctl);
                         ctl.look_for_search_finds(false);
                         ctl.fill_from_library();
+                        ctl.refresh_link_tracks();
                         ctl.redraw_unavailable();
                     });
                 }
@@ -3155,6 +3156,7 @@ impl Controller {
                     crate::search::set_current_index(Some(index));
                     crate::listening::candidates_changed(ctl);
                     ctl.fill_from_library();
+                    ctl.refresh_link_tracks();
                 });
                 renewed = true;
             }
