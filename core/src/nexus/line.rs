@@ -44,6 +44,9 @@ pub const REOPEN_MAX_MS: u64 = 60_000;
 /// The longest step of the back-off while a Jam could be waiting for its host's line
 /// (`jam::limits::GRACE_MS`): a server that is there again is found before the Jam is over.
 pub const REOPEN_JAM_MS: u64 = 8_000;
+/// How long before that wait ends its last try comes, where a step would pass over the end: time to
+/// be checked, opened and attached.
+pub const REOPEN_JAM_LAST_MS: u64 = 3_000;
 /// A line that held Ready this long is followed, when it drops, by a reopen in a second, and
 /// ends any damping (C27).
 pub const REOPEN_STABLE_MS: u64 = 60_000;

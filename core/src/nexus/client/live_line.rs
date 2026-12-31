@@ -995,11 +995,14 @@ impl LiveLine {
     }
 
     /// The next reopen: the series' delay less up to a quarter at random, and never sooner than
-    /// a server's `Retry-After`. The series doubles up to `ceiling`.
-    fn retry(&mut self, given: &Given, ceiling: u64, at_least_ms: u64) {
+    /// a server's `Retry-After`. The series doubles up to `ceiling`. `last`: a time the next is not
+    /// to pass over, unless it is hardly a step away.
+    fn retry(&mut self, given: &Given, ceiling: u64, at_least_ms: u64, last: Option<u64>) {
         let delay = self.retry_delay.unwrap_or(line::REOPEN_FIRST_MS);
         let jitter = given.random.as_ref().map_or(0, |random| random.spread(b"line reopen", delay / 4));
-        self.reopen_at = Some(self.at_ms.saturating_add((delay - jitter).max(at_least_ms)));
+        let to_last = last.map(|last| last.saturating_sub(self.at_ms)).filter(|wait| *wait >= line::REOPEN_FIRST_MS);
+        let wait = (delay - jitter).min(to_last.unwrap_or(u64::MAX));
+        self.reopen_at = Some(self.at_ms.saturating_add(wait.max(at_least_ms)));
         self.retry_delay = Some(delay.saturating_mul(2).min(ceiling));
     }
 
@@ -1050,7 +1053,8 @@ impl LiveLine {
         };
         self.refused = why == Lost::Refused;
         let ceiling = if self.refused { line::REOPEN_REFUSED_MAX_MS } else { most };
-        self.retry(given, ceiling, retry_after_ms.min(line::REOPEN_REFUSED_MAX_MS));
+        let last = short.then(|| self.jam_waits_until.saturating_sub(line::REOPEN_JAM_LAST_MS));
+        self.retry(given, ceiling, retry_after_ms.min(line::REOPEN_REFUSED_MAX_MS), last);
     }
 
     fn fetch_all(&mut self) {
