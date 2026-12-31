@@ -697,6 +697,41 @@ fn c59_a_reading_from_before_a_like_reached_the_server_is_not_taken() {
     assert_eq!(rig.shown(), ids(&["birch", "alder"]));
 }
 
+/// Ctrl+R is still allowed while a like is on its way, so a reading can still start then;
+/// its answer without the like must be passed over, leaving the liked song on screen and
+/// reading the page once when the like settles.
+#[test]
+fn c59_a_ctrl_r_reading_while_a_like_waits_is_not_taken() {
+    let rig = Rig::new(&["alder"], &[]);
+    let ctl = &rig.ctl;
+    rig.open_read(Route::Liked, &["alder"]);
+    rig.hold("/rest/star", 1);
+    ctl.toggle_song_star(&song("birch"));
+    let like = rig.held("/rest/star");
+    assert_eq!(rig.shown(), ids(&["birch", "alder"]));
+    rig.lib().liked.push("cedar".into());
+    let reads = rig.asked("/rest/getStarred2");
+    ctl.refresh();
+    rig.until("the Ctrl+R reading answered", |ctl| {
+        rig.asked("/rest/getStarred2") == reads + 1
+            && !ctl.own_lists.lists.borrow().reading(LIKED, ctl.list_now_ms())
+    });
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getStarred2"), reads + 1, "only the Ctrl+R reading went out while the like waits");
+    assert_eq!(rig.shown(), ids(&["birch", "alder"]), "a Ctrl+R reading without the like was not taken");
+    assert_eq!(rig.kept(LIKED), Some(ids(&["birch", "alder"])), "the kept copy was not overwritten by the passed-over reading");
+    rig.release(like, Release::Answer);
+    rig.until("the like answered and Liked songs read once", |ctl| {
+        rig.liked_on_server() == ids(&["birch", "alder", "cedar"])
+            && rig.shown() == ids(&["birch", "alder", "cedar"])
+            && !ctl.own_lists.lists.borrow().reading(LIKED, ctl.list_now_ms())
+    });
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getStarred2"), reads + 2, "read once after the like settled");
+    assert_eq!(rig.shown(), ids(&["birch", "alder", "cedar"]));
+    assert_eq!(rig.kept(LIKED), Some(ids(&["birch", "alder", "cedar"])));
+}
+
 /// Many likes and unlikes in a row: the copy on disk ends as the last one left it, and so
 /// does the server.
 #[test]
