@@ -782,13 +782,13 @@ impl Controller {
     }
 
     /// Asks the music server whether it is there, for [`LOOK_UP_FOR`] at most. As "Play on this
-    /// computer" is offered, as music is taken here, and after a press refused because the server
-    /// is away: the next one works once it is back. (Not in Offline mode, nor with a sign-in not
-    /// yet proven, whose proof takes longer.)
+    /// computer" is offered, as music is taken here or sent here by another device, and after a
+    /// press refused because the server is away: the next one works once it is back. (Not in
+    /// Offline mode, nor with a sign-in not yet proven, whose proof takes longer.)
     ///
     /// Its answer, and a failure, are noted as the app's other looks note them. No answer in that
-    /// time is neither: a slow server is there. What waits is refused, and nothing else; an
-    /// ordinary look, with the limits those have, finds out how it is.
+    /// time is neither: a slow server is there. What a press here has waiting is refused, and
+    /// nothing else; an ordinary look, with the limits those have, finds out how it is.
     pub(crate) fn link_ask_music(self: &Rc<Self>) {
         let Some(client) = self.client().filter(crate::subsonic::Client::proven) else {
             return self.link.music_ask.no_answer.set(false);
@@ -847,7 +847,7 @@ impl Controller {
     }
 
     /// What is being started waited for the music server, which gave no answer in time: a song
-    /// that isn't here is not started for it.
+    /// that isn't here is not started for a press here.
     pub(crate) fn link_no_answer(&self) -> bool {
         self.link.music_ask.refusing.get()
     }
@@ -857,6 +857,15 @@ impl Controller {
             return self.link_apply(|device, turn| device.lookup_busy(id, turn));
         }
         let index = crate::search::current();
+        // A list from another device, whose starting song isn't known to be here: the music server
+        // is asked beside the look-up, not after it (the other device waits 5 s for both). Not
+        // where it is known to be away: the refusal asks then.
+        if matches!(purpose, Find::Adopt) && !self.is_offline()
+            && let Some(first) = ids.first()
+            && index.as_ref().and_then(|index| index.song(first)).is_none_or(|song| !self.plays_offline(song))
+        {
+            self.link_ask_music();
+        }
         let client = self.client();
         #[cfg(test)]
         let on_line = TEST_LINE_PEER.get();
@@ -865,9 +874,9 @@ impl Controller {
             TEST_LINE_PEER.set(on_line);
             let found = found_songs(index.as_ref(), client, &ids, !matches!(purpose, Find::Add), || authorized(id.peer, crate::nexus::link_now_ms()));
             post(move |ctl| {
-                // Music taken here by a press here: it starts once the server has said whether it
-                // is there, unless its song is here.
-                let needs_it = matches!(purpose, Find::Pull)
+                // Music taken here, by a press here or on another device: it starts once the server
+                // has said whether it is there, unless its song is here.
+                let needs_it = matches!(purpose, Find::Pull | Find::Adopt)
                     && ids.first().and_then(|id| found.get(id)).is_some_and(|song| !ctl.plays_offline(song));
                 let finish = move |ctl: &Rc<Controller>| {
                     ctl.link.lookup.set(false);
@@ -2623,8 +2632,10 @@ impl LivePlayer for Player<'_> {
             ctl.link_ask_music();
             return Carried::Refused;
         }
-        // Nor one that waited for a music server that gave no answer. (The words are core's.)
-        if let Command::Adopt(adopt) = command && ctl.link_no_answer()
+        // Nor one taken by a press here that waited for a music server that gave no answer: it goes
+        // on elsewhere. (The words are core's.) One sent here by another device starts: the server
+        // may only be slow.
+        if let Command::Adopt(adopt) = command && who == Who::Here && ctl.link_no_answer()
             && adopt.songs.get(adopt.index).and_then(|id| self.songs.0.get(id)).is_some_and(|song| !ctl.plays_offline(song))
         {
             return Carried::Refused;
