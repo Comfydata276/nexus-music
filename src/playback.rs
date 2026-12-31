@@ -889,9 +889,10 @@ impl Controller {
     }
 
     /// "Play first request": the song plays now, the other requests after it, and then what was
-    /// paused here, from the beginning of the song it was on.
+    /// paused here, from where it was. With no server too, where the song is on this PC; one that
+    /// isn't is refused as any song pressed is, and what is paused stays as it is.
     pub(crate) fn play_before_what_is_paused(self: &Rc<Self>, song: Song) {
-        if self.playback.borrow().current().is_none() || self.is_offline() {
+        if self.playback.borrow().current().is_none() || self.cant_play_offline(&song) {
             return self.play_songs(vec![song], 0, "", Asked::Song);
         }
         if self.guest_takes(Control::Song(aims::Song { title: &song.title, artist: song.artist_label() }))
