@@ -5579,7 +5579,7 @@ mod tests {
         ctl.link.host.offer_start.set(Some(act));
         OFFERED.set(true);
         ctl.link_offer_play(act, OfferPlay {
-            songs: songs.iter().map(|id| (*id).to_owned()).collect(), index, queued, position: 0.0, context: "Evening".into(),
+            songs: songs.iter().map(|id| (*id).to_owned()).collect(), index, queued, position: 0.0, context: "Evening".into(), any_start: false,
         });
         settled();
         OFFERED.set(false);
