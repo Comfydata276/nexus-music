@@ -7300,6 +7300,201 @@ mod tests {
         ctl.release_test_window();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// WIN-FOLLOWING-ARTIST-LINKS (fault 9): while the PC follows the phone, a song whose id is
+    /// in the PC's library copy gets the same per-performer artist links, album link, and
+    /// "Go to artist" menu entry as when the PC plays that song itself (bar, Now Playing, queue,
+    /// summary window). A song not in the PC's library copy stays plain text with no server ask.
+    #[test]
+    fn followed_phone_song_uses_library_artist_links_and_keeps_unmatched_plain() {
+        use crate::subsonic::{Client, Credit, fake};
+        use nexus_core::{link::{message::At, view::View}, nexus::{client::LineId, line::PlaceId}};
+        use slint::Model as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ClearLibrary;
+        impl Drop for ClearLibrary {
+            fn drop(&mut self) {
+                crate::search::set_current(None);
+            }
+        }
+
+        let events = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(config::temp_for(std::path::Path::new("nexus-following-artist-links")));
+        let ctl = Controller::test_window(config::Paths::in_dir(&dir));
+        let server_hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let hits = server_hits.clone();
+        let address = fake::server(move |path, _, stream| {
+            // Only count song lookups (opening an artist page or bar heart look is separate).
+            if path.starts_with("/rest/getSong") {
+                hits.fetch_add(1, Ordering::SeqCst);
+            }
+            fake::ok(stream, "");
+        });
+        ctl.set_test_client(Client::new(&address, "walker", "made-up"));
+
+        let credit = |id: &str, name: &str| Credit { id: id.into(), name: name.into(), ..Default::default() };
+        let single = Song {
+            id: "s-one".into(),
+            title: "Morning Pier".into(),
+            artist: "Alder Reed".into(),
+            artist_id: "alder".into(),
+            artists: vec![credit("alder", "Alder Reed")],
+            album: "Harbour".into(),
+            album_id: "alb-harbour".into(),
+            duration: 210,
+            size: 100,
+            ..Default::default()
+        };
+        let collab = Song {
+            id: "s-multi".into(),
+            title: "Pier Duet".into(),
+            artist: "Alder Reed".into(),
+            display_artist: "Alder Reed & Birch Vale feat. Cedar Moss".into(),
+            artist_id: "alder".into(),
+            artists: vec![
+                credit("alder", "Alder Reed"),
+                credit("birch", "Birch Vale"),
+                credit("cedar", "Cedar Moss"),
+            ],
+            album: "Quayside".into(),
+            album_id: "alb-quayside".into(),
+            duration: 240,
+            size: 100,
+            ..Default::default()
+        };
+        let comp = Song {
+            id: "s-comp".into(),
+            title: "Shade".into(),
+            artist: "Acacia".into(),
+            artist_id: "various".into(),
+            artists: vec![credit("acacia", "Acacia")],
+            album_artists: vec![credit("various", "Various Artists")],
+            album: "Sampler".into(),
+            album_id: "alb-sampler".into(),
+            duration: 180,
+            size: 100,
+            ..Default::default()
+        };
+
+        let _clear = ClearLibrary;
+        crate::search::set_current(Some(crate::search::Index::new(crate::search::Library {
+            songs: vec![single.clone(), collab.clone(), comp.clone()],
+            ..Default::default()
+        })));
+
+        let peer = LivePeer {
+            line: LineId { account_generation: 1, line_generation: 1 },
+            device: DeviceId::new(2).unwrap(),
+            place: PlaceId::from_bytes([2; 16]),
+        };
+        let remote_view = |now: Option<Entry>, queue: Vec<Entry>, generation: u64| RemoteView {
+            peer,
+            against: Against { at: At { generation, minute: 0 }, queue_number: 1 },
+            can_set_volume: true, stale: false, confirmed_playing: now.is_some(), pending: false,
+            player: View {
+                full: Full { now, queue, ..Full::default() },
+                playing: true, heard_ms: 0,
+            },
+        };
+        let entry = |id: &str, title: &str, artist: &str, album: &str| Entry {
+            id: id.into(), title: title.into(), artist: artist.into(), album: album.into(), duration: 200, ..Entry::default()
+        };
+        let artist_links_of = |track: &ui::Track| {
+            let parts: Vec<(String, String, String, String)> = track
+                .artists
+                .iter()
+                .map(|part| (part.before.to_string(), part.text.to_string(), part.id.to_string(), part.name.to_string()))
+                .collect();
+            (track.artist.to_string(), track.artist_id.to_string(), parts)
+        };
+        let go_artist_rows = |ctl: &Rc<Controller>| -> Vec<(String, String, bool)> {
+            ctl.ui.global::<ui::Menu>().get_entries().iter()
+                .filter(|entry| entry.id.starts_with("go-artist"))
+                .map(|entry| (entry.id.to_string(), entry.label.to_string(), entry.submenu))
+                .collect()
+        };
+
+        let player = ctl.ui.global::<ui::Player>();
+        ctl.set_link_steering(true);
+
+        // 1. Multi-performer song playing on phone + compilation and unmatched song in its queue.
+        let e_multi = entry("s-multi", "Pier Duet", "Alder Reed & Birch Vale feat. Cedar Moss", "Quayside");
+        let e_comp = entry("s-comp", "Shade", "Acacia", "Sampler");
+        let e_unknown = entry("s-unknown", "Mystery", "Unknown Band", "Elsewhere");
+        ctl.show_link_rest(
+            Some(remote_view(Some(e_multi.clone()), vec![e_comp, e_unknown.clone()], 1)),
+            None, SummaryOverFull::Not, None, RemotePlayerFacts::default(), 0, true, false,
+        );
+        assert_eq!(
+            artist_links_of(&player.get_track()),
+            artist_links_of(&ctl.track_row(&collab)),
+            "followed multi-performer song must carry the same per-performer links as local play"
+        );
+        assert_eq!(player.get_track().album_id.as_str(), "alb-quayside");
+
+        // Player bar right-click menu: one "Go to artist" submenu with all three performers.
+        ctl.open_queue_menu(-1, 0.0, 0.0);
+        assert_eq!(go_artist_rows(&ctl), vec![("go-artist".into(), "Go to artist".into(), true)]);
+        let sub: Vec<(String, String)> = ctl.submenu_entries("go-artist").unwrap()
+            .into_iter().map(|entry| (entry.id.to_string(), entry.label.to_string())).collect();
+        assert_eq!(sub, vec![
+            ("go-artist:alder".into(), "Alder Reed".into()),
+            ("go-artist:birch".into(), "Birch Vale".into()),
+            ("go-artist:cedar".into(), "Cedar Moss".into()),
+        ]);
+
+        // Queue rows: compilation song links to performer "acacia", unmatched song stays plain.
+        let q0 = ctl.queue_model.row_data(0).expect("queue row 0");
+        assert_eq!(artist_links_of(&q0), artist_links_of(&ctl.track_row(&comp)));
+        let q1 = ctl.queue_model.row_data(1).expect("queue row 1");
+        assert_eq!(q1.artist.as_str(), "Unknown Band");
+        assert_eq!(q1.artist_id.as_str(), "");
+        assert!(q1.artists.iter().all(|part| part.id.is_empty()), "unmatched queue song stays plain");
+
+        // 2. Single-performer song playing on phone: same link as local play, direct "Go to artist".
+        let e_one = entry("s-one", "Morning Pier", "Alder Reed", "Harbour");
+        ctl.show_link_rest(
+            Some(remote_view(Some(e_one), vec![], 2)),
+            None, SummaryOverFull::Not, None, RemotePlayerFacts::default(), 1_000, true, true,
+        );
+        assert_eq!(artist_links_of(&player.get_track()), artist_links_of(&ctl.track_row(&single)));
+        ctl.open_queue_menu(-1, 0.0, 0.0);
+        assert_eq!(go_artist_rows(&ctl), vec![("go-artist".into(), "Go to artist".into(), false)]);
+        ctl.menu_activated("go-artist");
+        assert_eq!(ctl.current_route(), Some(crate::controller::Route::Artist("alder".into())));
+
+        // 3. Summary-only window before Full arrives, when `facts.song` names a library song.
+        let summary = SteeringSummary {
+            peer,
+            against: Against { at: At { generation: 3, minute: 0 }, queue_number: 1 },
+            title: "Pier Duet".into(),
+            artist: "Alder Reed & Birch Vale feat. Cedar Moss".into(),
+            playing: true,
+            entry: None,
+        };
+        let facts = RemotePlayerFacts { song: Some("s-multi".into()), ..RemotePlayerFacts::default() };
+        ctl.show_link_rest(None, Some(summary), SummaryOverFull::Not, None, facts, 2_000, true, true);
+        assert_eq!(artist_links_of(&player.get_track()), artist_links_of(&ctl.track_row(&collab)));
+
+        // 4. Unmatched song playing on phone: stays plain text, no "Go to artist", no server ask.
+        let hits_before = server_hits.load(Ordering::SeqCst);
+        ctl.show_link_rest(
+            Some(remote_view(Some(e_unknown), vec![], 4)),
+            None, SummaryOverFull::Not, None, RemotePlayerFacts::default(), 3_000, true, true,
+        );
+        let plain = player.get_track();
+        assert_eq!(plain.artist.as_str(), "Unknown Band");
+        assert_eq!(plain.artist_id.as_str(), "");
+        assert!(plain.artists.iter().all(|part| part.id.is_empty()), "unmatched song must stay plain text");
+        ctl.open_queue_menu(-1, 0.0, 0.0);
+        assert!(go_artist_rows(&ctl).is_empty(), "unmatched song has no Go to artist row");
+        events.rest(&ctl);
+        assert_eq!(server_hits.load(Ordering::SeqCst), hits_before, "unmatched song must not ask the server");
+
+        ctl.release_test_window();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// The music server asked whether it is there, for music offered or taken here
