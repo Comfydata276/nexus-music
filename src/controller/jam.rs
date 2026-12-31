@@ -354,21 +354,24 @@ impl Controller {
             Do::Begun => self.toast("That song has already begun."),
             // A guest's press is made only if the rules still say it may be, of the player as it is.
             Do::Play(_, Some(edit)) | Do::Jump(_, Some(edit), _) if !self.jam_may(edit) => {}
-            Do::Play(song, _) => self.play_before_what_is_paused(*song),
-            Do::Jump(mark, _, before) => {
-                let (at, cursor, on_it, playing) = {
+            Do::Play(song, edit) => {
+                let refused = self.jam_cant_begin(edit, &song);
+                self.play_before_what_is_paused(*song);
+                self.jam_refuses(refused);
+            }
+            Do::Jump(mark, edit, before) => {
+                let (at, ahead, cursor, on_it, playing) = {
                     let pb = self.playback.borrow();
-                    (entry_ahead(&pb, mark), pb.cursor, pb.current().is_some_and(|song| song.request == mark), pb.playing)
+                    let at = entry_ahead(&pb, mark);
+                    let ahead = at.and_then(|at| pb.order.get(at)).and_then(|&entry| pb.queue.get(entry)).cloned();
+                    (at, ahead, pb.cursor, pb.current().is_some_and(|song| song.request == mark), pb.playing)
                 };
+                let refused = ahead.as_ref().and_then(|song| self.jam_cant_begin(edit, song));
                 match at {
                     // A Play while nothing plays: taken from its place and put before the song the
                     // player stands on, which then carries on where it was, as for one in no queue.
                     Some(at) if before && !playing => {
-                        let song = {
-                            let pb = self.playback.borrow();
-                            pb.order.get(at).and_then(|&entry| pb.queue.get(entry)).cloned()
-                        };
-                        if let Some(song) = song {
+                        if let Some(song) = ahead {
                             if !self.cant_play_offline(&song) {
                                 self.playback.borrow_mut().drop_at(at);
                             }
@@ -380,6 +383,7 @@ impl Controller {
                     None if on_it => self.set_playing(true),
                     None => self.toast("That song isn't in the queue any more."),
                 }
+                self.jam_refuses(refused);
             }
             Do::Over(why) => {
                 self.jam_show();
@@ -474,6 +478,22 @@ impl Controller {
                 crate::jam::edited(edit, Err(why), self.jam_queue());
                 false
             }
+        }
+    }
+
+    /// The guest's press that is to begin this song here, if the player will refuse it: the song
+    /// isn't on this PC, and there is no server. Asked before the press is made, which says it. The
+    /// host's own press (no edit) has nobody to answer, and one that goes to another of their
+    /// devices is not refused here.
+    fn jam_cant_begin(&self, edit: Option<u64>, song: &crate::subsonic::Song) -> Option<u64> {
+        edit.filter(|_| !self.routes_clear_to_host() && self.cant_play_offline(song))
+    }
+
+    /// Answered at once, as no more to be tried, as a refused Skip or Jump is ([`Self::jam_steer`]):
+    /// left to run out it is `Expired`, which a guest's page tries once more by itself.
+    fn jam_refuses(&self, refused: Option<u64>) {
+        if let Some(edit) = refused {
+            crate::jam::edited(edit, Err(WhyNot::Unavailable), self.jam_queue());
         }
     }
 
@@ -1647,7 +1667,7 @@ mod tests {
                 toast.set_text("".into());
                 server.asks(press.clone());
                 let op = server.op;
-                let refused = server.pass(6_000).iter().any(|word| matches!(word, FromHost::Refused(it) if it.op == op && it.why == WhyNot::Expired));
+                let refused = server.pass(6_000).iter().any(|word| matches!(word, FromHost::Refused(it) if it.op == op && it.why == WhyNot::Unavailable));
                 assert!(refused, "{press:?}, queued: {queued}");
                 assert_eq!((toast.get_text().as_str(), (order(&ctl), on())), (NOT_HERE, before.clone()), "{press:?}, queued: {queued}");
             }
