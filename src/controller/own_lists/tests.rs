@@ -6013,7 +6013,8 @@ fn win_fix_10_network_error_stops_quiet_keep_round_and_resumes_next_look() {
 #[test]
 fn a_playlist_that_never_answers_does_not_keep_those_after_it_from_being_kept() {
     let rig = Rig::new(&[], &["alder"]);
-    rig.lib().second_playlist = Some(("Harbour".into(), ids(&["cedar"])));
+    // (After "Porch" by its name, as the side bar has them: they are read in that order.)
+    rig.lib().second_playlist = Some(("Tide".into(), ids(&["cedar"])));
     rig.lib().lost = Some("p".into());
     let look = || {
         rig.later(31_000);
