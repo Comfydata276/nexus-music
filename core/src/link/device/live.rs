@@ -3317,6 +3317,21 @@ impl LiveDevice {
     pub fn play_from(&mut self, ids: &[String], start: usize, context: &str, list: Option<SourceList>,
         nonce: Nonce, turn: &LiveTurn<'_>) -> Option<Vec<LiveEffect>>
     {
+        self.play_asked(ids, start, context, list, false, nonce, turn)
+    }
+
+    /// The same for a list that was asked for (its Play button), not a song of it: where the one
+    /// at `start` can't play there, another begins. Only one-host mode can say so.
+    pub fn play_list(&mut self, ids: &[String], start: usize, context: &str, list: Option<SourceList>,
+        nonce: Nonce, turn: &LiveTurn<'_>) -> Option<Vec<LiveEffect>>
+    {
+        self.play_asked(ids, start, context, list, self.one_host_mode(), nonce, turn)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn play_asked(&mut self, ids: &[String], start: usize, context: &str, list: Option<SourceList>, any_start: bool,
+        nonce: Nonce, turn: &LiveTurn<'_>) -> Option<Vec<LiveEffect>>
+    {
         if self.host_route(HostPress::Song).is_some_and(|route| !matches!(route, Route::Host(_))) {
             // One-host mode: with nobody the host, this device the host, in the car, or a held
             // view, a tapped song is a start here (4.6).
@@ -3328,7 +3343,8 @@ impl LiveDevice {
             self.press_outcomes.push(LiveEffect::PressRoutedHere { nonce });
             return None;
         };
-        let Some((mut adopt, left)) = Adopt::fitted(ids, start, 0, 0.0, context) else {
+        let fitted = if any_start { Adopt::fitted_list(ids, start, context) } else { Adopt::fitted(ids, start, 0, 0.0, context) };
+        let Some((mut adopt, left)) = fitted else {
             self.record_press_refusal(self.selected_peer(), nonce, PressRefusalReason::InvalidInput, true);
             out.push(LiveEffect::Say(words::cannot_play_there(&name)));
             return Some(out);
@@ -3339,13 +3355,6 @@ impl LiveDevice {
         let command = if self.one_host_mode() { Command::PlayThis(adopt) } else { Command::Adopt(adopt) };
         out.extend(self.ask_selection(command, Purpose::PlayThere { name, sent, left }, nonce, turn));
         Some(out)
-    }
-
-    /// The same for a list that was asked for (its Play button), not a song of it.
-    pub fn play_list(&mut self, ids: &[String], start: usize, context: &str, list: Option<SourceList>,
-        nonce: Nonce, turn: &LiveTurn<'_>) -> Option<Vec<LiveEffect>>
-    {
-        self.play_from(ids, start, context, list, nonce, turn)
     }
 
     fn ask_selection(&mut self, command: Command, purpose: Purpose, nonce: Nonce, turn: &LiveTurn<'_>) -> Vec<LiveEffect> {

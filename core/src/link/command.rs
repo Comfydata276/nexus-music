@@ -21,7 +21,8 @@
 //!
 //! A device speaking one-host mode (3, design D2 5.3) also reads, from a sender that says it
 //! speaks 3 and from no other: `play_this` (a song or list tapped on a follower, with what
-//! `adopt` carries), `start` (play what your player holds; nothing with it), and `adopt` with
+//! `adopt` carries; with `any_start: true` too where a list was asked for and not a song of it,
+//! see [`Adopt::any_start`]), `start` (play what your player holds; nothing with it), and `adopt` with
 //! `paused: true` (a move of paused music: load it and hold it). [`Command::read`] stays the
 //! steering set; [`Command::read_speaking`] is the one-host one.
 //!
@@ -130,7 +131,9 @@ pub struct Adopt {
     pub position: f64,
     pub context: String,
     pub list: Option<SourceList>,
-    /// The list was asked for, not a song of it. Only `play_this` can say so.
+    /// The list was asked for (its Play button), not a song of it: where the one at `index`
+    /// can't play at the device that takes it, another begins ([`Adopt::begun_where`]). Only
+    /// `play_this` says so, and only when it is so; a move of music means the song that plays.
     pub any_start: bool,
 }
 
@@ -140,22 +143,34 @@ impl Adopt {
     /// none). A queue too long for one message starts at the song to start with, and is
     /// cut from its far end. Also returns how many songs were left behind.
     pub fn fitted(songs: &[String], index: usize, queued: usize, position: f64, context: &str) -> Option<(Adopt, usize)> {
-        Adopt::fitted_within(songs, index, queued, position, context, MOST_MESSAGE)
+        Adopt::fitted_as(songs, index, queued, position, context, MOST_MESSAGE, false)
     }
 
     /// The same, for a list that was asked for (its Play button), not a song of it.
     pub fn fitted_list(songs: &[String], index: usize, context: &str) -> Option<(Adopt, usize)> {
-        Adopt::fitted(songs, index, 0, 0.0, context)
+        Adopt::fitted_as(songs, index, 0, 0.0, context, MOST_MESSAGE, true)
     }
 
-    /// This queue, begun with another of its songs. `None`: it begins as it says.
-    pub fn begun_where(&self, _can_play: impl Fn(&str) -> bool) -> Option<Adopt> {
-        None
+    /// This queue, begun with another of its songs: where the list was asked for and the song at
+    /// `index` can't play here, the next one that can, else the first that can. The list stays
+    /// whole. `None`: it begins as it says, or, with none that can, not at all.
+    pub fn begun_where(&self, can_play: impl Fn(&str) -> bool) -> Option<Adopt> {
+        if !self.any_start {
+            return None;
+        }
+        let begin = (self.index..self.songs.len()).chain(0..self.index)
+            .find(|at| self.songs.get(*at).is_some_and(|id| can_play(id)))?;
+        // (A place in the song, and what was queued by hand after it, were the other one's.)
+        (begin != self.index).then(|| Adopt { index: begin, queued: 0, position: 0.0, ..self.clone() })
     }
 
     /// The same, for a queue that has to fit in `most` bytes: a tell that carries one has
     /// the rest of the tell to carry too.
     pub fn fitted_within(songs: &[String], index: usize, queued: usize, position: f64, context: &str, most: usize) -> Option<(Adopt, usize)> {
+        Adopt::fitted_as(songs, index, queued, position, context, most, false)
+    }
+
+    fn fitted_as(songs: &[String], index: usize, queued: usize, position: f64, context: &str, most: usize, any_start: bool) -> Option<(Adopt, usize)> {
         let start = songs.get(index).filter(|id| id_ok(id))?;
         let context = text::cut(context, MOST_CONTEXT);
         let position = if position.is_finite() && position > 0.0 { position } else { 0.0 };
@@ -163,7 +178,12 @@ impl Adopt {
         // with everything it carries beside them (how its sender speaks among them) and
         // the longest state it could be made against, which is not known here. Then each
         // song costs its id, two quotes and a comma.
-        let fixed = json!({"t": "do", "do": "adopt", "speaks": SPEAKS, "at": [u64::MAX, u64::MAX], "with": {"songs": [], "index": index, "queued": queued, "position": position, "context": context}}).to_string().len();
+        let mut fixed = json!({"t": "do", "do": "adopt", "speaks": SPEAKS, "at": [u64::MAX, u64::MAX], "with": {"songs": [], "index": index, "queued": queued, "position": position, "context": context}});
+        if any_start {
+            fixed["do"] = json!("play_this");
+            fixed["with"]["any_start"] = json!(true);
+        }
+        let fixed = fixed.to_string().len();
         let cost = |id: &String| id.len() + 3;
         let whole: usize = songs.iter().filter(|id| id_ok(id)).map(cost).sum();
         let from = if fixed + whole <= most { 0 } else { index };
@@ -186,7 +206,7 @@ impl Adopt {
         // Those queued by hand are the ones straight after the song to start with: no more
         // of them than are still there.
         let queued = queued.min(kept.len() - at - 1);
-        Some((Adopt { songs: kept, index: at, queued, position, context, list: None, any_start: false }, left))
+        Some((Adopt { songs: kept, index: at, queued, position, context, list: None, any_start }, left))
     }
 }
 
@@ -316,6 +336,7 @@ impl Command {
             Command::Shuffle { on } => json!({"on": on}),
             Command::Repeat { mode } => json!({"mode": mode}),
             Command::Add { ids, next } => json!({"ids": ids, "next": next}),
+            Command::PlayThis(adopt) if adopt.any_start => json!({"songs": adopt.songs, "index": adopt.index, "queued": adopt.queued, "position": adopt.position, "context": adopt.context, "any_start": true}),
             Command::Adopt(adopt) | Command::PlayThis(adopt) => json!({"songs": adopt.songs, "index": adopt.index, "queued": adopt.queued, "position": adopt.position, "context": adopt.context}),
             Command::AdoptPaused(adopt) => json!({"songs": adopt.songs, "index": adopt.index, "queued": adopt.queued, "position": adopt.position, "context": adopt.context, "paused": true}),
         })
@@ -386,7 +407,13 @@ impl Command {
         Some(match name {
             "start" if fields.is_empty() => Command::Start,
             "start" => return None,
-            "play_this" => Command::PlayThis(adopt(fields)?),
+            "play_this" => {
+                let any_start = match fields.get("any_start") {
+                    None => false,
+                    Some(said) => said.as_bool()?,
+                };
+                Command::PlayThis(Adopt { any_start, ..adopt(fields)? })
+            }
             "adopt" => match fields.get("paused") {
                 None => Command::Adopt(adopt(fields)?),
                 Some(Value::Bool(true)) => Command::AdoptPaused(adopt(fields)?),
