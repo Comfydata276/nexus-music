@@ -190,6 +190,8 @@ impl Drop for Server {
             }
             thread::sleep(Duration::from_millis(20));
         }
+        // (Not `eprintln`, which the test program shows only for a test that failed.)
+        let _ = writeln!(std::io::stderr(), "update stand-in at {}: its thread couldn't be woken in 5 s and is left", self.address);
     }
 }
 
