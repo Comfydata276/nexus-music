@@ -5136,6 +5136,10 @@ mod tests {
             let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
             let seen = asked.clone();
             let server = fake::server(move |target, _, stream| {
+                // (It is there: a list from the phone asks before it starts.)
+                if target.starts_with("/rest/ping?") {
+                    return fake::ok(stream, "");
+                }
                 let Some(query) = target.strip_prefix("/rest/getSong?") else { return };
                 let id = query.split('&').find_map(|part| part.strip_prefix("id=")).unwrap().to_owned();
                 let known = there.contains(&id);
