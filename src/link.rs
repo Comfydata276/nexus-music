@@ -701,7 +701,7 @@ impl Controller {
                     #[cfg(test)]
                     if peer.kind == nexus_core::nexus::line::PeerKind::Ask && !String::from_utf8_lossy(peer.payload.bytes()).contains(r#""t":"look""#) {
                         TEST_SENT.set(TEST_SENT.get() + 1);
-                        TEST_LAST_ASK.replace(String::from_utf8_lossy(peer.payload.bytes()).into_owned());
+                        TEST_LAST_ASK.set(String::from_utf8_lossy(peer.payload.bytes()).into_owned());
                     }
                     crate::nexus::send_link(LineEvent::Peer { line, peer, until_ms });
                 }
@@ -6136,6 +6136,91 @@ mod tests {
         }
     }
 
+    /// As `sent_from_the_phone`, by Play on that list there: the list was asked for, not a song.
+    fn list_from_the_phone(ctl: &Rc<Controller>, songs: &[&str], index: usize, settled: &dyn Fn()) -> serde_json::Value {
+        let with = serde_json::json!({"songs": songs, "index": index, "queued": 0, "position": 0, "context": "Evening", "any_start": true});
+        done_from_the_phone(ctl, "play_this", Some(with), settled)
+    }
+
+    fn named_ids(songs: &[&str]) -> Vec<String> {
+        songs.iter().map(|id| (*id).to_owned()).collect()
+    }
+
+    /// PLAY-ANY-START: with the music server away, Play on an album on the phone begins on this
+    /// PC with the next song of it that is here, else the first, as this PC's own Play button
+    /// does. The whole list goes in, but for a song this PC doesn't know at all. On c82afc58 the
+    /// album was refused.
+    #[test]
+    fn play_on_the_phone_for_an_album_offline_begins_with_the_first_song_here() {
+        let events = crate::controller::test_loop::take();
+        let missing = Missing::new(&["here", "away", "later", "other"], &[]);
+        // (The one with music playing goes first: see the tapped song's test on a player's late word.)
+        let presses: [(bool, &[&str], usize, &[&str], usize); 6] = [
+            (true, &["other", "here", "away"], 0, &["other", "here", "away"], 1),
+            (false, &["other", "here", "away"], 0, &["other", "here", "away"], 1),
+            (false, &["other", "away", "here"], 0, &["other", "away", "here"], 2),
+            (false, &["here", "other"], 1, &["here", "other"], 0),
+            (false, &["gone", "here", "away"], 0, &["here", "away"], 0),
+            (false, &["here", "gone"], 1, &["here"], 0),
+        ];
+        for (playing, songs, index, queue, begins) in presses {
+            let how = format!("{songs:?} at {index}, playing: {playing}");
+            with_lookup_window(&events, &missing, |ctl, settled| {
+                on_a_downloaded_song(ctl, false);
+                while let Ok(job) = events.jobs.try_recv() { job(); }
+                {
+                    // (As if it sounded: the engine, with no such file, would say it doesn't.)
+                    let mut pb = ctl.playback.borrow_mut();
+                    (pb.playing, pb.current_token) = (playing, 77);
+                }
+                ctl.unreachable.set(true);
+                let toast = ctl.ui.global::<ui::Toast>();
+                toast.set_text("".into());
+                let answer = list_from_the_phone(ctl, songs, index, settled);
+                assert_eq!(answer["done"], true, "{how}: {answer}");
+                assert_eq!(queue_ids(ctl), (named_ids(queue), begins), "{how}");
+                {
+                    let pb = ctl.playback.borrow();
+                    assert_eq!((pb.playing, pb.position), (true, 0.0), "{how}");
+                }
+                assert_ne!(toast.get_text(), "That isn't downloaded, so it can't play while you're offline", "{how}");
+            });
+        }
+    }
+
+    /// With none of it here nothing is touched, and what is said is what was said before.
+    #[test]
+    fn play_on_the_phone_for_an_album_offline_with_none_of_it_here_touches_nothing() {
+        let events = crate::controller::test_loop::take();
+        let missing = Missing::new(&["here", "away", "later", "other"], &[]);
+        for (playing, songs, words) in [
+            (true, ["other", "away"], "That isn't downloaded, so it can't play while you're offline"),
+            (false, ["other", "away"], "That isn't downloaded, so it can't play while you're offline"),
+            // (A first song this PC doesn't know at all is refused with no word here.)
+            (false, ["gone", "away"], ""),
+        ] {
+            let how = format!("{songs:?}, playing: {playing}");
+            with_lookup_window(&events, &missing, |ctl, settled| {
+                on_a_downloaded_song(ctl, false);
+                while let Ok(job) = events.jobs.try_recv() { job(); }
+                {
+                    let mut pb = ctl.playback.borrow_mut();
+                    (pb.playing, pb.current_token) = (playing, 77);
+                }
+                ctl.unreachable.set(true);
+                let before = stands(ctl);
+                let toast = ctl.ui.global::<ui::Toast>();
+                toast.set_text("".into());
+                let answer = list_from_the_phone(ctl, &songs, 0, settled);
+                assert_eq!(answer["refused"], "cannot", "{how}: {answer}");
+                assert_eq!((stands(ctl), toast.get_text().as_str()), (before.clone(), words), "{how}");
+                ctl.unreachable.set(false);
+                ctl.resume_waiting();
+                assert_eq!(stands(ctl), before, "nothing begins by itself: {how}");
+            });
+        }
+    }
+
     /// The phone's music moved here while it is paused is held paused, as before, whether its
     /// song is here or not: nothing is to sound. (It held on 50ef9b05.)
     #[test]
@@ -6386,6 +6471,91 @@ mod tests {
                 });
             }
         }
+    }
+
+    /// PLAY-ANY-START within seconds of the stop: this PC hasn't noticed that the server is gone.
+    /// It asks before it chooses, also where the first song of the list isn't known here at all:
+    /// it doesn't begin with one that then waits for the server. On c82afc58 it was refused.
+    #[test]
+    fn play_on_the_phone_for_an_album_as_the_server_goes_begins_with_the_first_song_here() {
+        let events = crate::controller::test_loop::take();
+        let missing = Missing::new(&["other", "here"], &[]);
+        for songs in [&["other", "here"][..], &["gone", "other", "here"][..]] {
+            with_lookup_window(&events, &missing, |ctl, settled| {
+                music_server(ctl, MusicServer::Shut);
+                on_the_song_before(ctl, false);
+                assert!(!ctl.is_offline(), "{songs:?}: it doesn't know yet");
+                let pressed = std::time::Instant::now();
+                let answer = list_from_the_phone(ctl, songs, 0, settled);
+                assert_eq!(answer["done"], true, "{songs:?}: {answer}");
+                assert!(pressed.elapsed() < std::time::Duration::from_secs(5), "{songs:?}: {:?}", pressed.elapsed());
+                assert_eq!(queue_ids(ctl), (named_ids(&["other", "here"]), 1), "{songs:?}");
+                assert!(ctl.is_offline(), "{songs:?}: it knows now");
+            });
+        }
+    }
+
+    /// Where nothing is in the way a pressed list begins with the song it names: the server is
+    /// there; it gives no answer in time, and may only be slow; the song is here.
+    #[test]
+    fn play_on_the_phone_for_an_album_begins_with_the_song_it_names_where_that_can_play() {
+        let events = crate::controller::test_loop::take();
+        let missing = Missing::new(&["other", "here"], &[]);
+        for (is, songs) in [(MusicServer::There, ["other", "here"]), (MusicServer::Silent, ["other", "here"]), (MusicServer::Silent, ["here", "other"])] {
+            let how = format!("{is:?}, {songs:?}");
+            with_lookup_window(&events, &missing, |ctl, settled| {
+                music_server(ctl, is);
+                on_the_song_before(ctl, false);
+                let pressed = std::time::Instant::now();
+                let answer = list_from_the_phone(ctl, &songs, 0, settled);
+                assert_eq!(answer["done"], true, "{how}: {answer}");
+                assert!(pressed.elapsed() < std::time::Duration::from_millis(4500), "{how}: {:?}", pressed.elapsed());
+                assert_eq!(queue_ids(ctl), (named_ids(&songs), 0), "{how}");
+                assert!(!ctl.is_offline(), "{how}");
+            });
+        }
+    }
+
+    /// The other way round: Play on a list here, the phone the host, tells the phone that the list
+    /// was asked for. A song pressed in it doesn't say so.
+    #[test]
+    fn play_on_a_list_here_tells_the_phone_that_the_list_was_asked_for() {
+        for list in [true, false] {
+            // (A thread has one window for good.)
+            let alone = || with_player_window(|ctl| {
+                let rig = C50Window::named(ctl, true, "Pocket");
+                TEST_LINE_PEER.set(Some(rig.peer));
+                rig.read(Want::Brief, 2, crate::nexus::link_now_ms());
+                let songs = ["hill", "bay"].map(|id| Song { id: id.into(), ..Song::default() });
+                TEST_LAST_ASK.set(String::new());
+                assert!(if list { ctl.link_host_play_list(&songs, 0, "Evening", None) } else { ctl.link_host_play(&songs, 0, "Evening", None) });
+                let said: serde_json::Value = serde_json::from_str(&TEST_LAST_ASK.take()).expect("it goes to the phone");
+                assert_eq!((said["do"].as_str(), &said["with"]["songs"]), (Some("play_this"), &serde_json::json!(["hill", "bay"])), "{said}");
+                assert_eq!(said["with"].get("any_start"), list.then_some(&serde_json::Value::Bool(true)), "{said}");
+                TEST_LINE_PEER.set(None);
+            });
+            std::thread::scope(|threads| threads.spawn(alone).join().unwrap());
+        }
+    }
+
+    /// Which of the two a press here is: Play on a list, or a song (and what is like one).
+    #[test]
+    fn a_press_for_another_device_is_a_list_only_where_the_list_was_asked_for() {
+        use crate::jam_guest::aims::Asked;
+        with_player_window(|ctl| {
+            let rig = C50Window::named(ctl, false, "Hallway Speaker");
+            TEST_LINE_PEER.set(Some(rig.peer));
+            rig.read(Want::Full, 3, 150);
+            rig.paint(150);
+            for (asked, lists) in [(Asked::List, 1), (Asked::Song, 0), (Asked::Radio, 0)] {
+                TEST_LISTS.set(0);
+                let songs = ["hill", "bay"].map(|id| Song { id: id.into(), ..Song::default() });
+                ctl.play_songs(songs.to_vec(), 0, "Evening", asked);
+                assert_eq!(TEST_LISTS.get(), lists, "{asked:?}");
+                assert!(ctl.playback.borrow().queue.is_empty(), "{asked:?}: it was not for this PC");
+            }
+            TEST_LINE_PEER.set(None);
+        });
     }
 
     /// Asking costs the phone's press nothing: with the server there the song starts at once, and
