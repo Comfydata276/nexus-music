@@ -210,21 +210,24 @@ impl Lookup {
             }
             WORKER.spawn(move || {
                 let stop = || Instant::now() >= until || !work.current();
-                if stop() { return; }
-                let found = crate::nexus::lookup_lyrics(work.who, work.words.clone(), work.cancelled.clone(), until)
-                    .filter(|a| !a.hits.is_empty() && !stop())
+                let answer = if stop() { None } else {
+                    crate::nexus::lookup_lyrics(work.who, work.words.clone(), work.cancelled.clone(), until)
+                };
+                // Busy, or not in time.
+                let Some(answer) = answer.filter(|_| !stop()) else {
+                    return post(move |ctl| ctl.no_lyric_answer(&work));
+                };
+                let found = Some(answer).filter(|a| !a.hits.is_empty())
                     .and_then(|answer| {
                         let (n, index) = crate::search::numbered()?;
                         (n == work.number).then(|| Matches::resolve(&index.library, answer))
                     })
-                    .filter(|m| !m.songs.is_empty() && !stop());
+                    .filter(|m| !m.songs.is_empty());
                 if found.is_none() && !continuing { return; }
-                post(move |ctl| {
-                    if let Some(found) = found && Instant::now() < until && work.current() {
-                        ctl.receive_lyrics(&work, found);
-                    } else if continuing {
-                        ctl.end_lyric_wait(&work);
-                    }
+                post(move |ctl| match found {
+                    Some(found) if Instant::now() < until && work.current() => ctl.receive_lyrics(&work, found),
+                    Some(_) => ctl.no_lyric_answer(&work),
+                    None => ctl.end_lyric_wait(&work),
                 });
             });
         });
@@ -261,6 +264,17 @@ impl Controller {
         if state.preview.borrow().as_ref().is_some_and(|l| Arc::ptr_eq(ticket, &l.ticket) && !l.visible) {
             state.continuing.set(false);
             self.close_empty_preview();
+        }
+    }
+
+    /// The lookup ended with no answer, which says nothing of the words: it isn't kept as if it
+    /// were still on its way, so Enter (or a refresh of the page) asks again.
+    fn no_lyric_answer(&self, ticket: &Arc<Ticket>) {
+        self.end_lyric_wait(ticket);
+        // (With a newer copy of the library, `discard_stale_lyrics` asks again.)
+        if !ticket.current() { return; }
+        for slot in [&self.lyric_search.preview, &self.lyric_search.page] {
+            slot.borrow_mut().take_if(|lookup| Arc::ptr_eq(ticket, &lookup.ticket));
         }
     }
 
