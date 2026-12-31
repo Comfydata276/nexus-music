@@ -5478,6 +5478,7 @@ mod tests {
         let events = crate::controller::test_loop::take();
         let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-pass-over-just-gone")));
         let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.engine.silence_for_test();
         let alive = Arc::new(AtomicBool::new(true));
         let served = alive.clone();
         let (address, _server) = crate::subsonic::fake::stoppable_server(move |target, _, stream| {
@@ -5584,6 +5585,7 @@ mod tests {
         let events = crate::controller::test_loop::take();
         let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-pass-over-guards")));
         let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.engine.silence_for_test();
         let alive = Arc::new(AtomicBool::new(false));
         let pings = Arc::new(AtomicUsize::new(0));
         let (served, counted) = (alive.clone(), pings.clone());
@@ -5720,6 +5722,93 @@ mod tests {
         drain_ping(true);
         assert_eq!(current(), "away", "a song resuming from its saved middle must not be passed over");
         assert_eq!(ctl.playback.borrow().position, 30.0);
+
+        ctl.unreachable.set(false);
+        ctl.reconnect_timer.stop();
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// WIN-PASS-OVER-WHEN-JUST-GONE: after one song fails to connect (without ever sounding),
+    /// pressing Next to another missing song starts a fresh reconnect count so the second song's
+    /// first failure still asks the server and passes over to a later downloaded song.
+    #[test]
+    fn pass_over_when_server_just_gone_resets_reconnect_count_for_next_song() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let events = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-pass-over-reconnects")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.engine.silence_for_test();
+        let alive = Arc::new(AtomicBool::new(true));
+        let pings = Arc::new(AtomicUsize::new(0));
+        let (served, counted) = (alive.clone(), pings.clone());
+        let (address, _server) = crate::subsonic::fake::stoppable_server(move |target, _, stream| {
+            if target.starts_with("/rest/ping") {
+                counted.fetch_add(1, Ordering::SeqCst);
+                if served.load(Ordering::SeqCst) {
+                    crate::subsonic::fake::ok(stream, "");
+                }
+            }
+        });
+        ctl.set_test_client(crate::subsonic::Client::new(&address, "walker", "made-up"));
+        ctl.settings.borrow_mut().cache_limit_mb = 0;
+        ctl.downloads.borrow_mut().add(crate::downloads::Entry {
+            song: named("here2"),
+            file: "here2.flac".into(),
+            bytes: 5,
+            at: 1,
+        });
+
+        let current = || ctl.playback.borrow().current().map(|song| song.id.clone()).unwrap_or_default();
+        let fail = |token: u64| {
+            ctl.on_engine_event(Event::Failed {
+                token,
+                message: "The connection to the server went quiet.".into(),
+                unsupported: false,
+                network: true,
+                silent: false,
+                shape: FaultShape::Connection,
+            });
+        };
+
+        // Song 1 fails once while the server still answers pings, and never starts sounding.
+        ctl.play_songs(["away1", "away2", "here2"].map(named).to_vec(), 0, "", Asked::Song);
+        let tok1 = ctl.playback.borrow().current_token;
+        fail(tok1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pings.load(Ordering::SeqCst) == 0 || Arc::strong_count(&ctl.server_checks.borrow()) > 1 {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "timed out waiting for first song's server check");
+            if let Ok(job) = events.jobs.recv_timeout(left.min(Duration::from_millis(50))) {
+                job();
+            }
+        }
+        assert!(!ctl.is_offline());
+        assert_eq!(current(), "away1");
+
+        // Now the server stops and the person presses Next to song 2 before song 1 ever played.
+        alive.store(false, Ordering::SeqCst);
+        ctl.next_track_here();
+        assert_eq!(current(), "away2");
+        let tok2 = ctl.playback.borrow().current_token;
+        fail(tok2);
+        assert!(
+            Arc::strong_count(&ctl.server_checks.borrow()) > 1,
+            "the second song's first failure must still ask the server"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while current() != "here2" {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "timed out waiting for second song to pass over to here2");
+            let job = events.jobs.recv_timeout(left).expect("no event while waiting for pass-over");
+            job();
+        }
+        assert!(ctl.is_offline());
+        assert!(ctl.playback.borrow().playing);
+        assert!(!ctl.waits_for_server());
 
         ctl.unreachable.set(false);
         ctl.reconnect_timer.stop();

@@ -483,6 +483,16 @@ impl Engine {
         (speak, spoken)
     }
 
+    /// For a test that drives `on_engine_event` by hand: stops the player thread before any track
+    /// loads so a machine without a sound device never posts `NoDevice` or stray `Failed` events
+    /// into the test's loop.
+    #[cfg(test)]
+    pub(crate) fn silence_for_test(&self) {
+        let (gone, heard) = mpsc::channel();
+        self.urgent(Cmd::End(gone));
+        let _ = heard.recv_timeout(Duration::from_secs(5));
+    }
+
     /// The player is done with, as when it is dropped; but waits for its device to be given
     /// back, for no longer than `within`.
     pub fn end(self, within: Duration) {
