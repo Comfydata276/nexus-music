@@ -7691,6 +7691,134 @@ mod tests {
         ctl.release_test_window();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// WIN-FOLLOWING-ARTIST-LINKS (SHOULD): when the phone plays the same recording on another
+    /// album (different song id matching by recording), performer links come from the library
+    /// match and the album link is NOT taken from the other album (both when the wire entry names
+    /// another album and when it leaves album blank, in Full, queue, menu, and summary).
+    #[test]
+    fn followed_phone_same_recording_other_album_keeps_performer_links_without_wrong_album() {
+        use crate::subsonic::Credit;
+        use nexus_core::{link::{message::At, view::View}, nexus::{client::LineId, line::PlaceId}};
+        use slint::Model as _;
+
+        struct ClearLibrary;
+        impl Drop for ClearLibrary {
+            fn drop(&mut self) {
+                crate::search::set_current(None);
+            }
+        }
+
+        let _events = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(config::temp_for(std::path::Path::new("nexus-following-other-album")));
+        let ctl = Controller::test_window(config::Paths::in_dir(&dir));
+        let _clear = ClearLibrary;
+
+        let credit = |id: &str, name: &str| Credit { id: id.into(), name: name.into(), ..Default::default() };
+        let studio = Song {
+            id: "song:recording:rec-1".into(),
+            title: "Pier Duet".into(),
+            artist: "Alder Reed".into(),
+            display_artist: "Alder Reed & Birch Vale".into(),
+            artist_id: "alder".into(),
+            artists: vec![credit("alder", "Alder Reed"), credit("birch", "Birch Vale")],
+            album: "First Light".into(),
+            album_id: "alb-first".into(),
+            duration: 210,
+            size: 100,
+            ..Default::default()
+        };
+        let extra = Song {
+            id: "album-song:99:recording:rec-1".into(),
+            album: "Bonus Disc".into(),
+            album_id: "alb-bonus".into(),
+            ..studio.clone()
+        };
+        crate::search::set_current(Some(crate::search::Index::new(crate::search::Library {
+            songs: vec![extra, studio.clone()],
+            ..Default::default()
+        })));
+
+        let peer = LivePeer {
+            line: LineId { account_generation: 1, line_generation: 1 },
+            device: DeviceId::new(2).unwrap(),
+            place: PlaceId::from_bytes([2; 16]),
+        };
+        let other_album_now = Entry {
+            id: "album-song:42:recording:rec-1".into(),
+            title: "Pier Duet".into(),
+            artist: "Alder Reed & Birch Vale".into(),
+            album: "Greatest Hits".into(),
+            duration: 210,
+            ..Entry::default()
+        };
+        let other_album_blank = Entry {
+            id: "album-song:42:recording:rec-1".into(),
+            title: "Pier Duet".into(),
+            artist: "Alder Reed & Birch Vale".into(),
+            album: String::new(),
+            duration: 210,
+            ..Entry::default()
+        };
+        let view = RemoteView {
+            peer,
+            against: Against { at: At { generation: 1, minute: 0 }, queue_number: 1 },
+            can_set_volume: true, stale: false, confirmed_playing: true, pending: false,
+            player: View {
+                full: Full { now: Some(other_album_now), queue: vec![other_album_blank], ..Full::default() },
+                playing: true, heard_ms: 0,
+            },
+        };
+        let links_of = |track: &ui::Track| {
+            let parts: Vec<(String, String, String, String)> = track
+                .artists
+                .iter()
+                .map(|part| (part.before.to_string(), part.text.to_string(), part.id.to_string(), part.name.to_string()))
+                .collect();
+            (track.artist.to_string(), track.artist_id.to_string(), parts)
+        };
+        let expected_links = links_of(&ctl.track_row(&studio));
+
+        let player = ctl.ui.global::<ui::Player>();
+        ctl.set_link_steering(true);
+        ctl.show_link_rest(Some(view), None, SummaryOverFull::Not, None, RemotePlayerFacts::default(), 0, true, false);
+
+        // 1. Now playing (other album named): right performer links, album link NOT taken from "First Light".
+        let now = player.get_track();
+        assert_eq!(links_of(&now), expected_links);
+        assert_eq!(now.album.as_str(), "Greatest Hits");
+        assert_eq!(now.album_id.as_str(), "", "album link must not be taken from the other album");
+
+        // Right-click menu: "Go to artist" submenu present, "Go to album" absent.
+        ctl.open_queue_menu(-1, 0.0, 0.0);
+        let menu_ids: Vec<String> = ctl.ui.global::<ui::Menu>().get_entries().iter().map(|e| e.id.to_string()).collect();
+        assert!(menu_ids.iter().any(|id| id == "go-artist"), "Go to artist must be offered");
+        assert!(!menu_ids.iter().any(|id| id == "go-album"), "Go to album must not link to the other album");
+
+        // 2. Queue row (same recording, blank album on wire): right performer links, NO album or album_id from other album.
+        let q0 = ctl.queue_model.row_data(0).expect("queue row 0");
+        assert_eq!(links_of(&q0), expected_links);
+        assert_eq!(q0.album.as_str(), "", "blank album must not be filled from another album's copy");
+        assert_eq!(q0.album_id.as_str(), "", "album link must not be taken from another album's copy");
+
+        // 3. Summary window with the other-album id: right performer links, no album link from other album.
+        let summary = SteeringSummary {
+            peer,
+            against: Against { at: At { generation: 2, minute: 0 }, queue_number: 1 },
+            title: "Pier Duet".into(),
+            artist: "Alder Reed & Birch Vale".into(),
+            playing: true,
+            entry: None,
+        };
+        let facts = RemotePlayerFacts { song: Some("album-song:42:recording:rec-1".into()), ..RemotePlayerFacts::default() };
+        ctl.show_link_rest(None, Some(summary), SummaryOverFull::Not, None, facts, 1_000, true, true);
+        let sum = player.get_track();
+        assert_eq!(links_of(&sum), expected_links);
+        assert_eq!(sum.album_id.as_str(), "", "summary must not take album link from another album");
+
+        ctl.release_test_window();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// The music server asked whether it is there, for music offered or taken here
