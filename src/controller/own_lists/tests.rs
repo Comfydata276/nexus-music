@@ -952,30 +952,29 @@ fn c59_closing_a_deleted_playlist_is_not_kept_again_by_a_late_reading() {
 }
 
 /// A4 (MUST 4, the reader's order): hover a playlist with no kept copy, its reading ahead
-/// stalls on its suggestions; open it, remove a song, let the newer reading in; then the
-/// reading ahead finishes. Memory and disk keep the newer list. On 3871d3b the reading ahead
-/// wrote the old list over both.
+/// A reading ahead of a click stalls on `/rest/getPlaylist`; a newer add lands and the page is
+/// opened; then the reading ahead finishes. Memory and disk keep the newer list. On 3871d3b the
+/// reading ahead wrote the old list over both.
 #[test]
 fn c59_closing_a_reading_ahead_of_a_click_never_overwrites_a_newer_copy() {
     let rig = Rig::new(&[], &["alder", "birch"]);
     let ctl = &rig.ctl;
-    rig.hold("/rest/getSimilarSongs", usize::MAX);
+    rig.hold("/rest/getPlaylist", 1);
     ctl.prefetch(Route::Playlist("p".into()));
-    rig.held("/rest/getSimilarSongs");
+    let ahead = rig.held("/rest/getPlaylist");
+    ctl.add_to_playlist("p".into(), vec![song("cedar")]);
+    rig.until("added on the server", |_| rig.lib().playlist == ids(&["alder", "birch", "cedar"]));
     rig.open(Route::Playlist("p".into()));
-    rig.until("the playlist drawn", |_| rig.shown() == ids(&["alder", "birch"]));
-    ctl.open_track_menu(rig.row_of("birch"), 0., 0.);
-    ctl.menu_activated("remove-playlist");
-    rig.until("removed on the server", |_| rig.lib().playlist == ids(&["alder"]));
-    rig.until("the newer list kept", |_| rig.kept(PLAYLIST) == Some(ids(&["alder"])));
-    rig.stop("/rest/getSimilarSongs");
-    rig.release_all("/rest/getSimilarSongs", Release::Answer);
-    rig.settle();
+    rig.release(ahead, Release::Answer);
+    rig.until("the newer list drawn and kept", |_| {
+        rig.shown() == ids(&["alder", "birch", "cedar"])
+            && rig.kept(PLAYLIST) == Some(ids(&["alder", "birch", "cedar"]))
+    });
     rig.settle();
     // What waits is written, and its thread waited for: the disk is looked at once it is quiet.
     ctl.write_lists_now();
-    assert_eq!(rig.kept(PLAYLIST), Some(ids(&["alder"])), "memory: the old list written over the newer");
-    assert_eq!(rig.on_disk(PLAYLIST), Some(ids(&["alder"])), "disk: the old list written over the newer");
+    assert_eq!(rig.kept(PLAYLIST), Some(ids(&["alder", "birch", "cedar"])), "memory: the old list written over the newer");
+    assert_eq!(rig.on_disk(PLAYLIST), Some(ids(&["alder", "birch", "cedar"])), "disk: the old list written over the newer");
 }
 
 /// An entry of a playlist whose song isn't in the library (Aurral: no file, an id of the
@@ -1658,26 +1657,41 @@ fn c59_a2_a_side_bar_reading_from_before_a_rename_here_is_not_taken() {
     assert_eq!(name().as_deref(), Some("Veranda"));
 }
 
-/// A2-5 (MUST 5): Ctrl+R pressed while a look at the playlist is out is owed, and once that
-/// look ends it does everything Ctrl+R does: the suggestions are asked for again too. On
-/// b72f739 the owed reading was only a look (no suggestions).
+/// A2-5 (MUST 5): Ctrl+R pressed while a look at the playlist is out is owed, reloads the
+/// playlist once that look ends, and asks Nexus for Recommended with `opening: false`.
 #[test]
 fn c59_a2_ctrl_r_during_a_reading_reloads_the_suggestions_once_it_ends() {
+    use nexus_core::nexus::recommended::Answer as RecAnswer;
+
     let rig = Rig::new(&[], &["alder"]);
     let ctl = &rig.ctl;
+    let _lib = LibraryGuard::set(vec![song("fern"), song("gorse")]);
+    let calls: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let next_answer: Arc<Mutex<Option<RecAnswer>>> = Arc::new(Mutex::new(Some(RecAnswer::Songs(ids(&["fern"])))));
+    let _rec = {
+        let calls = calls.clone();
+        let next_answer = next_answer.clone();
+        RecommendedTest::install(true, move |playlist, opening| {
+            calls.lock().unwrap().push((playlist, opening));
+            next_answer.lock().unwrap().clone()
+        })
+    };
     rig.open_read(Route::Playlist("p".into()), &["alder"]);
-    let similar = rig.asked("/rest/getSimilarSongs");
-    assert!(similar > 0, "the first opening asked for suggestions");
+    rig.until("the first opening asked Nexus for Recommended", |ctl| shown_offer_ids(ctl) == ids(&["fern"]));
+    assert_eq!(*calls.lock().unwrap(), vec![("p".to_string(), true)]);
     rig.hold("/rest/getPlaylist", 1);
     rig.later(31_000);
     ctl.own_list_tick();
     let look = rig.held("/rest/getPlaylist");
     rig.lib().playlist.push("cedar".into());
+    *next_answer.lock().unwrap() = Some(RecAnswer::Songs(ids(&["gorse"])));
     ctl.refresh();
     rig.release(look, Release::Answer);
-    rig.until("Ctrl+R made whole once the look ended", |_| {
-        rig.asked("/rest/getSimilarSongs") > similar && rig.shown() == ids(&["alder", "cedar"])
+    rig.until("Ctrl+R reloaded list and Recommended once the look ended", |ctl| {
+        rig.shown() == ids(&["alder", "cedar"]) && shown_offer_ids(ctl) == ids(&["gorse"])
     });
+    assert_eq!(*calls.lock().unwrap(), vec![("p".to_string(), true), ("p".to_string(), false)]);
+    assert_eq!(rig.asked("/rest/getSimilarSongs"), 0);
 }
 
 /// A2-6 (MUST 7): signing out and back in as the same person shares one order for the copies on
@@ -6362,25 +6376,41 @@ fn offline_playlists_add_in_flight_edit_is_not_overwritten_by_collection_sync() 
 }
 
 /// WIN-FIX-9 (W01): a playlist first kept while empty, with songs added later, must load its
-/// Recommended section on the next ordinary open without Ctrl+R, and must not re-ask the server
-/// for offers on subsequent opens once present.
+/// Recommended section on the next ordinary open without Ctrl+R, asking Nexus once per opening.
 #[test]
 fn fix9_playlist_kept_while_empty_shows_recommended_once_songs_are_added() {
+    use nexus_core::nexus::recommended::{Answer as RecAnswer, Why as RecWhy};
+
     let rig = Rig::new(&[], &[]);
-    rig.lib().similar = ids(&["fern", "gorse"]);
     let ctl = &rig.ctl;
+    let _lib = LibraryGuard::set(vec![song("fern"), song("gorse")]);
+    let calls: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let _rec = {
+        let calls = calls.clone();
+        let lib = rig.library.clone();
+        RecommendedTest::install(true, move |playlist, opening| {
+            calls.lock().unwrap().push((playlist, opening));
+            if lib.lock().unwrap().playlist.is_empty() {
+                Some(RecAnswer::None(RecWhy::Nothing))
+            } else {
+                Some(RecAnswer::Songs(ids(&["fern", "gorse"])))
+            }
+        })
+    };
 
     // 1. Open while empty -> kept with 0 songs and 0 offers.
     rig.open(Route::Playlist("p".into()));
     rig.until("empty playlist kept", |_| rig.kept(PLAYLIST) == Some(Vec::new()));
+    rig.until("empty open asked Nexus once", |_| calls.lock().unwrap().len() == 1);
     assert_eq!(ctl.ui.global::<ui::View>().get_offers().row_count(), 0);
     assert_eq!(rig.asked("/rest/getSimilarSongs"), 0);
 
-    // 2. Navigate away and add songs to the playlist.
+    // 2. Navigate away and add songs to the playlist (off-screen add makes no Nexus call).
     rig.open(Route::Settings);
     ctl.add_to_playlist("p".into(), vec![song("alder"), song("birch")]);
     rig.until("songs added on server", |_| rig.lib().playlist == ids(&["alder", "birch"]));
     rig.settle();
+    assert_eq!(calls.lock().unwrap().len(), 1, "adding while away must not ask Nexus");
 
     // 3. Ordinary open (no Ctrl+R): Recommended must appear.
     rig.open(Route::Playlist("p".into()));
@@ -6388,71 +6418,84 @@ fn fix9_playlist_kept_while_empty_shows_recommended_once_songs_are_added() {
         ctl.ui.global::<ui::View>().get_offers().row_count() == 2
     });
     assert_eq!(ctl.ui.global::<ui::View>().get_offers_heading().as_str(), "Recommended");
+    assert_eq!(*calls.lock().unwrap(), vec![("p".to_string(), true), ("p".to_string(), true)]);
 
-    // 4. Subsequent ordinary open after FRESH_MS asks getPlaylist once, not getSimilarSongs again.
-    let similar_after = rig.asked("/rest/getSimilarSongs");
+    // 4. Subsequent ordinary open after FRESH_MS asks getPlaylist and Nexus once with `opening: true`, never getSimilarSongs.
     let gets_after = rig.asked("/rest/getPlaylist");
     rig.open(Route::Settings);
     rig.later(6_000);
     rig.open(Route::Playlist("p".into()));
     rig.until("second open refreshed list", |_| rig.asked("/rest/getPlaylist") == gets_after + 1);
+    rig.until("second open asked Nexus once", |_| calls.lock().unwrap().len() == 3);
     rig.settle();
-    assert_eq!(rig.asked("/rest/getSimilarSongs"), similar_after, "offers already present must not be re-asked on every open");
+    assert_eq!(rig.asked("/rest/getSimilarSongs"), 0);
     assert_eq!(ctl.ui.global::<ui::View>().get_offers().row_count(), 2);
 }
 
-/// WIN-FIX-9: if the first offers request fails on a server error, the playlist still shows its
-/// songs cleanly and the next ordinary open tries again without Ctrl+R; once offers arrive,
-/// later opens do not re-ask for offers.
+/// WIN-FIX-9: if the first Nexus Recommended request fails/refuses, the playlist still shows its
+/// songs cleanly without retrying while open, and the next ordinary open tries again without Ctrl+R.
 #[test]
 fn fix9_failed_first_offers_try_retries_on_later_ordinary_open() {
-    let rig = Rig::new(&[], &["alder", "birch"]);
-    {
-        let mut lib = rig.lib();
-        lib.similar = ids(&["fern", "gorse"]);
-        lib.refuse.insert("/rest/getSimilarSongs".into(), 0);
-    }
-    let ctl = &rig.ctl;
+    use nexus_core::nexus::recommended::Answer as RecAnswer;
 
-    // 1. First open: songs load, offers request fails -> 0 offers, songs stay shown cleanly.
+    let rig = Rig::new(&[], &["alder", "birch"]);
+    let ctl = &rig.ctl;
+    let _lib = LibraryGuard::set(vec![song("fern"), song("gorse")]);
+    let calls: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let next_answer: Arc<Mutex<Option<RecAnswer>>> = Arc::new(Mutex::new(None));
+    let _rec = {
+        let calls = calls.clone();
+        let next_answer = next_answer.clone();
+        RecommendedTest::install(true, move |playlist, opening| {
+            calls.lock().unwrap().push((playlist, opening));
+            next_answer.lock().unwrap().clone()
+        })
+    };
+
+    // 1. First open: songs load, Nexus refuses -> 0 offers, songs stay shown cleanly, no retry while open.
     rig.open_read(Route::Playlist("p".into()), &["alder", "birch"]);
-    assert!(rig.asked("/rest/getSimilarSongs") > 0, "first open tried offers");
+    rig.until("first open tried Nexus once", |_| calls.lock().unwrap().len() == 1);
+    rig.settle();
+    assert_eq!(*calls.lock().unwrap(), vec![("p".to_string(), true)]);
     assert_eq!(ctl.ui.global::<ui::View>().get_offers().row_count(), 0);
 
-    // 2. Server recovers; next ordinary open (no Ctrl+R) retries offers and shows Recommended.
-    rig.lib().refuse.remove("/rest/getSimilarSongs");
+    // 2. Server recovers; next ordinary open (no Ctrl+R) tries again and shows Recommended.
+    *next_answer.lock().unwrap() = Some(RecAnswer::Songs(ids(&["fern", "gorse"])));
     rig.open(Route::Settings);
     rig.open(Route::Playlist("p".into()));
     rig.until("Recommended appears on ordinary reopen after earlier failure", |ctl| {
         ctl.ui.global::<ui::View>().get_offers().row_count() == 2
     });
     assert_eq!(ctl.ui.global::<ui::View>().get_offers_heading().as_str(), "Recommended");
-
-    // 3. Guard: later open does not ask getSimilarSongs again.
-    let similar_after = rig.asked("/rest/getSimilarSongs");
-    let gets_after = rig.asked("/rest/getPlaylist");
-    rig.open(Route::Settings);
-    rig.later(6_000);
-    rig.open(Route::Playlist("p".into()));
-    rig.until("later open refreshed list", |_| rig.asked("/rest/getPlaylist") == gets_after + 1);
-    rig.settle();
-    assert_eq!(rig.asked("/rest/getSimilarSongs"), similar_after, "offers must not be re-asked once present");
+    assert_eq!(*calls.lock().unwrap(), vec![("p".to_string(), true), ("p".to_string(), true)]);
+    assert_eq!(rig.asked("/rest/getSimilarSongs"), 0);
 }
 
 /// WIN-FIX-9 (O10 FIX-10 trap): a playlist whose kept page was saved by the download path
-/// (has songs, no offers) must load Recommended on its first ordinary open online without Ctrl+R,
-/// ask for offers only once (not at every open), and ask nothing in Offline mode.
+/// (has songs, no offers) must not ask Nexus while downloading, loads Recommended on its first
+/// ordinary open online without Ctrl+R, and asks nothing in Offline mode.
 #[test]
 fn fix9_downloaded_kept_playlist_without_offers_loads_recommended_once_on_first_open() {
+    use nexus_core::nexus::recommended::Answer as RecAnswer;
+
     let rig = Rig::new(&[], &["alder", "birch"]);
-    rig.lib().similar = ids(&["fern", "gorse"]);
     rig.hold("/rest/stream", usize::MAX);
     let ctl = &rig.ctl;
+    let _lib = LibraryGuard::set(vec![song("fern"), song("gorse")]);
+    let calls: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let _rec = {
+        let calls = calls.clone();
+        RecommendedTest::install(true, move |playlist, opening| {
+            calls.lock().unwrap().push((playlist, opening));
+            Some(RecAnswer::Songs(ids(&["fern", "gorse"])))
+        })
+    };
 
     // 1. Keep playlist page via download path without ever opening it.
     ctl.keep_downloaded("p", true);
     ctl.sync_collections();
     rig.until("download path kept playlist page", |_| rig.kept(PLAYLIST) == Some(ids(&["alder", "birch"])));
+    assert!(calls.lock().unwrap().is_empty(), "download path does not ask Nexus for Recommended");
     assert_eq!(rig.asked("/rest/getSimilarSongs"), 0, "download path does not fetch offers");
 
     // 2. First ordinary open online (no Ctrl+R): Recommended appears.
@@ -6461,28 +6504,20 @@ fn fix9_downloaded_kept_playlist_without_offers_loads_recommended_once_on_first_
         ctl.ui.global::<ui::View>().get_offers().row_count() == 2
     });
     assert_eq!(ctl.ui.global::<ui::View>().get_offers_heading().as_str(), "Recommended");
+    assert_eq!(*calls.lock().unwrap(), vec![("p".to_string(), true)]);
 
-    // 3. Guard: second open does not re-ask for offers.
-    let similar_after = rig.asked("/rest/getSimilarSongs");
-    let gets_after = rig.asked("/rest/getPlaylist");
-    rig.open(Route::Settings);
-    rig.later(6_000);
-    rig.open(Route::Playlist("p".into()));
-    rig.until("second open refreshed list", |_| rig.asked("/rest/getPlaylist") == gets_after + 1);
-    rig.settle();
-    assert_eq!(rig.asked("/rest/getSimilarSongs"), similar_after, "offers asked once, not at every open");
-
-    // 4. Guard: Offline mode opens the kept page at once and asks nothing.
+    // 3. Guard: Offline mode opens the kept page at once and asks nothing.
     rig.open(Route::Settings);
     ctl.set_offline_mode(true);
     let gets_offline = rig.asked("/rest/getPlaylist");
-    let sims_offline = rig.asked("/rest/getSimilarSongs");
+    let rec_offline = calls.lock().unwrap().len();
     rig.open(Route::Playlist("p".into()));
     rig.settle();
     assert_eq!(rig.shown(), ids(&["alder", "birch"]));
     assert_eq!(ctl.ui.global::<ui::View>().get_offers().row_count(), 2);
     assert_eq!(rig.asked("/rest/getPlaylist"), gets_offline, "offline open asks no getPlaylist");
-    assert_eq!(rig.asked("/rest/getSimilarSongs"), sims_offline, "offline open asks no getSimilarSongs");
+    assert_eq!(calls.lock().unwrap().len(), rec_offline, "offline open asks no Nexus Recommended");
+    assert_eq!(rig.asked("/rest/getSimilarSongs"), 0);
 
     rig.release_all("/rest/stream", Release::Close);
     rig.stop("/rest/stream");
@@ -6493,9 +6528,12 @@ fn fix9_downloaded_kept_playlist_without_offers_loads_recommended_once_on_first_
 /// Recommended rows stay available, and adding a suggestion offline does not tick the row.
 #[test]
 fn fix11_offline_and_unreachable_dim_unkept_recommended_and_refuse_add() {
+    use nexus_core::nexus::recommended::Answer as RecAnswer;
+
     let rig = Rig::new(&[], &["alder"]);
-    rig.lib().similar = ids(&["fern", "gorse"]);
     let ctl = &rig.ctl;
+    let _lib = LibraryGuard::set(vec![song("fern"), song("gorse")]);
+    let _rec = RecommendedTest::install(true, |_, _| Some(RecAnswer::Songs(ids(&["fern", "gorse"]))));
 
     // Download "fern" onto this PC; leave "gorse" server-only.
     ctl.download_songs(vec![song("fern")]);
@@ -6662,9 +6700,12 @@ fn win_server_502_open_playlist_look_502_and_ping_502_marks_unreachable() {
 /// read from disk, and must brighten immediately once `load_library` installs the disk copy.
 #[test]
 fn win_offline_start_grey_cached_recommended_brightens_when_disk_library_loads() {
+    use nexus_core::nexus::recommended::Answer as RecAnswer;
+
     let rig = Rig::new(&[], &["alder"]);
-    rig.lib().similar = ids(&["fern", "gorse"]);
     let ctl = &rig.ctl;
+    let _lib = LibraryGuard::set(vec![song("fern"), song("gorse")]);
+    let _rec = RecommendedTest::install(true, |_, _| Some(RecAnswer::Songs(ids(&["fern", "gorse"]))));
 
     // 1. Open playlist online so its kept page holds Recommended rows ("fern" and "gorse").
     rig.open(Route::Playlist("p".into()));
@@ -6710,7 +6751,7 @@ fn win_offline_start_grey_cached_recommended_brightens_when_disk_library_loads()
     let library = crate::search::Library {
         stamp: nexus_core::library::Stamp::default(),
         fetched: 1,
-        songs: vec![fern],
+        songs: vec![fern, song("gorse")],
         albums: Vec::new(),
         artists: Vec::new(),
     };

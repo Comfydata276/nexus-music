@@ -2580,7 +2580,6 @@ impl Controller {
         app.set_starts_fresh(false);
         *self.nav.borrow_mut() = Nav::default();
         self.cache.borrow_mut().clear();
-        self.own_lists.offers_tried.borrow_mut().clear();
         self.restore_queue();
         self.reload_playlists();
         self.navigate(Route::Home);
@@ -3122,6 +3121,7 @@ impl Controller {
                         crate::listening::candidates_changed(ctl);
                         ctl.look_for_search_finds(false);
                         ctl.fill_from_library();
+                        ctl.refresh_recommended_from_library();
                         ctl.refresh_link_tracks();
                         ctl.redraw_unavailable();
                     });
@@ -3156,6 +3156,7 @@ impl Controller {
                     crate::search::set_current_index(Some(index));
                     crate::listening::candidates_changed(ctl);
                     ctl.fill_from_library();
+                    ctl.refresh_recommended_from_library();
                     ctl.refresh_link_tracks();
                 });
                 renewed = true;
@@ -3638,7 +3639,6 @@ impl Controller {
         crate::search::set_current(None);
         self.replace_client(None);
         self.cache.borrow_mut().clear();
-        self.own_lists.offers_tried.borrow_mut().clear();
         self.playlists.borrow_mut().clear();
         self.covers.forget_playlists();
         self.stars.borrow_mut().clear();
@@ -6544,7 +6544,6 @@ impl Controller {
         self.fetch_ahead.want(Vec::new());
         self.song_cache.clear();
         self.cache.borrow_mut().clear();
-        self.own_lists.offers_tried.borrow_mut().clear();
         self.clear_kept_list_marks();
         let _ = std::fs::remove_dir_all(&self.paths.pages);
         let _ = std::fs::create_dir_all(&self.paths.pages);

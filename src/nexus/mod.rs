@@ -35,7 +35,7 @@ mod live;
 #[cfg(not(test))]
 pub(crate) use live::guest::{GuestLine, said_goodbye as guests_said_goodbye};
 mod signin;
-pub(crate) use signin::{asks_more, december_wanted, lyrics_enabled, lookup_lyrics, revoke_stats, sound_address, sounds_offered, with_stats_access};
+pub(crate) use signin::{asks_more, december_wanted, lyrics_enabled, lookup_lyrics, recommended_offered, revoke_stats, sound_address, sounds_offered, with_stats_access};
 #[cfg(test)]
 pub(crate) use signin::post_stats;
 pub(crate) use signin::{MUSIC_NOTICE_OWED, check_music_now, hold_connect_rows};

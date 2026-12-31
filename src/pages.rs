@@ -423,7 +423,6 @@ pub fn enrich(client: &Client, route: &Route, page: &PageData, publish: &mut dyn
         Route::Search(query) if !query.is_empty() => search_extras(query, page, wanted),
         Route::Album(id) => album_extras(client, id, page),
         Route::Artist(id) => artist_extras(client, id, page, publish),
-        Route::Playlist(_) => playlist_extras(client, page),
         _ => None,
     }
 }
@@ -444,11 +443,6 @@ fn shelf(title: &str, route: &str, albums: &[Album]) -> Option<ShelfData> {
         wrap: false,
         cards: albums.iter().map(CardData::album).collect(),
     })
-}
-
-/// Text as it's compared: folded, with runs of spaces closed up.
-fn plain(text: &str) -> String {
-    crate::search::fold(text).split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Which page is on screen and the newest fetch of each search's words, readable from every
@@ -1066,110 +1060,29 @@ pub(crate) fn playlist_page(mut playlist: Playlist) -> PageData {
     }
 }
 
-/// How many songs are suggested for a playlist.
-const SUGGESTED: usize = 10;
+/// Heading and note for Recommended songs under a playlist (9.7, 9.8).
+pub(crate) const RECOMMENDED_HEADING: &str = "Recommended";
+pub(crate) const RECOMMENDED_NOTE: &str = "Based on what's in this playlist.";
 
-/// Songs from the library that would suit a playlist: ones the server reckons similar to a
-/// few of the songs in it, picked afresh each time, so asking again gives different ones.
-/// If the server has nothing to go on, songs of the kind the playlist is mostly made of.
-/// Returns `Err(())` when a server call failed and left no picks, so a later open can retry.
-pub(crate) fn playlist_extras_checked(client: &Client, page: &PageData) -> Result<Option<PageData>, ()> {
-    // (Nothing can be added to a playlist Aurral makes.)
-    if page.playlist.as_ref().filter(|playlist| !nexus_core::playlists::read_only(&playlist.id)).is_none()
-        || page.songs.is_empty()
-    {
-        return Ok(None);
+/// Builds one playlist Recommended offer row from a song in this PC's copy of the library.
+pub(crate) fn recommended_offer(song: &Song) -> OfferData {
+    OfferData {
+        album: song.album_id.clone(),
+        album_title: song.album.clone(),
+        title: song.title.clone(),
+        artist: song.artist_label().to_string(),
+        artists: song.artists.clone(),
+        artist_id: song.artist_link().to_string(),
+        artist_name: song.artist.clone(),
+        year: String::new(),
+        about: song.album.clone(),
+        cover: song.cover_art.clone(),
+        seconds: song.duration,
+        requested: false,
+        kind: String::new(),
+        song: song.id.clone(),
+        ..Default::default()
     }
-    let listed: std::collections::HashSet<_> = page.songs.iter().map(|song| crate::ids::recording(&song.id)).collect();
-    // The same song from another album is no suggestion either, nor another recording of it.
-    let named: std::collections::HashSet<(String, String)> = page.songs.iter().map(|song| (plain(&song.title), plain(&song.artist))).collect();
-    let mut seeds: Vec<&Song> = page.songs.iter().filter(|song| !crate::ids::not_in_library(song)).collect();
-    fastrand::shuffle(&mut seeds);
-    seeds.truncate(3);
-    let results: Vec<ApiResult<Vec<Song>>> = std::thread::scope(|scope| {
-        let asked: Vec<_> = seeds.iter().map(|seed| scope.spawn(|| client.similar_songs(&seed.id, 30))).collect();
-        asked.into_iter().map(|asked| asked.join().unwrap_or_else(|_| Ok(Vec::new()))).collect()
-    });
-    let mut any_err = false;
-    let similar: Vec<Vec<Song>> = results
-        .into_iter()
-        .map(|res| match res {
-            Ok(songs) => songs,
-            Err(_) => {
-                any_err = true;
-                Vec::new()
-            }
-        })
-        .collect();
-    let mut picks: Vec<Song> = Vec::new();
-    let take = |song: &Song, picks: &mut Vec<Song>| {
-        let known = listed.contains(&crate::ids::recording(&song.id)) || named.contains(&(plain(&song.title), plain(&song.artist))) || picks.iter().any(|pick| crate::ids::same(&pick.id, &song.id));
-        // No more than two by one artist, so one seed's artist doesn't fill the list.
-        let by = picks.iter().filter(|pick| pick.artist_link() == song.artist_link()).count();
-        if !known && by < 2 && picks.len() < SUGGESTED {
-            picks.push(song.clone());
-        }
-    };
-    // A song from each seed's list in turn, the most alike first.
-    for place in 0..30 {
-        for list in &similar {
-            if let Some(song) = list.get(place) {
-                take(song, &mut picks);
-            }
-        }
-    }
-    let mut note = "Based on what's in this playlist.";
-    if picks.len() < SUGGESTED {
-        // The kind of music most of it is.
-        let mut kinds: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-        for song in page.songs.iter().filter(|song| !song.genre.is_empty()) {
-            *kinds.entry(song.genre.as_str()).or_default() += 1;
-        }
-        if let Some((genre, _)) = kinds.into_iter().max_by_key(|(genre, count)| (*count, std::cmp::Reverse(*genre))) {
-            if picks.is_empty() {
-                note = "More of the kind of music this playlist is mostly made of.";
-            }
-            match client.random_songs(40, Some(genre)) {
-                Ok(songs) => {
-                    for song in songs {
-                        take(&song, &mut picks);
-                    }
-                }
-                Err(_) => any_err = true,
-            }
-        }
-    }
-    if picks.is_empty() {
-        return if any_err { Err(()) } else { Ok(None) };
-    }
-    let mut page = page.clone();
-    page.offers_heading = "Recommended".into();
-    page.offers_note = note.into();
-    page.offers = picks
-        .iter()
-        .map(|song| OfferData {
-            album: song.album_id.clone(),
-            album_title: song.album.clone(),
-            title: song.title.clone(),
-            artist: song.artist_label().to_string(),
-            artists: song.artists.clone(),
-            artist_id: song.artist_link().to_string(),
-            artist_name: song.artist.clone(),
-            year: String::new(),
-            about: song.album.clone(),
-            cover: song.cover_art.clone(),
-            seconds: song.duration,
-            requested: false,
-            kind: String::new(),
-            song: song.id.clone(),
-            ..Default::default()
-        })
-        .collect();
-    Ok(Some(page))
-}
-
-fn playlist_extras(client: &Client, page: &PageData) -> Option<PageData> {
-    playlist_extras_checked(client, page).ok().flatten()
 }
 
 /// Every song in the library, the newest arrivals first. Made from the copy of the library
@@ -2092,45 +2005,18 @@ mod tests {
     /// of the compilation it is on.
     #[test]
     fn a_recommended_song_s_artist_is_its_performer() {
-        let server = crate::subsonic::fake::server(|path, _, stream| {
-            crate::subsonic::fake::ok(stream, if path.starts_with("/rest/getSimilarSongs?") {
-                r#""similarSongs":{"song":[{"id":"s2","title":"Shade","artist":"Acacia","artistId":"various","albumId":"sampler",
-                    "artists":[{"id":"acacia","name":"Acacia"}],"albumArtists":[{"id":"various","name":"Various Artists"}]}]}"#
-            } else { "" });
-        });
-        let page = PageData {
-            playlist: Some(crate::subsonic::Playlist { id: "p1".into(), ..Default::default() }),
-            songs: vec![Song { id: "s1".into(), title: "Leaves".into(), artist: "Birch".into(), size: 1, ..Default::default() }],
+        let song = Song {
+            id: "s2".into(),
+            title: "Shade".into(),
+            artist: "Acacia".into(),
+            artist_id: "various".into(),
+            album_id: "sampler".into(),
+            artists: vec![Credit { id: "acacia".into(), name: "Acacia".into() }],
+            album_artists: vec![Credit { id: "various".into(), name: "Various Artists".into() }],
             ..Default::default()
         };
-        let page = playlist_extras(&Client::new(&server, "tester", "secret"), &page).expect("a recommendation");
-        assert_eq!(page.offers.iter().map(|offer| (offer.artist.as_str(), offer.artist_id.as_str())).collect::<Vec<_>>(), [("Acacia", "acacia")]);
-    }
-
-    /// Recommendations under a playlist cap songs per credited performer, not per album owner,
-    /// so three compilation songs by three performers are all taken while a third by one performer
-    /// is still left out.
-    #[test]
-    fn playlist_recommendations_count_compilation_songs_by_performer_not_album_owner() {
-        let server = crate::subsonic::fake::server(|path, _, stream| {
-            crate::subsonic::fake::ok(stream, if path.starts_with("/rest/getSimilarSongs?") {
-                r#""similarSongs":{"song":[
-                    {"id":"s2","title":"Shade","artist":"Acacia","artistId":"various","albumId":"sampler","artists":[{"id":"acacia","name":"Acacia"}]},
-                    {"id":"s3","title":"Moss","artist":"Birch","artistId":"various","albumId":"sampler","artists":[{"id":"birch","name":"Birch"}]},
-                    {"id":"s4","title":"Bark","artist":"Cedar","artistId":"various","albumId":"sampler","artists":[{"id":"cedar","name":"Cedar"}]},
-                    {"id":"s5","title":"Root","artist":"Acacia","artistId":"various","albumId":"sampler","artists":[{"id":"acacia","name":"Acacia"}]},
-                    {"id":"s6","title":"Leaf","artist":"Acacia","artistId":"various","albumId":"sampler","artists":[{"id":"acacia","name":"Acacia"}]}
-                ]}"#
-            } else { "" });
-        });
-        let page = PageData {
-            playlist: Some(crate::subsonic::Playlist { id: "p1".into(), ..Default::default() }),
-            songs: vec![Song { id: "s1".into(), title: "Seed".into(), artist: "Alder".into(), size: 1, ..Default::default() }],
-            ..Default::default()
-        };
-        let page = playlist_extras(&Client::new(&server, "tester", "secret"), &page).expect("recommendations");
-        let artists: Vec<&str> = page.offers.iter().map(|offer| offer.artist_id.as_str()).collect();
-        assert_eq!(artists, ["acacia", "birch", "cedar", "acacia"]);
+        let offer = recommended_offer(&song);
+        assert_eq!((offer.artist.as_str(), offer.artist_id.as_str()), ("Acacia", "acacia"));
     }
 
     #[test]

@@ -1968,6 +1968,9 @@ impl Controller {
                         ctl.playlist_edited_here(&hinted, crate::controller::own_lists::ListEdit::Unappend(there));
                     }
                     ctl.list_changed(&key);
+                    if !nothing {
+                        ctl.recommended_after_add(&hinted);
+                    }
                     let said = if nothing { crate::playlists::ALREADY.into() } else { format!("Added to “{name}”") };
                     ctl.toast(and_left_out(said, left_out));
                     // The playlist as kept (with the songs in) stays, and is asked for again:
