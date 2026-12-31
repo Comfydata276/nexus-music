@@ -59,6 +59,8 @@ struct Library {
     /// Optional `changed` stamps on "p" and "q" (WIN-FIX-10).
     changed: String,
     second_changed: String,
+    /// Optional third playlist ("r"), listed after the other two.
+    third_playlist: Option<(String, Vec<String>)>,
     /// The songs of the album "a".
     album: Vec<String>,
     /// Popular songs returned by `/rest/getTopSongs`.
@@ -76,7 +78,8 @@ struct Library {
     held: Vec<Held>,
     /// Every request to these paths is refused with this code, until taken out.
     refuse: HashMap<String, i64>,
-    /// The playlist whose every reading ends without an answer, as one too big to be made in time.
+    /// The playlist whose every reading ends without an answer, as one too big to be made in time
+    /// (or more than one, as "p,q").
     lost: Option<String>,
 }
 
@@ -122,6 +125,10 @@ impl Library {
                     songs.iter().map(|id| entries(&[id.clone()], self.likes(id))).collect::<Vec<_>>().join(",")
                 ))
             }
+            "/rest/getPlaylist" if id == "r" && self.third_playlist.is_some() => {
+                let (name, songs) = self.third_playlist.as_ref().unwrap();
+                Reply::Ok(format!(r#""playlist":{{"id":"r","name":"{name}","songCount":{},"entry":[{}]}}"#, songs.len(), entries(songs, false)))
+            }
             "/rest/getPlaylist" if self.deleted => Reply::Fail(70),
             "/rest/getPlaylist" => Reply::Ok(format!(
                 r#""playlist":{{"id":"p","name":"{}","songCount":{}{},"entry":[{}]}}"#,
@@ -136,6 +143,9 @@ impl Library {
                 )];
                 if let Some((name, songs)) = &self.second_playlist {
                     rows.push(format!(r#"{{"id":"q","name":"{name}","songCount":{}{}}}"#, songs.len(), stamp(&self.second_changed)));
+                }
+                if let Some((name, songs)) = &self.third_playlist {
+                    rows.push(format!(r#"{{"id":"r","name":"{name}","songCount":{}}}"#, songs.len()));
                 }
                 Reply::Ok(format!(r#""playlists":{{"playlist":[{}]}}"#, rows.join(",")))
             }
@@ -260,7 +270,7 @@ impl Rig {
             let (path, query) = target.split_once('?').unwrap_or((target, ""));
             let mut library = served.lock().unwrap();
             *library.asked.entry(path.to_string()).or_default() += 1;
-            if path == "/rest/getPlaylist" && library.lost.as_deref().is_some_and(|lost| params(query, "id").contains(&lost)) {
+            if path == "/rest/getPlaylist" && library.lost.as_deref().is_some_and(|lost| lost.split(',').any(|lost| params(query, "id").contains(&lost))) {
                 return;
             }
             // A reading answers as the server stood when it came in.
@@ -6091,6 +6101,38 @@ fn a_playlist_that_never_answers_does_not_keep_those_after_it_from_being_kept() 
     rig.until("the first kept once it answers", |_| rig.on_disk("playlist:p") == Some(ids(&["alder"])));
     rig.settle();
     assert_eq!(rig.asked("/rest/getPlaylist"), 5, "nothing kept is read again");
+}
+
+/// WIN-KEPT-LIST-GAP: two playlists never answer in time, "Porch" (never kept here) and "Harbour"
+/// (kept here before it changed). "Tide" is kept all the same, whatever order the server has them
+/// in: here Porch, Harbour, Tide, where the side bar has Harbour, Porch, Tide.
+#[test]
+fn two_playlists_that_never_answer_do_not_keep_a_third_from_being_kept() {
+    let rig = Rig::new(&[], &["alder"]);
+    {
+        let mut lib = rig.lib();
+        lib.second_playlist = Some(("Harbour".into(), ids(&["birch"])));
+        lib.second_changed = "s1".into();
+        lib.third_playlist = Some(("Tide".into(), ids(&["cedar"])));
+    }
+    rig.open_read(Route::Playlist("q".into()), &["birch"]);
+    rig.open(Route::Settings);
+    {
+        let mut lib = rig.lib();
+        lib.second_changed = "s2".into();
+        lib.lost = Some("p,q".into());
+    }
+    // (Each look ends with a reading that is lost: there is always one of the two to try.)
+    for _ in 0..4 {
+        let asked = rig.asked("/rest/getPlaylist");
+        rig.later(31_000);
+        rig.ctl.reload_playlists();
+        rig.until("the look's readings over", |ctl| rig.asked("/rest/getPlaylist") > asked && !ctl.own_lists.keep_busy.get());
+        rig.settle();
+    }
+    rig.until("the one that answers kept", |_| rig.on_disk("playlist:r") == Some(ids(&["cedar"])));
+    assert_eq!(rig.on_disk("playlist:p"), None);
+    assert_eq!(rig.on_disk("playlist:q"), Some(ids(&["birch"])), "the older copy stays");
 }
 
 /// WIN-FIX-10: an in-flight quiet playlist answer that lands after a change of account is not
