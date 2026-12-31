@@ -1637,6 +1637,14 @@ pub(crate) mod fake {
         }
     }
 
+    /// Listens on a port of its own, and gives `each` every connection, until the thread that
+    /// called this (the test's) ends.
+    pub fn listen_for_the_test(each: impl FnMut(TcpStream) + Send + 'static) -> SocketAddr {
+        let (address, guard) = listen(each);
+        KEPT.with(|kept| kept.borrow_mut().push(guard));
+        address
+    }
+
     /// Listens on a port of its own, and gives `each` every connection, until the guard is dropped.
     fn listen(mut each: impl FnMut(TcpStream) + Send + 'static) -> (SocketAddr, StopServer) {
         static WAKER: Once = Once::new();

@@ -715,38 +715,37 @@ pub fn clean_stale(dir: &std::path::Path) {
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
-    use std::net::{TcpListener, TcpStream};
+    use std::net::TcpStream;
 
     type Range = Option<(usize, Option<usize>)>;
 
     /// A web server for one test. `handle` is given each connection in turn: which one it is
-    /// (0 for the first), the byte range asked for, and the connection to answer on.
+    /// (0 for the first), the byte range asked for, and the connection to answer on. It ends with
+    /// the test.
     fn server(handle: impl Fn(usize, Range, &mut TcpStream) + Send + Sync + 'static) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = format!("http://{}/song", listener.local_addr().unwrap());
         let handle = Arc::new(handle);
-        std::thread::spawn(move || {
-            for (index, stream) in listener.incoming().flatten().enumerate() {
-                let handle = handle.clone();
-                std::thread::spawn(move || {
-                    let mut stream = stream;
-                    let mut lines = BufReader::new(stream.try_clone().unwrap());
-                    let mut range = None;
-                    loop {
-                        let mut line = String::new();
-                        if lines.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
-                            break;
-                        }
-                        if let Some(value) = line.to_lowercase().strip_prefix("range: bytes=") {
-                            let (from, to) = value.trim().split_once('-').unwrap();
-                            range = Some((from.parse().unwrap(), to.parse().ok()));
-                        }
+        let mut next = 0;
+        let address = crate::subsonic::fake::listen_for_the_test(move |stream| {
+            let (index, handle) = (next, handle.clone());
+            next += 1;
+            std::thread::spawn(move || {
+                let mut stream = stream;
+                let mut lines = BufReader::new(stream.try_clone().unwrap());
+                let mut range = None;
+                loop {
+                    let mut line = String::new();
+                    if lines.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
                     }
-                    handle(index, range, &mut stream);
-                });
-            }
+                    if let Some(value) = line.to_lowercase().strip_prefix("range: bytes=") {
+                        let (from, to) = value.trim().split_once('-').unwrap();
+                        range = Some((from.parse().unwrap(), to.parse().ok()));
+                    }
+                }
+                handle(index, range, &mut stream);
+            });
         });
-        address
+        format!("http://{address}/song")
     }
 
     fn head(stream: &mut TcpStream, status: &str, length: Option<usize>) {
