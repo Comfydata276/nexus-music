@@ -191,6 +191,9 @@ fn run(settings: Settings) -> ExitCode {
     if settings.public_origin.is_none() {
         println!("NEXUS_PUBLIC_ORIGIN is not given: the admin's page can neither sign in nor set up until it is.");
     }
+    if let (Some(_), Some(apps)) = (&settings.admin_origin, &settings.public_origin) {
+        println!("NEXUS_ADMIN_ORIGIN is given: the admin's page works at that address and no longer at {apps}, which stays the apps' address.");
+    }
     let workers = match PasswordWorkers::new(setup::dummy_salt_key(&keeper)) {
         Ok(workers) => workers,
         Err(_) => {
@@ -248,7 +251,7 @@ fn run(settings: Settings) -> ExitCode {
             if started == keeper::Started::Made { "made now" } else { "kept" },
             settings.listen,
             settings.proxy,
-            settings.public_origin.as_deref().unwrap_or("no address, as NEXUS_PUBLIC_ORIGIN is not given"),
+            settings.page().origin.unwrap_or("no address, as NEXUS_PUBLIC_ORIGIN is not given"),
             settings.music_server,
             settings.data,
             settings.state,
@@ -277,7 +280,7 @@ fn run(settings: Settings) -> ExitCode {
             }
         });
         let hello = Hello::new(hello.nexus, hello.id, hello.speaks, &capabilities).expect("valid backend capabilities");
-        let shell = serve::Shell::with_reader(settings.proxy, &hello, accounts.clone(), settings.public_origin.as_deref(),
+        let shell = serve::Shell::with_reader(settings.proxy, &hello, accounts.clone(), settings.page(),
             settings.data_budget, settings.recap_allowance, live, (lyrics, quality, recommended));
         serve::serve(listener, shell, true).await;
         ExitCode::SUCCESS

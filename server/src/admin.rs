@@ -1,5 +1,6 @@
 //! The admin document and its temporary sign-in answer.
 
+use axum::body::Bytes;
 use axum::http::header::{CONTENT_TYPE, ORIGIN};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect};
@@ -13,7 +14,7 @@ pub(crate) const ROOT_REDIRECT: &str = "/";
 const DOCUMENT: &str = include_str!("../admin/index.html");
 const CSP: &str = concat!(
     "default-src 'none'; ",
-    "script-src 'sha256-+AiKTPWJoZnan+lmHgr23bkCtbq1AtGfu/Ax+OQE5ac='; ",
+    "script-src 'sha256-uxxJfCou4XZ8Vnzm9c73LDQXrrk+NA2hF2qMBa8wuZg='; ",
     "style-src 'sha256-zsTtJhassXbV9lddjB3O68WEX9fBxUo5/s9guFZcU8k='; ",
     // The page's two typefaces are subsets written into its hashed stylesheet: fonts may come
     // from data: and from nowhere else.
@@ -36,8 +37,22 @@ pub(crate) async fn redirect() -> Redirect {
     Redirect::temporary(PAGE)
 }
 
-pub(crate) async fn document() -> impl IntoResponse {
-    ([(CONTENT_TYPE, "text/html; charset=utf-8")], DOCUMENT)
+/// Where the document holds the apps' address, and what stands there in the file.
+const APPS_ADDRESS: &str = "name=\"nexus-apps-address\" content=\"\"";
+
+/// The document as this server gives it: the file to the byte, or, where the page has an
+/// address of its own (`NEXUS_ADMIN_ORIGIN`), the file with the apps' address in its one
+/// place. That is outside the script and the style, so the policy's digests hold; and an
+/// origin the settings took has no character that means anything in HTML.
+pub(crate) fn document(apps: Option<&str>) -> Bytes {
+    match apps {
+        None => Bytes::from_static(DOCUMENT.as_bytes()),
+        Some(apps) => Bytes::from(DOCUMENT.replacen(APPS_ADDRESS, &format!("name=\"nexus-apps-address\" content=\"{apps}\""), 1)),
+    }
+}
+
+pub(crate) async fn page(document: Bytes) -> impl IntoResponse {
+    ([(CONTENT_TYPE, "text/html; charset=utf-8")], document)
 }
 
 /// A1: the page marks a background read (a refresh nobody asked for) with this header. It
@@ -234,6 +249,18 @@ mod tests {
             let hash = STANDARD.encode(Sha256::digest(block));
             assert!(CSP.contains(&format!("{directive} 'sha256-{hash}'")));
         }
+    }
+
+    #[test]
+    fn the_document_holds_the_apps_address_in_its_one_place_and_only_where_it_is_told_it() {
+        assert_eq!(document(None), DOCUMENT.as_bytes());
+        assert_eq!(DOCUMENT.matches(APPS_ADDRESS).count(), 1);
+        let (before, after) = DOCUMENT.split_once(APPS_ADDRESS).unwrap();
+        assert!(!before.contains("<style>") && !before.contains("<script>"), "outside both digested blocks");
+        let told = document(Some("https://nexus.example.test:8443"));
+        let told = std::str::from_utf8(&told).unwrap();
+        assert_eq!(told, format!("{before}name=\"nexus-apps-address\" content=\"https://nexus.example.test:8443\"{after}"));
+        assert_eq!(told.matches("//").count(), 1, "that address, and no other");
     }
 
     #[test]

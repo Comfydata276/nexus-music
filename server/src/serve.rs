@@ -193,7 +193,8 @@ impl Shell {
 
     /// The backend's own: `hello`, the admin's document, and signing in and everything a
     /// session does (S8), at [`head::ROUTES`]. The page's calls with no session are taken
-    /// only from `public_origin` (`NEXUS_PUBLIC_ORIGIN`). The validated data budget caps event intake.
+    /// only from `public_origin` (`NEXUS_PUBLIC_ORIGIN`; [`Self::with_reader`] can give the page
+    /// an address of its own instead). The validated data budget caps event intake.
     pub fn backend(proxy: impl Into<Proxy>, hello: &Hello, accounts: Arc<crate::accounts::session::Accounts>, public_origin: Option<&str>, data_budget: u64) -> Arc<Self> {
         Self::make_backend(proxy, hello, accounts, public_origin, data_budget, data_budget.min(nexus_core::nexus::events::recap::ALLOWANCE_DEFAULT), None)
     }
@@ -203,13 +204,14 @@ impl Shell {
     }
 
     pub fn make_backend(proxy: impl Into<Proxy>, hello: &Hello, accounts: Arc<crate::accounts::session::Accounts>, public_origin: Option<&str>, data_budget: u64, recap_allowance: u64, live: Option<LiveConfig>) -> Arc<Self> {
-        Self::with_reader(proxy, hello, accounts, public_origin, data_budget, recap_allowance, live, (crate::lyrics::Lyrics::disabled(), crate::quality::Quality::disabled(), crate::recommended::Recommended::disabled()))
+        Self::with_reader(proxy, hello, accounts, public_origin.into(), data_budget, recap_allowance, live, (crate::lyrics::Lyrics::disabled(), crate::quality::Quality::disabled(), crate::recommended::Recommended::disabled()))
     }
 
     /// `read`: what this server reads of the library, with a login of its own or, for the
-    /// recommended songs, with that of the person who asks.
+    /// recommended songs, with that of the person who asks. `page`: where the admin's page works,
+    /// which is all the calls below ask of an origin (a Jam's door has the apps' in `live`).
     #[allow(clippy::too_many_arguments)]
-    pub fn with_reader(proxy: impl Into<Proxy>, hello: &Hello, accounts: Arc<crate::accounts::session::Accounts>, public_origin: Option<&str>, data_budget: u64, recap_allowance: u64, live: Option<LiveConfig>, read: (crate::lyrics::Lyrics, crate::quality::Quality, crate::recommended::Recommended)) -> Arc<Self> {
+    pub fn with_reader(proxy: impl Into<Proxy>, hello: &Hello, accounts: Arc<crate::accounts::session::Accounts>, page: crate::settings::PageAt<'_>, data_budget: u64, recap_allowance: u64, live: Option<LiveConfig>, read: (crate::lyrics::Lyrics, crate::quality::Quality, crate::recommended::Recommended)) -> Arc<Self> {
         let mut routes = head::ROUTES.to_vec();
         routes.extend(crate::accounts::lyrics::ROUTES);
         routes.push(crate::accounts::quality::ROUTE);
@@ -225,23 +227,23 @@ impl Shell {
             }
             Arc::new(Live { accounts: accounts.clone(), config })
         });
-        let public_origin = public_origin.map(Arc::<str>::from);
-        let router = crate::accounts::routes::router(base_router(hello, accounts.desk.diagnostics.clone()), accounts.clone(), public_origin.clone());
+        let origin = page.origin.map(Arc::<str>::from);
+        let router = crate::accounts::routes::router(base_router(hello, accounts.desk.diagnostics.clone(), page.apps), accounts.clone(), origin.clone());
         let admit = accounts.admission.clone();
         let writer_alive = Some(accounts.desk.alive_flag());
         let _ = admit.recap_allowance.set(recap_allowance);
-        let asks = crate::asks::Asks::new(accounts.clone(), public_origin.clone());
+        let asks = crate::asks::Asks::new(accounts.clone(), origin.clone());
         let (lyrics, quality, recommended) = read;
         let router = crate::accounts::recommended::router(router, accounts.clone(), recommended);
         let router = crate::accounts::quality::router(router, accounts.clone(), quality.clone());
-        let router = crate::accounts::lyrics::router(router, accounts.clone(), public_origin.clone(), lyrics, quality);
-        let router = crate::accounts::listening::router(router, accounts.clone(), public_origin.clone());
+        let router = crate::accounts::lyrics::router(router, accounts.clone(), origin.clone(), lyrics, quality);
+        let router = crate::accounts::listening::router(router, accounts.clone(), origin.clone());
         let router = if live.is_some() {
-            crate::queue::router(router, accounts.clone(), public_origin.clone(), data_budget)
+            crate::queue::router(router, accounts.clone(), origin.clone(), data_budget)
         } else {
             router
         };
-        let router = crate::events::router(router, accounts, public_origin, data_budget, recap_allowance, live.as_ref().map(|live| &live.config));
+        let router = crate::events::router(router, accounts, origin, data_budget, recap_allowance, live.as_ref().map(|live| &live.config));
         let router = asks.router(router);
         let shell = Self::with_proxy(proxy, router, routes);
         Arc::new(Shell { response_backend: Some(backend_header(hello)), admit: Some(admit), writer_alive, asks: Some(asks), live, ..Arc::into_inner(shell).expect("made just now") })
@@ -308,7 +310,7 @@ fn router_with_public_origin(hello: &Hello, public_origin: Option<&str>) -> Rout
             }),
         )
         .route(crate::admin::ROOT_REDIRECT, get(crate::admin::redirect))
-        .route(crate::admin::PAGE, get(crate::admin::document))
+        .route(crate::admin::PAGE, get(|| crate::admin::page(crate::admin::document(None))))
         .route(crate::admin::SIGN_IN, axum::routing::post(move |headers| {
             let public_origin = public_origin.clone();
             async move { crate::admin::signin(headers, public_origin.as_deref()) }
@@ -316,8 +318,10 @@ fn router_with_public_origin(hello: &Hello, public_origin: Option<&str>) -> Rout
         .fallback(|| async { StatusCode::NOT_FOUND })
 }
 
-/// `hello` and the admin's document, with no sign-in: what S8's calls are added to.
-fn base_router(hello: &Hello, diagnostics: Arc<crate::accounts::desk::DiagnosticsSetting>) -> Router {
+/// `hello` and the admin's document, with no sign-in: what S8's calls are added to. `apps`: the
+/// apps' address, for a page that is not at it.
+fn base_router(hello: &Hello, diagnostics: Arc<crate::accounts::desk::DiagnosticsSetting>, apps: Option<&str>) -> Router {
+    let document = crate::admin::document(apps);
     let on = Bytes::from(hello.clone().with_diagnostics_default(true).to_json());
     let off = Bytes::from(hello.clone().with_diagnostics_default(false).to_json());
     let body = Bytes::from(hello.to_json());
@@ -334,7 +338,7 @@ fn base_router(hello: &Hello, diagnostics: Arc<crate::accounts::desk::Diagnostic
             }),
         )
         .route(crate::admin::ROOT_REDIRECT, get(crate::admin::redirect))
-        .route(crate::admin::PAGE, get(crate::admin::document))
+        .route(crate::admin::PAGE, get(move || crate::admin::page(document.clone())))
         .fallback(|| async { StatusCode::NOT_FOUND })
 }
 

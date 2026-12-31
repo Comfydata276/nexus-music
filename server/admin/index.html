@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="dark">
+<meta id="apps-address" name="nexus-apps-address" content="">
 <title>Nexus Music · Server admin</title>
 <style>
 /* fonts: the apps' two typefaces, as subsets (Latin, Latin-1 and the page's punctuation);
@@ -1178,6 +1179,12 @@ dialog .choice { border-color: #ffffff24; }
     }
   }
 
+  /* The apps' address, written into the page by a server whose admin page has an address of its
+     own (NEXUS_ADMIN_ORIGIN); empty from any other. Only there may the browser send that
+     address's cookies: a sign-in wall in front of it knows people by them. Nexus reads none. */
+  const appsAddress = byId("apps-address").content;
+  const cookies = appsAddress && appsAddress !== window.location.origin ? "same-origin" : "omit";
+
   function post(path, body, signal, bearer, passive = false) {
     const headers = { "Content-Type": "application/json", "X-Nexus-Admin": "1" };
     if (bearer) headers.Authorization = "Bearer " + bearer;
@@ -1185,7 +1192,7 @@ dialog .choice { border-color: #ffffff24; }
     if (passive) headers["X-Nexus-Passive"] = "1";
     return fetch(path, {
       method: "POST", headers, body, signal,
-      mode: "cors", credentials: "omit", redirect: "error",
+      mode: "cors", credentials: cookies, redirect: "error",
       cache: "no-store", referrerPolicy: "no-referrer",
     });
   }
@@ -2693,8 +2700,9 @@ dialog .choice { border-color: #ffffff24; }
       throw new Error();
     }
     writeText(codePerson, "Code for ", ...personParts(person));
-    /* Sign-in accepted this exact browser origin as NEXUS_PUBLIC_ORIGIN. */
-    writeText(codeOrigin, outside(window.location.origin));
+    /* Where the page has no address of its own, sign-in accepted this exact browser origin as
+       NEXUS_PUBLIC_ORIGIN, which is the apps' address. */
+    writeText(codeOrigin, outside(appsAddress || window.location.origin));
     writeText(codeValue, code.issued);
     openDialog(codeDialog);
     byId("code-done").focus();
@@ -4069,8 +4077,10 @@ dialog .choice { border-color: #ffffff24; }
 
   /* The server takes the page only at the address in its settings, and says no more than that it won't. */
   function anotherAddress(what) {
-    return what + " Check the email address. If it’s right, this server expects its admin page at another address: open the page there, " +
-      "or set NEXUS_PUBLIC_ORIGIN to " + window.location.origin + " and restart the server.";
+    const here = window.location.origin;
+    return what + " Check the email address. If it’s right, this server expects its admin page at another address: open the page there" +
+      (here === appsAddress ? ". The address is in the server’s NEXUS_ADMIN_ORIGIN setting." :
+        ", or set " + (appsAddress ? "NEXUS_ADMIN_ORIGIN" : "NEXUS_PUBLIC_ORIGIN") + " to " + here + " and restart the server.");
   }
 
   setupForm.addEventListener("submit", async event => {

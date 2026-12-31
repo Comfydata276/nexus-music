@@ -30,7 +30,8 @@ folders' names:
     chown -R 65532:65532 /mnt/cache/appdata/nexus/data /mnt/cache/appdata/nexus/state
 
 **Open the admin page at exactly the address in `NEXUS_PUBLIC_ORIGIN`.** Opened under any other name,
-it can't set the server up or sign anybody in, and says so.
+it can't set the server up or sign anybody in, and says so. (The page can have an address of its own
+instead: [The admin page at an address of its own](#the-admin-page-at-an-address-of-its-own).)
 
 **Aurral needs its own HTTPS name too, and two of its paths open to everybody**: `/rest/`, where the
 apps play music with each person's own Aurral sign-in, and `/api/image-proxy/`, the pictures, which
@@ -76,7 +77,8 @@ about 20 seconds, and touches only what it makes itself.
 | `NEXUS_LISTEN` | `0.0.0.0:8080` unless given. Not port 0. The health check asks on this machine's loopback, so listen on every address or on loopback. |
 | `NEXUS_JAMS` | `on` or `off`; **off unless given**. Jams (`docs/JAMS.md`): friends at home add songs from a page the backend serves at `/jam/`, with no login. On needs linking on and `NEXUS_PUBLIC_ORIGIN`, or the backend does not start. Off, the backend says and answers nothing of them. On, each Jam leaves a history in the data unless its host has switched that off (`docs/JAMS.md`, "The history"). |
 | `NEXUS_JAMS_APP` | `on` or `off`; **off unless given**. On, the guests' page offers an Android phone to open the link in the Nexus Music app ("Open in Nexus Music", `docs/JAMS.md`). To be switched on only once an app is out that can join a Jam. It needs nothing else, and does nothing while Jams are off. |
-| `NEXUS_PUBLIC_ORIGIN` | The backend's own HTTPS name, which nothing else shares (below), as a browser has it: `https://` and the name, and `:port` only if it is not 443, nothing after it, for example `https://nexus.example.org`. The admin's page's sign-in and set-up are taken only from it. Unset, they are refused, and the log says so once at the start. |
+| `NEXUS_PUBLIC_ORIGIN` | The backend's own HTTPS name, which nothing else shares (below), as a browser has it: `https://` and the name, and `:port` only if it is not 443, nothing after it, for example `https://nexus.example.org`. The admin's page's sign-in and set-up are taken only from it, unless `NEXUS_ADMIN_ORIGIN` is given. Unset, they are refused, and the log says so once at the start. |
+| `NEXUS_ADMIN_ORIGIN` | Optional: an address of the admin page's own, in the same form, for example `https://admin.example.org` ([below](#the-admin-page-at-an-address-of-its-own)). Given, a browser can sign in, set up and administer there and no longer at `NEXUS_PUBLIC_ORIGIN`, which stays the apps' address and that of Jams' links. Needs `NEXUS_PUBLIC_ORIGIN`, and must differ from it, or the backend does not start. Nothing is stored: taken out again, everything is as before. |
 
 A setting that is wrong or missing is said by name as it starts, and it stops.
 
@@ -385,8 +387,8 @@ That name is what a person types into the app (design 7.1), and it is `NEXUS_PUB
 (`https://nexus.example.org`). **Never put the backend under the music server's name** (a
 path such as `/nexus/` on the music server's host): a browser treats one name as one site, so
 a page served there by anything else (the music server's own web app, say) could act in the
-admin's page as the admin. The admin's page checks that a call comes from
-`NEXUS_PUBLIC_ORIGIN`; that check protects nothing if another service shares it.
+admin's page as the admin. The backend checks that the admin page's calls come from
+`NEXUS_PUBLIC_ORIGIN` (or `NEXUS_ADMIN_ORIGIN`); that check protects nothing if another service shares it.
 
 These are what the backend relies on; none of them can it check for itself.
 
@@ -517,6 +519,41 @@ the backend's health check and its own log say whether it is up.
 
 One thing the rule cannot stop: a request the proxy refuses itself before it chooses a
 location (a header too large for it, say) is written to the host's own log.
+
+### The admin page at an address of its own
+
+Only if the admin page is to be reached from outside your home, behind a sign-in wall such as Authentik. The
+wall can't stand in front of the apps' address: the apps could not get through it. So the page gets a second
+HTTPS name, for example `admin.example.org`, that leads to the same backend, and the wall stands in front of
+**everything** at that name.
+
+**The wall is the proxy's alone.** The backend can't tell whether it is there. Its own check of the address
+keeps other web pages out, not a program, which can claim any address. If the wall is missing, an admin's
+email and password are all that is left.
+
+1. **Set the server up first**, with `NEXUS_ADMIN_ORIGIN` left out. Given, the first set-up is taken at the
+   admin page's own address too, and no longer at the apps'.
+2. Make the second Proxy Host with the lines above and the wall in front of the whole of it. Four things
+   matter to the backend:
+   - `proxy_set_header Cookie "";` stays, so that the wall's cookie goes to the wall and not to the backend.
+   - The page sends its own session in the `Authorization` header. The backend must get it as it came. The
+     wall must not be given it: it could take it for a sign-in of its own, and refuse it.
+   - `proxy_intercept_errors off;` stays. Else the backend's own "your session has ended" becomes the wall's
+     sign-in page.
+   - `location = /nexus/api/set-up { return 403; }` keeps the first set-up shut there.
+3. The wall's cookie must be good for this one name, not for your whole domain.
+4. **Before the name can be reached from outside**, ask it without the wall's sign-in for `/`, `/nexus/admin/`,
+   `/nexus/api/hello` and `/nexus/api/signin`. The wall must answer every one.
+5. Give the backend `NEXUS_ADMIN_ORIGIN` and start it again. Its log then says where the page works.
+
+At the apps' address the page still opens, takes no sign-in, and says why. Outside your home, leave `/`,
+`/nexus/admin/`, `/nexus/api/set-up` and `/nexus/api/admin/` closed there as before, and refuse a
+`/nexus/api/signin` that carries `Origin` or `X-Nexus-Admin`: the apps send neither, and a program can write any
+`Origin` it likes, the admin page's own too. A one-time code made on
+the admin page names the apps' address, which is where that person signs in.
+
+**To go back,** take `NEXUS_ADMIN_ORIGIN` out and start the backend again. The page works at the apps' address
+as it did. Close the second name in the proxy as well.
 
 ### Aurral's host in the proxy
 

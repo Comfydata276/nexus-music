@@ -23,18 +23,19 @@ use super::session::{Accounts, Answer, refused};
 #[derive(Clone)]
 struct Calls {
     accounts: Arc<Accounts>,
-    public_origin: Option<Arc<str>>,
+    page_origin: Option<Arc<str>>,
 }
 
 /// 7.3: a call from a browser (it says it is the page's, or a browser sent an `Origin`) is
-/// taken only as the page's own: JSON, marked `X-Nexus-Admin: 1`, from exactly
-/// `NEXUS_PUBLIC_ORIGIN` (S10a's check). An app's call carries neither.
+/// taken only as the page's own: JSON, marked `X-Nexus-Admin: 1`, from exactly the page's
+/// origin (S10a's check): `NEXUS_ADMIN_ORIGIN`, or else `NEXUS_PUBLIC_ORIGIN`. An app's call
+/// carries neither.
 fn from_a_browser_not_the_page(calls: &Calls, headers: &HeaderMap) -> bool {
-    crate::admin::is_browser(headers) && !crate::admin::browser_origin_allowed(headers, calls.public_origin.as_deref())
+    crate::admin::is_browser(headers) && !crate::admin::browser_origin_allowed(headers, calls.page_origin.as_deref())
 }
 
 /// The routes of S8 added to `base` (`hello`'s and the admin's document).
-pub fn router(base: Router, accounts: Arc<Accounts>, public_origin: Option<Arc<str>>) -> Router {
+pub fn router(base: Router, accounts: Arc<Accounts>, page_origin: Option<Arc<str>>) -> Router {
     let calls: Router = Router::new()
         .route(account::SIGN_IN, post(sign_in))
         .route(account::SET_UP, post(set_up))
@@ -61,7 +62,7 @@ pub fn router(base: Router, accounts: Arc<Accounts>, public_origin: Option<Arc<s
         .route(admin::DELETE_REMOVED_HISTORY, post(delete_removed_history))
         .route(admin::SET_ADMIN, post(set_admin))
         .route(admin::RESET_PASSWORD, post(reset_admin_password))
-        .with_state(Calls { accounts, public_origin });
+        .with_state(Calls { accounts, page_origin });
     base.merge(calls)
 }
 
@@ -108,10 +109,10 @@ async fn sign_in(State(calls): State<Calls>, headers: HeaderMap, body: Bytes) ->
     }
 }
 
-/// 8.4, 7.3: setting up, from the admin's page only: JSON, marked, from exactly
-/// `NEXUS_PUBLIC_ORIGIN`. Anything else (an app, another origin, none set) is malformed.
+/// 8.4, 7.3: setting up, from the admin's page only: JSON, marked, from exactly the page's
+/// origin. Anything else (an app, another origin, none set) is malformed.
 async fn set_up(State(calls): State<Calls>, headers: HeaderMap, body: Bytes) -> Response<Body> {
-    if !crate::admin::browser_origin_allowed(&headers, calls.public_origin.as_deref()) {
+    if !crate::admin::browser_origin_allowed(&headers, calls.page_origin.as_deref()) {
         let _ = read(body, |_| Ok(()));
         return respond(refused(Refusal::Malformed));
     }

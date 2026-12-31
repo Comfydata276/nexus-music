@@ -141,6 +141,7 @@ mod tests {
                 state,
                 listen,
                 public_origin: None,
+                admin_origin: None,
                 data_budget: crate::settings::DATA_BUDGET_DEFAULT,
                 recap_allowance: nexus_core::nexus::events::recap::ALLOWANCE_DEFAULT,
                 linking: false,

@@ -825,7 +825,8 @@ Jam ends or the link is replaced.
   link is in its log. Without that line its ordinary access log holds every one in full.
 - A link opened as `http://` is sent on to `https://` before that block is reached, and the proxy
   may write it to the host's ordinary log. The app and the page only ever make `https://` ones.
-- **The page shares its origin with the Nexus admin page**, so in one tab the two share their session
+- **The page shares its origin with the Nexus admin page** (but where `NEXUS_ADMIN_ORIGIN` gives that
+  page an address of its own), so in one tab the two share their session
   storage, and in the whole browser their local storage: a fault in either script could read what
   the other keeps there, the admin's session (session storage) or a guest's way back (local
   storage, in any tab). Today neither can be made to: each names its one script by its digest, loads

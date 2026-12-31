@@ -24,6 +24,10 @@ pub struct Settings {
     /// name, and a port if not 443, nothing else. The page's two calls with no session (its
     /// sign-in and setting up) are taken only from it. Unset, they are refused.
     pub public_origin: Option<String>,
+    /// An address of the admin's page's own (`NEXUS_ADMIN_ORIGIN`), in the same form, so that a
+    /// wall can stand round the whole of it. Given, the page works there and no longer at
+    /// `public_origin`, which stays the apps' address and what Jams' links are made of.
+    pub admin_origin: Option<String>,
     /// How large the data may grow, in bytes, before new events wait (`NEXUS_DATA_BUDGET`,
     /// design 19.2; S12's intake). 4 GB unless given.
     pub data_budget: u64,
@@ -41,6 +45,23 @@ pub struct Settings {
     pub jams_app: bool,
     /// The independent WebSocket budget (`NEXUS_LIVE_LINES`).
     pub live_lines: usize,
+}
+
+/// Where the admin's page works.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageAt<'a> {
+    /// The one origin its calls are taken from. None: they are all refused.
+    pub origin: Option<&'a str>,
+    /// The apps' address, only where the page is not at it: the page then can't tell a new
+    /// person the address it is open at.
+    pub apps: Option<&'a str>,
+}
+
+/// The page at the apps' own address, or nowhere.
+impl<'a> From<Option<&'a str>> for PageAt<'a> {
+    fn from(origin: Option<&'a str>) -> Self {
+        PageAt { origin, apps: None }
+    }
 }
 
 pub const DATA_DEFAULT: &str = "/data";
@@ -99,6 +120,18 @@ impl Settings {
                 "NEXUS_PUBLIC_ORIGIN is wrong: give the admin's page's address as a browser has it, https:// and the name (and :port if it is not 443), with nothing after it, for example https://nexus.example.org".to_string()
             })?),
         };
+        let admin_origin = match setting("NEXUS_ADMIN_ORIGIN") {
+            None => None,
+            Some(value) => Some(self::public_origin(&value).ok_or_else(|| {
+                "NEXUS_ADMIN_ORIGIN is wrong: give the admin's page's own address as a browser has it, https:// and the name (and :port if it is not 443), with nothing after it, for example https://admin.example.org".to_string()
+            })?),
+        };
+        if admin_origin.is_some() && public_origin.is_none() {
+            return Err("NEXUS_ADMIN_ORIGIN is given and NEXUS_PUBLIC_ORIGIN is missing: give the address the apps use too, since the admin's page tells new people where to sign in".into());
+        }
+        if admin_origin.is_some() && admin_origin == public_origin {
+            return Err("NEXUS_ADMIN_ORIGIN is wrong: it is the same as NEXUS_PUBLIC_ORIGIN; give the admin's page an address of its own, or leave the setting out".into());
+        }
         let data_budget = match setting("NEXUS_DATA_BUDGET") {
             None => DATA_BUDGET_DEFAULT,
             Some(value) => data_budget(&value).ok_or_else(|| {
@@ -136,7 +169,15 @@ impl Settings {
                 .filter(|cap| (1..=nexus_core::nexus::line::MAX_LINES).contains(cap))
                 .ok_or_else(|| "NEXUS_LIVE_LINES is wrong: give a whole number from 1 to 256".to_string())?,
         };
-        Ok(Settings { music_server, proxy, data, state, listen, public_origin, data_budget, recap_allowance, linking, jams, jams_app, live_lines })
+        Ok(Settings { music_server, proxy, data, state, listen, public_origin, admin_origin, data_budget, recap_allowance, linking, jams, jams_app, live_lines })
+    }
+
+    /// Where the admin's page works, and what it is told of the apps' address.
+    pub fn page(&self) -> PageAt<'_> {
+        match &self.admin_origin {
+            Some(own) => PageAt { origin: Some(own), apps: self.public_origin.as_deref() },
+            None => self.public_origin.as_deref().into(),
+        }
     }
 
     /// Whether both folders are there, and apart on the disk as well as in their names: not
@@ -267,6 +308,7 @@ mod tests {
             state: root.join(state),
             listen: "0.0.0.0:8080".parse().unwrap(),
             public_origin: None,
+            admin_origin: None,
             data_budget: DATA_BUDGET_DEFAULT,
             recap_allowance: nexus_core::nexus::events::recap::ALLOWANCE_DEFAULT,
             linking: true,
@@ -322,6 +364,15 @@ mod tests {
         assert!(same.starts_with("NEXUS_ADMIN_ORIGIN is wrong: it is the same as NEXUS_PUBLIC_ORIGIN"), "{same}");
         // Empty is not given, as with every setting that isn't a switch.
         assert!(read(&with(&[("NEXUS_ADMIN_ORIGIN", "  ")])).is_ok());
+
+        // Where the page works and what it is told, without the setting and with it.
+        let given = read(&with(&[public])).unwrap();
+        assert_eq!(given.page(), PageAt { origin: Some(public.1), apps: None });
+        assert_eq!(read(BOTH).unwrap().page(), PageAt { origin: None, apps: None });
+        let own = "https://admin.example.org:8443";
+        let given = read(&with(&[public, ("NEXUS_ADMIN_ORIGIN", own)])).unwrap();
+        assert_eq!(given.page(), PageAt { origin: Some(own), apps: Some(public.1) });
+        assert_eq!(given.public_origin.as_deref(), Some(public.1), "the apps' address and the Jams' stays");
     }
 
     #[test]
