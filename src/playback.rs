@@ -5818,6 +5818,118 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// WIN-BACK-ONLINE-LINEUP: when the app comes back online (server returns or Offline mode
+    /// turns off) during the last 25 s of a song after an offline-skipped song was already lined
+    /// up, the stale next song is replaced at once with the very next song in the queue; when the
+    /// next song did not change, the already-armed gapless handover is left untouched.
+    #[test]
+    fn back_online_in_last_25s_rearms_the_very_next_song_without_disturbing_unchanged_handover() {
+        let _events = crate::controller::test_loop::take();
+        let dir = std::env::temp_dir().join(crate::config::temp_for(std::path::Path::new("nexus-back-online-lineup")));
+        let ctl = Controller::test_window(crate::config::Paths::in_dir(&dir));
+        ctl.engine.silence_for_test();
+        let address = crate::subsonic::fake::server(|_, _, stream| crate::subsonic::fake::ok(stream, ""));
+        ctl.set_test_client(crate::subsonic::Client::new(&address, "walker", "made-up"));
+        ctl.settings.borrow_mut().cache_limit_mb = 0;
+        ctl.settings.borrow_mut().gapless = true;
+        ctl.settings.borrow_mut().crossfade = 0.0;
+        for id in ["here1", "here2"] {
+            ctl.downloads.borrow_mut().add(crate::downloads::Entry {
+                song: named(id),
+                file: format!("{id}.flac"),
+                bytes: 5,
+                at: 1,
+            });
+        }
+
+        let current = || ctl.playback.borrow().current().map(|song| song.id.clone()).unwrap_or_default();
+
+        // 1. Server unreachable -> Back online (`set_unreachable(false)`): offline armed here2
+        //    (skipping away); Back online must replace it with away so away plays next.
+        ctl.play_songs(["here1", "away", "here2"].map(named).to_vec(), 0, "", Asked::List);
+        ctl.set_unreachable(true);
+        ctl.arm_next();
+        let armed_offline = ctl.playback.borrow().next_token;
+        assert_ne!(armed_offline, 0);
+        assert_eq!(ctl.playback.borrow().next_cursor, 2, "offline arms here2 past away");
+
+        ctl.set_unreachable(false);
+        let armed_online = ctl.playback.borrow().next_token;
+        assert_ne!(armed_online, 0, "Back online must re-arm the next song");
+        assert_ne!(armed_online, armed_offline, "Back online must replace the stale offline-armed token");
+        assert_eq!(ctl.playback.borrow().next_cursor, 1, "Back online must line up away, not here2");
+        ctl.on_engine_event(Event::Started(armed_online));
+        assert_eq!(current(), "away", "the very next song must play once Back online arrived");
+
+        // 2. Offline mode on -> Offline mode off (`set_offline_mode(false)`): same re-arming.
+        ctl.play_songs(["here1", "away", "here2"].map(named).to_vec(), 0, "", Asked::List);
+        ctl.set_offline_mode(true);
+        ctl.arm_next();
+        let armed_offline = ctl.playback.borrow().next_token;
+        assert_ne!(armed_offline, 0);
+        assert_eq!(ctl.playback.borrow().next_cursor, 2);
+
+        ctl.set_offline_mode(false);
+        let armed_online = ctl.playback.borrow().next_token;
+        assert_ne!(armed_online, 0, "turning Offline mode off must re-arm the next song");
+        assert_ne!(armed_online, armed_offline);
+        assert_eq!(ctl.playback.borrow().next_cursor, 1, "turning Offline mode off must line up away");
+        ctl.on_engine_event(Event::Started(armed_online));
+        assert_eq!(current(), "away");
+
+        // 3. Repeat all wrapping past an unplayable song: [away, here1] at cursor 1.
+        ctl.play_songs(["away", "here1"].map(named).to_vec(), 1, "", Asked::List);
+        ctl.set_repeat(1);
+        ctl.set_unreachable(true);
+        ctl.arm_next();
+        assert_eq!(ctl.playback.borrow().next_cursor, 1, "offline repeat-all wraps back to here1");
+        ctl.set_unreachable(false);
+        assert_eq!(ctl.playback.borrow().next_cursor, 0, "Back online repeat-all lines up away");
+        assert_ne!(ctl.playback.borrow().next_token, 0);
+        ctl.set_repeat(0);
+
+        // 4. Guard — nothing changed: [here1, here2], here2 is already the very next song.
+        //    Back online must leave the already-armed gapless handover untouched (same token).
+        ctl.play_songs(["here1", "here2"].map(named).to_vec(), 0, "", Asked::List);
+        ctl.set_unreachable(true);
+        ctl.arm_next();
+        let keep_token = ctl.playback.borrow().next_token;
+        assert_ne!(keep_token, 0);
+        assert_eq!(ctl.playback.borrow().next_cursor, 1);
+        ctl.set_unreachable(false);
+        assert_eq!(ctl.playback.borrow().next_token, keep_token, "unchanged next song must stay armed");
+        assert_eq!(ctl.playback.borrow().next_cursor, 1);
+
+        // 5. Guard — crossfade on with gapless off still re-arms on Back online.
+        ctl.settings.borrow_mut().gapless = false;
+        ctl.settings.borrow_mut().crossfade = 4.0;
+        ctl.play_songs(["here1", "away", "here2"].map(named).to_vec(), 0, "", Asked::List);
+        ctl.set_unreachable(true);
+        ctl.arm_next();
+        assert_eq!(ctl.playback.borrow().next_cursor, 2);
+        ctl.set_unreachable(false);
+        assert_eq!(ctl.playback.borrow().next_cursor, 1, "crossfade-only must still re-arm away");
+        assert_ne!(ctl.playback.borrow().next_token, 0);
+        ctl.settings.borrow_mut().gapless = true;
+        ctl.settings.borrow_mut().crossfade = 0.0;
+
+        // 6. Guard — paused when Back online arrives: stale skipped track is disarmed and not
+        //    re-armed while paused.
+        ctl.play_songs(["here1", "away", "here2"].map(named).to_vec(), 0, "", Asked::List);
+        ctl.set_unreachable(true);
+        ctl.arm_next();
+        assert_eq!(ctl.playback.borrow().next_cursor, 2);
+        ctl.playback.borrow_mut().playing = false;
+        ctl.set_unreachable(false);
+        assert_eq!(ctl.playback.borrow().next_token, 0, "paused Back online disarms stale next without re-arming");
+
+        ctl.unreachable.set(false);
+        ctl.reconnect_timer.stop();
+        ctl.release_test_window();
+        drop(ctl);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// MARK: with another device the host, the row of its song is marked on the page of the list
     /// it names, found by id; not when the song is listed twice, not on another list's page, not
     /// once the host has no song; it moves with the host's song. Playing here, the place the
