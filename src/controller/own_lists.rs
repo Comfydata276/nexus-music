@@ -2009,4 +2009,47 @@ impl Controller {
 }
 
 #[cfg(test)]
+type RecommendedStub = std::sync::Arc<
+    dyn Fn(String, bool) -> Option<nexus_core::nexus::recommended::Answer> + Send + Sync,
+>;
+#[cfg(test)]
+#[allow(dead_code)]
+static TEST_RECOMMENDED: std::sync::Mutex<Option<RecommendedStub>> = std::sync::Mutex::new(None);
+#[cfg(test)]
+static TEST_RECOMMENDED_OFFERED: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn test_recommended_offered() -> Option<bool> {
+    *TEST_RECOMMENDED_OFFERED.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) struct RecommendedTest;
+
+#[cfg(test)]
+impl RecommendedTest {
+    pub(crate) fn install(
+        offered: bool,
+        handler: impl Fn(String, bool) -> Option<nexus_core::nexus::recommended::Answer> + Send + Sync + 'static,
+    ) -> Self {
+        *TEST_RECOMMENDED.lock().unwrap_or_else(|p| p.into_inner()) = Some(std::sync::Arc::new(handler));
+        *TEST_RECOMMENDED_OFFERED.lock().unwrap_or_else(|p| p.into_inner()) = Some(offered);
+        Self
+    }
+
+    pub(crate) fn set_offered(&self, offered: bool) {
+        *TEST_RECOMMENDED_OFFERED.lock().unwrap_or_else(|p| p.into_inner()) = Some(offered);
+    }
+}
+
+#[cfg(test)]
+impl Drop for RecommendedTest {
+    fn drop(&mut self) {
+        *TEST_RECOMMENDED.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        *TEST_RECOMMENDED_OFFERED.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+}
+
+#[cfg(test)]
 mod tests;

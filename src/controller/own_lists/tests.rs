@@ -6725,3 +6725,278 @@ fn win_offline_start_grey_cached_recommended_brightens_when_disk_library_loads()
 
     crate::search::set_current_index(None);
 }
+
+/// Clears the global library copy when dropped so a panicking test cannot leak it.
+struct LibraryGuard;
+
+impl LibraryGuard {
+    fn set(songs: Vec<Song>) -> Self {
+        let library = crate::search::Library { songs, ..Default::default() };
+        crate::search::set_current_index(Some(Arc::new(crate::search::Index::new(library))));
+        Self
+    }
+}
+
+impl Drop for LibraryGuard {
+    fn drop(&mut self) {
+        crate::search::set_current_index(None);
+    }
+}
+
+fn shown_offer_ids(ctl: &Controller) -> Vec<String> {
+    ctl.ui.global::<ui::View>().get_offers().iter().map(|offer| offer.song.to_string()).collect()
+}
+
+/// WIN-RECOMMENDED-FROM-SERVER (9.7, 9.8): opening a playlist asks Nexus once with `opening: true`,
+/// Ctrl+R asks with `opening: false`, adding a suggested song replaces only the gap in place via
+/// `opening: false`, a new library copy updates shown rows without any server call, the note is
+/// always "Based on what's in this playlist.", and `/rest/getSimilarSongs` is never called.
+#[test]
+fn recommended_opening_asks_nexus_once_with_true_and_ctrl_r_add_library_never_with_true() {
+    use nexus_core::nexus::recommended::Answer as RecAnswer;
+
+    let rig = Rig::new(&[], &["alder", "birch"]);
+    let ctl = &rig.ctl;
+    let _lib = LibraryGuard::set(vec![song("fern"), song("gorse"), song("hazel")]);
+    let calls: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let next_answer: Arc<Mutex<Option<RecAnswer>>> = Arc::new(Mutex::new(Some(RecAnswer::Songs(ids(&["fern", "gorse", "ivy"])))));
+    let _rec = {
+        let calls = calls.clone();
+        let next_answer = next_answer.clone();
+        RecommendedTest::install(true, move |playlist, opening| {
+            calls.lock().unwrap().push((playlist, opening));
+            next_answer.lock().unwrap().clone()
+        })
+    };
+
+    // 1. Opening asks Nexus once with `opening: true`; "ivy" is omitted because it isn't in the library copy yet.
+    rig.open(Route::Playlist("p".into()));
+    rig.until("Recommended shown from Nexus", |ctl| shown_offer_ids(ctl) == ids(&["fern", "gorse"]));
+    rig.settle();
+    assert_eq!(*calls.lock().unwrap(), vec![("p".to_string(), true)]);
+    assert_eq!(rig.asked("/rest/getSimilarSongs"), 0, "PC must not call getSimilarSongs for Recommended");
+    assert_eq!(ctl.ui.global::<ui::View>().get_offers_heading().as_str(), "Recommended");
+    assert_eq!(ctl.ui.global::<ui::View>().get_offers_note().as_str(), "Based on what's in this playlist.");
+
+    // 2. Ctrl+R while open asks with `opening: false`, never `true`, and keeps the same set.
+    ctl.refresh();
+    rig.until("Ctrl+R asked Nexus with opening: false", |_| calls.lock().unwrap().len() == 2);
+    rig.settle();
+    assert_eq!(*calls.lock().unwrap(), vec![("p".to_string(), true), ("p".to_string(), false)]);
+    assert_eq!(shown_offer_ids(ctl), ids(&["fern", "gorse"]));
+
+    // 3. Adding the first Recommended song ("fern") ticks it, saves to server, then asks with
+    // `opening: false` and fills the gap in place while keeping "gorse" at row 1.
+    *next_answer.lock().unwrap() = Some(RecAnswer::Songs(ids(&["hazel", "gorse", "ivy"])));
+    ctl.add_suggestion(0);
+    rig.until("gap filled in place after add", |ctl| shown_offer_ids(ctl) == ids(&["hazel", "gorse"]));
+    rig.settle();
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec![("p".to_string(), true), ("p".to_string(), false), ("p".to_string(), false)],
+        "add must ask Nexus with opening: false, never true"
+    );
+
+    // 4. A new library copy containing "ivy" brings "ivy" into view via `recommended::shown`
+    // without making another server call.
+    let calls_before_library = calls.lock().unwrap().len();
+    let pages_dir = ctl.pages_dir().expect("pages dir");
+    std::fs::create_dir_all(&pages_dir).unwrap();
+    let library = crate::search::Library {
+        stamp: nexus_core::library::Stamp::default(),
+        fetched: 2,
+        songs: vec![song("fern"), song("gorse"), song("hazel"), song("ivy")],
+        albums: Vec::new(),
+        artists: Vec::new(),
+    };
+    library.save(&crate::config::library_file(&pages_dir));
+    ctl.set_offline_mode(true);
+    rig.until("offline look done", |ctl| !ctl.library_busy.get());
+    rig.open(Route::Playlist("p".into()));
+    rig.until("kept playlist drawn offline", |ctl| shown_offer_ids(ctl) == ids(&["hazel", "gorse"]));
+    crate::search::set_current_index(None);
+    ctl.load_library();
+    rig.until("new library copy reveals ivy", |ctl| shown_offer_ids(ctl) == ids(&["hazel", "gorse", "ivy"]));
+    rig.until("library load finished", |ctl| !ctl.library_busy.get());
+    rig.settle();
+    assert_eq!(calls.lock().unwrap().len(), calls_before_library, "library copy update makes no Nexus call");
+    assert_eq!(rig.asked("/rest/getSimilarSongs"), 0);
+}
+
+/// WIN-RECOMMENDED-FROM-SERVER (9.7, 9.8): refusal (`None`) and `Later` keep existing rows and do
+/// not retry while open; `NotYours` (shared playlist owned by another) and `Nothing` clear them;
+/// an older server (`recommended` not in `hello`) makes no calls and keeps existing rows.
+#[test]
+fn recommended_refusal_later_nothing_not_yours_and_older_server_follow_contract() {
+    use nexus_core::nexus::recommended::{Answer as RecAnswer, Why as RecWhy};
+
+    let rig = Rig::new(&[], &["alder", "birch"]);
+    let ctl = &rig.ctl;
+    let _lib = LibraryGuard::set(vec![song("fern"), song("gorse")]);
+    let calls: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let next_answer: Arc<Mutex<Option<RecAnswer>>> = Arc::new(Mutex::new(Some(RecAnswer::Songs(ids(&["fern", "gorse"])))));
+    let rec = {
+        let calls = calls.clone();
+        let next_answer = next_answer.clone();
+        RecommendedTest::install(true, move |playlist, opening| {
+            calls.lock().unwrap().push((playlist, opening));
+            next_answer.lock().unwrap().clone()
+        })
+    };
+
+    // Seed kept Recommended rows.
+    rig.open(Route::Playlist("p".into()));
+    rig.until("initial Recommended shown", |ctl| shown_offer_ids(ctl) == ids(&["fern", "gorse"]));
+
+    // 1. Refusal (`None`) on reopen keeps existing rows and does not retry while open.
+    *next_answer.lock().unwrap() = None;
+    rig.open(Route::Settings);
+    rig.open(Route::Playlist("p".into()));
+    rig.until("reopen tried Nexus once", |_| calls.lock().unwrap().len() == 2);
+    rig.settle();
+    assert_eq!(calls.lock().unwrap().len(), 2, "refusal must not retry before next opening");
+    assert_eq!(shown_offer_ids(ctl), ids(&["fern", "gorse"]), "refusal keeps existing rows");
+
+    // 2. `Why::Later` keeps existing rows too.
+    *next_answer.lock().unwrap() = Some(RecAnswer::None(RecWhy::Later));
+    rig.open(Route::Settings);
+    rig.open(Route::Playlist("p".into()));
+    rig.until("Later received", |_| calls.lock().unwrap().len() == 3);
+    rig.settle();
+    assert_eq!(shown_offer_ids(ctl), ids(&["fern", "gorse"]), "Later keeps existing rows");
+
+    // 3. Older server (`recommended` not in `hello`) makes 0 calls and keeps existing rows.
+    rec.set_offered(false);
+    rig.open(Route::Settings);
+    rig.open(Route::Playlist("p".into()));
+    rig.settle();
+    assert_eq!(calls.lock().unwrap().len(), 3, "older server without capability must not be asked");
+    assert_eq!(shown_offer_ids(ctl), ids(&["fern", "gorse"]), "older server keeps existing rows");
+    rec.set_offered(true);
+
+    // 4. `Why::NotYours` (shared playlist owned by someone else) clears Recommended and forgets the last set.
+    *next_answer.lock().unwrap() = Some(RecAnswer::None(RecWhy::NotYours));
+    rig.open(Route::Settings);
+    rig.open(Route::Playlist("p".into()));
+    rig.until("NotYours clears Recommended", |ctl| shown_offer_ids(ctl).is_empty());
+    assert_eq!(ctl.ui.global::<ui::View>().get_offers_heading().as_str(), "");
+    assert_eq!(ctl.ui.global::<ui::View>().get_offers_note().as_str(), "");
+
+    // Re-seed, then confirm `Why::Nothing` also clears Recommended.
+    *next_answer.lock().unwrap() = Some(RecAnswer::Songs(ids(&["fern", "gorse"])));
+    rig.open(Route::Settings);
+    rig.open(Route::Playlist("p".into()));
+    rig.until("re-seeded Recommended", |ctl| shown_offer_ids(ctl) == ids(&["fern", "gorse"]));
+
+    *next_answer.lock().unwrap() = Some(RecAnswer::None(RecWhy::Nothing));
+    rig.open(Route::Settings);
+    rig.open(Route::Playlist("p".into()));
+    rig.until("Nothing clears Recommended", |ctl| shown_offer_ids(ctl).is_empty());
+    assert_eq!(ctl.ui.global::<ui::View>().get_offers_heading().as_str(), "");
+}
+
+/// WIN-RECOMMENDED-FROM-SERVER (9.7, 9.8): preloading, quiet sidebar keeping, hover prefetch,
+/// and opening a read-only playlist (`flow:*`) never ask Nexus or `/rest/getSimilarSongs`.
+#[test]
+fn recommended_preload_prefetch_and_read_only_ask_nothing() {
+    use nexus_core::nexus::recommended::Answer as RecAnswer;
+
+    let rig = Rig::new(&[], &["alder", "birch"]);
+    let ctl = &rig.ctl;
+    let _lib = LibraryGuard::set(vec![song("fern"), song("gorse")]);
+    let calls: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let _rec = {
+        let calls = calls.clone();
+        RecommendedTest::install(true, move |playlist, opening| {
+            calls.lock().unwrap().push((playlist, opening));
+            Some(RecAnswer::Songs(ids(&["fern", "gorse"])))
+        })
+    };
+
+    // 1. Hover prefetch (`read_list_ahead`).
+    ctl.prefetch(Route::Playlist("p".into()));
+    rig.until("prefetch kept playlist", |_| rig.kept(PLAYLIST) == Some(ids(&["alder", "birch"])));
+    rig.settle();
+    assert!(calls.lock().unwrap().is_empty(), "prefetch must not ask Nexus for Recommended");
+    assert_eq!(rig.asked("/rest/getSimilarSongs"), 0);
+
+    // 2. Preload lists from disk.
+    ctl.preload_playlists();
+    rig.settle();
+    assert!(calls.lock().unwrap().is_empty(), "preload must not ask Nexus for Recommended");
+
+    // 3. Read-only Aurral playlist (`flow:1`) asks nothing even when opened.
+    rig.open(Route::Playlist("flow:1".into()));
+    rig.settle();
+    assert!(calls.lock().unwrap().is_empty(), "read-only playlist must not ask Nexus for Recommended");
+    assert_eq!(rig.asked("/rest/getSimilarSongs"), 0);
+}
+
+/// WIN-RECOMMENDED-FROM-SERVER (single-in-flight rule): only one Recommended question is out at a
+/// time so feature-call slots stay free; opening another playlist while one is out queues the
+/// newer page behind it and drops the older page's answer when it arrives.
+#[test]
+fn recommended_keeps_only_one_call_in_flight_and_drops_stale_page_answer() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc::channel;
+    use nexus_core::nexus::recommended::Answer as RecAnswer;
+
+    let rig = Rig::new(&[], &["alder"]);
+    rig.lib().second_playlist = Some(("Second".into(), ids(&["birch"])));
+    let ctl = &rig.ctl;
+    let _lib = LibraryGuard::set(vec![song("fern"), song("gorse"), song("hazel"), song("ivy")]);
+
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let calls: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let (p_entered_tx, p_entered_rx) = channel::<()>();
+    let (release_p_tx, release_p_rx) = channel::<()>();
+    let release_p_rx = Arc::new(Mutex::new(release_p_rx));
+
+    let _rec = {
+        let in_flight = in_flight.clone();
+        let max_in_flight = max_in_flight.clone();
+        let calls = calls.clone();
+        let release_p_rx = release_p_rx.clone();
+        RecommendedTest::install(true, move |playlist, opening| {
+            let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            max_in_flight.fetch_max(now, Ordering::SeqCst);
+            calls.lock().unwrap().push((playlist.clone(), opening));
+            let answer = if playlist == "p" {
+                let _ = p_entered_tx.send(());
+                let _ = release_p_rx.lock().unwrap().recv_timeout(Duration::from_secs(10));
+                Some(RecAnswer::Songs(ids(&["fern", "gorse"])))
+            } else {
+                Some(RecAnswer::Songs(ids(&["hazel", "ivy"])))
+            };
+            in_flight.fetch_sub(1, Ordering::SeqCst);
+            answer
+        })
+    };
+
+    // 1. Open "p" and wait until its Recommended call is held in flight.
+    rig.open(Route::Playlist("p".into()));
+    p_entered_rx.recv_timeout(Duration::from_secs(10)).expect("p's Recommended call started");
+
+    // 2. While "p" is in flight, switch to "q": "q" must NOT start a second concurrent call.
+    rig.open(Route::Playlist("q".into()));
+    rig.until("q songs drawn", |_| rig.shown() == ids(&["birch"]));
+    rig.settle();
+    assert_eq!(max_in_flight.load(Ordering::SeqCst), 1, "at most one Recommended call in flight");
+    assert_eq!(*calls.lock().unwrap(), vec![("p".to_string(), true)], "q waits until p finishes");
+
+    // 3. Release "p": its answer is dropped (not drawn on "q"), then "q" asks and draws its own rows.
+    release_p_tx.send(()).unwrap();
+    rig.until("q's Recommended rows drawn", |ctl| shown_offer_ids(ctl) == ids(&["hazel", "ivy"]));
+    rig.settle();
+    assert_eq!(max_in_flight.load(Ordering::SeqCst), 1, "never more than one Recommended call in flight");
+    assert_eq!(
+        *calls.lock().unwrap(),
+        vec![("p".to_string(), true), ("q".to_string(), true)],
+        "q followed p once p finished"
+    );
+    assert!(
+        ctl.cache.borrow().get(PLAYLIST).is_none_or(|(_, page)| page.offers.is_empty()),
+        "p's answer arriving after leaving p must be dropped"
+    );
+}

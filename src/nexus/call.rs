@@ -671,6 +671,17 @@ mod tests {
         assert!(!allowed(false, &url.replace("https:", "http:"), Some(&session)));
     }
 
+    #[test]
+    fn recommended_requires_an_authenticated_https_post() {
+        let url = format!("https://nexus.example.org{}", nexus_core::nexus::recommended::PATH);
+        let session = account::Session::from_bytes([7; account::SECRET_BYTES]).authorization();
+        assert!(allowed(false, &url, Some(&session)));
+        assert!(!allowed(false, &url, None));
+        assert!(!allowed(true, &url, Some(&session)));
+        assert!(!allowed(false, &format!("{url}?q=a"), Some(&session)));
+        assert!(!allowed(false, &url.replace("https:", "http:"), Some(&session)));
+    }
+
     /// A2: the recap choice call leaves the device: `send` refuses locally only what
     /// `allowed` refuses, so every recap path core asks is admitted, with a session only.
     #[test]
