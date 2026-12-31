@@ -137,6 +137,17 @@ pub struct Adopt {
     pub any_start: bool,
 }
 
+/// The song that begins in the place of the one at `index`: where the list was asked for and that
+/// one can't play here, the next that can, else the first that can. `None`: there is none, or it
+/// begins as it says.
+pub(crate) fn begins_instead(any_start: bool, songs: &[String], index: usize, can_play: impl Fn(&str) -> bool) -> Option<usize> {
+    if !any_start {
+        return None;
+    }
+    let begin = (index..songs.len()).chain(0..index).find(|at| songs.get(*at).is_some_and(|id| can_play(id)))?;
+    (begin != index).then_some(begin)
+}
+
 impl Adopt {
     /// Makes a queue to hand over that fits one message. Songs whose ids cannot be
     /// carried are left out (`None` if the one to start with is such a song, or there are
@@ -155,13 +166,9 @@ impl Adopt {
     /// `index` can't play here, the next one that can, else the first that can. The list stays
     /// whole. `None`: it begins as it says, or, with none that can, not at all.
     pub fn begun_where(&self, can_play: impl Fn(&str) -> bool) -> Option<Adopt> {
-        if !self.any_start {
-            return None;
-        }
-        let begin = (self.index..self.songs.len()).chain(0..self.index)
-            .find(|at| self.songs.get(*at).is_some_and(|id| can_play(id)))?;
         // (A place in the song, and what was queued by hand after it, were the other one's.)
-        (begin != self.index).then(|| Adopt { index: begin, queued: 0, position: 0.0, ..self.clone() })
+        begins_instead(self.any_start, &self.songs, self.index, can_play)
+            .map(|index| Adopt { index, queued: 0, position: 0.0, ..self.clone() })
     }
 
     /// The same, for a queue that has to fit in `most` bytes: a tell that carries one has

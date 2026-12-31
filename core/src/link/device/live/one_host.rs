@@ -103,14 +103,18 @@ pub struct OfferPlay {
     pub queued: usize,
     pub position: f64,
     pub context: String,
-    /// The list was asked for (its Play button), not a song of it.
+    /// The list was asked for (its Play button), not a song of it: where the one at `index` can't
+    /// play here, another begins ([`OfferPlay::begun_where`]).
     pub any_start: bool,
 }
 
 impl OfferPlay {
-    /// This, begun with another of its songs. `None`: it begins as it says.
-    pub fn begun_where(&self, _can_play: impl Fn(&str) -> bool) -> Option<OfferPlay> {
-        None
+    /// This, begun with another of its songs, chosen as for a list that comes from another device
+    /// ([`Adopt::begun_where`]). `None`: it begins as it says, or, with none that can play here,
+    /// not at all.
+    pub fn begun_where(&self, can_play: impl Fn(&str) -> bool) -> Option<OfferPlay> {
+        crate::link::command::begins_instead(self.any_start, &self.songs, self.index, can_play)
+            .map(|index| OfferPlay { index, queued: 0, position: 0.0, ..self.clone() })
     }
 }
 
@@ -365,7 +369,7 @@ impl LiveDevice {
             Some(Tapped::Queued { at, id }) => self.kept_queue(shown.notice.host, Some((*at, id)))?,
             None => self.kept_queue(shown.notice.host, None)?,
         };
-        Some(OfferPlay { songs: adopt.songs, index: adopt.index, queued: adopt.queued, position: adopt.position, context: adopt.context, any_start: false })
+        Some(OfferPlay { songs: adopt.songs, index: adopt.index, queued: adopt.queued, position: adopt.position, context: adopt.context, any_start: adopt.any_start })
     }
 
     /// `host`'s queue as last heard here, which is what the screen shows: from the song playing
