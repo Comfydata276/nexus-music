@@ -203,15 +203,17 @@ impl Shell {
     }
 
     pub fn make_backend(proxy: impl Into<Proxy>, hello: &Hello, accounts: Arc<crate::accounts::session::Accounts>, public_origin: Option<&str>, data_budget: u64, recap_allowance: u64, live: Option<LiveConfig>) -> Arc<Self> {
-        Self::with_reader(proxy, hello, accounts, public_origin, data_budget, recap_allowance, live, (crate::lyrics::Lyrics::disabled(), crate::quality::Quality::disabled()))
+        Self::with_reader(proxy, hello, accounts, public_origin, data_budget, recap_allowance, live, (crate::lyrics::Lyrics::disabled(), crate::quality::Quality::disabled(), crate::recommended::Recommended::disabled()))
     }
 
-    /// `read`: what this server reads of the library with a login of its own.
+    /// `read`: what this server reads of the library, with a login of its own or, for the
+    /// recommended songs, with that of the person who asks.
     #[allow(clippy::too_many_arguments)]
-    pub fn with_reader(proxy: impl Into<Proxy>, hello: &Hello, accounts: Arc<crate::accounts::session::Accounts>, public_origin: Option<&str>, data_budget: u64, recap_allowance: u64, live: Option<LiveConfig>, read: (crate::lyrics::Lyrics, crate::quality::Quality)) -> Arc<Self> {
+    pub fn with_reader(proxy: impl Into<Proxy>, hello: &Hello, accounts: Arc<crate::accounts::session::Accounts>, public_origin: Option<&str>, data_budget: u64, recap_allowance: u64, live: Option<LiveConfig>, read: (crate::lyrics::Lyrics, crate::quality::Quality, crate::recommended::Recommended)) -> Arc<Self> {
         let mut routes = head::ROUTES.to_vec();
         routes.extend(crate::accounts::lyrics::ROUTES);
         routes.push(crate::accounts::quality::ROUTE);
+        routes.push(crate::accounts::recommended::ROUTE);
         let live = live.map(|config| {
             assert!(accounts.admission.live_registry.set(config.registry.clone()).is_ok(), "one live registry per backend");
             routes.push(head::LIVE_ROUTE);
@@ -229,7 +231,8 @@ impl Shell {
         let writer_alive = Some(accounts.desk.alive_flag());
         let _ = admit.recap_allowance.set(recap_allowance);
         let asks = crate::asks::Asks::new(accounts.clone(), public_origin.clone());
-        let (lyrics, quality) = read;
+        let (lyrics, quality, recommended) = read;
+        let router = crate::accounts::recommended::router(router, accounts.clone(), recommended);
         let router = crate::accounts::quality::router(router, accounts.clone(), quality.clone());
         let router = crate::accounts::lyrics::router(router, accounts.clone(), public_origin.clone(), lyrics, quality);
         let router = crate::accounts::listening::router(router, accounts.clone(), public_origin.clone());

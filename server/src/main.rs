@@ -261,9 +261,11 @@ fn run(settings: Settings) -> ExitCode {
         let hello = nexus_music_server::hello(id);
         let lyrics = nexus_music_server::lyrics::Lyrics::start(&accounts, settings.data.clone());
         let quality = nexus_music_server::quality::Quality::start(&accounts, settings.data.clone());
+        let recommended = nexus_music_server::recommended::Recommended::start(&accounts, settings.data.clone());
         let mut capabilities: Vec<_> = hello.has().iter().map(String::as_str).collect();
         if lyrics.configured() { capabilities.push(nexus_core::nexus::lyrics::CAPABILITY); }
         if quality.configured() { capabilities.push(nexus_core::nexus::quality::CAPABILITY); }
+        if recommended.configured() { capabilities.push(nexus_core::nexus::recommended::CAPABILITY); }
         let live = settings.linking.then(|| {
             capabilities.push(HAS_LIVE);
             match settings.public_origin.as_deref().filter(|_| settings.jams) {
@@ -276,7 +278,7 @@ fn run(settings: Settings) -> ExitCode {
         });
         let hello = Hello::new(hello.nexus, hello.id, hello.speaks, &capabilities).expect("valid backend capabilities");
         let shell = serve::Shell::with_reader(settings.proxy, &hello, accounts.clone(), settings.public_origin.as_deref(),
-            settings.data_budget, settings.recap_allowance, live, (lyrics, quality));
+            settings.data_budget, settings.recap_allowance, live, (lyrics, quality, recommended));
         serve::serve(listener, shell, true).await;
         ExitCode::SUCCESS
     });

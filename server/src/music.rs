@@ -122,6 +122,11 @@ impl MusicClient {
             form, ceiling, self.within).await
     }
 
+    /// A question of the app's own kind (`/rest`), as whoever the form says, within its own time.
+    pub(crate) async fn rest(&self, address: &str, path: &str, form: &[u8], ceiling: usize, within: Duration) -> Detailed {
+        self.request(address, path, Method::POST, None, "application/x-www-form-urlencoded", form, ceiling, within).await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn request(
         &self, address: &str, path: &str, method: Method, authorization: Option<&str>,

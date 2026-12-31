@@ -24,6 +24,7 @@ pub mod probe;
 pub mod proxy;
 pub mod quality;
 mod queue;
+pub mod recommended;
 pub mod record;
 pub mod serve;
 pub mod settings;
