@@ -4,6 +4,7 @@
 use super::*;
 use crate::nexus::jam::app::{Ending, Over, ToHost};
 use crate::nexus::jam::{HAS_JAMS, JAM_HEADER, JAM_VALUE, ids::RunId};
+use crate::nexus::jam::limits::GRACE_MS;
 use crate::nexus::line::{Envelope, Nonce, ToPeer};
 
 /// The line writes at most this many of its ordinary messages in any second.
@@ -240,4 +241,199 @@ fn the_released_server_offers_none() {
     client.heard_line_hello(&origin, &hello);
     assert!(client.line_supported());
     assert!(!client.offers_jams());
+}
+
+// ---- a host's line that is refused while its Jam waits ---------------------------------------
+
+/// When the line goes in these tests, after it was judged and held.
+const LOST: u64 = 20_000;
+
+/// The random bytes of a turn: another draw for every one, or none at all, which leaves every
+/// wait at its longest.
+fn chance(seed: Option<u8>, turn: u64) -> Given {
+    let random = seed.map(|seed| {
+        let mut bytes = [seed; 32];
+        bytes[..8].copy_from_slice(&turn.to_le_bytes());
+        Random::new(bytes)
+    });
+    Given { random, ..given() }
+}
+
+fn chances() -> impl Iterator<Item = Option<u8>> {
+    std::iter::once(None).chain((0..100).map(Some))
+}
+
+/// A host's line that was opened for Jams is gone at [`LOST`].
+fn lost_line(seed: Option<u8>) -> (Client, AppScope) {
+    let (mut client, scope, line) = judged();
+    client.line_happened(LineEvent::Closed { line }, LOST, &chance(seed, LOST));
+    (client, scope)
+}
+
+/// The check asked in the opening's place is refused at once: nothing is there.
+fn refuse(client: &mut Client, update: &LineUpdate, at: u64, given: &Given) {
+    let ask = update.things.iter().find_map(|thing| match thing {
+        Do::Ask(ask) if ask.url.ends_with(proto::HELLO) => Some(ask.id),
+        _ => None,
+    }).expect("the check in the opening's place");
+    let failure = Failure { how: How::Connect, inside: None, permission: None };
+    client.happened_with_line(Happened::Failed { ask, failure }, at, given);
+}
+
+/// How long after `lost` each try comes, all refused at once until the server is there again
+/// `back` ms after it. The last one opens the line.
+fn tries(client: &mut Client, scope: AppScope, lost: u64, back: u64, seed: Option<u8>) -> Vec<u64> {
+    let mut tries = Vec::new();
+    loop {
+        let due = client.line_look().reopen_at.expect("the line is asked for again");
+        tries.push(due - lost);
+        let chance = chance(seed, due);
+        let mut update = client.line_happened(LineEvent::Tick { scope }, due, &chance);
+        if due >= lost + back {
+            answer_checks(client, due, &mut update);
+            assert!(opens(&update), "{tries:?}");
+            return tries;
+        }
+        assert!(!opens(&update), "{tries:?}");
+        refuse(client, &update, due, &chance);
+    }
+}
+
+fn steps(tries: &[u64]) -> Vec<u64> {
+    tries.windows(2).map(|two| two[1] - two[0]).collect()
+}
+
+/// Something further off starts again (the internet box, the server's proxy): each try is refused
+/// at once, and the PC is told of no change.
+#[test]
+fn a_hosts_line_back_within_a_minute_is_found_within_eight_seconds() {
+    for seed in chances() {
+        for back in [50_000, 60_000] {
+            let (mut client, scope) = lost_line(seed);
+            let tries = tries(&mut client, scope, LOST, back, seed);
+            let found = *tries.last().unwrap();
+            assert!(found <= back + 8_000 && found < GRACE_MS, "back at {back}, {seed:?}: {tries:?}");
+        }
+    }
+}
+
+/// The last try is not left to fall just past the end of the wait: it comes with time to open.
+#[test]
+fn a_hosts_line_back_five_seconds_before_the_end_is_found_in_time() {
+    for seed in chances() {
+        for back in [65_000, 66_000] {
+            let (mut client, scope) = lost_line(seed);
+            let tries = tries(&mut client, scope, LOST, back, seed);
+            assert!(*tries.last().unwrap() <= GRACE_MS - 3_000, "back at {back}, {seed:?}: {tries:?}");
+        }
+    }
+}
+
+#[test]
+fn a_hosts_line_back_after_its_jam_has_ended_is_too_late() {
+    for seed in chances() {
+        let (mut client, scope) = lost_line(seed);
+        let tries = tries(&mut client, scope, LOST, 75_000, seed);
+        assert!(*tries.last().unwrap() > GRACE_MS, "{seed:?}: {tries:?}");
+    }
+}
+
+#[test]
+fn a_hosts_line_is_tried_every_eight_seconds_and_no_more_than_fourteen_times_while_a_jam_waits() {
+    for seed in chances() {
+        let (mut client, scope) = lost_line(seed);
+        let mut tries = tries(&mut client, scope, LOST, 75_000, seed);
+        tries.retain(|at| *at <= GRACE_MS);
+        assert!(steps(&tries).iter().all(|step| *step <= 8_000), "{seed:?}: {tries:?}");
+        assert!(tries.len() <= 14, "{seed:?}: {tries:?}");
+    }
+}
+
+/// Then as ever: twice as long each time, to a minute.
+#[test]
+fn a_hosts_line_goes_on_to_a_minute_once_no_jam_can_wait() {
+    let (mut client, scope) = lost_line(None);
+    let mut tries = tries(&mut client, scope, LOST, 300_000, None);
+    tries.retain(|at| *at > GRACE_MS);
+    assert_eq!(steps(&tries)[..5], [8_000, 16_000, 32_000, 60_000, 60_000], "{tries:?}");
+}
+
+/// The router the PC hangs on starts again: the PC hears of a change when the cable goes dead, and
+/// of another when it is live, well before there is a way to the server. The app closes the line
+/// itself at the first, and the Jam waits all the same.
+#[test]
+fn a_change_of_the_network_leaves_the_steps_short_while_a_jam_waits() {
+    let (mut client, scope, _) = judged();
+    for at in [LOST, LOST + 30_000] {
+        let changed = client.happened_with_line(Happened::TransportChanged, at, &given());
+        assert!(!opens(&changed));
+        refuse(&mut client, &changed, at, &given());
+    }
+    let mut tries = tries(&mut client, scope, LOST, 75_000, None);
+    tries.retain(|at| *at <= GRACE_MS);
+    assert!(steps(&tries).iter().all(|step| *step <= 8_000), "{tries:?}");
+    assert!(*tries.last().unwrap() >= 60_000, "{tries:?}");
+}
+
+const ORDINARY: [u64; 8] = [1_000, 3_000, 7_000, 15_000, 31_000, 63_000, 123_000, 183_000];
+
+#[test]
+fn a_line_not_opened_for_jams_is_tried_as_it_always_was() {
+    let (mut client, scope, open) = line_on(&[proto::HAS_ACCOUNTS, proto::HAS_LIVE]);
+    ready(&mut client, open, 1);
+    client.line_happened(LineEvent::Closed { line: open.line }, 10, &given());
+    assert_eq!(tries(&mut client, scope, 10, 183_000, None), ORDINARY);
+}
+
+/// Nor does the next person's line on this PC have anything of the last one's Jam.
+#[test]
+fn a_sign_out_forgets_that_a_jam_waits() {
+    let (mut client, _) = lost_line(None);
+    client.stop_with_line();
+    let scope = start(&mut client, 11, true);
+    let at = LOST + 100;
+    let open = opening(&host_config(&mut client, scope, at, u64::MAX, LineReport::default()));
+    assert!(matches!(client.waits_for_line(open, at), Some(LineSend::Upgrade(_))));
+    client.line_happened(LineEvent::Rejected { line: open.line, status: 503, body: AnswerBody::new(Vec::new()) }, at, &given());
+    assert_eq!(tries(&mut client, scope, at, 183_000, None), ORDINARY);
+}
+
+/// The opening due now is let through the check, and `status` answers it with `body`.
+fn reject(client: &mut Client, scope: AppScope, status: u16, body: Vec<u8>) -> u64 {
+    let due = client.line_look().reopen_at.unwrap();
+    let open = opening(&drive(client, due, LineEvent::Tick { scope }));
+    assert!(matches!(client.waits_for_line(open, due), Some(LineSend::Upgrade(_))));
+    drive(client, due, LineEvent::Rejected { line: open.line, status, body: AnswerBody::new(body) });
+    client.line_look().reopen_at.unwrap() - due
+}
+
+#[test]
+fn the_server_s_own_wait_is_kept_while_a_jam_waits() {
+    let (mut client, scope) = lost_line(None);
+    let busy = Refusal::Busy { retry_after_seconds: account::Wait::new(60) };
+    let busy = serde_json::to_vec(&Reply::<SignedOut>::Refused(busy)).unwrap();
+    assert_eq!(reject(&mut client, scope, 429, busy), 60_000);
+}
+
+#[test]
+fn a_refusal_that_stays_is_not_asked_more_often_for_a_jam() {
+    let (mut client, scope) = lost_line(None);
+    for step in [2_000, 4_000, 8_000, 16_000, 32_000, 64_000] {
+        assert_eq!(reject(&mut client, scope, 403, b"<html>not the server</html>".to_vec()), step);
+    }
+}
+
+#[test]
+fn a_hosts_lines_that_die_young_still_double() {
+    let (mut client, scope) = lost_line(None);
+    for step in [2_000, 4_000, 8_000, 16_000, 32_000] {
+        let at = client.line_look().reopen_at.unwrap();
+        let open = opening(&drive(&mut client, at, LineEvent::Tick { scope }));
+        hello(&mut client, OFFERED);
+        ready(&mut client, open, at);
+        let first = word(&mut client, open.line, at + 1, 1, 0);
+        assert!(first.effects.iter().any(|effect| matches!(effect, LineEffect::Host(HostLineEffect::Jams { .. }))), "for Jams");
+        drive(&mut client, at + 10, LineEvent::Closed { line: open.line });
+        assert_eq!(client.line_look().reopen_at.unwrap() - (at + 10), step);
+    }
 }
