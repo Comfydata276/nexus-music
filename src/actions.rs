@@ -1974,15 +1974,12 @@ impl Controller {
                         // Shown twice since the press: once again.
                         ctl.playlist_edited_here(&hinted, crate::controller::own_lists::ListEdit::Unappend(there));
                     }
-                    ctl.list_changed(&key);
+                    ctl.list_changed_outdated(&key);
                     if !nothing {
                         ctl.recommended_after_add(&hinted);
                     }
                     let said = if nothing { crate::playlists::ALREADY.into() } else { format!("Added to “{name}”") };
                     ctl.toast(and_left_out(said, left_out));
-                    // The playlist as kept (with the songs in) stays, and is asked for again:
-                    // on screen, what else changed is taken in without a jump (C59).
-                    ctl.list_outdated(&key);
                     ctl.sidebar_changed();
                 }
                 Err(e) => {
@@ -2009,8 +2006,7 @@ impl Controller {
     pub(crate) fn not_added(self: &Rc<Self>, playlist_id: &str, ids: Vec<String>, key: &str, name: &str, why: &str) {
         self.untick_recommended(playlist_id, &ids);
         self.playlist_edited_here(playlist_id, crate::controller::own_lists::ListEdit::Unappend(ids));
-        self.list_changed(key);
-        self.list_outdated(key);
+        self.list_changed_outdated(key);
         self.sidebar_changed();
         self.toast(format!("Not added to “{name}”. {why}"));
     }

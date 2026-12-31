@@ -429,12 +429,29 @@ impl Controller {
     /// An own change to `key` is on its way to the server.
     pub(crate) fn list_changing(&self, key: &str) {
         self.own_lists.lists.borrow_mut().changing(key);
+        self.arm_list_check();
     }
 
-    /// The server has answered an own change to `key`: a reading owed meanwhile is asked now.
+    /// The server has answered an own change to `key`: a reading owed meanwhile is asked now,
+    /// and the periodic check is re-armed.
     pub(crate) fn list_changed(self: &Rc<Self>, key: &str) {
         self.own_lists.lists.borrow_mut().changed(key);
         self.ask_owed(key);
+        self.arm_list_check();
+    }
+
+    /// An own change to `key` ended and the server's copy is now newer than what is kept:
+    /// fence older readings first, then settle the change so at most one fresh reading goes out
+    /// once the last in-flight edit on `key` finishes.
+    pub(crate) fn list_changed_outdated(self: &Rc<Self>, key: &str) {
+        let now = self.list_now_ms();
+        {
+            let mut lists = self.own_lists.lists.borrow_mut();
+            lists.outdated(key, now);
+            lists.changed(key);
+        }
+        self.ask_owed(key);
+        self.arm_list_check();
     }
 
     /// A reading of `key` owed (asked for while one was out, or one passed over) is asked as soon
@@ -589,6 +606,7 @@ impl Controller {
             self.own_lists.lists.borrow_mut().changed(SIDEBAR);
         }
         self.arm_edit_timer();
+        self.arm_list_check();
     }
 
     pub(crate) fn pending_remove_places(&self, page: &PageData) -> std::collections::HashSet<usize> {
@@ -700,10 +718,13 @@ impl Controller {
     /// every side bar reading asked before now is passed over, and the side bar is read again
     /// in a shown window (or on coming back to it), at once or as soon as the reading out ends.
     pub(crate) fn sidebar_changed(self: &Rc<Self>) {
-        self.list_changed(SIDEBAR);
+        self.own_lists.lists.borrow_mut().changed(SIDEBAR);
         if let Some(ticket) = self.list_ask(SIDEBAR, Moment::Changed) {
             self.read_sidebar(ticket);
+        } else {
+            self.arm_sidebar_wake();
         }
+        self.arm_list_check();
     }
 
     fn read_sidebar(self: &Rc<Self>, ticket: Ticket) {

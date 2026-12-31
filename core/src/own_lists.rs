@@ -286,8 +286,15 @@ impl Lists {
                 }
             }
         }
-        if moment == Moment::Hint && reads.changing > 0 {
-            return None;
+        if reads.changing > 0 {
+            if moment == Moment::Changed {
+                reads.again = true;
+                reads.wanted_after = serial;
+                return None;
+            }
+            if matches!(moment, Moment::Hint | Moment::Tick) {
+                return None;
+            }
         }
         let age = reads.read_at_ms.map(|read| now_ms.saturating_sub(read));
         let due = match moment {
@@ -570,7 +577,7 @@ impl Lists {
             return None;
         }
         let Some(reads) = self.reads.get(key) else { return Some(now_ms) };
-        if reads.gone {
+        if reads.gone || reads.changing > 0 {
             return None;
         }
         if let Some(out) = reads.out {
