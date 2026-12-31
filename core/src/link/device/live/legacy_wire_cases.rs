@@ -293,3 +293,25 @@ fn c48_compares_every_legacy_peer_frame_with_5680c59() {
     }
     compare_or_capture(&capture);
 }
+
+/// PLAY-ANY-START: every command of a device from before it is read as it was, and written the
+/// same again: none of them says that any song of its list will do.
+#[test]
+fn without_any_start_every_command_is_as_it_was() {
+    let mut starts = 0;
+    for (case, frame) in BASELINE.lines().map(|entry| entry.split_once('\t').unwrap()).filter(|(case, _)| case.ends_with("/ask")) {
+        let frame: serde_json::Value = serde_json::from_str(frame).unwrap();
+        let said = &frame["peer"]["payload"];
+        if said["t"] != "do" {
+            continue;
+        }
+        let (ask, speaks) = LiveAsk::read(&line::Payload::read(said.to_string().as_bytes()).unwrap()).unwrap_or_else(|| panic!("{case}: {said}"));
+        if let LiveAsk::Do { command: Command::PlayThis(adopt) | Command::Adopt(adopt) | Command::AdoptPaused(adopt), .. } = &ask {
+            assert!(!adopt.any_start, "{case}");
+            starts += 1;
+        }
+        let again = ask.payload_for_peer(speaks, 0, true).unwrap();
+        assert_eq!(String::from_utf8_lossy(again.bytes()), said.to_string(), "{case}");
+    }
+    assert_eq!(starts, 10, "the lists among them");
+}

@@ -3082,3 +3082,25 @@ fn c70_like_hint_sends_receives_and_ignores_unknown_state_without_loop_in_both_m
         assert!(ignored.is_empty());
     }
 }
+
+/// PLAY-ANY-START: where one device steers the other, a list goes over as a move does, and says
+/// nothing new: to the byte what a tapped song of it says.
+#[test]
+fn a_pressed_list_says_nothing_new_where_the_other_device_is_steered() {
+    let pressed = |list: bool| {
+        let (mut pc, mut phone) = pair();
+        let target = peer(pc.line, &phone.own);
+        assert!(pc.turn(NOW, |device, turn| device.steer(target, turn)));
+        pc.hear(&mut phone, Want::Full);
+        let songs = ["hill".to_owned(), "bay".to_owned()];
+        let mut start = pc.turn(NOW + 10, |device, turn| if list {
+            device.play_list(&songs, 0, "Evening", None, nonce(57), turn)
+        } else {
+            device.play_from(&songs, 0, "Evening", None, nonce(57), turn)
+        }).unwrap();
+        sent(take_send(&mut start)).1.payload.bytes().to_vec()
+    };
+    let (song, list) = (pressed(false), pressed(true));
+    assert!(String::from_utf8_lossy(&song).contains(r#""do":"adopt""#));
+    assert_eq!(list, song);
+}

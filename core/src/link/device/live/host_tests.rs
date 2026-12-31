@@ -4618,3 +4618,35 @@ fn the_offer_of_a_host_that_cannot_be_started_plays_the_song_tapped() {
     let taken = own.turn(NOW, |device, turn| device.host_take_offer(turn.now_ms)).expect("the offer").play.expect("the song tapped");
     assert_eq!((taken.songs, taken.index, taken.queued), (ids(&["river", "bay"]), 0, 1));
 }
+
+/// PLAY-ANY-START: Play on an album, on the device that follows, tells the host that the list was
+/// asked for, and the host's app hears it: in the look-up and when it is to play. A song tapped in
+/// the same list doesn't say so, and nothing else about the two is different.
+#[test]
+fn a_pressed_list_says_so_and_a_tapped_song_does_not() {
+    let pressed = |list: bool| {
+        let (mut host, mut follower, id, _) = follower_with_host();
+        let look = follower.turn(NOW, |device, turn| device.ask(id, LiveAsk::Look(Want::Full), nonce(92), turn)).unwrap();
+        let full = host.receive(&phone(), look).remove(0);
+        follower.receive(&pc(), full);
+        let songs = ids(&["hill", "bay"]);
+        let start = follower.turn(NOW + 1, |device, turn| if list {
+            device.play_list(&songs, 0, "Evening", None, nonce(93), turn)
+        } else {
+            device.play_from(&songs, 0, "Evening", None, nonce(93), turn)
+        }).unwrap();
+        let said: serde_json::Value = serde_json::from_slice(sends(&start)[0].payload.bytes()).unwrap();
+        let (ask, lookup) = work(&host.receive_at(&phone(), start.into_iter().next().unwrap(), NOW + 2));
+        assert!(matches!(&lookup, Command::Adopt(adopt) if adopt.any_start == list), "the look-up, list: {list}: {lookup:?}");
+        let done = host.turn(NOW + 3, |device, turn| device.finish(ask, &LibraryHere, &[], turn));
+        assert_eq!(answer(&done), Some(LiveAnswer::Done));
+        assert!(matches!(host.player.applies.last(), Some((Command::Adopt(adopt), Who::Elsewhere)) if adopt.any_start == list),
+            "the player, list: {list}: {:?}", host.player.applies.last());
+        said
+    };
+    let (song, mut list) = (pressed(false), pressed(true));
+    assert_eq!(song["do"], "play_this");
+    assert_eq!(song["with"].get("any_start"), None);
+    assert_eq!(list["with"].as_object_mut().unwrap().remove("any_start"), Some(serde_json::json!(true)));
+    assert_eq!(list, song);
+}
