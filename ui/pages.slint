@@ -1866,18 +1866,9 @@ export component TrackListPage inherits Rectangle {
 
                 HorizontalLayout {
                     padding-top: 12px;
-                    padding-right: Theme.page-pad;
                     SectionTitle {
                         horizontal-stretch: 1;
                         text: View.offers-heading;
-                    }
-                    VerticalLayout {
-                        alignment: center;
-                        LinkText {
-                            text: "Refresh";
-                            font-weight: 600;
-                            clicked => { View.offers-refresh(); }
-                        }
                     }
                 }
 
