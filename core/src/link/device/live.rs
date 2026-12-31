@@ -551,6 +551,9 @@ struct Sent {
     /// (4.6), and what was tapped.
     starts: bool,
     tapped: Option<Tapped>,
+    /// This device's music, moved to the other one as it plays (an `adopt`). Refused there, it
+    /// plays on here, and the words say so.
+    moves_music: bool,
     /// The exact state quoted in the request.
     against: Option<Against>,
     /// The version the receiver carries this command out from, when it is not `against`: a PC
@@ -3505,6 +3508,7 @@ impl LiveDevice {
             LiveAsk::Look(_) => (false, None),
         };
         let next = matches!(ask, LiveAsk::Do { command: Command::Next, .. });
+        let moves_music = matches!(ask, LiveAsk::Do { command: Command::Adopt(_), .. });
         if matches!(ask, LiveAsk::Do { .. }) {
             // A newer command of ours: only its own confirmation can be continued (C52 (c)).
             peer.confirmed = None;
@@ -3522,7 +3526,7 @@ impl LiveDevice {
             (None, Some(DeferredAsk { packet, offer: offered_applied }))
         };
         *slot = Some(Sent {
-            id, sent_ms: turn.now_ms, until_ms, purpose, projection, expects, starts, tapped, against: asked_against, proof_from: None, exact_guard,
+            id, sent_ms: turn.now_ms, until_ms, purpose, projection, expects, starts, tapped, moves_music, against: asked_against, proof_from: None, exact_guard,
             pressed_ms: turn.now_ms, retry: None, resend: false, selection_read: false, next, await_volume, await_mute,
             step_followers: Vec::new(), deferred_ask,
         });
@@ -4327,6 +4331,13 @@ impl LiveDevice {
             }
             Purpose::Command(name) if !grouped && !one_host && outcome == Outcome::Refused(Why::Changed) => {
                 self.say_changed_press(id.peer, &name, &mut out);
+            }
+            // One-host mode's move, refused there. (Paused here since, nothing plays on: the words
+            // are any refused press's.)
+            Purpose::Command(name) if !grouped && one_host && self.here == Here::Pc && sent.moves_music
+                && outcome == Outcome::Refused(Why::Cannot) && turn.player.facts().playing => {
+                let words = words::gave(Gave::Stayed(Why::Cannot), &name, 0, 0, self.here);
+                self.say_pc_press_notice(id, &name, outcome, words, &mut out);
             }
             Purpose::Command(name) | Purpose::PaintedTransport(name) | Purpose::Add { name, .. }
                 | Purpose::PlayThere { name, .. } if !grouped && outcome != Outcome::Done => {
