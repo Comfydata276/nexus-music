@@ -7309,3 +7309,142 @@ fn recommended_late_answer_after_account_change_is_dropped() {
         "account 1's late Recommended answer must not be kept for account 2"
     );
 }
+
+/// WIN-RECOMMENDED-FROM-SERVER (round 2 MUST 1): if the first "+"'s Recommended answer (or a new
+/// library copy) arrives while a second "+"'s `/rest/updatePlaylist` is still in flight (before
+/// the second Recommended question is queued), the rows must stay put until both adds settle.
+#[test]
+fn recommended_add_answer_while_second_add_is_in_flight_does_not_jump() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc::channel;
+    use nexus_core::nexus::recommended::Answer as RecAnswer;
+
+    let rig = Rig::new(&[], &["alder"]);
+    let ctl = &rig.ctl;
+    let _lib = LibraryGuard::set(vec![song("fern"), song("gorse"), song("hazel"), song("ivy"), song("juniper")]);
+
+    let call_n = Arc::new(AtomicUsize::new(0));
+    let call2_entered = Arc::new(AtomicBool::new(false));
+    let call2_done = Arc::new(AtomicBool::new(false));
+    let (release2_tx, release2_rx) = channel::<()>();
+    let release2_rx = Arc::new(Mutex::new(release2_rx));
+
+    let _rec = {
+        let call_n = call_n.clone();
+        let call2_entered = call2_entered.clone();
+        let call2_done = call2_done.clone();
+        let release2_rx = release2_rx.clone();
+        RecommendedTest::install(true, move |_playlist, _opening| {
+            match call_n.fetch_add(1, Ordering::SeqCst) {
+                0 => Some(RecAnswer::Songs(ids(&["fern", "gorse", "hazel"]))),
+                1 => {
+                    call2_entered.store(true, Ordering::SeqCst);
+                    let _ = release2_rx.lock().unwrap().recv_timeout(Duration::from_secs(10));
+                    call2_done.store(true, Ordering::SeqCst);
+                    Some(RecAnswer::Songs(ids(&["ivy", "gorse", "hazel"])))
+                }
+                _ => Some(RecAnswer::Songs(ids(&["ivy", "juniper", "hazel"]))),
+            }
+        })
+    };
+
+    rig.open(Route::Playlist("p".into()));
+    rig.until("initial rows drawn", |ctl| shown_offer_ids(ctl) == ids(&["fern", "gorse", "hazel"]));
+
+    // 1. First "+": finishes on server, Recommended call 2 is held in flight.
+    ctl.add_suggestion(0);
+    rig.until("call 2 in flight", |_| call2_entered.load(Ordering::SeqCst) && rig.shown() == ids(&["alder", "fern"]));
+
+    // 2. Second "+": hold its `/rest/updatePlaylist` so its add is still in flight (no second
+    // Recommended question queued yet) while "gorse" is already in `page.songs`.
+    rig.hold("/rest/updatePlaylist", 1);
+    ctl.add_suggestion(1);
+    let update2 = rig.held("/rest/updatePlaylist");
+    assert_eq!(rig.shown(), ids(&["alder", "fern", "gorse"]));
+    assert!(ctl.own_lists.recommended_pending.borrow().is_none());
+
+    // 3. Release Recommended call 2 while update2 is still in flight: answer must be remembered
+    // but NOT drawn (otherwise "gorse" drops and "hazel" jumps up). A library-copy refresh in
+    // this window must hold too.
+    release2_tx.send(()).unwrap();
+    rig.until("call 2 finished", |ctl| {
+        call2_done.load(Ordering::SeqCst) && ctl.own_lists.recommended_in_flight.borrow().is_none()
+    });
+    ctl.refresh_recommended_from_library();
+    rig.settle();
+    assert_eq!(
+        shown_offer_ids(ctl),
+        ids(&["fern", "gorse", "hazel"]),
+        "rows must not jump while a second add is still in flight"
+    );
+    assert!(ctl.ui.global::<ui::View>().get_offers().row_data(0).unwrap().requested);
+    assert!(ctl.ui.global::<ui::View>().get_offers().row_data(1).unwrap().requested);
+
+    // 4. Release update2: second add settles, call 3 answers, both rows update cleanly in place.
+    rig.release(update2, Release::Answer);
+    rig.until("final rows drawn after both adds settle", |ctl| {
+        shown_offer_ids(ctl) == ids(&["ivy", "juniper", "hazel"])
+    });
+}
+
+/// WIN-RECOMMENDED-FROM-SERVER (round 2 MUST 2): a failed or timed-out "+" must clear the row's
+/// tick on screen and in the kept copy, stay unticked after Ctrl+R, and let a second "+" add it.
+#[test]
+fn recommended_failed_add_clears_tick_and_allows_retry() {
+    use nexus_core::nexus::recommended::Answer as RecAnswer;
+
+    let rig = Rig::new(&[], &["alder"]);
+    let ctl = &rig.ctl;
+    let _lib = LibraryGuard::set(vec![song("fern"), song("gorse")]);
+    let _rec = RecommendedTest::install(true, |_, _| Some(RecAnswer::Songs(ids(&["fern", "gorse"]))));
+
+    rig.open(Route::Playlist("p".into()));
+    rig.until("initial rows drawn", |ctl| shown_offer_ids(ctl) == ids(&["fern", "gorse"]));
+
+    // 1. Refuse `/rest/updatePlaylist` (`not_added` path): tick clears on screen and in cache,
+    // and stays cleared after Ctrl+R.
+    rig.lib().refuse.insert("/rest/updatePlaylist".into(), 0);
+    ctl.add_suggestion(0);
+    rig.until("not added toast shown", |_| rig.toast().starts_with("Not added"));
+    rig.settle();
+    assert_eq!(rig.shown(), ids(&["alder"]));
+    assert_eq!(shown_offer_ids(ctl), ids(&["fern", "gorse"]));
+    assert!(
+        !ctl.ui.global::<ui::View>().get_offers().row_data(0).unwrap().requested,
+        "failed add must clear the tick on screen"
+    );
+    assert!(
+        !ctl.cache.borrow().get(PLAYLIST).unwrap().1.offers[0].requested,
+        "failed add must clear the tick in the kept copy"
+    );
+
+    ctl.refresh();
+    rig.settle();
+    assert!(
+        !ctl.ui.global::<ui::View>().get_offers().row_data(0).unwrap().requested,
+        "tick must stay cleared after Ctrl+R"
+    );
+
+    // 2. Time out the initial playlist check in `add_to_playlist` (`at_limit` path): tick clears.
+    rig.lib().refuse.remove("/rest/updatePlaylist");
+    rig.hold("/rest/getPlaylist", 1);
+    ctl.add_suggestion(0);
+    let check = rig.held("/rest/getPlaylist");
+    assert!(ctl.ui.global::<ui::View>().get_offers().row_data(0).unwrap().requested);
+    rig.later(nexus_core::own_lists::EDIT_LIMIT_MS + 1_000);
+    ctl.edits_due();
+    assert!(
+        !ctl.ui.global::<ui::View>().get_offers().row_data(0).unwrap().requested,
+        "timed-out add must clear the tick on screen"
+    );
+    assert!(
+        !ctl.cache.borrow().get(PLAYLIST).unwrap().1.offers[0].requested,
+        "timed-out add must clear the tick in the kept copy"
+    );
+    rig.release(check, Release::Answer);
+    rig.settle();
+
+    // 3. Server works again: a second "+" adds the song.
+    ctl.add_suggestion(0);
+    rig.until("second press adds fern", |_| rig.lib().playlist == ids(&["alder", "fern"]));
+}
