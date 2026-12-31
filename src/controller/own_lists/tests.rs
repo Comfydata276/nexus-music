@@ -951,10 +951,10 @@ fn c59_closing_a_deleted_playlist_is_not_kept_again_by_a_late_reading() {
     assert_eq!(rig.on_disk(PLAYLIST), None, "written to disk again");
 }
 
-/// A4 (MUST 4, the reader's order): hover a playlist with no kept copy, its reading ahead
-/// A reading ahead of a click stalls on `/rest/getPlaylist`; a newer add lands and the page is
-/// opened; then the reading ahead finishes. Memory and disk keep the newer list. On 3871d3b the
-/// reading ahead wrote the old list over both.
+/// A4 (MUST 4, the reader's order): hover a playlist with no kept copy; its reading ahead
+/// stalls on `/rest/getPlaylist`; a newer add lands and the page is opened; then the reading
+/// ahead finishes. Memory and disk keep the newer list. On 3871d3b the reading ahead wrote
+/// the old list over both.
 #[test]
 fn c59_closing_a_reading_ahead_of_a_click_never_overwrites_a_newer_copy() {
     let rig = Rig::new(&[], &["alder", "birch"]);
@@ -7208,4 +7208,104 @@ fn recommended_two_quick_adds_do_not_jump_on_first_answer() {
     // Release call 3: both rows update cleanly in place.
     release3_tx.send(()).unwrap();
     rig.until("final rows drawn", |ctl| shown_offer_ids(ctl) == ids(&["ivy", "juniper", "hazel"]));
+}
+
+/// WIN-RECOMMENDED-FROM-SERVER (SHOULD 1): a playlist opened before the server's first `hello`
+/// (when `recommended` is not yet offered) is asked once with `opening: true` as soon as the
+/// server becomes known, and not asked a second time if `recommended_became_offered` fires again.
+#[test]
+fn recommended_asks_once_when_server_becomes_known_after_open() {
+    use nexus_core::nexus::recommended::Answer as RecAnswer;
+
+    let rig = Rig::new(&[], &["alder", "birch"]);
+    let ctl = &rig.ctl;
+    let _lib = LibraryGuard::set(vec![song("fern"), song("gorse")]);
+    let calls: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let rec = {
+        let calls = calls.clone();
+        RecommendedTest::install(false, move |playlist, opening| {
+            calls.lock().unwrap().push((playlist, opening));
+            Some(RecAnswer::Songs(ids(&["fern", "gorse"])))
+        })
+    };
+
+    // 1. Open before `hello`: no Nexus call yet.
+    rig.open_read(Route::Playlist("p".into()), &["alder", "birch"]);
+    rig.settle();
+    assert!(calls.lock().unwrap().is_empty(), "must not ask before server offers recommended");
+    assert!(shown_offer_ids(ctl).is_empty());
+
+    // 2. First `hello` turns `recommended` on: open playlist is asked once with `opening: true`.
+    rec.set_offered(true);
+    ctl.recommended_became_offered();
+    rig.until("Recommended loaded once server became known", |ctl| shown_offer_ids(ctl) == ids(&["fern", "gorse"]));
+    assert_eq!(*calls.lock().unwrap(), vec![("p".to_string(), true)]);
+
+    // 3. A later `publish` turning ready again while still on the same opening does not re-ask.
+    ctl.recommended_became_offered();
+    rig.settle();
+    assert_eq!(*calls.lock().unwrap(), vec![("p".to_string(), true)], "opening: true asked at most once");
+}
+
+/// WIN-RECOMMENDED-FROM-SERVER (SHOULD 3): a Recommended answer held across a sign-out and
+/// sign-in to a second account is neither drawn nor kept for the second account.
+#[test]
+fn recommended_late_answer_after_account_change_is_dropped() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::mpsc::channel;
+    use nexus_core::nexus::recommended::Answer as RecAnswer;
+
+    let rig = Rig::new(&[], &["alder"]);
+    let ctl = &rig.ctl;
+    let _lib = LibraryGuard::set(vec![song("fern"), song("gorse"), song("hazel"), song("ivy")]);
+
+    let call_n = Arc::new(AtomicUsize::new(0));
+    let call1_entered = Arc::new(AtomicBool::new(false));
+    let call1_done = Arc::new(AtomicBool::new(false));
+    let (release1_tx, release1_rx) = channel::<()>();
+    let release1_rx = Arc::new(Mutex::new(release1_rx));
+
+    let _rec = {
+        let call_n = call_n.clone();
+        let call1_entered = call1_entered.clone();
+        let call1_done = call1_done.clone();
+        let release1_rx = release1_rx.clone();
+        RecommendedTest::install(true, move |_playlist, _opening| {
+            if call_n.fetch_add(1, Ordering::SeqCst) == 0 {
+                call1_entered.store(true, Ordering::SeqCst);
+                let _ = release1_rx.lock().unwrap().recv_timeout(Duration::from_secs(10));
+                call1_done.store(true, Ordering::SeqCst);
+                Some(RecAnswer::Songs(ids(&["fern", "gorse"])))
+            } else {
+                Some(RecAnswer::Songs(ids(&["hazel", "ivy"])))
+            }
+        })
+    };
+
+    // 1. Account 1 opens "p" and holds its Recommended call in flight.
+    rig.open(Route::Playlist("p".into()));
+    rig.until("account 1 call started", |_| call1_entered.load(Ordering::SeqCst));
+
+    // 2. Switch to account 2 (`turn` advances, `new_list_turn()` clears in-flight/answers/pending)
+    // and open "p": account 2 gets its own Recommended set.
+    ctl.turn.set(ctl.turn.get() + 1);
+    ctl.new_list_turn();
+    ctl.cache.borrow_mut().clear();
+    rig.open(Route::Playlist("p".into()));
+    rig.until("account 2 Recommended drawn", |ctl| shown_offer_ids(ctl) == ids(&["hazel", "ivy"]));
+
+    // 3. Release account 1's held call: its answer must be dropped, neither drawn nor kept.
+    release1_tx.send(()).unwrap();
+    rig.until("account 1 call returned", |_| call1_done.load(Ordering::SeqCst));
+    rig.settle();
+    assert_eq!(
+        shown_offer_ids(ctl),
+        ids(&["hazel", "ivy"]),
+        "account 1's late Recommended answer must not be drawn on account 2"
+    );
+    assert_eq!(
+        ctl.cache.borrow().get(PLAYLIST).map(|(_, page)| page.offers.iter().map(|o| o.song.clone()).collect::<Vec<_>>()),
+        Some(ids(&["hazel", "ivy"])),
+        "account 1's late Recommended answer must not be kept for account 2"
+    );
 }
