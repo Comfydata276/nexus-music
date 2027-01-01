@@ -206,7 +206,7 @@ test("CSP grants match exactly the inline script and stylesheet", () => {
 test("submit uses the page sign-in marker and explains a wrong password", async () => {
   const page = loadPage(async (path, options) => {
     assert.equal(path, "/nexus/api/signin");
-    assert.equal(options.credentials, "omit");
+    assert.equal(options.credentials, "same-origin");
     assert.equal(options.redirect, "error");
     assert.equal(options.cache, "no-store");
     assert.equal(options.headers["Content-Type"], "application/json");
@@ -364,7 +364,7 @@ function adminStandIn() {
     if (path === "/nexus/api/signout") return done({ result: {} });
     assert.equal(options.headers.Authorization, "Bearer " + encodedToken);
     assert.equal(options.headers["X-Nexus-Admin"], "1");
-    assert.equal(options.credentials, "omit");
+    assert.equal(options.credentials, "same-origin");
     assert.equal(options.cache, "no-store");
     const data = parse(options.body);
     assert.deepEqual(data.head, { speaks: [2, 2], restore: 2 });
@@ -853,7 +853,7 @@ async function requestsPage(answer) {
     if (path !== "/nexus/api/admin/asks") return mock.fetch(path, options);
     assert.equal(options.headers["X-Nexus-Admin"], "1");
     assert.equal(options.headers.Authorization, "Bearer " + encodedToken);
-    assert.equal(options.credentials, "omit");
+    assert.equal(options.credentials, "same-origin");
     calls.push(options.body);
     return answer(calls.length, JSON.parse(options.body).call);
   });
@@ -2441,7 +2441,7 @@ test("a page opened at another address than the server's says so, at set-up and 
   assert.match(away.from("status").textContent, /Check your connection/);
 });
 
-test("at an address of its own the page sends that address's cookies, and hands new people the apps' address", async () => {
+test("the page sends its own address's cookies wherever it is, and at an address of its own hands new people the apps' address", async () => {
   /* As the file is, no address is written in it: that is the page of a server without NEXUS_ADMIN_ORIGIN. */
   assert.equal(html.split('<meta id="apps-address" name="nexus-apps-address" content="">').length, 2);
   const apps = "https://nexus.example.test";
@@ -2449,10 +2449,9 @@ test("at an address of its own the page sends that address's cookies, and hands 
   const mock = adminStandIn();
   const signedInAt = async (origin, written) => {
     const sent = new Set();
-    /* The stand-in holds the page of an ordinary server to "omit"; here it is looked at first. */
     const page = loadPage((path, options) => {
       sent.add(options.credentials);
-      return mock.fetch(path, { ...options, credentials: "omit" });
+      return mock.fetch(path, options);
     }, { origin, apps: written });
     await page.signIn("owner@example.test", adminPassword);
     await settle();
@@ -2469,10 +2468,44 @@ test("at an address of its own the page sends that address's cookies, and hands 
   assert.match(page.copied.at(-1), /^Nexus Music: your sign-in\nNexus server: https:\/\/nexus\.example\.test\n/);
   assert.equal(page.copied.at(-1).includes(own), false);
 
-  /* No cookies anywhere else: not from a server without the setting, nor at the apps' own address. */
+  /* The same everywhere else: at the apps' address, which may have a sign-in wall in front of its
+     administration alone, and where the page has another address than the one it is open at. */
   for (const [origin, written] of [[apps, undefined], [apps, apps]]) {
-    assert.deepEqual([...(await signedInAt(origin, written)).sent], ["omit"], origin + ", " + written);
+    assert.deepEqual([...(await signedInAt(origin, written)).sent], ["same-origin"], origin + ", " + written);
   }
+});
+
+test("a call that a sign-in wall turns away is followed nowhere, sent once and said, and the page is still signed in after a reload", async () => {
+  const sessionStorage = memoryStorage();
+  const mock = adminStandIn();
+  let walled = false;
+  const turned = [];
+  const fetch = async (path, options) => {
+    if (!walled) return mock.fetch(path, options);
+    /* The wall answers with a redirect to its sign-in: what a browser makes of that with "error". */
+    assert.equal(options.redirect, "error");
+    turned.push(path);
+    throw new TypeError("Failed to fetch");
+  };
+  const page = loadPage(fetch, { sessionStorage });
+  await page.signIn("owner@example.test", adminPassword);
+  await settle();
+  page.press("accounts-list", "Reset password");
+  walled = true;
+  await page.submit("grant-form", { "grant-password": adminPassword });
+  await settle();
+  assert.deepEqual(turned, ["/nexus/api/admin/grant"], "no second try, and never the change itself");
+  assert.equal(page.containsInDom("Couldn’t confirm your password. Check your connection and try again."), true);
+  assert.equal(page.containsInDom(adminPassword), false);
+  assert.equal(page.from("new-code").open, false);
+  assert.equal(page.from("admin").hidden, false, "the wall's word is not taken for the server's \"signed out\"");
+
+  /* Signed in at the wall again, the page opens where it was. */
+  walled = false;
+  page.windowEvents.get("pagehide")();
+  const again = loadPage(fetch, { sessionStorage });
+  await settle();
+  assert.equal(again.from("admin").hidden, false);
 });
 
 test("opened at the wrong address, the page of a server with an admin address names that setting", async () => {
