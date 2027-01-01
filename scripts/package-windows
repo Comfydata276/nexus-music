@@ -32,7 +32,8 @@ else
   version="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
 fi
 target=target/x86_64-pc-windows-msvc/release/nexus-music.exe
-# One-host linking is compiled in, off, unless asked for here (--one-host): no environment the
+# One-host linking is compiled in, off, unless asked for here (--one-host; scripts/release always
+# asks for it, scripts/release-beta when told to): no environment the
 # build or the installed app inherits can turn it on (slice W20). The value goes last, so it wins.
 # What ships is compiled without the shared compile cache (the lead's ruling of 6 Dec 2026): the
 # cache is written by every tree on the machine, scratch copies included. Whatever the caller

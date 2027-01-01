@@ -10,7 +10,8 @@ test_gate.py, test_gate_panics.py
                   The server-step tests need the lead's tools and are skipped without them.
 check, dx         the borrow audit and locked build; the build container.
 release, release-beta, package-windows, test_release*.py
-                  releases and their tests.
+                  releases and their tests. release makes a draft; a second run, with
+                  --publish-draft=<version>, publishes it.
 borrow-audit.py   the borrow audit scripts/check runs.
 
 The server step of the gate (G1, 18 Dec 2026)

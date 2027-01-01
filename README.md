@@ -215,8 +215,9 @@ docker build -f docker/dev.Dockerfile -t nexus-music-dev docker   # once
 scripts/package-windows     # Windows .exe and installer, into dist/ (--version 0.41.31: built as that version)
 scripts/check               # compile for Linux and print diagnostics
 scripts/dx cargo test --workspace    # unit tests: the app's and the library's (core/)
-scripts/release notes.md    # build and publish a GitHub release (bump Cargo.toml and push first;
-                            # above every version published, betas too)
+scripts/release notes.md    # build a release as a draft on GitHub, which no app sees (bump Cargo.toml
+                            # and push first; above every version published, betas too)
+scripts/release --publish-draft=<version>  # publish that draft, once its files have been walked
 scripts/release --dry-run notes.md  # every check, the notes file's too; nothing built or published
 scripts/release-beta 0.41.31 notes.md  # a pushed, gated branch as a pre-release for the Beta channel,
                                        # built as that version (no version commit; without the

@@ -281,16 +281,17 @@ class Release(unittest.TestCase):
         # Stable 0.41.30, then two betas (I1: betas no longer move Cargo.toml), and a tag not a version.
         rig.published("v0.41.32", "v0.41.31", "v0.41.30", "nightly")
 
-    # What scripts/release did before I1b, call by call, for a release that passes.
+    # What scripts/release did before I1b, call by call, for a release that passes; since
+    # RELEASE-TOOL-1X with one-host linking, and as a draft.
     def steps(self, version, notes):
         tail = ["--notes-file", str(self.rig.notes)] if notes else ["--generate-notes"]
         return [f"gh release view v{version}",
                 "check  (NEXUS_SCCACHE=unset)",
                 "dx cargo test --workspace --quiet (NEXUS_SCCACHE=unset)",
-                "package-windows  (NEXUS_SCCACHE=0)",
+                "package-windows --one-host (NEXUS_SCCACHE=0)",
                 " ".join(["gh release create", f"v{version}", f"dist/NexusMusic-Setup-{version}.exe",
                           f"dist/NexusMusic-{version}-portable.exe", "--target", self.rig.commit,
-                          "--title", f"Nexus Music {version}", *tail])]
+                          "--title", f"Nexus Music {version}", *tail, "--draft"])]
 
     @staticmethod
     def acting(calls):
@@ -317,7 +318,7 @@ class Release(unittest.TestCase):
         self.assertIn("Nothing was built or published.", said)
 
     # ---- every case that passed before I1b passes the same way ---------------------------------
-    def test_a_version_above_every_published_one_is_built_and_published_as_before(self):
+    def test_a_version_above_every_published_one_is_built_and_made_a_draft(self):
         said, calls = self.passes(str(self.rig.notes))
         self.assertEqual(self.acting(calls), self.steps("0.41.33", notes=True), said)
 
