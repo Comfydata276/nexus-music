@@ -883,6 +883,13 @@ fn only_what_was_begun_or_broke_off_is_said_to_have_been_found() {
         ("YouTube: No suitable results; Soulseek: downloaded file is not readable audio", true, not),
         ("Soulseek: edition-mismatch: downloaded file is from another edition of the requested release group; YouTube: No suitable results", true, not),
         ("Soulseek: downloaded file is not readable audio; YouTube: getaddrinfo EAI_AGAIN youtube.example", true, not),
+        // Nor where it came and its quality was refused, which Aurral says in words of its own.
+        ("Soulseek: quality-below-floor: mp3-320", true, not),
+        ("Soulseek: quality-below-floor: mp3-320; YouTube: No suitable results", true, not),
+        ("YouTube: No suitable results; Soulseek: quality-below-floor: mp3-320", true, not),
+        ("Soulseek: quality-below-floor: mp3-320; YouTube: getaddrinfo EAI_AGAIN youtube.example", true, not),
+        ("Soulseek: quality-unknown: could not classify final file; YouTube: No suitable results", true, not),
+        ("Soulseek: quality-not-an-upgrade: current=mp3-320, candidate=mp3-320; YouTube: No suitable results", true, not),
         // What such an error begins with, in the words of a song nobody has.
         ("Soulseek: No Soulseek album files available", false, not),
         ("Soulseek: No suitable slskd search results; YouTube: No suitable results (connect E, socket hang up)", false, not),
@@ -1164,7 +1171,11 @@ fn an_album_of_which_every_file_was_refused_is_asked_for_again_once() {
 /// Aurral says that it broke off, and at the next try the file comes and is refused.
 #[test]
 fn a_file_that_is_refused_ends_the_tries_of_a_download_that_broke_off() {
-    for (case, says) in [("said", REFUSED), ("beside", "Soulseek: downloaded file is not readable audio; YouTube: No suitable results")] {
+    for (case, says) in [
+        ("said", REFUSED), ("beside", "Soulseek: downloaded file is not readable audio; YouTube: No suitable results"),
+        ("quality", "Soulseek: quality-below-floor: mp3-320"), ("unknown", "Soulseek: quality-unknown: could not classify final file"),
+        ("no-better", "Soulseek: quality-not-an-upgrade: current=mp3-320, candidate=mp3-320"),
+    ] {
         let mut rig = Rig::new(&format!("broke-refused-{case}"));
         rig.ask(1, song("Isobar"));
         rig.told();
