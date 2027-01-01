@@ -650,3 +650,108 @@ fn paused_song_hides_reconnecting_until_play_returns() {
 
     shown.ctl.retry_timer.stop();
 }
+
+/// MINI-RECONNECTING: while the song that plays has been cut off and is asked for again, the mini
+/// player says "Reconnecting…" where the artist stands, as the big window's bar does and as
+/// "Waiting for server…" is shown there. It stays through a try, gives way to "Waiting for
+/// server…", isn't there while paused, and the artist is back once the song goes on.
+#[test]
+fn mini_player_says_reconnecting_on_the_artist_line_until_the_song_goes_on() {
+    use crate::audio::engine::Event;
+    use crate::diagnostics::FaultShape;
+    use crate::jam_guest::aims::Asked;
+    use crate::subsonic::Song;
+
+    const RECONNECTING: &str = "Reconnecting\u{2026}";
+    const WAIT_BIG: &str = "Lost the connection to the server. The music will carry on when it's back.";
+    const WAIT_MINI: &str = "Waiting for server\u{2026}";
+
+    let events = crate::controller::test_loop::take();
+    events.hold_clock();
+    for (width, height) in [(380.0_f32, 124.0_f32), (320.0, 124.0)] {
+        let size = format!("{}x{}", width as u32, height as u32);
+        let shown = Shown::new(&format!("mini-reconnecting-{}", width as u32), 1143.0, 746.0);
+        let ctl = &shown.ctl;
+        ctl.engine.silence_for_test();
+        let address = crate::subsonic::fake::server(|_, _, stream| crate::subsonic::fake::ok(stream, ""));
+        ctl.set_test_client(crate::subsonic::Client::new(&address, "walker", "made-up"));
+
+        let mini = ui::MiniPlayer::new().unwrap();
+        mini.window().set_size(slint::LogicalSize::new(width, height));
+        mini.show().unwrap();
+        *ctl.mini.borrow_mut() = Some(mini);
+
+        let song = Song {
+            id: "away".into(),
+            title: "Hour One".into(),
+            artist: "Slow Signal".into(),
+            duration: 240,
+            ..Default::default()
+        };
+        ctl.play_songs(vec![song], 0, "", Asked::List);
+        ctl.sync_mini();
+
+        // Where the line that says `words` is, and that it stands there alone.
+        let line = |words: &str, other: &[&str], when: &str| {
+            let mini = ctl.mini.borrow();
+            let mini = mini.as_ref().unwrap();
+            settle_mini(mini);
+            let found = mini_text_items(mini, words);
+            assert_eq!(found.len(), 1, "{size}, {when}: the mini player must say {words:?}");
+            for other in other {
+                assert!(mini_text_items(mini, other).is_empty(), "{size}, {when}: it must not say {other:?}");
+            }
+            assert_mini_text_unclipped(mini, &found[0], &format!("{size}, {when}"));
+            mini_in_window(&found[0])
+        };
+        let artist = line("Slow Signal", &[RECONNECTING], "playing");
+
+        // Cut off: at once, with no step of the clock between.
+        let cut_off = ctl.playback.borrow().current_token;
+        ctl.on_engine_event(Event::Failed {
+            token: cut_off,
+            message: "The connection to the server went quiet.".into(),
+            unsupported: false,
+            network: true,
+            silent: false,
+            shape: FaultShape::Connection,
+        });
+        assert!(bar_rect(&shown, RECONNECTING, 746.0 - 84.5).is_some(), "{size}: the big window's bar says it");
+        let said = line(RECONNECTING, &["Slow Signal"], "cut off");
+        assert_same_rect(artist, said, &format!("{size} mini-line"));
+
+        // A try opens the song anew: the line stays, and the artist isn't shown for a moment.
+        ctl.retry_current_now();
+        let asked_again = ctl.playback.borrow().current_token;
+        assert_ne!(asked_again, cut_off, "{size}: the song is asked for again");
+        line(RECONNECTING, &["Slow Signal"], "asked for again");
+
+        // "Waiting for server…" has the line for as long as the big window says its sentence.
+        ctl.toast(WAIT_BIG);
+        line(WAIT_MINI, &["Slow Signal", RECONNECTING], "waiting for the server");
+        ctl.ui.global::<ui::Toast>().set_visible(false);
+        ctl.sync_mini();
+        line(RECONNECTING, &["Slow Signal", WAIT_MINI], "after the sentence");
+
+        // Paused, nothing is waited for: the artist, as the bar shows its format line then.
+        ctl.set_playing_here(false);
+        ctl.sync_mini();
+        line("Slow Signal", &[RECONNECTING], "paused");
+        ctl.set_playing_here(true);
+        ctl.sync_mini();
+        line(RECONNECTING, &["Slow Signal"], "playing again");
+
+        // The song goes on.
+        let token = ctl.playback.borrow().current_token;
+        ctl.on_engine_event(Event::Started(token));
+        ctl.sync_mini();
+        let back = line("Slow Signal", &[RECONNECTING], "the song goes on");
+        assert_same_rect(artist, back, &format!("{size} artist back"));
+
+        ctl.retry_timer.stop();
+        ctl.reconnect_timer.stop();
+        if let Some(mini) = ctl.mini.borrow_mut().take() {
+            let _ = mini.hide();
+        }
+    }
+}
