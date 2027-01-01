@@ -11,7 +11,7 @@ test_gate.py, test_gate_panics.py
 check, dx         the borrow audit and locked build; the build container.
 release, release-beta, package-windows, test_release*.py
                   releases and their tests. release makes a draft; a second run, with
-                  --publish-draft=<version>, publishes it.
+                  --publish-draft=<version> --walked=<12 digits>, publishes the build walked.
 borrow-audit.py   the borrow audit scripts/check runs.
 
 The server step of the gate (G1, 18 Dec 2026)

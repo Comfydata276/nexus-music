@@ -2,15 +2,20 @@
 # Builds the Windows release and puts it on GitHub, which is where installed copies look for
 # updates, in two runs (RELEASE-TOOL-1X). Bump `version` in Cargo.toml, commit and push first.
 # Usage: scripts/release [--dry-run] [file with release notes]
-#        scripts/release [--dry-run] --publish-draft=<version>
+#        scripts/release [--dry-run] --publish-draft=<version> --walked=<12 digits>
 # 1. The first run makes every check below, builds, and makes a DRAFT: nobody but a person signed in
 #    to GitHub who may write to the repository sees it, and no app is offered it. So the very files
 #    people will get can be walked first. It keeps the SHA-256 of each in
 #    dist/NexusMusic-<version>.draft, and ends with the files' paths and the command for the second.
-#    No run both builds and publishes.
+#    No run both builds and publishes. DX_DOCKER_ARGS may set nothing of the app's own (NEXUS_...):
+#    one left over from a trial build would make the release call itself a beta.
 # 2. --publish-draft publishes that draft, from the same folder, and builds nothing. It refuses if
 #    GitHub's draft doesn't hold exactly the files the first run built, for the same commit, and
 #    makes again every check that can have changed since. The tag goes on the commit built.
+#    --walked is the first 12 digits of the installer's SHA-256, as the first run said them and the
+#    walk's report names them: a number built again has other digits, so the command of a build that
+#    was found wanting never publishes the one after it. Given again once the release is out (its
+#    answer got lost, say), it finds it so, looks at it as it did then, and does nothing.
 # The release is built with one-host linking on (scripts/package-windows --one-host), always: playing
 # on another device of one's own needs it, and every copy tried out before it had it.
 #   --dry-run  (I1b) makes every check below, then says what it would do, and stops: nothing is
@@ -27,13 +32,15 @@
 # offered it. Publishing any 1.x also ends 0.x repairs (they would be below it). Only once the
 # owner has said yes to this very version, for this one release (both runs ask for it):
 #   --owner-said-publish=<that version, in full>
-# It takes the place of no other check, and nothing in the environment stands for it. Nor is a
-# number published that somebody already has a private build of, or one below (scripts/handed-out).
+# It takes the place of no other check, and nothing in the environment stands for it. A 1.x commit
+# must have passed scripts/gate's full gate (its receipt, as for scripts/release-beta <version>),
+# or nothing is built or published; the checks and tests below are run all the same. Nor is a number
+# published that somebody already has a private build of, or one below (scripts/handed-out).
 # After the live switch the stop is taken out here and in scripts/release-beta; that list stays.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 version="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
-usage="scripts/release [--dry-run] [<notes file>], then scripts/release --publish-draft=<version>"
+usage="scripts/release [--dry-run] [<notes file>], then scripts/release --publish-draft=<version> --walked=<12 digits>"
 refuse() { echo "$* Nothing was built or published. Usage: $usage" >&2; exit 1; }
 dry=""
 notes=""
@@ -41,10 +48,13 @@ given_notes=""
 said=""
 owner_said=""
 publishing=""
+walked=""
+given_walked=""
 for word in "$@"; do
   case "$word" in
     --owner-said-publish=*) [ -z "$said" ] || refuse "--owner-said-publish given twice."; said=1; owner_said="${word#*=}" ;;
     --publish-draft=*) [ -z "$publishing" ] || refuse "--publish-draft given twice."; publishing=1; version="${word#*=}" ;;
+    --walked=*) [ -z "$given_walked" ] || refuse "--walked given twice."; given_walked=1; walked="${word#*=}" ;;
     --dry-run) [ -z "$dry" ] || refuse "--dry-run given twice."; dry=1 ;;
     -*) refuse "Unknown option $word." ;;
     *) [ -z "$given_notes" ] || refuse "Give one notes file at most."; given_notes=1; notes="$word" ;;
@@ -58,7 +68,7 @@ if [ -n "$publishing" ]; then
   [ -z "$given_notes" ] || refuse "The draft has its notes: give none to publish it."
   [[ "$version" =~ ^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ ]] \
     || refuse "The version of the draft to publish (\"$version\") isn't three plain numbers."
-  bump="Delete the draft, and make one with a higher version."
+  bump="Make a draft with a higher version."
 fi
 # The stop on 1.x (above).
 if [[ "$version" == 0.* ]]; then
@@ -79,6 +89,14 @@ else
   [ -n "$handed" ] || refuse "Couldn't read which versions were handed out (scripts/handed-out)."
   [ "$version" != "$handed" ] && [ "$(printf '%s\n' "$handed" "$version" | sort -V | tail -n 1)" = "$version" ] \
     || refuse "$handed was handed out privately, so $version is not published: give a higher version (scripts/handed-out)."
+fi
+if [ -n "$publishing" ]; then
+  [ -n "$given_walked" ] || refuse "Say which build was walked (--walked=<12 digits>): the run that made the draft ended with the whole command."
+  [[ "$walked" =~ ^[0-9a-f]{12}$ ]] || refuse "--walked=\"$walked\" isn't the first 12 digits of a SHA-256, as the run that made the draft said them."
+else
+  [ -z "$given_walked" ] || refuse "--walked is for --publish-draft only."
+  # The app's own settings come from this script and scripts/package-windows, never from the caller's shell.
+  case "${DX_DOCKER_ARGS:-}" in *NEXUS_*) refuse "DX_DOCKER_ARGS sets something of the app's own ($DX_DOCKER_ARGS), left over from another build perhaps. Unset it." ;; esac
 fi
 
 if [ -n "$(git status --porcelain)" ]; then
@@ -101,6 +119,9 @@ if [ -n "$publishing" ]; then
   { [ -n "$commit" ] && [ "$(wc -l <"$built")" = 4 ] && [ "$(head -n 1 "$built")" = "version=$version" ] \
     && [[ "$(sed -n 3p "$built")" =~ ^[0-9a-f]{64}\ \ "${files[0]}"$ ]] && [[ "$(sed -n 4p "$built")" =~ ^[0-9a-f]{64}\ \ "${files[1]}"$ ]]; } \
     || refuse "$built doesn't read as this script wrote it."
+  installer="$(sed -n '3s/ .*//p' "$built")"
+  [ "${installer:0:12}" = "$walked" ] \
+    || refuse "The draft kept here isn't the build that was walked ($walked): it was built again since. Walk this one, and give the command its own run ended with."
   git merge-base --is-ancestor "$commit" origin/main 2>/dev/null \
     || refuse "The commit the draft was built from ($commit) isn't on GitHub's main branch."
 fi
@@ -108,18 +129,68 @@ receipt="$HOME/.cache/nexus-music-android/gates/receipts/$commit.windows.full"
 if [ -f "$receipt" ] && grep -qx 'verdict=FAIL' "$receipt"; then
   refuse "The full gate on $commit says FAIL ($receipt)."
 fi
+# 1.x: the gate's receipt for exactly this commit, as scripts/release-beta asks for it.
+once() { [ "$(grep -c "^$1=" "$receipt")" = 1 ] && grep -qx "$1=$2" "$receipt"; }
+if [[ "$version" != 0.* ]]; then
+  [ -f "$receipt" ] || refuse "No passed full gate on exactly $commit: there is no $receipt. Run the gate on this commit (scripts/gate)."
+  once repo windows && once commit "$commit" && once mode full && once verdict PASS \
+    || refuse "No passed full gate on exactly $commit: $receipt is not repo=windows, mode=full, verdict=PASS for it."
+fi
 a_draft="There is already a draft of $version on GitHub. Publish it (--publish-draft=$version), or delete it there first."
 if [ -z "$publishing" ] && gh release view "v$version" >/dev/null 2>&1; then
   [ "$(gh release view "v$version" --json isDraft --jq .isDraft 2>/dev/null)" != true ] || refuse "$a_draft"
   echo "Version $version is already released. Bump the version in Cargo.toml." >&2
   exit 1
 fi
+# What the apps are given once $version is out: says what is wrong, and fails, or says that it is well.
+as_published() { # <what to say when it is>
+  local wrong="" tag latest
+  tag="$(git ls-remote --tags origin "refs/tags/v$version" | cut -f1)" || tag=""
+  [ "$tag" = "$commit" ] || wrong="its tag isn't on the commit that was built ($commit)"
+  latest="$(gh api 'repos/{owner}/{repo}/releases/latest' | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["tag_name"])')" || latest=""
+  [ "$latest" = "v$version" ] || wrong="${wrong:+$wrong, and }GitHub doesn't give it as the latest release, so Stable copies aren't offered it"
+  [ -z "$wrong" ] || { echo "$version IS published, but $wrong. Look at it on GitHub now." >&2; return 1; }
+  echo "$1"
+}
+# The published release that has the tag, held against what the first run kept: quiet when it is the
+# very one, else says what is there and fails.
+the_release() { # <the commit its tag is on>
+  local listing
+  listing="$(gh api --paginate --slurp 'repos/{owner}/{repo}/releases?per_page=100')" \
+    || { echo "Couldn't list the releases on GitHub."; return 1; }
+  python3 -I -c '
+import json, sys
+version, commit, kept, tag = sys.argv[1:]
+built = {}
+for line in open(kept).read().splitlines()[2:]:
+    sha, path = line.split("  ", 1)
+    built[path.split("/")[-1]] = "sha256:" + sha
+out = [r for page in json.load(sys.stdin) for r in page if r["draft"] is not True and r["tag_name"] == "v" + version]
+if tag != commit:
+    print(f"The tag is on another commit than the one built ({tag}).")
+elif len(out) != 1:
+    print("There is no published release with it." if not out else f"{len(out)} published releases have it.")
+elif out[0]["prerelease"] is not False:
+    print("It is published as a beta.")
+elif sorted((a["name"], a["digest"]) for a in out[0]["assets"]) != sorted(built.items()):
+    print("The release published with it has other files than the ones built here.")
+else:
+    sys.exit(0)
+sys.exit(1)
+' "$version" "$commit" "$built" "$1" <<<"$listing"
+}
 # A beta (a pre-release) holds its tag too, and so does a tag with no release.
 set +e
-git ls-remote --exit-code --tags origin "refs/tags/v$version" >/dev/null
+tag_there="$(git ls-remote --exit-code --tags origin "refs/tags/v$version")"
 tagged=$?
 set -e
-if [ "$tagged" -eq 0 ]; then
+if [ "$tagged" -eq 0 ] && [ -n "$publishing" ]; then
+  # Out already (GitHub's answer got lost, say), or something else has the number.
+  there="$(the_release "${tag_there%%[[:space:]]*}")" \
+    || refuse "Version $version already has a tag on GitHub, so it isn't published now. ${there:-It could not be read.} Look at it on GitHub before anything else."
+  as_published "$version is published already, built from $commit: its tag, its files and the latest release are as they should be. Nothing was done." || exit 1
+  exit 0
+elif [ "$tagged" -eq 0 ]; then
   echo "Version $version already has a tag on GitHub (a beta, perhaps). $bump" >&2
   exit 1
 elif [ "$tagged" -ne 2 ]; then
@@ -207,19 +278,13 @@ if [ -n "$publishing" ]; then
   publish=(gh api --method PATCH "repos/{owner}/{repo}/releases/$id" -F draft=false -f make_latest=true)
   if [ -n "$dry" ]; then
     echo "All checks passed for the draft of $version, built from $commit (highest published: ${highest:-none})."
+    echo "The installer's SHA-256: $installer"
     echo "Its files on GitHub are the ones that were built. Would now publish it:"
     printf ' %q' "${publish[@]}"; echo
     exit 0
   fi
-  "${publish[@]}" >/dev/null || { echo "GitHub didn't say that $version is published. Look at the release on GitHub before anything else." >&2; exit 1; }
-  # What the apps are given from now on.
-  wrong=""
-  tag="$(git ls-remote --tags origin "refs/tags/v$version" | cut -f1)" || tag=""
-  [ "$tag" = "$commit" ] || wrong="its tag isn't on the commit that was built ($commit)"
-  latest="$(gh api 'repos/{owner}/{repo}/releases/latest' | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["tag_name"])')" || latest=""
-  [ "$latest" = "v$version" ] || wrong="${wrong:+$wrong, and }GitHub doesn't give it as the latest release, so Stable copies aren't offered it"
-  [ -z "$wrong" ] || { echo "$version IS published, but $wrong. Look at it on GitHub now." >&2; exit 1; }
-  echo "$version is published, built from $commit. Installed copies are offered it from now on."
+  "${publish[@]}" >/dev/null || { echo "GitHub didn't say that $version is published. Look at the release on GitHub before anything else: this same command, given again, says what is there." >&2; exit 1; }
+  as_published "$version is published, built from $commit. Installed copies are offered it from now on." || exit 1
   exit 0
 fi
 
@@ -259,8 +324,10 @@ done
 "${make[@]}"
 the_draft >/dev/null \
   || { echo "The draft of $version isn't as it was built. Nothing was published: delete the draft on GitHub, and make it again." >&2; exit 1; }
+installer="$(sed -n '3s/ .*//p' "$built")"
 echo "Made a draft of $version on GitHub, built from $commit. Nothing is published, and no app is offered it."
+echo "The installer's SHA-256: $installer"
 echo "The very files people will get (their SHA-256 is kept in $built):"
 for file in "${files[@]}"; do echo "  $(pwd)/$file"; done
 echo "Once they have been walked, this publishes them, from this same folder:"
-echo "  scripts/release --publish-draft=$version${said:+ --owner-said-publish=$version}"
+echo "  scripts/release --publish-draft=$version --walked=${installer:0:12}${said:+ --owner-said-publish=$version}"
