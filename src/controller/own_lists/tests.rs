@@ -6501,7 +6501,9 @@ fn fix9_playlist_kept_while_empty_shows_recommended_once_songs_are_added() {
     assert_eq!(*calls.lock().unwrap(), vec![("p".to_string(), true), ("p".to_string(), true)]);
 
     // 4. Subsequent ordinary open after FRESH_MS asks getPlaylist and Nexus once with `opening: true`, never getSimilarSongs.
-    // (Recommended may be drawn before the playlist's own answer is in, and an opening asks nothing while a reading is out.)
+    // (Recommended may be drawn before the playlist's own answer is in, and an opening asks nothing while a reading is out.
+    // Or that reading is owed and not asked yet: the app's check asks it a moment later, by a timer these tests don't run.)
+    ctl.own_list_tick();
     readings_in(&rig);
     let gets_after = rig.asked("/rest/getPlaylist");
     rig.open(Route::Settings);
