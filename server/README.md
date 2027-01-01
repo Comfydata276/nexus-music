@@ -740,10 +740,8 @@ it answers with that very name. It is sealed (XChaCha20-Poly1305, a key of its o
 kept apart) and bound to this backend, the account, the address it was checked at, the name and
 the login's number, so a copy of the data holds nothing usable, and an older login put back does
 not open. **Changing `NEXUS_MUSIC_SERVER`** makes every login "cannot be used now" until it is
-typed again. (In this build the seal also names the address people use, so changing that too
-asks for every login to be typed again; the shared library's next round binds it to
-`NEXUS_MUSIC_SERVER` alone, and the address people use can then be corrected freely. A login
-cannot be set while the address people use is unset.)
+typed again. The address people use can be corrected freely: no login has to be typed again for
+it. But an app is told the new one only when it next signs in.
 
 A device is never handed the password: at sign-in and at `/nexus/api/music-login` it gets a
 salt made then and its token, with the address people use, or "none set yet", or "cannot be

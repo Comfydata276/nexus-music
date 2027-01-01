@@ -9,11 +9,12 @@ It is written in Rust with the [Slint](https://slint.dev) UI toolkit. There is n
 engine inside it: the interface is drawn directly on the GPU, and audio is decoded and played
 by the app itself.
 
-**This is the 1.x app, and it isn't published yet.** The
-[releases page](https://github.com/Comfydata276/nexus-music/releases) has 0.x only. That is the
-app for Navidrome, and its README is the one at its own tag there. What of 1.x has been tried in
-the whole app, and what is still to be, is at the top of the [roadmap](ROADMAP.md); the rest of
-that page is the history of 0.x.
+**This is the 1.x app. It plays from [Aurral](https://github.com/lklynet/aurral), through a Nexus
+server.** Its first release is 1.1.0. It doesn't work with Navidrome: that was 0.x, whose last
+Stable version is [0.40.14](https://github.com/Comfydata276/nexus-music/tree/v0.40.14), with its
+own README. **If you use 0.x with Navidrome and have no Nexus server, don't update:** you couldn't
+sign in. What of 1.x has been tried in the whole app, and what is still to be, is at the top of
+the [roadmap](ROADMAP.md); the rest of that page is the history of 0.x.
 
 ## What it needs
 
@@ -46,6 +47,7 @@ time: each installer replaces the program.
 
 **What 1.x no longer does, on purpose:**
 
+- star ratings, and "Play next" in the menus ("Add to queue" is there);
 - pass plays on to Last.fm or ListenBrainz;
 - internet radio stations;
 - talk to Lidarr, or sign in through Authentik. You ask for songs and albums through the Nexus
@@ -68,7 +70,8 @@ Other people's playlists aren't shown either: Aurral gives each person only thei
   are found by their words too.
 - "Made for you" on Home, built from your listening: On repeat, Your top songs, Rediscover and
   mixes of the genres you play most. You can add mixes made to rules of your own.
-- Star ratings, likes, and recommended songs under each playlist.
+- Likes, and ten recommended songs under each playlist. The Nexus server picks them and keeps them
+  for about a week, or until the playlist has changed a good deal.
 - "Your stats": what you've listened to today, this week, this month and all time, from the
   listening history the Nexus server keeps. The app shows you what is recorded, and Settings has
   the notice to read again.
@@ -77,8 +80,8 @@ Other people's playlists aren't shown either: Aurral gives each person only thei
 
 - Gapless playback or crossfade (an album's tracks still run into each other as recorded),
   seeking, shuffle, repeat, and a queue you can edit, beside the page.
-- "Add to queue" and "Play next" put songs ahead of the rest of the album or playlist you were
-  playing, which carries on afterwards.
+- "Add to queue" puts songs ahead of the rest of the album or playlist you were playing, which
+  carries on afterwards.
 - Autoplay goes on with similar songs from your library when the queue ends. "Start radio from
   this song" does it at once.
 - A six-band equaliser with presets and a preamp, mono audio, and volume levelling from
@@ -108,21 +111,23 @@ Other people's playlists aren't shown either: Aurral gives each person only thei
   app says so, and they go on by themselves.
 - Songs are kept as they play and the next few are fetched ahead, in as much space as you allow
   (2 GB unless changed), so a short break in the connection isn't heard.
-- Offline mode, and the same by itself when the server can't be reached. Likes, ratings and
-  plays wait on the PC until the server has accepted them.
+- Offline mode, and the same by itself when the server can't be reached. Likes and plays wait on
+  the PC until the server has accepted them.
 
 **More than one device**
 
 - The queue and your place in it, pinned playlists, each list's shuffle and sort, Recently played
   and the theme follow your account to your other devices.
-- Play on another of your devices and steer it from this one, and Jams: friends add to your
-  queue from a page in their browser, with no sign-in. **Both are only in builds made for it**
-  (`scripts/package-windows --one-host`). Jams also have to be switched on at the server
-  (`NEXUS_JAMS`; [docs/JAMS.md](docs/JAMS.md)). What is known not to be perfect is in
-  [docs/known-limits.md](docs/known-limits.md).
+- Play on another of your devices and steer it from this one.
+- Jams: friends add to your queue from a page in their browser, with no sign-in. They have to be
+  switched on at the server (`NEXUS_JAMS`; [docs/JAMS.md](docs/JAMS.md)); until then the app shows
+  nothing of them.
+- Every release has both. A build of your own has them with `scripts/package-windows --one-host`.
+  What is known not to be perfect is in [docs/known-limits.md](docs/known-limits.md).
 
 **Asking for music that isn't in your library**
 
+- This is there once the server's admin has switched it on, as the last point here says.
 - Search also looks beyond the library. Ask there for a song or a whole album, or on an artist's
   page for all of their albums at once. A link to a song or an album can be pasted into the search
   box.
@@ -159,10 +164,11 @@ Other people's playlists aren't shown either: Aurral gives each person only thei
 
 ## Installing
 
-**Until 1.0 is published there is nothing to download.** Then `NexusMusic-Setup-<version>.exe`
-will be on the [releases page](https://github.com/Comfydata276/nexus-music/releases). It installs
-for the current user without an administrator prompt. The build isn't code-signed, so Windows
-SmartScreen asks before running it the first time: choose **More info**, then **Run anyway**.
+Download `NexusMusic-Setup-<version>.exe` from the
+[releases page](https://github.com/Comfydata276/nexus-music/releases). Versions from 1.1.0 on are
+this app; lower ones are 0.x, for Navidrome. It installs for the current user without an
+administrator prompt. The build isn't code-signed, so Windows SmartScreen asks before running it
+the first time: choose **More info**, then **Run anyway**.
 
 The app needs the Microsoft Visual C++ runtime, which most PCs already have. If Windows
 reports that `VCRUNTIME140.dll` or `MSVCP140.dll` is missing, install it from
@@ -212,7 +218,8 @@ tests of the Jam page's one script, and installs nothing.
 
 ```sh
 docker build -f docker/dev.Dockerfile -t nexus-music-dev docker   # once
-scripts/package-windows     # Windows .exe and installer, into dist/ (--version 0.41.31: built as that version)
+scripts/package-windows     # Windows .exe and installer, into dist/ (--version 1.2.3: built as that version;
+                            # --one-host: with playing on another device and Jams, as every release has)
 scripts/check               # compile for Linux and print diagnostics
 scripts/dx cargo test --workspace    # unit tests: the app's and the library's (core/)
 scripts/release notes.md    # build a release as a draft on GitHub, which no app sees (bump Cargo.toml
@@ -220,10 +227,11 @@ scripts/release notes.md    # build a release as a draft on GitHub, which no app
 scripts/release --publish-draft=<version> --walked=<12 digits>  # publish that draft, once its files have been
                             # walked (the run that made it ends with this command, whole)
 scripts/release --dry-run notes.md  # every check, the notes file's too; nothing built or published
-scripts/release-beta 0.41.31 notes.md  # a pushed, gated branch as a pre-release for the Beta channel,
+scripts/release-beta 1.2.3 notes.md    # a pushed, gated branch as a pre-release for the Beta channel,
                                        # built as that version (no version commit; without the
                                        # number, Cargo.toml's, bumped and pushed first, as before)
-                                       # (Both refuse 1.x until the live switch: see the top of each.)
+                                       # (Both refuse 1.x without the owner's yes to that very version:
+                                       # see the top of each.)
 python3 -I scripts/test_release.py       # scripts/release run whole against stand-ins, never GitHub
 python3 -I scripts/test_release_beta.py  # release-beta's checks against a stand-in for GitHub
                                          # (both run in the full gate's release step; the stand-in

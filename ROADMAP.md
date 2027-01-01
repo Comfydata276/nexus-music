@@ -3,12 +3,12 @@
 ## 1.x
 
 1.x plays from [Aurral](https://github.com/lklynet/aurral), through the Nexus server in
-`server/`. It isn't released, and has no date. What it needs, and what of 0.x it no longer does,
+`server/`. Its first release is 1.1.0. What it needs, and what of 0.x it no longer does,
 is in the [README](README.md).
 
 These are written. A ticked one has been tried in the whole app, on a test machine that runs
 Windows apps under Wine, against a real Aurral with made-up music. The others are still to be
-tried so before 1.0: until one is ticked, don't count on it. The ticks are from the builds of 24
+tried so: until one is ticked, don't count on it. The ticks are from the builds of 24
 and 25 December 2026; what has changed since is not tried again by itself.
 
 - [x] Signing in, the library and its covers, playing a song as it is and converted, search with a
