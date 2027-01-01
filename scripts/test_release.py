@@ -23,6 +23,7 @@ the next run after a day.
 The steps it takes are compared call by call: the same as before I1b in every case that passed
 before, and nothing built or published in every case that is refused."""
 import atexit
+import hashlib
 import json
 import os
 import shutil
@@ -36,6 +37,10 @@ from pathlib import Path
 
 TREE = Path(__file__).resolve().parent.parent
 REPO = "Comfydata276/nexus-music"
+# What the stand-in build puts in each file, and the first digits of its SHA-256, as the command that
+# publishes a draft names the build that was walked.
+MADE_UP = "made-up\n"
+def digits(text): return hashlib.sha256(text.encode()).hexdigest()[:12]
 
 GH = r'''#!/usr/bin/env bash
 # Stand-in for gh: releases come from $RIG/releases ("<tag> draft|-" lines); every call is recorded.
@@ -94,11 +99,17 @@ elif args[:3] == ["api", "--method", "PATCH"]:
     assert args[4:] == ["-F", "draft=false", "-f", "make_latest=true"], args
     draft["draft"] = False
     keep()
+    answer_lost = os.path.exists(os.path.join(rig, "patch-answer-lost"))
     at = open(os.path.join(rig, "tag-goes-to")).read() if os.path.exists(os.path.join(rig, "tag-goes-to")) else draft["target_commitish"]
     subprocess.run(["git", "--git-dir", os.path.join(rig, "remote.git"), "update-ref", "refs/tags/" + draft["tag_name"], at], check=True)
+    if answer_lost:
+        sys.exit("HTTP 502")
     print(json.dumps(draft))
 elif args == ["api", "repos/{owner}/{repo}/releases/latest"]:
-    print(json.dumps([d for d in drafts if not d["draft"]][-1]))
+    if os.path.exists(os.path.join(rig, "another-is-latest")):
+        print(json.dumps({"tag_name": "v0.40.14"}))
+    else:
+        print(json.dumps([d for d in drafts if not d["draft"]][-1]))
 else:
     sys.exit("stand-in gh: not a call scripts/release makes of a draft: %s" % args)
 '''
@@ -113,6 +124,8 @@ version="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
 mkdir -p dist
 echo made-up > "dist/NexusMusic-Setup-$version.exe"
 echo made-up > "dist/NexusMusic-$version-portable.exe"
+# (Built again, the same version has other bytes.)
+if [ -e "$RIG/build-says" ]; then cp "$RIG/build-says" "dist/NexusMusic-Setup-$version.exe"; fi
 '''
 
 
@@ -214,6 +227,17 @@ class Rig:
         self.commit = run("git", "rev-parse", "HEAD", cwd=self.work).stdout.strip()
         if push:
             run("git", "push", "-q", "--force", str(self.remote), "HEAD:refs/heads/main", cwd=self.work)
+        if not (self.work / "Cargo.toml").read_text().split('\nversion = "')[1].startswith("0."):
+            self.receipt()
+
+    def receipt_path(self, commit=None):
+        return self.home / ".cache/nexus-music-android/gates/receipts" / f"{commit or self.commit}.windows.full"
+
+    def receipt(self, **other):
+        """The full gate passed on the commit, as its receipt says (every 1.x commit of the rig has one)."""
+        says = {"repo": "windows", "commit": self.commit, "mode": "full", "verdict": "PASS", **other}
+        self.receipt_path().parent.mkdir(parents=True, exist_ok=True)
+        self.receipt_path().write_text("".join(f"{key}={value}\n" for key, value in says.items()))
 
     def cargo_version(self, version):
         toml = self.work / "Cargo.toml"
@@ -243,15 +267,16 @@ class Rig:
         for ref in run("git", "for-each-ref", "--format=%(refname)", "refs/tags", cwd=self.remote).stdout.split():
             run("git", "update-ref", "-d", ref, cwd=self.remote)
         self.calls.unlink(missing_ok=True)
-        for left in ("api-fails", "patch-fails", "upload-spoils", "tag-goes-to", "view-misses-drafts", "drafts.json"):
+        for left in ("api-fails", "patch-fails", "upload-spoils", "tag-goes-to", "view-misses-drafts", "drafts.json",
+                     "patch-answer-lost", "another-is-latest", "build-says"):
             (self.dir / left).unlink(missing_ok=True)
         shutil.rmtree(self.work / "dist", ignore_errors=True)
 
-    def release(self, *args):
+    def release(self, *args, **environment):
         self.calls.unlink(missing_ok=True)
         env = {"PATH": f"{self.bin}:/usr/local/bin:/usr/bin:/bin", "HOME": str(self.home), "LANG": "C.UTF-8",
                "RIG": str(self.dir), "GH_TOKEN": "not-a-token", "GIT_TERMINAL_PROMPT": "0",
-               "GIT_CONFIG_GLOBAL": GIT["GIT_CONFIG_GLOBAL"], "GIT_CONFIG_NOSYSTEM": "1"}
+               "GIT_CONFIG_GLOBAL": GIT["GIT_CONFIG_GLOBAL"], "GIT_CONFIG_NOSYSTEM": "1", **environment}
         done = run("scripts/release", *args, cwd=self.work, env=env, check=False)
         calls = self.calls.read_text().splitlines() if self.calls.exists() else []
         return done.returncode, done.stdout + done.stderr, calls
@@ -490,7 +515,7 @@ class Draft(Release):
     publishes that very draft, its files the ones that were built."""
     VERSION = "1.4.0"
     WORD = "--owner-said-publish=1.4.0"
-    PUBLISH = ("--publish-draft=1.4.0", WORD)
+    PUBLISH = ("--publish-draft=1.4.0", "--walked=" + digits(MADE_UP), WORD)
 
     def setUp(self):
         super().setUp()
@@ -539,12 +564,13 @@ class Draft(Release):
         self.assertEqual([line.strip() for line in last[-4:]],
                          [str(dist / "NexusMusic-Setup-1.4.0.exe"), str(dist / "NexusMusic-1.4.0-portable.exe"),
                           "Once they have been walked, this publishes them, from this same folder:",
-                          "scripts/release --publish-draft=1.4.0 --owner-said-publish=1.4.0"])
+                          f"scripts/release --publish-draft=1.4.0 --walked={digits(MADE_UP)} --owner-said-publish=1.4.0"])
+        self.assertIn(f"The installer's SHA-256: {hashlib.sha256(MADE_UP.encode()).hexdigest()}\n", said)
 
     def test_without_the_1x_line_the_command_has_no_owners_word(self):
         self.rig.cargo_version("0.41.41")
         said, _ = self.passes(str(self.rig.notes))
-        self.assertEqual(said.rstrip().splitlines()[-1].strip(), "scripts/release --publish-draft=0.41.41")
+        self.assertEqual(said.rstrip().splitlines()[-1].strip(), f"scripts/release --publish-draft=0.41.41 --walked={digits(MADE_UP)}")
 
     def test_a_dry_run_makes_no_draft_and_keeps_no_hashes(self):
         said, calls = self.passes("--dry-run", self.WORD, str(self.rig.notes))
@@ -705,6 +731,132 @@ class Draft(Release):
         code, said, _ = self.rig.release(*self.PUBLISH)
         self.assertNotEqual(code, 0, said)
         self.assertIn("IS published", said)
+
+    # ---- RELEASE-TOOL-1X, round one (M1): the command says which build was walked ----------------------
+    def test_the_command_of_a_first_build_never_publishes_a_second_one(self):
+        """Made, walked and found wanting; the draft deleted, and the same number built again."""
+        first = self.drafted().rstrip().splitlines()[-1].split()[1:]
+        self.drafts(lambda d: d.clear())
+        (self.rig.dir / "build-says").write_text("mended\n")
+        second = self.drafted().rstrip().splitlines()[-1].split()[1:]
+        self.stays_a_draft("isn't the build that was walked", *first)
+        self.stays_a_draft("isn't the build that was walked", "--dry-run", *first)
+        self.assertTrue(self.drafts()[0]["draft"])
+        self.assertNotEqual(first, second)
+        self.passes(*second)
+        self.assertFalse(self.drafts()[0]["draft"])
+
+    def test_the_build_walked_is_named_in_full_or_nothing_is_asked(self):
+        self.drafted()
+        publish, walked, word = self.PUBLISH
+        self.refuses_first("Say which build was walked", publish, word)
+        whole = hashlib.sha256(MADE_UP.encode()).hexdigest()
+        for odd in ("", whole[:11], whole[:13], whole, whole[:12].upper(), "g" * 12, whole[:11] + "*", "." * 12):
+            with self.subTest(walked=odd):
+                self.refuses_first("isn't the first 12 digits of a SHA-256", publish, "--walked=" + odd, word)
+        self.refuses_first("--walked given twice", publish, walked, walked, word)
+        self.refuses_first("--walked is for --publish-draft", walked, word, str(self.rig.notes))
+
+    def test_the_hash_is_said_in_the_dry_run_of_publishing_too(self):
+        self.drafted()
+        said, _ = self.passes("--dry-run", *self.PUBLISH)
+        self.assertIn(f"The installer's SHA-256: {hashlib.sha256(MADE_UP.encode()).hexdigest()}\n", said)
+
+    # ---- (S1): the same command once more, when it is out already -----------------------------------------
+    def again(self, *args):
+        """The publish command given again: what it said, and that it did nothing and never says to delete."""
+        code, said, calls = self.rig.release(*args, *self.PUBLISH)
+        self.assertEqual([c for c in calls if "PATCH" in c or not c.startswith("gh api ")], [])
+        self.assertNotIn("delete", said.lower())
+        return code, said
+
+    def test_a_release_that_is_out_already_is_said_to_be_and_checked_again(self):
+        self.drafted()
+        (self.rig.dir / "patch-answer-lost").write_text("")
+        code, said, _ = self.rig.release(*self.PUBLISH)
+        self.assertNotEqual(code, 0, said)
+        self.assertNotIn("delete", said.lower())
+        for args in ([], ["--dry-run"]):
+            with self.subTest(args=args):
+                code, said = self.again(*args)
+                self.assertEqual(code, 0, said)
+                self.assertIn("1.4.0 is published already", said)
+        (self.rig.dir / "another-is-latest").write_text("")
+        code, said = self.again()
+        self.assertNotEqual(code, 0, said)
+        self.assertIn("GitHub doesn't give it as the latest release", said)
+
+    def test_what_has_the_tag_but_is_not_this_release_is_said(self):
+        def other_file(d): d[0]["assets"][0]["digest"] = "sha256:" + "1" * 64
+        def one_more(d): d[0]["assets"].append(dict(d[0]["assets"][0], name="NexusMusic-Setup-1.3.0.exe"))
+        def one_less(d): d[0]["assets"].pop()
+        def a_beta(d): d[0]["prerelease"] = True
+        def a_draft(d): d[0]["draft"] = True
+        def nothing(d): d.clear()
+        for change, words in ((other_file, "other files than the ones built here"), (one_more, "other files than the ones built here"),
+                              (one_less, "other files than the ones built here"), (a_beta, "published as a beta"),
+                              (a_draft, "no published release"), (nothing, "no published release")):
+            with self.subTest(change=change.__name__):
+                self.rig.clear()
+                self.drafted()
+                self.passes(*self.PUBLISH)
+                self.drafts(change)
+                code, said = self.again()
+                self.assertNotEqual(code, 0, said)
+                self.assertIn("already has a tag on GitHub", said)
+                self.assertIn(words, said)
+        with self.subTest("the tag on another commit"):
+            self.rig.clear()
+            self.drafted()
+            other = run("git", "rev-parse", "HEAD~1", cwd=self.rig.work).stdout.strip()
+            (self.rig.dir / "tag-goes-to").write_text(other)
+            self.rig.release(*self.PUBLISH)
+            code, said = self.again()
+            self.assertNotEqual(code, 0, said)
+            self.assertIn(f"on another commit than the one built ({other})", said)
+
+    def test_when_the_releases_cannot_be_listed_what_has_the_tag_is_not_guessed(self):
+        self.drafted()
+        self.passes(*self.PUBLISH)
+        (self.rig.dir / "api-fails").write_text("")
+        code, said = self.again()
+        self.assertNotEqual(code, 0, said)
+        self.assertIn("Couldn't list the releases on GitHub.", said)
+
+    # ---- (S2): 1.x only with the full gate passed on the very commit ----------------------------------------
+    NOT_PASSED = (None, dict(commit="0" * 40), dict(mode="round"), dict(repo="phone"), dict(verdict="PASSED"))
+
+    def test_a_1x_commit_without_a_passed_gate_is_neither_built_nor_published(self):
+        for other in self.NOT_PASSED:
+            with self.subTest(receipt=other):
+                self.rig.receipt_path().unlink() if other is None else self.rig.receipt(**other)
+                for args in ([], ["--dry-run"]):
+                    self.refuses_first("No passed full gate on exactly", self.WORD, *args, str(self.rig.notes))
+        self.rig.receipt()
+        self.drafted()
+        for other in self.NOT_PASSED:
+            with self.subTest(publishing=True, receipt=other):
+                self.rig.receipt_path().unlink() if other is None else self.rig.receipt(**other)
+                self.stays_a_draft("No passed full gate on exactly")
+        self.rig.receipt()
+        self.passes(*self.PUBLISH)
+
+    def test_a_0x_release_goes_without_a_receipt_as_before(self):
+        self.rig.cargo_version("0.41.41")
+        self.assertFalse(self.rig.receipt_path().exists())
+        self.passes(str(self.rig.notes))
+
+    # ---- (S3): nothing of the app's own is set from the caller's shell ---------------------------------------
+    def test_a_setting_left_over_from_a_trial_build_is_refused(self):
+        for left in ("-e NEXUS_BUILD_CHANNEL=beta", "--memory 11g -e NEXUS_MUSIC_ONE_HOST=0", "--env=NEXUS_RELEASE_VERSION=1.0.9"):
+            for args in ([], ["--dry-run"]):
+                with self.subTest(left=left, args=args):
+                    code, said, calls = self.rig.release(self.WORD, *args, str(self.rig.notes), DX_DOCKER_ARGS=left)
+                    self.assertNotEqual(code, 0, said)
+                    self.assertIn("DX_DOCKER_ARGS sets something of the app's own", said)
+                    self.assertEqual(calls, [])
+        code, said, _ = self.rig.release(self.WORD, str(self.rig.notes), DX_DOCKER_ARGS="--memory 11g")
+        self.assertEqual(code, 0, said)
 
     def test_publishing_is_asked_for_exactly_and_on_the_owners_word(self):
         self.drafted()
