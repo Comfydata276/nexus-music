@@ -94,6 +94,20 @@ pub(super) struct Doing {
     pub of: u32,
 }
 
+/// How a job that failed ended, as far as Aurral's words for it tell. Of what it says of each of
+/// its sources, the last of these counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum End {
+    NotFound,
+    /// It had a file to download, and its last words are that it found no other. That one may
+    /// have broken off, or have come and been refused.
+    Guessed,
+    /// The download broke off, or Aurral's downloader was away: Aurral says so.
+    BrokeOff,
+    /// A file came, and was not the song: Aurral says so. Another attempt would fetch the same.
+    Refused,
+}
+
 /// A job of Aurral's: how it is doing, and the album its song is of.
 #[derive(Debug, Clone)]
 pub(super) struct Fetch {
@@ -103,8 +117,10 @@ pub(super) struct Fetch {
     /// A file from the album's folder failed verification and Aurral let the song go to be
     /// looked for singly.
     pub wrong_album_file: bool,
-    /// What `doing.why` would be if it did.
-    pub why_if_begun: Option<Why>,
+    /// How it ended, if it failed.
+    pub end: End,
+    /// The same if it did name a file.
+    pub end_if_begun: End,
     pub album: Option<Mbid>,
 }
 
@@ -293,8 +309,11 @@ impl Aurral<'_> {
         Ok(jobs.into_iter().map(|job| {
             let begun = job.download_client_id.is_some() || job.remote_filename.is_some();
             let wrong_album_file = !begun && job.error.as_deref().is_some_and(|error| error.starts_with(WRONG_ALBUM_FILE));
-            let doing = |begun| job_doing(&job.status, job.error.as_deref(), begun);
-            let fetch = Fetch { doing: doing(begun), begun, wrong_album_file, why_if_begun: doing(true).why, album: job.album_mbid.as_deref().and_then(Mbid::new) };
+            let end = |begun| job.error.as_deref().map_or(End::NotFound, |error| ended(error, begun));
+            let fetch = Fetch {
+                doing: job_doing(&job.status, job.error.as_deref(), begun), begun, wrong_album_file,
+                end: end(begun), end_if_begun: end(true), album: job.album_mbid.as_deref().and_then(Mbid::new),
+            };
             (job.id, fetch)
         }).collect())
     }
@@ -682,23 +701,36 @@ const NO_ANSWER: [&str; 10] = [
 /// verification and was let go to be looked for singly (`albumGrab.ts:514`).
 const WRONG_ALBUM_FILE: &str = "Album file failed verification:";
 
-/// Whether a download broke off, by what Aurral 3.5.2 says of a job that failed: what went wrong
-/// with each of its sources, as "Soulseek: slskd transfer failed; YouTube: No suitable results".
+/// What Aurral 3.5.2 says of a file that came and was not the song, or not whole, after the name of
+/// the source and the kind of fault, if any. ("Downloaded file missing" is another thing.)
+const REFUSED_FILE: &str = "downloaded file ";
+
+/// How a download ended, by what Aurral 3.5.2 says of a job that failed: what went wrong with
+/// each of its sources, as "Soulseek: slskd transfer failed; YouTube: No suitable results".
 ///
 /// Where its downloader does not answer at all there is only the bare text of the call that failed:
 /// "Request to receiver:5030 timed out", or one of `NO_ANSWER`.
 ///
 /// Its last words may be of the search that followed, which found nobody else. That is told from
-/// a song nobody has by the job's still naming a file, as it does until the next attempt. (A file
-/// that came and was not the song leaves the name too, where Aurral then found no other.) A song
-/// let go from its album's folder has lost the name: `Shared::saw_begun` of `work.rs` knows.
-fn broke_off(error: &str, begun: bool) -> bool {
-    error.split("; ").any(|one| {
-        if one.starts_with(WRONG_ALBUM_FILE) { return false; }
+/// a song nobody has by the job's still naming a file, as it does until the next attempt. But a
+/// file that came and was not the song leaves the name too, where Aurral then found no other: so
+/// it is a guess. A song let go from its album's folder has lost the name: `Shared::saw_begun` of
+/// `work.rs` knows.
+fn ended(error: &str, begun: bool) -> End {
+    if NO_SOURCE.iter().any(|start| error.starts_with(start)) { return End::NotFound; }
+    error.split("; ").map(|one| {
+        if one.split(": ").any(|said| said.starts_with(REFUSED_FILE)) { return End::Refused; }
+        if one.starts_with(WRONG_ALBUM_FILE) { return End::NotFound; }
         let said = one.split_once(": ").map_or(one, |(_, said)| said);
         let is = |start: &str| one.starts_with(start) || said.starts_with(start);
-        is("slskd ") && !is("slskd not configured") || is("Downloaded file missing") || is("Request to ") || NO_ANSWER.iter().any(|start| is(start)) || begun && is("No ")
-    })
+        if is("slskd ") && !is("slskd not configured") || is("Downloaded file missing") || is("Request to ") || NO_ANSWER.iter().any(|start| is(start)) {
+            End::BrokeOff
+        } else if begun && is("No ") {
+            End::Guessed
+        } else {
+            End::NotFound
+        }
+    }).max().unwrap_or(End::NotFound)
 }
 
 /// A job's word, as ours. One that is not known is still looked for, and said in the log.
@@ -708,7 +740,7 @@ fn job_doing(status: &str, error: Option<&str>, begun: bool) -> Doing {
     let why = match state {
         State::Check => Some(Why::NeedsReview),
         State::Failed if error.is_some_and(|error| NO_SOURCE.iter().any(|start| error.starts_with(start))) => Some(Why::SourceFailed),
-        State::Failed if error.is_some_and(|error| broke_off(error, begun)) => Some(Why::Interrupted),
+        State::Failed if error.is_some_and(|error| matches!(ended(error, begun), End::BrokeOff | End::Guessed)) => Some(Why::Interrupted),
         State::Failed => Some(Why::NotFound),
         _ => None,
     };

@@ -12,7 +12,7 @@ use nexus_core::nexus::music::{OwnLogin, SealingKey, own_login};
 use tokio::sync::Notify;
 
 use super::Asks;
-use super::aurral::{Aurral, Doing, Fetch, Told, Trouble, Who};
+use super::aurral::{Aurral, Doing, End, Fetch, Told, Trouble, Who};
 use super::held;
 use super::rows::{self, Cancel, Job, Kept, Pace};
 use crate::accounts::rows as account_rows;
@@ -31,9 +31,13 @@ const LOOK_SELDOM: Duration = Duration::from_secs(60 * 60);
 const WATCHED_FOR: Duration = Duration::from_secs(15);
 /// After an answer that may be better next time; then it is given up.
 const AGAIN_AFTER: [u64; 3] = [MINUTE, 5 * MINUTE, 30 * MINUTE];
-/// After a download that broke off, or was refused: whatever went away has a while to come back.
-/// Aurral itself tries such a thing again after a day at the soonest. Then it is the person's to
-/// say, with "Try now".
+/// After a download that broke off, or that nobody would send: whatever went away has a while to
+/// come back. Aurral itself tries such a thing again after a day at the soonest. Then it is the
+/// person's to say, with "Try now".
+///
+/// Only where Aurral says that it broke off. A break that is only guessed (`End::Guessed`) may be a
+/// file that came and was refused, and each try makes Aurral fetch that same file again: it has the
+/// first of these, and no more.
 const BROKE_OFF_AGAIN: [u64; 3] = [2 * MINUTE, 10 * MINUTE, HOUR];
 /// While Aurral does not answer at all: nothing is given up for that.
 const AWAY: [u64; 4] = [5, 15, 30, 60];
@@ -83,9 +87,19 @@ struct Seen {
     /// Since when all that was fetched for it has ended, and is not in the library.
     done: HashMap<RowId, u64>,
     /// How often running its download has broken off, and was tried again by itself.
-    broke: HashMap<RowId, usize>,
+    broke: HashMap<RowId, Tries>,
     /// The jobs of an album on its way that named the file they were downloading, by number.
     begun: HashMap<RowId, HashSet<String>>,
+}
+
+/// The tries a row has had by itself since its download first broke off.
+#[derive(Clone, Copy, Default)]
+struct Tries {
+    times: usize,
+    /// Aurral has said that it broke off.
+    named: bool,
+    /// The one try that a guess is worth has been had.
+    guessed: bool,
 }
 
 impl Default for Shared {
@@ -145,7 +159,8 @@ impl Shared {
         if !row.state.open() || row.state == State::NotOut { return None; }
         let count = |n: usize, max: usize| (n > 0 && n <= max).then_some((n as u8, max as u8));
         let next_ms = (row.state == State::Asked && row.next_ms > now).then_some(row.next_ms);
-        let broke = || self.seen.lock().unwrap().broke.get(&row.row).copied().and_then(|times| count(times, BROKE_OFF_AGAIN.len()));
+        let broke = || self.seen.lock().unwrap().broke.get(&row.row).copied()
+            .and_then(|tries| count(tries.times, if tries.named { BROKE_OFF_AGAIN.len() } else { 1 }));
         let pair = if row.state == State::Asked && row.why != Some(Why::Interrupted) {
             count(row.tries as usize, AGAIN_AFTER.len()).or_else(|| next_ms.and_then(|_| broke()))
         } else {
@@ -159,20 +174,26 @@ impl Shared {
     /// on its way: what is over, and is looked at again now and then, is its owner's to ask for.
     ///
     /// A try that finds nobody right after a download broke off says only that whoever had it is
-    /// still away: `how` goes on saying that it broke off.
-    fn again_at(&self, row: &Kept, how: &mut Doing, now: u64) -> Option<u64> {
+    /// still away: `how` goes on saying that it broke off. Not where all its `ends` are files that
+    /// were refused, or may have been for the second time: then it could not be got.
+    fn again_at(&self, row: &Kept, how: &mut Doing, ends: &[End], now: u64) -> Option<u64> {
         if how.state.open() { return None; }
         let mut seen = self.seen.lock().unwrap();
         seen.begun.remove(&row.row);
-        let broke = &mut seen.broke;
-        let times = broke.remove(&row.row);
+        let mut tries = seen.broke.remove(&row.row).unwrap_or_default();
         if !how.state.missing() { return None; }
-        let known = if row.state.open() { times.is_some() } else { row.why == Some(Why::Interrupted) };
-        if known && how.why == Some(Why::NotFound) { how.why = Some(Why::Interrupted); }
-        if !row.state.open() || how.why != Some(Why::Interrupted) { return None; }
-        let times = times.unwrap_or(0);
-        let wait = BROKE_OFF_AGAIN.get(times)?;
-        broke.insert(row.row, times + 1);
+        let open = row.state.open();
+        let (named, guessed) = (ends.contains(&End::BrokeOff), ends.contains(&End::Guessed));
+        if matches!(how.why, Some(Why::NotFound | Why::Interrupted)) {
+            let known = if open { tries.named } else { row.why == Some(Why::Interrupted) };
+            let over = !ends.is_empty() && ends.iter().all(|end| *end == End::Refused || *end == End::Guessed && tries.guessed);
+            let broke = named || open && guessed && !tries.guessed || known && !over;
+            how.why = Some(if broke { Why::Interrupted } else { Why::NotFound });
+        }
+        if !open || how.why != Some(Why::Interrupted) { return None; }
+        let wait = BROKE_OFF_AGAIN.get(tries.times)?;
+        tries = Tries { times: tries.times + 1, named: tries.named || named, guessed: tries.guessed || guessed };
+        seen.broke.insert(row.row, tries);
         Some(now + wait)
     }
 
@@ -204,6 +225,8 @@ pub(super) enum Step<'a> { Keep(&'a str), Another(&'a str), Stop(&'a str), Again
 #[derive(Default)]
 struct Looked {
     changes: Vec<(Kept, Doing)>,
+    /// How the jobs of those that failed ended: a song's one, or all of an album's.
+    ends: HashMap<RowId, Vec<End>>,
     arrived: Vec<(Kept, Option<Mbid>)>,
     /// Those of the failed ones that were looked at.
     still: Vec<RowId>,
@@ -567,9 +590,12 @@ impl Asks {
         let mut found = Looked::default();
         let looked = self.look_as(&login, followed, &mut found).await;
         if looked == Err(Trouble::Login) { self.accounts.aurral_admin_ended(&login).await; }
-        let Looked { changes, arrived, still } = found;
+        let Looked { changes, ends, arrived, still } = found;
         let now = (self.accounts.clock)();
-        let changes: Vec<_> = changes.into_iter().map(|(row, mut how)| (self.shared.again_at(&row, &mut how, now), row, how)).collect();
+        let changes: Vec<_> = changes.into_iter().map(|(row, mut how)| {
+            let ends = ends.get(&row.row).map(Vec::as_slice).unwrap_or_default();
+            (self.shared.again_at(&row, &mut how, ends, now), row, how)
+        }).collect();
         let again = changes.iter().any(|(again, _, _)| again.is_some());
         let _ = self.write(move |tx, now| {
             let mut any = false;
@@ -620,15 +646,13 @@ impl Asks {
                     }
                     None => self.gone(&row),
                 };
-                let Some(mut how) = how else { continue; };
+                let Some(how) = how else { continue; };
                 if how.state.missing() && how.why == Some(Why::NotFound) {
                     if failed.is_none() { failed = Some(aurral.jobs(admin, "failed").await?); }
                     let What::Album(album) = &row.what else { continue; };
-                    let broke_off = failed.iter().flatten().any(|(id, job)| {
-                        let why = if self.shared.saw_begun(row.row, id) { job.why_if_begun } else { job.doing.why };
-                        job.album.as_ref() == Some(&album.album_id) && why == Some(Why::Interrupted)
-                    });
-                    if broke_off { how.why = Some(Why::Interrupted); }
+                    let ends = failed.iter().flatten().filter(|(_, job)| job.album.as_ref() == Some(&album.album_id))
+                        .map(|(id, job)| if self.shared.saw_begun(row.row, id) { job.end_if_begun } else { job.end }).collect();
+                    found.ends.insert(row.row, ends);
                 }
                 if let What::Album(album) = &row.what && how.state.open() { going.push((row.row, album.album_id.clone())); }
                 found.changes.push((row, how));
@@ -637,7 +661,7 @@ impl Asks {
 
         // One of Aurral's states at a time, and no more of them than it takes to find all.
         let mut left: HashSet<&str> = songs.iter().filter_map(|(_, job)| job.as_deref()).collect();
-        let mut doing = HashMap::new();
+        let (mut doing, mut ended) = (HashMap::new(), HashMap::new());
         for (job, how) in &waiting {
             if left.remove(job.as_str()) { doing.insert(job.clone(), *how); }
         }
@@ -647,7 +671,9 @@ impl Asks {
             if left.is_empty() { break; }
             let jobs = aurral.jobs(admin, status).await?;
             for (job, fetch) in &jobs {
-                if left.remove(job.as_str()) { doing.insert(job.clone(), fetch.doing); }
+                if !left.remove(job.as_str()) { continue; }
+                doing.insert(job.clone(), fetch.doing);
+                if status == "failed" { ended.insert(job.clone(), fetch.end); }
             }
             if status == "pending" { pending = Some(jobs); }
             else if status == "downloading" { running = Some(jobs); }
@@ -661,6 +687,7 @@ impl Asks {
         let mut asked = 0;
         for (row, job) in songs {
             let how = job.as_ref().and_then(|job| doing.get(job)).copied();
+            if let Some(end) = job.as_ref().and_then(|job| ended.get(job)) { found.ends.insert(row.row, vec![*end]); }
             // What failed may have come another way since: the library is asked first.
             let open = row.state.open();
             if let (true, Some(how)) = (open, how) {
