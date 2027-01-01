@@ -436,7 +436,8 @@ In Nginx Proxy Manager: **Hosts, Proxy Hosts, Add Proxy Host**.
    **Forward Port** its port (`8080`), which the block below uses instead; **Cache Assets**
    off; **Block Common Exploits** off; **Websockets Support** off (the block passes one
    itself). **No Access List**: the backend has its own sign-in, and a list would refuse the
-   apps (and no sign-in of another service in front of it, for the same reason).
+   apps (and no sign-in of another service in front of all of it, for the same reason;
+   [below](#a-sign-in-wall-at-the-apps-own-address) is how one stands in front of the admin page alone).
 2. On **SSL**: a certificate for that name; **Force SSL** on (plain HTTP is then only ever a
    redirect to HTTPS, and nothing reaches the backend by it); **HTTP/2 Support** as you like;
    **HSTS Enabled** off (the block writes its own, which a `location` with headers of its own
@@ -523,9 +524,10 @@ location (a header too large for it, say) is written to the host's own log.
 ### The admin page at an address of its own
 
 Only if the admin page is to be reached from outside your home, behind a sign-in wall such as Authentik. The
-wall can't stand in front of the apps' address: the apps could not get through it. So the page gets a second
-HTTPS name, for example `admin.example.org`, that leads to the same backend, and the wall stands in front of
-**everything** at that name.
+wall can't stand in front of the whole of the apps' address: the apps could not get through it. There are two
+ways. Here the page gets a second HTTPS name, for example `admin.example.org`, that leads to the same backend,
+and the wall stands in front of **everything** at that name. This way forgives a slip more easily. The other
+keeps one name for both ([next](#a-sign-in-wall-at-the-apps-own-address)).
 
 **The wall is the proxy's alone.** The backend can't tell whether it is there. Its own check of the address
 keeps other web pages out, not a program, which can claim any address. If the wall is missing, an admin's
@@ -554,6 +556,43 @@ the admin page names the apps' address, which is where that person signs in.
 
 **To go back,** take `NEXUS_ADMIN_ORIGIN` out and start the backend again. The page works at the apps' address
 as it did. Close the second name in the proxy as well.
+
+### A sign-in wall at the apps' own address
+
+The other way: one name for the apps and the admin page, and the wall in front of the administration's paths
+alone. The backend needs no setting for it. Leave `NEXUS_ADMIN_ORIGIN` out.
+
+**The wall is the proxy's alone here too**, and it has edges: a path forgotten is a path open, and a wall one
+path too wide shuts the apps out. So the proxy refuses from outside whatever this list does not name. If it
+can't tell the two kinds of `/nexus/api/signin` apart by their headers, use the first way.
+
+| Path | From outside |
+|---|---|
+| `/` and `/nexus/admin/`, exactly these, and everything under `/nexus/api/admin/` | Through the wall. Somebody it does not know gets a redirect to its sign-in. If the wall can't be asked: an error, never let past |
+| `/nexus/api/signin`, exactly | With an `Origin` or an `X-Nexus-Admin` header, through the wall: it is the page. With neither, let past: it is an app |
+| `/nexus/api/signout` and the apps' own paths | Let past. The wall is never asked about them |
+| `/nexus/api/set-up`, exactly | 403. The first set-up is done at home |
+| The wall's own path (`/outpost.goauthentik.io` for Authentik) | To the wall's sign-in, for anybody |
+
+Besides, in **every** `location` (one that sets a header of its own loses those set outside it):
+
+- All the lines of the proxy's host above, `proxy_set_header Cookie "";` and `proxy_intercept_errors off;`
+  among them. The live line and a Jam refuse a request that still has a cookie.
+- The backend gets `Authorization` as it came. The wall must not be given it.
+
+The wall lets in only who may administer, and its cookie is good for this one name.
+
+**Before it can be reached from outside**, ask without the wall's sign-in for `/`, `/nexus/admin/`,
+`/nexus/api/admin/accounts`, and for `/nexus/api/signin` once with each of the two headers: the wall must answer
+every one. Then sign in with an app and play something.
+
+When the wall's own sign-in ends while the page is open, the page says that it couldn't load or confirm
+something. Reload it: the wall asks, and then the page is there again.
+
+**With Jams on**, a guest's page and the admin page share this address from outside too: see `docs/JAMS.md`.
+
+**To go back,** close the walled paths to the outside again, and refuse a `/nexus/api/signin` with either header
+there. Nothing in the backend changes.
 
 ### Aurral's host in the proxy
 
