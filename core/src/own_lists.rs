@@ -620,6 +620,8 @@ pub struct EditLimits {
     serial: u64,
     /// The edits waiting, by number: when each one's limit passes.
     waiting: HashMap<u64, u64>,
+    /// Of those, the adds: the playlist, and the songs on their way into it.
+    adds: HashMap<u64, (String, Vec<String>)>,
 }
 
 impl EditLimits {
@@ -636,9 +638,23 @@ impl EditLimits {
         self.waiting.contains_key(&number)
     }
 
+    /// The edit `number` puts these songs into `playlist`, as far as is known now (an add's look at
+    /// the playlist may find some there). Nothing once the edit has ended.
+    pub fn adds(&mut self, number: u64, playlist: &str, songs: Vec<String>) {
+        if self.waits(number) {
+            self.adds.insert(number, (playlist.to_owned(), songs));
+        }
+    }
+
+    /// The songs on their way into `playlist`: pressed here, and neither answered nor given up.
+    pub fn being_added(&self, playlist: &str) -> Vec<String> {
+        self.adds.values().filter(|(id, _)| id == playlist).flat_map(|(_, songs)| songs.iter().cloned()).collect()
+    }
+
     /// The edit's answer has come: true if in time (the edit ends with it); false if its limit
     /// already said it was not made (the answer is late: only the server's truth is read again).
     pub fn answered(&mut self, number: u64) -> bool {
+        self.adds.remove(&number);
         self.waiting.remove(&number).is_some()
     }
 
@@ -648,6 +664,7 @@ impl EditLimits {
         let mut due: Vec<u64> = self.waiting.iter().filter(|(_, at)| now_ms >= **at).map(|(number, _)| *number).collect();
         due.sort_unstable();
         for number in &due {
+            self.adds.remove(number);
             self.waiting.remove(number);
         }
         due
@@ -660,6 +677,7 @@ impl EditLimits {
 
     /// Another account's turn: no edit of the last one is answered or said to have failed.
     pub fn forget(&mut self) {
+        self.adds.clear();
         self.waiting.clear();
     }
 }

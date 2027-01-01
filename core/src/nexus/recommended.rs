@@ -145,5 +145,28 @@ pub fn shown(before: &[String], answer: Option<&Answer>, listed: &[&str], has: i
     songs.iter().filter(|id| !listed.iter().any(|other| ids::same(other, id)) && has(id)).cloned().collect()
 }
 
+/// [`shown`] while some of the songs are being added to the playlist (`adding`: each from its press
+/// until the add is answered or given up).
+///
+/// A row whose song is being added keeps its place, whatever the answer says: the music server may
+/// have done the add already, and the server then names the next song there. No other row moves or
+/// changes either, but for those of songs that are in the playlist: each gives its own place to the
+/// one the answer has there (the server fills its set in place). Where the answer has none for it,
+/// the row stays until no row waits.
+pub fn shown_while_adding(before: &[String], answer: Option<&Answer>, listed: &[&str], adding: &[String], has: impl Fn(&str) -> bool) -> Vec<String> {
+    let waits = |id: &str| adding.iter().any(|one| ids::same(one, id));
+    if !before.iter().any(|id| waits(id)) {
+        return shown(before, answer, listed, has);
+    }
+    // (The app lists a song from its press on.)
+    let listed: Vec<&str> = listed.iter().copied().filter(|id| !waits(id)).collect();
+    let next = shown(before, answer, &listed, has);
+    before.iter().enumerate().map(|(place, id)| {
+        let added = listed.iter().any(|one| ids::same(one, id));
+        let new = next.get(place).filter(|new| added && !before.iter().any(|one| ids::same(one, new)));
+        new.unwrap_or(id).clone()
+    }).collect()
+}
+
 #[cfg(test)]
 mod tests;

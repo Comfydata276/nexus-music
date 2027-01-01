@@ -526,6 +526,12 @@ impl Controller {
         }
     }
 
+    /// The edit `number` puts these songs into `playlist`: until it ends, their Recommended rows
+    /// keep their places (`apply_recommended_on_screen`).
+    pub(crate) fn edit_adds(&self, number: u64, playlist: &str, songs: Vec<String>) {
+        self.own_lists.edit_limits.borrow_mut().adds(number, playlist, songs);
+    }
+
     /// The edit `number` has not been ended by the limit.
     pub(crate) fn edit_still_waits(&self, number: u64) -> bool {
         self.own_lists.edit_limits.borrow().waits(number)
@@ -2190,12 +2196,12 @@ impl Controller {
                     Answer::None(Why::Later) => {}
                 }
             }
-            // If a newer question for the same playlist is waiting or an own change is still in
-            // flight (e.g. a second "+" pressed before answer 1 arrives), remember this answer
-            // above but do not draw it; the settled reading or newer answer will draw cleanly.
-            // Otherwise always tidy/update the rows on screen, also on Later or no answer.
-            let hold = same_playlist_waiting || self.own_lists.lists.borrow().in_flight(&key) > 0;
-            if !hold {
+            // If a newer question for the same playlist is waiting, remember this answer above but
+            // do not draw it: it may name a song added since, and the newer one will draw cleanly.
+            // Otherwise always tidy/update the rows on screen, also on Later or no answer. While
+            // another add waits for the music server, its row and all that have no new song keep
+            // their places (`shown_while_adding`).
+            if !same_playlist_waiting {
                 self.apply_recommended_on_screen(&key, id, answer.as_ref());
             }
         }
@@ -2243,7 +2249,8 @@ impl Controller {
         }
         let next = {
             let current = self.page.borrow();
-            let (offers, heading, note) = self.compute_recommended_offers(key, &current.songs, &current.offers, incoming);
+            let adding = self.own_lists.edit_limits.borrow().being_added(id);
+            let (offers, heading, note) = self.compute_recommended_offers(key, &current.songs, &current.offers, incoming, &adding);
             if offers == current.offers && heading == current.offers_heading && note == current.offers_note {
                 return;
             }
@@ -2266,20 +2273,22 @@ impl Controller {
         before_offers: &[crate::pages::OfferData],
         incoming: Option<&nexus_core::nexus::recommended::Answer>,
     ) {
-        let (offers, heading, note) = self.compute_recommended_offers(key, &page.songs, before_offers, incoming);
+        let (offers, heading, note) = self.compute_recommended_offers(key, &page.songs, before_offers, incoming, &[]);
         page.offers = offers;
         page.offers_heading = heading;
         page.offers_note = note;
     }
 
     /// Computes `(offers, heading, note)` for playlist `key` using `recommended::shown`, looking
-    /// each candidate song up in the library copy at most once (SHOULD 2).
+    /// each candidate song up in the library copy at most once (SHOULD 2). `adding`: the songs on
+    /// their way into the playlist, whose rows keep their places.
     fn compute_recommended_offers(
         &self,
         key: &str,
         songs: &[Song],
         before_offers: &[crate::pages::OfferData],
         incoming: Option<&nexus_core::nexus::recommended::Answer>,
+        adding: &[String],
     ) -> (Vec<crate::pages::OfferData>, String, String) {
         use nexus_core::nexus::recommended::{self, Answer, Why};
 
@@ -2307,7 +2316,7 @@ impl Controller {
         let lookup = |song_id: &str| -> Option<&Song> {
             found.iter().find(|(candidate, _)| *candidate == song_id).and_then(|(_, song)| *song)
         };
-        let ids = recommended::shown(&before_ids, answer, &listed, |song_id| {
+        let ids = recommended::shown_while_adding(&before_ids, answer, &listed, adding, |song_id| {
             if index.is_some() {
                 lookup(song_id).is_some()
             } else {

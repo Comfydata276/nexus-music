@@ -1876,6 +1876,7 @@ impl Controller {
             ctl.untick_recommended(&untick_id, &untick_songs);
             ctl.toast(format!("Not added to “{name}”. {}", crate::controller::own_lists::NO_ANSWER));
         }));
+        self.edit_adds(number, &playlist_id, songs.iter().map(|song| song.id.clone()).collect());
         let asked = std::time::Instant::now();
         let mark = self.list_mark();
         self.request(
@@ -1942,6 +1943,7 @@ impl Controller {
             }
             None => self.edit_waits(at_limit),
         };
+        self.edit_adds(number, &playlist_id, ids.clone());
         self.request(
             move |client| {
                 let put = crate::playlists::add(client, &playlist_id, read, &ids)?;

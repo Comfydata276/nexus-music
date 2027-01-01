@@ -660,6 +660,36 @@ fn c66_an_answer_just_after_the_limit_is_late_and_nothing_is_said_twice() {
     assert!(limits.due(EDIT_LIMIT_MS + 1).is_empty());
 }
 
+/// WIN-ADD-HELD-ROWS: a song is on its way into its playlist from the press until the add ends, however it ends.
+#[test]
+fn a_song_is_being_added_until_its_add_is_answered_or_given_up() {
+    let mut limits = EditLimits::default();
+    let song = |id: &str| vec![id.to_string()];
+    let (first, second, other, remove) = (limits.start(0), limits.start(1_000), limits.start(1_000), limits.start(1_000));
+    limits.adds(first, "p", vec!["fern".into(), "gorse".into()]);
+    limits.adds(second, "p", song("hazel"));
+    limits.adds(other, "q", song("iris"));
+    let on_way = |limits: &EditLimits, playlist: &str| {
+        let mut songs = limits.being_added(playlist);
+        songs.sort_unstable();
+        songs
+    };
+    assert_eq!(on_way(&limits, "p"), ["fern", "gorse", "hazel"]);
+    // The look at the playlist found one of them there.
+    limits.adds(first, "p", song("gorse"));
+    assert_eq!(on_way(&limits, "p"), ["gorse", "hazel"]);
+    assert!(limits.answered(remove));
+    assert!(limits.answered(second));
+    assert_eq!(on_way(&limits, "p"), ["gorse"]);
+    assert_eq!(limits.due(EDIT_LIMIT_MS), vec![first]);
+    assert!(on_way(&limits, "p").is_empty(), "given up");
+    limits.adds(first, "p", song("gorse"));
+    assert!(on_way(&limits, "p").is_empty(), "an ended add has nothing on its way");
+    assert_eq!(on_way(&limits, "q"), ["iris"]);
+    limits.forget();
+    assert!(on_way(&limits, "q").is_empty());
+}
+
 /// C66: sign-out: an edit of the last account is neither answered nor said to have failed.
 #[test]
 fn c66_sign_out_forgets_the_edits_waiting() {

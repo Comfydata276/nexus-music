@@ -7395,7 +7395,8 @@ fn recommended_late_answer_after_account_change_is_dropped() {
 
 /// WIN-RECOMMENDED-FROM-SERVER (round 2 MUST 1): if the first "+"'s Recommended answer (or a new
 /// library copy) arrives while a second "+"'s `/rest/updatePlaylist` is still in flight (before
-/// the second Recommended question is queued), the rows must stay put until both adds settle.
+/// the second Recommended question is queued), the first row gets its new song, and the second keeps
+/// its tick and its place until its own add settles; no other row moves (WIN-ADD-HELD-ROWS).
 #[test]
 fn recommended_add_answer_while_second_add_is_in_flight_does_not_jump() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -7446,9 +7447,9 @@ fn recommended_add_answer_while_second_add_is_in_flight_does_not_jump() {
     assert_eq!(rig.shown(), ids(&["alder", "fern", "gorse"]));
     assert!(ctl.own_lists.recommended_pending.borrow().is_none());
 
-    // 3. Release Recommended call 2 while update2 is still in flight: answer must be remembered
-    // but NOT drawn (otherwise "gorse" drops and "hazel" jumps up). A library-copy refresh in
-    // this window must hold too.
+    // 3. Release Recommended call 2 while update2 is still in flight: the answered row is replaced
+    // in its place, and "gorse" stays though it is in the playlist (otherwise it drops and "hazel"
+    // jumps up). A library-copy refresh in this window must hold too.
     release2_tx.send(()).unwrap();
     rig.until("call 2 finished", |ctl| {
         call2_done.load(Ordering::SeqCst) && ctl.own_lists.recommended_in_flight.borrow().is_none()
@@ -7457,13 +7458,13 @@ fn recommended_add_answer_while_second_add_is_in_flight_does_not_jump() {
     rig.settle();
     assert_eq!(
         shown_offer_ids(ctl),
-        ids(&["fern", "gorse", "hazel"]),
-        "rows must not jump while a second add is still in flight"
+        ids(&["ivy", "gorse", "hazel"]),
+        "only the answered row changes while a second add is still in flight"
     );
-    assert!(ctl.ui.global::<ui::View>().get_offers().row_data(0).unwrap().requested);
+    assert!(!ctl.ui.global::<ui::View>().get_offers().row_data(0).unwrap().requested);
     assert!(ctl.ui.global::<ui::View>().get_offers().row_data(1).unwrap().requested);
 
-    // 4. Release update2: second add settles, call 3 answers, both rows update cleanly in place.
+    // 4. Release update2: second add settles, call 3 answers, its row updates cleanly in place.
     rig.release(update2, Release::Answer);
     rig.until("final rows drawn after both adds settle", |ctl| {
         shown_offer_ids(ctl) == ids(&["ivy", "juniper", "hazel"])

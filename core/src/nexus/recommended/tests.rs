@@ -263,6 +263,49 @@ fn a_page_shows_the_answer_and_without_one_what_it_had() {
 }
 
 #[test]
+fn while_a_song_is_being_added_its_row_keeps_its_place_and_no_other_row_moves() {
+    let all = |_: &str| true;
+    let had = ids("a", 0..6);
+    let with = |changed: &[(usize, &str)]| {
+        let mut songs = had.clone();
+        for (place, id) in changed {
+            songs[*place] = format!("song:recording:{id}");
+        }
+        songs
+    };
+    let adding = ids("a", [1]);
+    let answer = |changed: &[(usize, &str)]| Answer::Songs(with(changed));
+    let listed = ["song:recording:a1", "song:recording:a2", "song:recording:a4"];
+    let now = |answer: Option<&Answer>| shown_while_adding(&had, answer, &listed, &adding, all);
+
+    // The third and the fifth were added. The second waits: not done yet, or done and not answered.
+    let after = with(&[(2, "b2"), (4, "b4")]);
+    assert_eq!(now(Some(&answer(&[(2, "b2"), (4, "b4")]))), after);
+    assert_eq!(now(Some(&answer(&[(1, "b1"), (2, "b2"), (4, "b4")]))), after, "its next song waits too");
+    // By another album's id it is the same song.
+    let by_album = ["album-song:9:recording:a1".to_string()];
+    assert_eq!(shown_while_adding(&had, Some(&answer(&[(1, "b1"), (2, "b2"), (4, "b4")])), &listed, &by_album, all), after);
+    // A row that nobody pressed does not change meanwhile, whatever the answer has there.
+    assert_eq!(now(Some(&answer(&[(0, "b0"), (2, "b2"), (4, "b4"), (5, "b5")]))), after);
+
+    // No new song for a place: the row stays as it is rather than that the ones below it move up.
+    assert_eq!(now(Some(&answer(&[(2, "b2")]))), with(&[(2, "b2")]));
+    for none in [None, Some(Answer::None(Why::Later)), Some(Answer::None(Why::Nothing)), Some(Answer::None(Why::NotYours))] {
+        assert_eq!(now(none.as_ref()), had);
+    }
+    let short = Answer::Songs(ids("a", [0, 3, 5]));
+    assert_eq!(now(Some(&short)), had);
+    // Nor for one that this copy of the library does not have.
+    assert_eq!(shown_while_adding(&had, Some(&answer(&[(2, "b2"), (4, "b4")])), &listed, &adding, |id| !id.ends_with("b4")), with(&[(2, "b2")]));
+
+    // No row waits (nothing is added, or a song that has no row): as ever.
+    let plain = answer(&[(1, "b1"), (2, "b2"), (4, "b4")]);
+    for adding in [vec![], ids("c", [7])] {
+        assert_eq!(shown_while_adding(&had, Some(&plain), &listed, &adding, all), shown(&had, Some(&plain), &listed, all));
+    }
+}
+
+#[test]
 fn nothing_is_asked_of_a_playlist_that_nobody_can_add_to() {
     let head = || RequestHead { speaks: crate::nexus::proto::SPEAKS, restore: 1 };
     assert!(Request::new(head(), "shared:0a", true).is_some_and(|request| request.opening && request.playlist == "shared:0a"));
