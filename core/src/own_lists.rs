@@ -622,6 +622,8 @@ pub struct EditLimits {
     waiting: HashMap<u64, u64>,
     /// Of those, the adds: the playlist, and the songs on their way into it.
     adds: HashMap<u64, (String, Vec<String>)>,
+    /// The songs said not to have been added, by playlist, until they are found in it after all.
+    not_added: HashMap<String, Vec<String>>,
 }
 
 impl EditLimits {
@@ -651,6 +653,32 @@ impl EditLimits {
         self.adds.values().filter(|(id, _)| id == playlist).flat_map(|(_, songs)| songs.iter().cloned()).collect()
     }
 
+    /// An add of these songs to `playlist` ended with words that it was not made. The server may have
+    /// done it all the same, or do it yet.
+    pub fn said_not_added(&mut self, playlist: &str, songs: &[String]) {
+        self.not_added.entry(playlist.to_owned()).or_default().extend(songs.iter().cloned());
+    }
+
+    /// These songs were added to `playlist` by a later add, answered in time.
+    pub fn added(&mut self, playlist: &str, songs: &[String]) {
+        self.found_added(playlist, songs.iter().map(String::as_str));
+    }
+
+    /// Whether any song of `listed`, a reading of `playlist`, was said not to have been added to it.
+    /// Each is told once: later readings have nothing new in it.
+    pub fn found_added<'a>(&mut self, playlist: &str, listed: impl Iterator<Item = &'a str>) -> bool {
+        let Some(songs) = self.not_added.get_mut(playlist) else { return false };
+        let before = songs.len();
+        for id in listed {
+            songs.retain(|song| !crate::ids::same(song, id));
+        }
+        let found = songs.len() < before;
+        if songs.is_empty() {
+            self.not_added.remove(playlist);
+        }
+        found
+    }
+
     /// The edit's answer has come: true if in time (the edit ends with it); false if its limit
     /// already said it was not made (the answer is late: only the server's truth is read again).
     pub fn answered(&mut self, number: u64) -> bool {
@@ -678,6 +706,7 @@ impl EditLimits {
     /// Another account's turn: no edit of the last one is answered or said to have failed.
     pub fn forget(&mut self) {
         self.adds.clear();
+        self.not_added.clear();
         self.waiting.clear();
     }
 }

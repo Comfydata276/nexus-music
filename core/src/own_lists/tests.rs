@@ -690,6 +690,28 @@ fn a_song_is_being_added_until_its_add_is_answered_or_given_up() {
     assert!(on_way(&limits, "q").is_empty());
 }
 
+/// WIN-ADD-HELD-LATERS: a song said not to have been added is told once when a reading has it after all, and not at all
+/// once a later add of it was answered.
+#[test]
+fn a_song_said_not_added_is_found_in_its_playlist_once() {
+    let mut limits = EditLimits::default();
+    let songs = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+    assert!(!limits.found_added("p", ["fern"].into_iter()), "nothing was said of it");
+    limits.said_not_added("p", &songs(&["fern", "gorse"]));
+    limits.said_not_added("p", &songs(&["fern"]));
+    assert!(!limits.found_added("p", ["alder"].into_iter()), "not there");
+    assert!(!limits.found_added("q", ["fern"].into_iter()), "another playlist");
+    assert!(limits.found_added("p", ["alder", "fern"].into_iter()));
+    assert!(!limits.found_added("p", ["alder", "fern"].into_iter()), "once");
+    assert!(limits.found_added("p", ["alder", "fern", "gorse"].into_iter()), "the other, done later");
+    limits.said_not_added("p", &songs(&["hazel"]));
+    limits.added("p", &songs(&["hazel"]));
+    assert!(!limits.found_added("p", ["hazel"].into_iter()), "its later add has asked");
+    limits.said_not_added("p", &songs(&["iris"]));
+    limits.forget();
+    assert!(!limits.found_added("p", ["iris"].into_iter()), "another account");
+}
+
 /// C66: sign-out: an edit of the last account is neither answered nor said to have failed.
 #[test]
 fn c66_sign_out_forgets_the_edits_waiting() {

@@ -532,6 +532,12 @@ impl Controller {
         self.own_lists.edit_limits.borrow_mut().adds(number, playlist, songs);
     }
 
+    /// These songs were said not to have been added to `playlist`: if a reading has them after all,
+    /// Nexus is asked for its Recommended songs then (`list_answer`).
+    pub(crate) fn edit_not_added(&self, playlist: &str, songs: &[String]) {
+        self.own_lists.edit_limits.borrow_mut().said_not_added(playlist, songs);
+    }
+
     /// The edit `number` has not been ended by the limit.
     pub(crate) fn edit_still_waits(&self, number: u64) -> bool {
         self.own_lists.edit_limits.borrow().waits(number)
@@ -1365,6 +1371,13 @@ impl Controller {
                         })
                         && self.page.borrow().songs.is_empty();
                     if let Some(id) = key.strip_prefix("playlist:") {
+                        // A song said not to have been added is there after all: its row stays until
+                        // Nexus, asked once as after any add, has given its place to another.
+                        let listed = page.songs.iter().map(|song| song.id.as_str());
+                        let found = self.own_lists.edit_limits.borrow_mut().found_added(id, listed);
+                        if found && drawn {
+                            self.ask_recommended(id, false);
+                        }
                         if drawn && self.recommended_hold_for(id, key) {
                             let current = self.page.borrow();
                             page.offers = current.offers.clone();
@@ -2215,7 +2228,9 @@ impl Controller {
 
     /// After an add to playlist `id` succeeds on the server, asks Nexus with `opening: false`
     /// while the playlist is still on screen so any removed Recommended row's gap fills in place.
-    pub(crate) fn recommended_after_add(self: &Rc<Self>, id: &str) {
+    /// `songs`: those added. If an earlier add of them was said not to be made, this asks for it too.
+    pub(crate) fn recommended_after_add(self: &Rc<Self>, id: &str, songs: &[String]) {
+        self.own_lists.edit_limits.borrow_mut().added(id, songs);
         let key = format!("playlist:{id}");
         if self.on_screen_key().as_deref() == Some(key.as_str()) {
             self.ask_recommended(id, false);
@@ -2273,7 +2288,8 @@ impl Controller {
         before_offers: &[crate::pages::OfferData],
         incoming: Option<&nexus_core::nexus::recommended::Answer>,
     ) {
-        let (offers, heading, note) = self.compute_recommended_offers(key, &page.songs, before_offers, incoming, &[]);
+        let adding = key.strip_prefix("playlist:").map(|id| self.own_lists.edit_limits.borrow().being_added(id)).unwrap_or_default();
+        let (offers, heading, note) = self.compute_recommended_offers(key, &page.songs, before_offers, incoming, &adding);
         page.offers = offers;
         page.offers_heading = heading;
         page.offers_note = note;

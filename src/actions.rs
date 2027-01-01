@@ -1962,7 +1962,7 @@ impl Controller {
                     }
                     let at = chrono::Utc::now().timestamp();
                     let hinted = playlist_id.clone();
-                    let nothing = ids.is_empty();
+                    let put = ids.clone();
                     ctl.change_added(move |added| {
                         added.record(&playlist_id, &ids, at);
                     });
@@ -1977,10 +1977,10 @@ impl Controller {
                         ctl.playlist_edited_here(&hinted, crate::controller::own_lists::ListEdit::Unappend(there));
                     }
                     ctl.list_changed_outdated(&key);
-                    if !nothing {
-                        ctl.recommended_after_add(&hinted);
+                    if !put.is_empty() {
+                        ctl.recommended_after_add(&hinted, &put);
                     }
-                    let said = if nothing { crate::playlists::ALREADY.into() } else { format!("Added to “{name}”") };
+                    let said = if put.is_empty() { crate::playlists::ALREADY.into() } else { format!("Added to “{name}”") };
                     ctl.toast(and_left_out(said, left_out));
                     ctl.sidebar_changed();
                 }
@@ -2007,6 +2007,7 @@ impl Controller {
     /// done after all, that reading shows it).
     pub(crate) fn not_added(self: &Rc<Self>, playlist_id: &str, ids: Vec<String>, key: &str, name: &str, why: &str) {
         self.untick_recommended(playlist_id, &ids);
+        self.edit_not_added(playlist_id, &ids);
         self.playlist_edited_here(playlist_id, crate::controller::own_lists::ListEdit::Unappend(ids));
         self.list_changed_outdated(key);
         self.sidebar_changed();
