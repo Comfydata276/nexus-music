@@ -741,7 +741,7 @@ kept apart) and bound to this backend, the account, the address it was checked a
 the login's number, so a copy of the data holds nothing usable, and an older login put back does
 not open. **Changing `NEXUS_MUSIC_SERVER`** makes every login "cannot be used now" until it is
 typed again. The address people use can be corrected freely: no login has to be typed again for
-it. But an app is told the new one only when it next signs in.
+it. But an app is told the new one only when it next signs in or its music login is renewed.
 
 A device is never handed the password: at sign-in and at `/nexus/api/music-login` it gets a
 salt made then and its token, with the address people use, or "none set yet", or "cannot be
