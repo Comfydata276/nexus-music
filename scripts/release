@@ -136,7 +136,7 @@ if [[ "$version" != 0.* ]]; then
   once repo windows && once commit "$commit" && once mode full && once verdict PASS \
     || refuse "No passed full gate on exactly $commit: $receipt is not repo=windows, mode=full, verdict=PASS for it."
 fi
-a_draft="There is already a draft of $version on GitHub. Publish it (--publish-draft=$version), or delete it there first."
+a_draft="There is already a draft of $version on GitHub. Publish it with the command its run ended with, or delete it there first."
 if [ -z "$publishing" ] && gh release view "v$version" >/dev/null 2>&1; then
   [ "$(gh release view "v$version" --json isDraft --jq .isDraft 2>/dev/null)" != true ] || refuse "$a_draft"
   echo "Version $version is already released. Bump the version in Cargo.toml." >&2

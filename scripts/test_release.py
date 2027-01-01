@@ -581,10 +581,10 @@ class Draft(Release):
     def test_a_second_draft_of_a_version_is_refused(self):
         self.drafted()
         self.rig.published("v0.41.40", "v1.4.0 draft")
-        self.refuses("There is already a draft of 1.4.0 on GitHub", self.WORD, str(self.rig.notes))
+        self.refuses("There is already a draft of 1.4.0 on GitHub. Publish it with the command its run ended with, or delete it there first.", self.WORD, str(self.rig.notes))
         # (Also where looking a release up by its tag does not find drafts.)
         (self.rig.dir / "view-misses-drafts").write_text("")
-        self.refuses("There is already a draft of 1.4.0 on GitHub", self.WORD, str(self.rig.notes))
+        self.refuses("There is already a draft of 1.4.0 on GitHub. Publish it with the command its run ended with, or delete it there first.", self.WORD, str(self.rig.notes))
 
     def test_a_build_that_leaves_a_file_out_makes_no_draft(self):
         package = self.rig.work / "scripts/package-windows"
