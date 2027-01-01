@@ -1079,6 +1079,52 @@ fn a_break_that_is_only_guessed_is_tried_again_once() {
     }
 }
 
+/// A try that names no file fetched nothing: that is who sends it being away, and no file that is
+/// refused each time. So it goes on, until a file is named once more and is not here.
+#[test]
+fn a_guessed_break_keeps_its_three_tries_while_they_name_no_file() {
+    for (case, what, titles) in [("song", song("Isobar"), vec!["Isobar"]), ("album", album("Small Hours", 1), vec!["One", "Two"])] {
+        let mut rig = Rig::new(&format!("guess-away-{case}"));
+        known(&mut rig.world(), 1, &["One", "Two"]);
+        rig.ask(1, what);
+        rig.told();
+        for (wait, begun) in [(2 * MINUTE, true), (10 * MINUTE, false), (60 * MINUTE, false)] {
+            for title in &titles { rig.world().fail(title, NOBODY, begun && *title == titles[0]); }
+            rig.look();
+            assert_eq!(rig.state(1), AGAIN_BY_ITSELF, "{case} {wait}");
+            rig.bench.advance(wait);
+            rig.told();
+            assert!(rig.world().jobs.iter().all(|job| job.status == "pending"), "{case} {wait}");
+        }
+        for title in &titles { rig.world().fail(title, NOBODY, false); }
+        rig.look();
+        let over = rig.mine(1).remove(0);
+        assert_eq!((over.state, over.why, over.may_try_again), (State::Failed, Some(Why::Interrupted), true), "{case}");
+        assert!(over.line().ends_with(". Try now, or it may be looked for again later"), "{case}");
+    }
+
+    // Who sends it is back at the second try, with the file that was refused.
+    for (case, says) in [("guessed", NOBODY), ("said", REFUSED)] {
+        let mut rig = Rig::new(&format!("guess-back-{case}"));
+        rig.ask(1, song("Isobar"));
+        rig.told();
+        for (wait, begun) in [(2 * MINUTE, true), (10 * MINUTE, false)] {
+            rig.world().fail("Isobar", NOBODY, begun);
+            rig.look();
+            assert_eq!(rig.state(1), AGAIN_BY_ITSELF, "{case} {wait}");
+            rig.bench.advance(wait);
+            rig.told();
+        }
+        rig.world().fail("Isobar", says, true);
+        rig.look();
+        assert_eq!(rig.state(1), (State::Failed, Some(Why::NotFound)), "{case}");
+        rig.world().calls.clear();
+        rig.bench.advance(DAY / 24);
+        rig.told();
+        assert!(rig.world().calls.is_empty(), "{case}");
+    }
+}
+
 /// An album whose files all have poor tags: the first song's job goes on naming its file, the
 /// others lose theirs and are only remembered to have been begun.
 #[test]
@@ -2549,7 +2595,7 @@ fn the_admins_list_shows_the_try_number_and_next_time_while_a_broken_download_is
     rig.look();
     assert_eq!(retry_of(&rig, &page), None, "after the last try");
 
-    // One that is only guessed to have broken off is tried once more, and the page says no more.
+    // One that is only guessed to have broken off may have all three too: who sends it may be away.
     let mut rig = Rig::new("admin-retry-guessed");
     let page = rig.page();
     rig.ask(1, song("Isobar"));
@@ -2557,7 +2603,7 @@ fn the_admins_list_shows_the_try_number_and_next_time_while_a_broken_download_is
     rig.world().fail("Isobar", NOBODY, true);
     let at = (rig.asks.accounts.clock)();
     rig.look();
-    assert_eq!(retry_of(&rig, &page), Some(json!({"number": 1, "of": 1, "next_ms": at + 2 * MINUTE})));
+    assert_eq!(retry_of(&rig, &page), Some(json!({"number": 1, "of": 3, "next_ms": at + 2 * MINUTE})));
 
     // After a server restart during a wait, next_ms survives in the data without inventing a count.
     let mut rig = Rig::new("admin-retry-restart");
