@@ -396,12 +396,26 @@ everything. All of this must then hold:
 
 - **Only `/rest/` and `/api/image-proxy/` lead to the music server.** Anything else under `/api/` is
   refused, at home too. Aurral's own web page keeps a name of its own.
+- **The address is judged as it was sent, too.** nginx chooses a `location` by the address it has tidied, but
+  passes on the one that came: `/api/settings/../../rest/ping` gets in as `/rest/` and reaches Aurral as it was
+  written. So the address as it came (`$request_uri`) must match one of these, and its query must have no `p`
+  and no `apiKey` (our apps send neither); anything else is a 403:
+
+      ^/rest/[A-Za-z0-9]+(\?.*)?$
+      ^/api/image-proxy/[a-f0-9]{64}(\.[a-z0-9]+)?(\?.*)?$
+
 - **Nothing they answer can run as a page.** The proxy adds
   `add_header Content-Security-Policy "sandbox; default-src 'none'" always;` in both, and repeats the
   HSTS line there. Aurral's content types and its `X-Content-Type-Options: nosniff` are passed on as
   they came.
 - **The music server gets no cookie and sets none at this name:** `proxy_set_header Cookie "";` and
-  `proxy_hide_header Set-Cookie;` in both. It gets no `Authorization` either: the apps send it none.
+  `proxy_hide_header Set-Cookie;` in both.
+- **Nor does it get an `Authorization`:** `proxy_set_header Authorization "";` in both. The apps send it none;
+  their music login is in the address, or in the form of a `POST`.
+- **These headers of its answers go back to the apps unchanged:** `Content-Type`, `Content-Length`,
+  `Content-Range`, `Accept-Ranges`, `ETag`, `Last-Modified`, `Date`, `Location`, `Retry-After` and
+  `Content-Encoding`. nginx passes all of them on by itself but `Date`, for which it writes its own:
+  `proxy_pass_header Date;` in both keeps Aurral's. `gzip off;` there keeps it from changing the lengths.
 - Otherwise the two keep the lines of [Aurral's host](#aurrals-host-in-the-proxy), not the backend's.
 
 On the admin page the address the apps use is then this same name, with nothing after it. **With the
