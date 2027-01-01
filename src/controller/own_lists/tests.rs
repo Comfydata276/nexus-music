@@ -7609,6 +7609,20 @@ fn recommended_row_of_an_add_done_but_never_answered_stays_until_the_limit() {
 /// `taken`: the music server has done it, and only its answer is missing. Nexus names "reed" in that place from its second
 /// answer on, or gives none (`answers`: false). Gives how often Nexus was asked, and the held add.
 fn one_add_given_up(rig: &Rig, taken: bool, answers: bool) -> (RecommendedTest, Arc<std::sync::atomic::AtomicUsize>, usize) {
+    let held = one_add_held(rig, taken, answers);
+    the_add_given_up(rig);
+    held
+}
+
+/// The limit passes for the add held: "Not added".
+fn the_add_given_up(rig: &Rig) {
+    rig.later(nexus_core::own_lists::EDIT_LIMIT_MS + 1_000);
+    rig.ctl.edits_due();
+    assert!(rig.toast().starts_with("Not added"), "{}", rig.toast());
+}
+
+/// `one_add_given_up` up to the limit: the add is held, and nothing said of it yet.
+fn one_add_held(rig: &Rig, taken: bool, answers: bool) -> (RecommendedTest, Arc<std::sync::atomic::AtomicUsize>, usize) {
     use nexus_core::nexus::recommended::Answer as RecAnswer;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -7628,18 +7642,26 @@ fn one_add_given_up(rig: &Rig, taken: bool, answers: bool) -> (RecommendedTest, 
     }
     rig.settle();
     assert_eq!(asks.load(Ordering::SeqCst), 1, "as the page was opened");
-    rig.later(nexus_core::own_lists::EDIT_LIMIT_MS + 1_000);
-    rig.ctl.edits_due();
-    assert!(rig.toast().starts_with("Not added"), "{}", rig.toast());
     (rec, asks, held)
 }
 
-/// The playlist on screen is read again by itself, as it is every so often.
+/// No reading of the playlist or the side bar is out, and none is owed: every answer is in and taken up.
+fn readings_in(rig: &Rig) {
+    rig.until("every reading in", |ctl| {
+        let lists = ctl.own_lists.lists.borrow();
+        [SIDEBAR, PLAYLIST].iter().all(|key| !lists.reading(key, ctl.list_now_ms()) && !lists.owed_now(key))
+    });
+}
+
+/// The playlist on screen is read again by itself, as it is every so often. (Nothing is asked at a check while a reading
+/// is out. After "Not added" there may be a second one: the side bar's answer, in before the playlist's, asks for it. In
+/// the app the check is set again by each answer; here it is made once, when they are in.)
 fn read_again(rig: &Rig) {
-    let before = rig.asked("/rest/getPlaylist");
+    readings_in(rig);
     rig.later(nexus_core::own_lists::LOOK_EVERY_MS + 1_000);
     rig.ctl.own_list_tick();
-    rig.until("the playlist read again", |_| rig.asked("/rest/getPlaylist") > before);
+    assert!(rig.ctl.own_lists.lists.borrow().reading(PLAYLIST, rig.ctl.list_now_ms()), "asked for at the check");
+    readings_in(rig);
     rig.settle();
 }
 
@@ -7661,6 +7683,47 @@ fn recommended_row_of_a_single_add_done_but_never_answered_gets_its_new_song_in_
         rows == last
     });
     assert_eq!(asks.load(Ordering::SeqCst), 2);
+    read_again(&rig);
+    rig.release(held, Release::Answer);
+    rig.settle();
+    assert_eq!((shown_offer_ids(&rig.ctl), ticked_offers(&rig.ctl)), (last, vec![]));
+    assert_eq!(rig.shown(), ids(&["alder", "gorse"]));
+    assert_eq!(asks.load(Ordering::SeqCst), 2, "once for this ending");
+}
+
+/// WIN-ADD-HELD-LATERS (L1): the side bar's answer is in before the playlist's and counts the song, so the playlist is read
+/// a second time, and that reading is still out when Nexus answers. The row gets its new song all the same, Nexus is not
+/// asked for the second reading, and the playlist goes on being read at every check.
+#[test]
+fn recommended_row_of_an_add_found_done_gets_its_new_song_while_a_second_reading_is_out() {
+    use std::sync::atomic::Ordering;
+
+    let rig = Rig::new(&[], &["alder"]);
+    let _lib = library_of_thirteen();
+    let (_rec, asks, held) = one_add_held(&rig, true, true);
+    rig.hold("/rest/getPlaylist", 2);
+    the_add_given_up(&rig);
+    let first = rig.held("/rest/getPlaylist");
+    rig.until("the side bar counts two", |ctl| {
+        ctl.playlists.borrow().iter().any(|listed| listed.id == "p" && listed.song_count == 2)
+    });
+    assert_eq!(asks.load(Ordering::SeqCst), 1, "the song is not seen in the playlist yet");
+
+    rig.release(first, Release::Answer);
+    let second = rig.held("/rest/getPlaylist");
+    let last = ten_with(&[(1, "reed")]);
+    rig.until("the second row has its new song", |ctl| {
+        let rows = shown_offer_ids(ctl);
+        assert_eq!(rows.len(), 10, "no row moves up: {rows:?}");
+        rows == last
+    });
+    let before = rig.asked("/rest/getPlaylist");
+    rig.later(nexus_core::own_lists::LOOK_EVERY_MS + 1_000);
+    rig.ctl.own_list_tick();
+    rig.settle();
+    assert_eq!(rig.asked("/rest/getPlaylist"), before, "due again, but one at a time");
+
+    rig.release(second, Release::Answer);
     read_again(&rig);
     rig.release(held, Release::Answer);
     rig.settle();
