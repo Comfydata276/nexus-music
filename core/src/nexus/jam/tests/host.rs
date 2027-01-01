@@ -2790,7 +2790,7 @@ fn a_clear_takes_what_stood_past_the_stretch_and_keeps_what_came_after() {
 }
 
 /// What guests see of the host's own songs carries no name and no mark at all, playing or
-/// ahead: no "Host", no "Picked by" (Jeremy, 21 Dec: no host label on the host's own picks).
+/// ahead: no "Host", no "Picked by" (the owner, 21 Dec: no host label on the host's own picks).
 /// Only a guest's request carries whose it is.
 #[test]
 fn the_host_s_own_songs_carry_no_name_for_the_guests() {

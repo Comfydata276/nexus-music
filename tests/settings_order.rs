@@ -1,4 +1,4 @@
-// S1W: the order of the rows on Settings' Sound, Storage, Account and About pages, as Jeremy
+// S1W: the order of the rows on Settings' Sound, Storage, Account and About pages, as the owner
 // approved it on 18 Dec (briefs/settings-order-proposal.md, its "Proposed" table, Windows):
 // Download quality moves from Storage to Sound, after Streaming quality; Device name moves up to
 // straight under the Nexus server row; Check for updates automatically moves above Update

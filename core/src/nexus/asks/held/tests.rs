@@ -33,7 +33,7 @@ fn a_doubt_of_a_later_server_is_read_as_one_that_cannot_be_told() {
     }
 }
 
-/// The choice Jeremy was asked about. Another one is made at [`WHO_DECIDES`] and nowhere else.
+/// The choice the owner was asked about. Another one is made at [`WHO_DECIDES`] and nowhere else.
 #[test]
 fn who_decides_is_chosen_in_one_place() {
     assert_eq!((Deciders::AskerOrAdmin.asker_may(), Deciders::AdminOnly.asker_may()), (true, false));

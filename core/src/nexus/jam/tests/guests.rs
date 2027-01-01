@@ -542,7 +542,7 @@ fn a_full_room_lets_go_of_the_one_away_longest() {
     assert_eq!(resume(&mut rig, away.welcome.proof).err(), Some(guest::Why::Unavailable));
 }
 
-/// One the host removed may come back by the same link, as anyone with it may (Jeremy, 21 Dec:
+/// One the host removed may come back by the same link, as anyone with it may (the owner, 21 Dec:
 /// a removed guest can come back by a valid link). They come back as someone new: a new number,
 /// their name told apart from the one their old picks still show, and those picks not theirs to
 /// take back. Their old way back stays gone.

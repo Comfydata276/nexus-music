@@ -1198,7 +1198,7 @@ fn kept_lyrics_stay_when_the_server_says_there_are_none() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// WIN-CREDITS item 8 (Jeremy's T06, O10 M1 + repeat-one): changing songs or starting the same
+/// WIN-CREDITS item 8 (the owner's T06, O10 M1 + repeat-one): changing songs or starting the same
 /// song anew from 0.0 s (repeat-one) bumps `Lyrics.top_rev` at once (during an instrumental
 /// opening, for untimed lyrics, on manual/remote song changes, and when switching songs while away
 /// from Lyrics), while reopening Lyrics for the same song, seeking within it, mid-song reloads, or

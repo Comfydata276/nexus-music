@@ -1,5 +1,5 @@
 //! Splits a song's artist line into separate clickable artist links and plain joining text
-//! (WIN-CREDITS item 1, Jeremy's T04).
+//! (WIN-CREDITS item 1, the owner's T04).
 //!
 //! Preserves the server's exact joining words (" & ", " feat. ", ", ", etc.) when every credited
 //! performer appears in `song.artist_label()`; falls back to listing the credited names parted by

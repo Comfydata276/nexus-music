@@ -2439,7 +2439,7 @@ mod tests {
     }
 
     /// Before Start, at both sizes of a laptop and with nothing scrolled, the host reads
-    /// Jeremy's three (21 Dec): anyone with the link can search the whole library by title; on,
+    /// the owner's three (21 Dec): anyone with the link can search the whole library by title; on,
     /// guests control playback; off, they add songs and take back their own. Each line is
     /// whole inside everything that holds it, so none is under the fold.
     #[test]
