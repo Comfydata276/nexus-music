@@ -568,19 +568,24 @@ can't tell the two kinds of `/nexus/api/signin` apart by their headers, use the 
 
 | Path | From outside |
 |---|---|
-| `/` and `/nexus/admin/`, exactly these, and everything under `/nexus/api/admin/` | Through the wall. Somebody it does not know gets a redirect to its sign-in. If the wall can't be asked: an error, never let past |
+| `/` and `/nexus/admin/`, exactly these, and everything under `/nexus/api/admin/` | Through the wall. Somebody it does not know gets a redirect to its sign-in, never a 401: the page would take that for the end of its own session. If the wall can't be asked: an error, never let past |
 | `/nexus/api/signin`, exactly | With an `Origin` or an `X-Nexus-Admin` header, through the wall: it is the page. With neither, let past: it is an app |
 | `/nexus/api/signout` and the apps' own paths | Let past. The wall is never asked about them |
 | `/nexus/api/set-up`, exactly | 403. The first set-up is done at home |
 | The wall's own path (`/outpost.goauthentik.io` for Authentik) | To the wall's sign-in, for anybody |
 
-Besides, in **every** `location` (one that sets a header of its own loses those set outside it):
+Besides, in **every `location` that leads to the backend** (one that sets a header of its own loses those set
+outside it). Not in the wall's own path: there the cookie must arrive, or nobody gets in.
 
 - All the lines of the proxy's host above, `proxy_set_header Cookie "";` and `proxy_intercept_errors off;`
   among them. The live line and a Jam refuse a request that still has a cookie.
 - The backend gets `Authorization` as it came. The wall must not be given it.
 
 The wall lets in only who may administer, and its cookie is good for this one name.
+
+**The same rules can hold at home too.** Then the proxy need not know who is at home, and there is one way in to
+test. The first set-up of a new server then needs the 403 taken out at home for as long as it takes, and while
+the wall is down, administration waits.
 
 **Before it can be reached from outside**, ask without the wall's sign-in for `/`, `/nexus/admin/`,
 `/nexus/api/admin/accounts`, and for `/nexus/api/signin` once with each of the two headers: the wall must answer
