@@ -104,7 +104,8 @@ pub(super) enum End {
     Guessed,
     /// The download broke off, or Aurral's downloader was away: Aurral says so.
     BrokeOff,
-    /// A file came, and was not the song: Aurral says so. Another attempt would fetch the same.
+    /// A file came, and was not the song or not good enough: Aurral says so. Another attempt would
+    /// fetch the same.
     Refused,
 }
 
@@ -701,9 +702,11 @@ const NO_ANSWER: [&str; 10] = [
 /// verification and was let go to be looked for singly (`albumGrab.ts:514`).
 const WRONG_ALBUM_FILE: &str = "Album file failed verification:";
 
-/// What Aurral 3.5.2 says of a file that came and was not the song, or not whole, after the name of
-/// the source and the kind of fault, if any. ("Downloaded file missing" is another thing.)
-const REFUSED_FILE: &str = "downloaded file ";
+/// How Aurral 3.5.2 begins what it says of a file that came and was refused, after the name of the
+/// source and the kind of fault, if any: it was not the song, or not whole
+/// (`postDownloadValidator.ts`; "Downloaded file missing" is another thing), or its quality is not
+/// one that is wanted (`qualityProfile.ts`, which judges finished files alone).
+const REFUSED_FILE: [&str; 4] = ["downloaded file ", "quality-below-floor", "quality-unknown", "quality-not-an-upgrade"];
 
 /// How a download ended, by what Aurral 3.5.2 says of a job that failed: what went wrong with
 /// each of its sources, as "Soulseek: slskd transfer failed; YouTube: No suitable results".
@@ -719,7 +722,7 @@ const REFUSED_FILE: &str = "downloaded file ";
 fn ended(error: &str, begun: bool) -> End {
     if NO_SOURCE.iter().any(|start| error.starts_with(start)) { return End::NotFound; }
     error.split("; ").map(|one| {
-        if one.split(": ").any(|said| said.starts_with(REFUSED_FILE)) { return End::Refused; }
+        if one.split(": ").any(|said| REFUSED_FILE.iter().any(|start| said.starts_with(start))) { return End::Refused; }
         if one.starts_with(WRONG_ALBUM_FILE) { return End::NotFound; }
         let said = one.split_once(": ").map_or(one, |(_, said)| said);
         let is = |start: &str| one.starts_with(start) || said.starts_with(start);
