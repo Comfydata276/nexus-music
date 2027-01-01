@@ -7470,6 +7470,135 @@ fn recommended_add_answer_while_second_add_is_in_flight_does_not_jump() {
     });
 }
 
+const TEN: [&str; 10] = ["fern", "gorse", "hazel", "iris", "juniper", "kelp", "lotus", "moss", "nettle", "oak"];
+
+/// The ten, but for these places.
+fn ten_with(changed: &[(usize, &str)]) -> Vec<String> {
+    let mut ten = ids(&TEN);
+    for (place, song) in changed {
+        ten[*place] = song.to_string();
+    }
+    ten
+}
+
+fn ticked_offers(ctl: &Controller) -> Vec<usize> {
+    ctl.ui.global::<ui::View>().get_offers().iter().enumerate().filter(|(_, offer)| offer.requested).map(|(place, _)| place).collect()
+}
+
+/// WIN-ADD-HELD-ROWS: ten rows, and "+" on the second, third and fourth, the add of the second held. The two that are
+/// answered get their new songs, the second keeps its tick and its place, and no other row moves. Gives the held add.
+/// `taken`: the music server has done the held add, and only its answer is missing: then the second song has given its
+/// place to another ("reed") in every later answer of Nexus.
+fn three_adds_the_first_held(rig: &Rig, taken: bool) -> (RecommendedTest, usize) {
+    use nexus_core::nexus::recommended::Answer as RecAnswer;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let ctl = &rig.ctl;
+    let asked = AtomicUsize::new(0);
+    let rec = RecommendedTest::install(true, move |_, _| {
+        let mut changed = match asked.fetch_add(1, Ordering::SeqCst) {
+            0 => vec![],
+            1 => vec![(2, "poppy")],
+            2 => vec![(2, "poppy"), (3, "quince")],
+            _ => vec![(1, "reed"), (2, "poppy"), (3, "quince")],
+        };
+        if taken && !changed.is_empty() {
+            changed.push((1, "reed"));
+        }
+        Some(RecAnswer::Songs(ten_with(&changed)))
+    });
+    rig.open(Route::Playlist("p".into()));
+    rig.until("the ten drawn", |ctl| shown_offer_ids(ctl) == ids(&TEN));
+
+    rig.hold("/rest/updatePlaylist", 1);
+    ctl.add_suggestion(1);
+    let held = rig.held("/rest/updatePlaylist");
+    if taken {
+        rig.lib().playlist.push("gorse".into());
+    }
+    assert_eq!((shown_offer_ids(ctl), ticked_offers(ctl)), (ids(&TEN), vec![1]));
+
+    ctl.add_suggestion(2);
+    rig.until("the third row has its new song", |ctl| shown_offer_ids(ctl) == ten_with(&[(2, "poppy")]));
+    assert_eq!(ticked_offers(ctl), vec![1], "the held one keeps its tick, the new one has its +");
+    ctl.add_suggestion(3);
+    rig.until("the fourth row has its new song", |ctl| shown_offer_ids(ctl) == ten_with(&[(2, "poppy"), (3, "quince")]));
+    rig.settle();
+    assert_eq!((shown_offer_ids(ctl), ticked_offers(ctl)), (ten_with(&[(2, "poppy"), (3, "quince")]), vec![1]));
+    assert_eq!(rig.waiting("/rest/updatePlaylist"), 1, "the first add still waits");
+    (rec, held)
+}
+
+fn library_of_thirteen() -> LibraryGuard {
+    LibraryGuard::set(TEN.iter().chain(&["poppy", "quince", "reed"]).map(|id| song(id)).collect())
+}
+
+/// WIN-ADD-HELD-ROWS: the held add answered: its row gets its new song, and nothing else changes.
+#[test]
+fn recommended_rows_of_answered_adds_change_while_an_earlier_add_waits_and_its_own_when_answered() {
+    let rig = Rig::new(&[], &["alder"]);
+    let _lib = library_of_thirteen();
+    let (_rec, held) = three_adds_the_first_held(&rig, false);
+
+    rig.release(held, Release::Answer);
+    let last = ten_with(&[(1, "reed"), (2, "poppy"), (3, "quince")]);
+    rig.until("the second row has its new song", |ctl| shown_offer_ids(ctl) == last);
+    rig.settle();
+    assert_eq!((shown_offer_ids(&rig.ctl), ticked_offers(&rig.ctl)), (last, vec![]));
+}
+
+/// WIN-ADD-HELD-ROWS: the held add refused: its row has its + again, where it stood.
+#[test]
+fn recommended_row_of_a_held_add_that_is_refused_has_its_plus_again_in_its_place() {
+    let rig = Rig::new(&[], &["alder"]);
+    let _lib = library_of_thirteen();
+    let (_rec, held) = three_adds_the_first_held(&rig, false);
+
+    rig.release(held, Release::Refuse(0));
+    rig.until("not added, as said", |_| rig.toast().starts_with("Not added"));
+    rig.settle();
+    assert_eq!((shown_offer_ids(&rig.ctl), ticked_offers(&rig.ctl)), (ten_with(&[(2, "poppy"), (3, "quince")]), vec![]));
+    assert_eq!(rig.shown(), ids(&["alder", "hazel", "iris"]));
+}
+
+/// WIN-ADD-HELD-ROWS: the held add never answered, and not done either: at the limit its row has its + again, where it stood.
+#[test]
+fn recommended_row_of_an_add_never_done_has_its_plus_again_at_the_limit() {
+    let rig = Rig::new(&[], &["alder"]);
+    let _lib = library_of_thirteen();
+    let (_rec, held) = three_adds_the_first_held(&rig, false);
+
+    rig.later(nexus_core::own_lists::EDIT_LIMIT_MS + 1_000);
+    rig.ctl.edits_due();
+    assert!(rig.toast().starts_with("Not added"), "{}", rig.toast());
+    rig.until("the playlist read again", |_| rig.shown() == ids(&["alder", "hazel", "iris"]));
+    rig.settle();
+    assert_eq!((shown_offer_ids(&rig.ctl), ticked_offers(&rig.ctl)), (ten_with(&[(2, "poppy"), (3, "quince")]), vec![]));
+    rig.release(held, Release::Close);
+}
+
+/// WIN-ADD-HELD-ROWS: the music server did the held add and its answer never comes. The row stays with its tick, though
+/// Nexus names it no more; at the limit the playlist is read again, has the song, and the row gives its place to the next.
+#[test]
+fn recommended_row_of_an_add_done_but_never_answered_stays_until_the_limit() {
+    let rig = Rig::new(&[], &["alder"]);
+    let _lib = library_of_thirteen();
+    let (_rec, held) = three_adds_the_first_held(&rig, true);
+
+    rig.later(nexus_core::own_lists::EDIT_LIMIT_MS + 1_000);
+    rig.ctl.edits_due();
+    assert!(rig.toast().starts_with("Not added"), "{}", rig.toast());
+    assert!(ticked_offers(&rig.ctl).is_empty());
+    let last = ten_with(&[(1, "reed"), (2, "poppy"), (3, "quince")]);
+    rig.until("the second row has its new song", |ctl| shown_offer_ids(ctl) == last);
+    assert_eq!(rig.shown(), ids(&["alder", "gorse", "hazel", "iris"]));
+    assert_eq!(rig.lib().playlist, ids(&["alder", "gorse", "hazel", "iris"]), "once, and no second add was sent");
+    assert_eq!(rig.asked("/rest/updatePlaylist"), 3);
+    rig.release(held, Release::Answer);
+    rig.settle();
+    assert_eq!((shown_offer_ids(&rig.ctl), ticked_offers(&rig.ctl)), (last, vec![]));
+}
+
 /// WIN-RECOMMENDED-FROM-SERVER (round 2 MUST 2): a failed or timed-out "+" must clear the row's
 /// tick on screen and in the kept copy, stay unticked after Ctrl+R, and let a second "+" add it.
 #[test]
