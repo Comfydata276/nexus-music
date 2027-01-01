@@ -2361,8 +2361,7 @@ impl Controller {
         if self.is_offline() && self.try_pass_over_offline(token) {
             return;
         }
-        let player = self.ui.global::<ui::Player>();
-        player.set_reconnecting(true);
+        self.show_reconnecting();
         // Asked for too much at once (429): the server is there, and says how long it does nothing.
         if let Some(left) = self.client().and_then(|client| client.busy_for()) {
             return self.wait_for_the_server(left);
@@ -2441,7 +2440,14 @@ impl Controller {
             pb.position
         };
         self.restart_current(position);
+        self.show_reconnecting();
+    }
+
+    /// Says that the song is asked for again, in the mini player on the same turn: opening it anew
+    /// took the word away, and the artist would be there until the next tick.
+    fn show_reconnecting(&self) {
         self.ui.global::<ui::Player>().set_reconnecting(true);
+        self.sync_mini_link();
     }
 
     /// Whether the login in use now is another than the gate `then` (`Client::identity`), and

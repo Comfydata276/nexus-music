@@ -18,6 +18,7 @@ pub mod library;
 pub mod levelling;
 pub mod likes;
 pub mod link;
+pub mod mini_line;
 pub mod model;
 pub mod moving;
 pub mod nexus;

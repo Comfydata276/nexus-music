@@ -1384,17 +1384,17 @@ impl Controller {
         });
     }
 
-    /// Short playback status for the mini player's `mini-line`, active only during local playback
-    /// while the matching big-window toast is visible (WIN-MINI-WORDS).
+    /// Short playback status for the mini player's `mini-line`, active only during local playback:
+    /// while the matching big-window toast is visible (WIN-MINI-WORDS), or the big window's bar
+    /// says "Reconnecting…" (MINI-RECONNECTING).
     pub(crate) fn mini_playback_notice(&self) -> SharedString {
         if self.link_steering() || self.in_a_jam() {
             return "".into();
         }
         let toast = self.ui.global::<ui::Toast>();
-        if !toast.get_visible() || toast.get_link_outcome() {
-            return "".into();
-        }
-        mini_playback_status(&toast.get_text()).into()
+        let notice = if toast.get_visible() && !toast.get_link_outcome() { mini_playback_status(&toast.get_text()) } else { "" };
+        let player = self.ui.global::<ui::Player>();
+        nexus_core::mini_line::in_place_of_artist(notice, player.get_playing(), player.get_reconnecting()).into()
     }
 
     pub(crate) fn listening_playlist_name(&self, id: &str) -> Option<String> {
