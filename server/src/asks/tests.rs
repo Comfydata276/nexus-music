@@ -47,6 +47,8 @@ const BROKE_OFF: &str = "Soulseek: slskd transfer failed: Completed, Errored";
 const NOBODY: &str = "Soulseek: No suitable slskd search results";
 const WRONG_ALBUM_FILE: &str = "Album file failed verification: duration mismatch";
 const NOT_IN_ALBUM: &str = "Track was not in the album download";
+/// What it says of a file that came and was not the song, where that is its last word.
+const REFUSED: &str = "Soulseek: downloaded file contradicts the requested recording: title";
 
 struct Record { number: u64, songs: Vec<String>, unreleased: bool, watched: bool }
 
@@ -841,7 +843,8 @@ fn a_download_that_broke_off_is_said_to_have_and_is_tried_again_by_itself() {
 }
 
 /// Aurral ends with the words of its last search, whatever it found before: that a download was
-/// begun is all that tells one that was refused from a song nobody has.
+/// begun is all that tells one that broke off from a song nobody has. It does not tell it from a
+/// file that came and was refused, which ends the same: `a_break_that_is_only_guessed_is_tried_again_once`.
 #[test]
 fn only_what_was_begun_or_broke_off_is_said_to_have_been_found() {
     let broke = AGAIN_BY_ITSELF;
@@ -850,6 +853,7 @@ fn only_what_was_begun_or_broke_off_is_said_to_have_been_found() {
     rig.ask(1, song("Isobar"));
     rig.told();
     for (says, begun, expected) in [
+        // (Only a guess: it is tried again, and once.)
         (NOBODY, true, broke), (NOBODY, false, not),
         ("Soulseek: No suitable slskd search results (closest length 9.4s apart)", false, not),
         ("Soulseek: No selectable Soulseek album folder", true, broke), ("Soulseek: No selectable Soulseek album folder", false, not),
@@ -873,6 +877,12 @@ fn only_what_was_begun_or_broke_off_is_said_to_have_been_found() {
         // It came, and was not the song: the same again would be no better.
         ("Soulseek: downloaded file is 20.0s longer than the requested track", true, not),
         ("Soulseek: downloaded file is not readable audio", true, not),
+        (REFUSED, true, not),
+        // Nor for what another of its sources says after it, or said before.
+        ("Soulseek: downloaded file contradicts the requested recording: title; YouTube: No suitable results", true, not),
+        ("YouTube: No suitable results; Soulseek: downloaded file is not readable audio", true, not),
+        ("Soulseek: edition-mismatch: downloaded file is from another edition of the requested release group; YouTube: No suitable results", true, not),
+        ("Soulseek: downloaded file is not readable audio; YouTube: getaddrinfo EAI_AGAIN youtube.example", true, not),
         // What such an error begins with, in the words of a song nobody has.
         ("Soulseek: No Soulseek album files available", false, not),
         ("Soulseek: No suitable slskd search results; YouTube: No suitable results (connect E, socket hang up)", false, not),
@@ -1023,18 +1033,158 @@ fn an_album_broken_off_after_its_first_song_is_tried_again_though_no_job_names_i
     rig.bench.advance(2 * MINUTE);
     rig.told();
     assert_eq!(rig.world().calls, [("ana".to_owned(), Method::POST, "/api/library/albums/request".to_owned())], "as the person, and not for the other album");
-    // Two is begun again and let go again; then who sends it stays away.
+    // Two is begun again and let go again. Aurral never said that it broke off, and a file that was
+    // refused ends the same: once more was enough.
     rig.world().begin("Two");
     assert_eq!(look(&rig)[0], (State::Coming, None, 1, 3));
-    for wait in [10 * MINUTE, 60 * MINUTE] {
-        for title in ["Two", "Three"] { rig.world().fail(title, NOBODY, false); }
-        assert_eq!(look(&rig)[0], (State::Asked, Some(Why::Interrupted), 1, 3), "{wait}");
+    for title in ["Two", "Three"] { rig.world().fail(title, NOBODY, false); }
+    assert_eq!(look(&rig), [(State::Part, Some(Why::NotFound), 1, 3), nobody]);
+    rig.world().calls.clear();
+    rig.bench.advance(DAY / 24);
+    rig.told();
+    assert!(rig.world().calls.is_empty());
+}
+
+/// Aurral fetches the one file there is, refuses it for its tags, finds nobody else, and goes on
+/// naming the file: word for word what a download that broke off may end as. Asking again makes it
+/// forget what it refused, so that each time more fetches the same file once more.
+#[test]
+fn a_break_that_is_only_guessed_is_tried_again_once() {
+    for (case, says) in [("song", NOBODY), ("folder", "Soulseek: No selectable Soulseek album folder")] {
+        let mut rig = Rig::new(&format!("guess-{case}"));
+        let row = rig.ask(1, song("Isobar")).row;
+        rig.told();
+        for round in ["asked", "pressed"] {
+            rig.world().fail("Isobar", says, true);
+            rig.look();
+            assert_eq!(rig.state(1), AGAIN_BY_ITSELF, "{case} {round}");
+            rig.bench.advance(2 * MINUTE);
+            rig.told();
+            assert_eq!(rig.state(1), (State::Waiting, None), "{case} {round}");
+            rig.world().fail("Isobar", says, true);
+            assert_eq!(rig.look(), Pace::Seldom, "{case} {round}");
+            let over = rig.mine(1).remove(0);
+            assert_eq!((over.state, over.why, over.may_try_again), (State::Failed, Some(Why::NotFound), true), "{case} {round}");
+            assert_eq!(over.line(), "Couldn't get it. It may be looked for again later");
+            // And it stays so, in the same words, at the hourly look.
+            rig.bench.advance(DAY / 24);
+            rig.look();
+            rig.told();
+            assert_eq!(rig.state(1), (State::Failed, Some(Why::NotFound)), "{case} {round}: an hour later");
+            assert_eq!(rig.world().jobs[0].status, "failed");
+            // "Try now" starts from nothing.
+            rig.call(1, Call::Again { row });
+            rig.told();
+        }
+    }
+}
+
+/// An album whose files all have poor tags: the first song's job goes on naming its file, the
+/// others lose theirs and are only remembered to have been begun.
+#[test]
+fn an_album_of_which_every_file_was_refused_is_asked_for_again_once() {
+    let mut rig = Rig::new("guess-album");
+    let titles = ["One", "Two", "Three"];
+    known(&mut rig.world(), 1, &titles);
+    rig.ask(1, album("Small Hours", 1));
+    rig.told();
+    let requests = |rig: &Rig| rig.world().calls.iter().filter(|(_, _, path)| path == "/api/library/albums/request").count();
+    let refused = |rig: &Rig| {
+        for title in titles { rig.world().begin(title); }
+        rig.look();
+        for title in &titles[1..] { rig.world().release(title, "downloading", NOT_IN_ALBUM); }
+        rig.look();
+        for title in titles { rig.world().fail(title, NOBODY, title == "One"); }
+        rig.look();
+    };
+    refused(&rig);
+    assert_eq!(rig.state(1), AGAIN_BY_ITSELF);
+    rig.bench.advance(2 * MINUTE);
+    rig.told();
+    assert_eq!(requests(&rig), 2, "the person's own, and one more");
+    refused(&rig);
+    let over = rig.mine(1).remove(0);
+    assert_eq!((over.state, over.why, over.here, over.of), (State::Failed, Some(Why::NotFound), 0, 3));
+    assert_eq!(over.line(), "Couldn't get it. It may be looked for again later");
+    for _ in 0..3 {
+        rig.bench.advance(DAY / 24);
+        rig.look();
+        rig.told();
+    }
+    assert_eq!(requests(&rig), 2);
+    assert_eq!(rig.state(1), (State::Failed, Some(Why::NotFound)));
+}
+
+/// Aurral says that it broke off, and at the next try the file comes and is refused.
+#[test]
+fn a_file_that_is_refused_ends_the_tries_of_a_download_that_broke_off() {
+    for (case, says) in [("said", REFUSED), ("beside", "Soulseek: downloaded file is not readable audio; YouTube: No suitable results")] {
+        let mut rig = Rig::new(&format!("broke-refused-{case}"));
+        rig.ask(1, song("Isobar"));
+        rig.told();
+        rig.world().fail("Isobar", BROKE_OFF, true);
+        rig.look();
+        rig.bench.advance(2 * MINUTE);
+        rig.told();
+        rig.world().fail("Isobar", says, true);
+        rig.look();
+        assert_eq!(rig.state(1), (State::Failed, Some(Why::NotFound)), "{case}");
+        rig.world().calls.clear();
+        rig.bench.advance(DAY / 24);
+        rig.told();
+        assert!(rig.world().calls.is_empty(), "{case}");
+    }
+    // Where the refusal is only guessed, the guess has its one try.
+    let mut rig = Rig::new("broke-guessed");
+    rig.ask(1, song("Isobar"));
+    rig.told();
+    for (says, wait) in [(BROKE_OFF, 2 * MINUTE), (NOBODY, 10 * MINUTE)] {
+        rig.world().fail("Isobar", says, true);
+        rig.look();
+        assert_eq!(rig.state(1), AGAIN_BY_ITSELF, "{says}");
         rig.bench.advance(wait);
         rig.told();
-        assert_eq!(look(&rig)[0].0, State::Coming, "{wait}");
     }
-    for title in ["Two", "Three"] { rig.world().fail(title, NOBODY, false); }
-    assert_eq!(look(&rig), [(State::Part, Some(Why::Interrupted), 1, 3), nobody]);
+    rig.world().fail("Isobar", NOBODY, true);
+    rig.look();
+    assert_eq!(rig.state(1), (State::Failed, Some(Why::NotFound)));
+}
+
+/// What Aurral says broke off keeps its three tries, whatever was guessed before or beside it.
+#[test]
+fn a_break_aurral_names_keeps_its_three_tries_beside_a_guessed_one() {
+    let mut rig = Rig::new("named-after-guess");
+    rig.ask(1, song("Isobar"));
+    rig.told();
+    for (says, wait) in [(NOBODY, 2 * MINUTE), (BROKE_OFF, 10 * MINUTE), (BROKE_OFF, 60 * MINUTE)] {
+        rig.world().fail("Isobar", says, true);
+        rig.look();
+        assert_eq!(rig.state(1), AGAIN_BY_ITSELF, "{wait}");
+        rig.bench.advance(wait);
+        rig.told();
+        assert_eq!(rig.state(1), (State::Waiting, None), "{wait}");
+    }
+    rig.world().fail("Isobar", BROKE_OFF, true);
+    rig.look();
+    assert_eq!(rig.state(1), (State::Failed, Some(Why::Interrupted)));
+
+    // Of an album one song broke off, and who sends it stays away; another's file is refused.
+    let mut rig = Rig::new("named-beside-guess");
+    known(&mut rig.world(), 1, &["One", "Two"]);
+    rig.ask(1, album("Small Hours", 1));
+    rig.told();
+    rig.world().fail("One", BROKE_OFF, true);
+    for wait in [2 * MINUTE, 10 * MINUTE, 60 * MINUTE] {
+        rig.world().fail("Two", NOBODY, true);
+        rig.look();
+        assert_eq!(rig.state(1), AGAIN_BY_ITSELF, "{wait}");
+        rig.bench.advance(wait);
+        rig.told();
+        rig.world().fail("One", NOBODY, false);
+    }
+    rig.world().fail("Two", NOBODY, true);
+    rig.look();
+    assert_eq!(rig.state(1), (State::Failed, Some(Why::Interrupted)));
 }
 
 /// Which jobs were begun is asked of Aurral once a look, with or without a song's row to ask for.
@@ -2398,6 +2548,16 @@ fn the_admins_list_shows_the_try_number_and_next_time_while_a_broken_download_is
     rig.world().fail("Isobar", BROKE_OFF, true);
     rig.look();
     assert_eq!(retry_of(&rig, &page), None, "after the last try");
+
+    // One that is only guessed to have broken off is tried once more, and the page says no more.
+    let mut rig = Rig::new("admin-retry-guessed");
+    let page = rig.page();
+    rig.ask(1, song("Isobar"));
+    rig.told();
+    rig.world().fail("Isobar", NOBODY, true);
+    let at = (rig.asks.accounts.clock)();
+    rig.look();
+    assert_eq!(retry_of(&rig, &page), Some(json!({"number": 1, "of": 1, "next_ms": at + 2 * MINUTE})));
 
     // After a server restart during a wait, next_ms survives in the data without inventing a count.
     let mut rig = Rig::new("admin-retry-restart");
