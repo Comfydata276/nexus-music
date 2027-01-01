@@ -11,7 +11,8 @@ passed before passes the same way) in a scratch clone of this repository with:
     tags), and that any other github.com address is a folder that does not exist;
   - a `gh` first on PATH that answers from the case's list of releases (`release view`, and the
     `api` listing of releases) and records every call, `release create` included, publishing
-    nothing;
+    nothing; a draft made by it is kept with the SHA-256 of each file, as GitHub gives them, and
+    publishing that draft makes its tag in the local remote;
   - stand-ins for scripts/check, scripts/dx and scripts/package-windows in the clone that record
     their calls (and the shared compile cache's setting), the last leaving two made-up installers
     in dist/.
@@ -22,6 +23,7 @@ the next run after a day.
 The steps it takes are compared call by call: the same as before I1b in every case that passed
 before, and nothing built or published in every case that is refused."""
 import atexit
+import json
 import os
 import shutil
 import signal
@@ -38,9 +40,13 @@ REPO = "Comfydata276/nexus-music"
 GH = r'''#!/usr/bin/env bash
 # Stand-in for gh: releases come from $RIG/releases ("<tag> draft|-" lines); every call is recorded.
 printf 'gh %s\n' "$*" >> "$RIG/calls"
+case "$1 $2 $*" in
+  *--draft*|*--slurp*|*PATCH*|*releases/latest*) exec python3 -I "$RIG/bin/drafts" "$@" ;;
+  "release view "*isDraft*) exec python3 -I "$RIG/bin/drafts" "$@" ;;
+esac
 case "$1 $2" in
   "release view")
-    awk -v t="$3" '$1 == t { found=1 } END { exit !found }' "$RIG/releases" && exit 0
+    awk -v t="$3" -v drafts="$([ -e "$RIG/view-misses-drafts" ] || echo 1)" '$1 == t && (drafts || $2 != "draft") { found=1 } END { exit !found }' "$RIG/releases" && exit 0
     echo "release not found" >&2; exit 1 ;;
   "release create") exit 0 ;;
 esac
@@ -53,6 +59,48 @@ if [ "$1" = api ]; then
 fi
 echo "stand-in gh: not a call scripts/release makes: $*" >&2
 exit 97
+'''
+
+DRAFTS = r'''#!/usr/bin/env python3
+# Stand-in for what GitHub does with drafts: $RIG/drafts.json, a list of releases as its API gives them.
+import hashlib, json, os, subprocess, sys
+rig, args = os.environ["RIG"], sys.argv[1:]
+kept = os.path.join(rig, "drafts.json")
+drafts = json.load(open(kept)) if os.path.exists(kept) else []
+def keep():
+    json.dump(drafts, open(kept, "w"))
+def after(word):
+    return args[args.index(word) + 1]
+if args[:2] == ["release", "create"]:
+    assets = [{"name": os.path.basename(f), "size": os.path.getsize(f), "state": "uploaded",
+               "digest": "sha256:" + hashlib.sha256(open(f, "rb").read()).hexdigest()} for f in args[3:] if f.startswith("dist/")]
+    drafts.append({"id": 700 + len(drafts), "tag_name": args[2], "draft": True, "prerelease": "--prerelease" in args,
+                   "target_commitish": after("--target"), "assets": assets})
+    spoil = os.path.join(rig, "upload-spoils")
+    if os.path.exists(spoil):
+        assets[0]["digest"] = "sha256:" + "0" * 64
+    keep()
+    print("https://github.invalid/releases/tag/untagged-made-up")
+elif args[:2] == ["release", "view"]:
+    print("true" if any(d["tag_name"] == args[2] and d["draft"] for d in drafts) else "false")
+elif args == ["api", "--paginate", "--slurp", "repos/{owner}/{repo}/releases?per_page=100"]:
+    if os.path.exists(os.path.join(rig, "api-fails")):
+        sys.exit("HTTP 502")
+    print(json.dumps([[{"id": 1, "tag_name": "v0.0.1", "draft": False, "assets": []}], drafts]))
+elif args[:3] == ["api", "--method", "PATCH"]:
+    if os.path.exists(os.path.join(rig, "patch-fails")):
+        sys.exit("HTTP 502")
+    draft = next(d for d in drafts if args[3] == "repos/{owner}/{repo}/releases/%d" % d["id"])
+    assert args[4:] == ["-F", "draft=false", "-f", "make_latest=true"], args
+    draft["draft"] = False
+    keep()
+    at = open(os.path.join(rig, "tag-goes-to")).read() if os.path.exists(os.path.join(rig, "tag-goes-to")) else draft["target_commitish"]
+    subprocess.run(["git", "--git-dir", os.path.join(rig, "remote.git"), "update-ref", "refs/tags/" + draft["tag_name"], at], check=True)
+    print(json.dumps(draft))
+elif args == ["api", "repos/{owner}/{repo}/releases/latest"]:
+    print(json.dumps([d for d in drafts if not d["draft"]][-1]))
+else:
+    sys.exit("stand-in gh: not a call scripts/release makes of a draft: %s" % args)
 '''
 
 STEP = r'''#!/usr/bin/env bash
@@ -136,6 +184,7 @@ class Rig:
         self.bin.mkdir()
         (self.bin / "gh").write_text(GH)
         (self.bin / "gh").chmod(0o755)
+        (self.bin / "drafts").write_text(DRAFTS)
         self.calls = self.dir / "calls"
         self.releases = self.dir / "releases"
         self.remote = self.dir / "remote.git"
@@ -194,7 +243,8 @@ class Rig:
         for ref in run("git", "for-each-ref", "--format=%(refname)", "refs/tags", cwd=self.remote).stdout.split():
             run("git", "update-ref", "-d", ref, cwd=self.remote)
         self.calls.unlink(missing_ok=True)
-        (self.dir / "api-fails").unlink(missing_ok=True)
+        for left in ("api-fails", "patch-fails", "upload-spoils", "tag-goes-to", "view-misses-drafts", "drafts.json"):
+            (self.dir / left).unlink(missing_ok=True)
         shutil.rmtree(self.work / "dist", ignore_errors=True)
 
     def release(self, *args):
@@ -432,6 +482,246 @@ class Release(unittest.TestCase):
         for args in (["--dry-run", missing], [missing], ["--dry-run", str(empty)], ["--dry-run", str(self.rig.dir)], ["--dry-run", ""]):
             with self.subTest(args=args):
                 self.refuses_first("isn't a file with the release notes in it.", *args)
+
+
+class Draft(Release):
+    """RELEASE-TOOL-1X: a run only ever makes a draft, which no app is offered; a second run
+    publishes that very draft, its files the ones that were built."""
+    VERSION = "1.4.0"
+    WORD = "--owner-said-publish=1.4.0"
+    PUBLISH = ("--publish-draft=1.4.0", WORD)
+
+    def setUp(self):
+        super().setUp()
+        self.rig.cargo_version(self.VERSION)
+        self.rig.published("v0.41.40", "v0.40.14")
+
+    def drafted(self):
+        """A draft made, and the run that made it: what it said."""
+        said, calls = self.passes(self.WORD, str(self.rig.notes))
+        self.assertEqual([c for c in calls if "PATCH" in c], [], "the run that builds published something")
+        self.assertTrue(any(c.startswith("gh release create v1.4.0 ") and c.endswith(" --draft") for c in calls), calls)
+        return said
+
+    def drafts(self, change=None):
+        kept = self.rig.dir / "drafts.json"
+        drafts = json.loads(kept.read_text())
+        if change:
+            change(drafts)
+            kept.write_text(json.dumps(drafts))
+        return drafts
+
+    def stays_a_draft(self, words, *args):
+        code, said, calls = self.rig.release(*(args or self.PUBLISH))
+        self.assertNotEqual(code, 0, said)
+        self.assertIn(words, said)
+        self.assertEqual([c for c in calls if "PATCH" in c or not c.startswith("gh api ")], [], "refused, yet something was done")
+
+    # ---- making the draft ----------------------------------------------------------------------------
+    def test_the_build_has_one_host_linking(self):
+        code, said, calls = self.rig.release(self.WORD, str(self.rig.notes))
+        self.assertEqual(code, 0, said)
+        self.assertEqual([c for c in calls if c.startswith("package-windows")], ["package-windows --one-host (NEXUS_SCCACHE=0)"])
+        said, _ = self.passes_dry(self.WORD)
+        self.assertIn("NEXUS_SCCACHE=0 scripts/package-windows --one-host\n", said)
+
+    def passes_dry(self, *args):
+        self.rig.clear()
+        return self.passes("--dry-run", *args)
+
+    def test_a_run_makes_a_draft_and_ends_with_the_files_and_the_command_that_publishes_it(self):
+        said = self.drafted()
+        (draft,) = self.drafts()
+        self.assertEqual((draft["draft"], draft["prerelease"], draft["target_commitish"]), (True, False, self.rig.commit))
+        last = said.rstrip().splitlines()
+        dist = self.rig.work / "dist"
+        self.assertEqual([line.strip() for line in last[-4:]],
+                         [str(dist / "NexusMusic-Setup-1.4.0.exe"), str(dist / "NexusMusic-1.4.0-portable.exe"),
+                          "Once they have been walked, this publishes them, from this same folder:",
+                          "scripts/release --publish-draft=1.4.0 --owner-said-publish=1.4.0"])
+
+    def test_without_the_1x_line_the_command_has_no_owners_word(self):
+        self.rig.cargo_version("0.41.41")
+        said, _ = self.passes(str(self.rig.notes))
+        self.assertEqual(said.rstrip().splitlines()[-1].strip(), "scripts/release --publish-draft=0.41.41")
+
+    def test_a_dry_run_makes_no_draft_and_keeps_no_hashes(self):
+        said, calls = self.passes("--dry-run", self.WORD, str(self.rig.notes))
+        self.assertEqual(self.acting(calls), ["gh release view v1.4.0"])
+        self.assertIn(" --draft", said)
+        self.assertFalse((self.rig.work / "dist").exists() or (self.rig.dir / "drafts.json").exists())
+
+    def test_a_second_draft_of_a_version_is_refused(self):
+        self.drafted()
+        self.rig.published("v0.41.40", "v1.4.0 draft")
+        self.refuses("There is already a draft of 1.4.0 on GitHub", self.WORD, str(self.rig.notes))
+        # (Also where looking a release up by its tag does not find drafts.)
+        (self.rig.dir / "view-misses-drafts").write_text("")
+        self.refuses("There is already a draft of 1.4.0 on GitHub", self.WORD, str(self.rig.notes))
+
+    def test_a_build_that_leaves_a_file_out_makes_no_draft(self):
+        package = self.rig.work / "scripts/package-windows"
+        before = package.read_text()
+        package.write_text(before.replace('echo made-up > "dist/NexusMusic-Setup-$version.exe"', ":"))
+        self.rig.commit_all("a build that leaves no installer")
+        try:
+            code, said, calls = self.rig.release(self.WORD, str(self.rig.notes))
+        finally:
+            package.write_text(before)
+            self.rig.commit_all("as it was")
+        self.assertNotEqual(code, 0, said)
+        self.assertIn("The build left no dist/NexusMusic-Setup-1.4.0.exe", said)
+        self.assertEqual([c for c in calls if "release create" in c], [])
+
+    def test_a_draft_that_github_does_not_hold_as_built_is_said_at_once(self):
+        (self.rig.dir / "upload-spoils").write_text("")
+        code, said, _ = self.rig.release(self.WORD, str(self.rig.notes))
+        self.assertNotEqual(code, 0, said)
+        self.assertIn("NexusMusic-Setup-1.4.0.exe on GitHub isn't the file that was built", said)
+        self.assertNotIn("this publishes them", said)
+
+    # ---- publishing it ---------------------------------------------------------------------------------
+    def test_the_draft_is_published_and_nothing_is_built(self):
+        self.drafted()
+        said, calls = self.passes(*self.PUBLISH)
+        done = [c for c in calls if not c.startswith("gh api --paginate ")]
+        self.assertEqual(done, ["gh api --method PATCH repos/{owner}/{repo}/releases/700 -F draft=false -f make_latest=true",
+                                "gh api repos/{owner}/{repo}/releases/latest"])
+        self.assertFalse(self.drafts()[0]["draft"])
+        self.assertIn("1.4.0 is published", said)
+
+    def test_the_tag_goes_on_the_commit_that_was_built_whatever_was_pushed_since(self):
+        self.drafted()
+        built = self.rig.commit
+        self.rig.cargo_version("1.5.0")
+        self.passes(*self.PUBLISH)
+        tag = run("git", "rev-parse", "refs/tags/v1.4.0", cwd=self.rig.remote).stdout.strip()
+        self.assertEqual(tag, built)
+
+    def test_a_dry_run_of_publishing_checks_all_of_it_and_publishes_nothing(self):
+        self.drafted()
+        said, calls = self.passes("--dry-run", *self.PUBLISH)
+        self.assertEqual([c for c in calls if not c.startswith("gh api --paginate ")], [])
+        self.assertIn("All checks passed", said)
+        self.assertTrue(self.drafts()[0]["draft"])
+        self.drafts(lambda d: d[0]["assets"].pop())
+        self.stays_a_draft("isn't on GitHub's draft", "--dry-run", *self.PUBLISH)
+
+    def test_files_on_github_that_are_not_those_built_are_not_published(self):
+        def other(d): d[0]["assets"][0]["digest"] = "sha256:" + "1" * 64
+        def no_hash(d): d[0]["assets"][1]["digest"] = None
+        def gone(d): del d[0]["assets"][0]
+        def one_more(d): d[0]["assets"].append(dict(d[0]["assets"][0], name="NexusMusic-Setup-1.3.0.exe"))
+        def doubled(d): d[0]["assets"].append(dict(d[0]["assets"][0]))
+        def half(d): d[0]["assets"][0]["state"] = "starter"
+        for change, words in ((other, "isn't the file that was built"), (no_hash, "isn't the file that was built"), (gone, "isn't on GitHub's draft"),
+                              (one_more, "NexusMusic-Setup-1.3.0.exe on GitHub's draft wasn't built"), (doubled, "twice"), (half, "isn't the file that was built")):
+            with self.subTest(change=change.__name__):
+                self.rig.clear()
+                self.drafted()
+                self.drafts(change)
+                self.stays_a_draft(words)
+
+    def test_a_draft_that_is_not_the_one_made_is_not_published(self):
+        def elsewhere(d): d[0]["target_commitish"] = "main"
+        def a_beta(d): d[0]["prerelease"] = True
+        def public(d): d[0]["draft"] = False
+        def two(d): d.append(dict(d[0], id=900))
+        def deleted(d): d.clear()
+        for change, words in ((elsewhere, "isn't for the commit that was built"), (a_beta, "marked as a pre-release"), (public, "no draft of 1.4.0"),
+                              (two, "2 drafts of 1.4.0"), (deleted, "no draft of 1.4.0")):
+            with self.subTest(change=change.__name__):
+                self.rig.clear()
+                self.drafted()
+                self.drafts(change)
+                self.stays_a_draft(words)
+
+    def test_a_built_file_changed_since_stops_it_and_one_tidied_away_does_not(self):
+        self.drafted()
+        built = self.rig.work / "dist/NexusMusic-1.4.0-portable.exe"
+        built.write_text("another build\n")
+        self.stays_a_draft("dist/NexusMusic-1.4.0-portable.exe isn't the file that was built")
+        built.unlink()
+        self.passes(*self.PUBLISH)
+
+    def test_without_what_the_draft_run_kept_nothing_is_published(self):
+        self.drafted()
+        kept = self.rig.work / "dist/NexusMusic-1.4.0.draft"
+        text = kept.read_text()
+        for broken in (text.replace("version=1.4.0", "version=1.3.0"), text.replace(self.rig.commit, "main"), text + text,
+                       "\n".join(text.splitlines()[:-1]) + "\n", ""):
+            with self.subTest(broken=broken):
+                kept.write_text(broken)
+                self.stays_a_draft("doesn't read as this script wrote it")
+        kept.unlink()
+        self.stays_a_draft("no dist/NexusMusic-1.4.0.draft here")
+
+    def test_what_was_published_or_handed_out_meanwhile_stops_it(self):
+        self.drafted()
+        self.rig.published("v0.41.40", "v1.4.1")
+        self.stays_a_draft("isn't above 1.4.1")
+        self.rig.published("v0.41.40")
+        self.rig.tag("v1.4.0")
+        self.stays_a_draft("already has a tag on GitHub")
+        run("git", "update-ref", "-d", "refs/tags/v1.4.0", cwd=self.rig.remote)
+        self.rig.handed_out("1.0.0", "1.4.0")
+        self.stays_a_draft("1.4.0 was handed out privately")
+
+    def test_a_failed_gate_or_a_commit_no_longer_on_main_stops_it(self):
+        self.drafted()
+        path = self.rig.home / ".cache/nexus-music-android/gates/receipts" / f"{self.rig.commit}.windows.full"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("verdict=FAIL\n")
+        self.stays_a_draft("says FAIL")
+        path.unlink()
+        run("git", "reset", "-q", "--hard", "HEAD~1", cwd=self.rig.work)
+        self.rig.commit_all("main without that commit")
+        self.stays_a_draft("isn't on GitHub's main branch")
+
+    def test_this_folder_is_as_github_has_main_or_nothing_is_published(self):
+        """(The numbers handed out are read from it.)"""
+        self.drafted()
+        self.rig.commit_all("not pushed", push=False)
+        try:
+            self.stays_a_draft("This commit isn't what's on GitHub's main branch.")
+        finally:
+            run("git", "reset", "-q", "--hard", "HEAD~1", cwd=self.rig.work)
+
+    def test_when_github_does_not_answer_nothing_is_published(self):
+        self.drafted()
+        (self.rig.dir / "api-fails").write_text("")
+        self.stays_a_draft("Couldn't list the releases on GitHub.")
+
+    def test_publishing_that_fails_or_goes_wrong_is_said(self):
+        self.drafted()
+        (self.rig.dir / "patch-fails").write_text("")
+        code, said, _ = self.rig.release(*self.PUBLISH)
+        self.assertNotEqual(code, 0, said)
+        self.assertIn("Look at the release on GitHub", said)
+        (self.rig.dir / "patch-fails").unlink()
+        other = run("git", "rev-parse", "HEAD~1", cwd=self.rig.work).stdout.strip()
+        (self.rig.dir / "tag-goes-to").write_text(other)
+        code, said, _ = self.rig.release(*self.PUBLISH)
+        self.assertNotEqual(code, 0, said)
+        self.assertIn("IS published", said)
+
+    def test_publishing_is_asked_for_exactly_and_on_the_owners_word(self):
+        self.drafted()
+        for version in ("", "v1.4.0", "1.4", "1.04.0", "../1.4.0", "1.4.0 "):
+            with self.subTest(version=version):
+                self.refuses_first("isn't three plain numbers", f"--publish-draft={version}", self.WORD)
+        self.refuses_first("1.x is not published before the live switch", "--publish-draft=1.4.0")
+        self.refuses_first("The owner's word was given for", "--publish-draft=1.4.0", "--owner-said-publish=1.4.1")
+        self.refuses_first("--publish-draft given twice", "--publish-draft=1.4.0", *self.PUBLISH)
+        self.refuses_first("Unknown option", "--publish-draft", self.WORD)
+        self.refuses_first("The draft has its notes", *self.PUBLISH, str(self.rig.notes))
+        self.assertTrue(self.drafts()[0]["draft"])
+
+
+# (Draft takes Release's rig and helpers, not its cases again.)
+for _case in [name for name in dir(Release) if name.startswith("test_")]:
+    if _case not in vars(Draft):
+        setattr(Draft, _case, None)
 
 
 if __name__ == "__main__":
