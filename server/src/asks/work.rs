@@ -35,9 +35,9 @@ const AGAIN_AFTER: [u64; 3] = [MINUTE, 5 * MINUTE, 30 * MINUTE];
 /// come back. Aurral itself tries such a thing again after a day at the soonest. Then it is the
 /// person's to say, with "Try now".
 ///
-/// Only where Aurral says that it broke off. A break that is only guessed (`End::Guessed`) may be a
-/// file that came and was refused, and each try makes Aurral fetch that same file again: it has the
-/// first of these, and no more.
+/// A break that is only guessed (`End::Guessed`) may be a file that came and was refused, and a try
+/// makes Aurral fetch that same file again. So a second guess ends the tries, whichever of these it
+/// came after. A try that named no file fetched nothing: who sends it is away, and they go on.
 const BROKE_OFF_AGAIN: [u64; 3] = [2 * MINUTE, 10 * MINUTE, HOUR];
 /// While Aurral does not answer at all: nothing is given up for that.
 const AWAY: [u64; 4] = [5, 15, 30, 60];
@@ -98,7 +98,7 @@ struct Tries {
     times: usize,
     /// Aurral has said that it broke off.
     named: bool,
-    /// The one try that a guess is worth has been had.
+    /// It was guessed to have: the next guess is the last.
     guessed: bool,
 }
 
@@ -160,7 +160,7 @@ impl Shared {
         let count = |n: usize, max: usize| (n > 0 && n <= max).then_some((n as u8, max as u8));
         let next_ms = (row.state == State::Asked && row.next_ms > now).then_some(row.next_ms);
         let broke = || self.seen.lock().unwrap().broke.get(&row.row).copied()
-            .and_then(|tries| count(tries.times, if tries.named { BROKE_OFF_AGAIN.len() } else { 1 }));
+            .and_then(|tries| count(tries.times, BROKE_OFF_AGAIN.len()));
         let pair = if row.state == State::Asked && row.why != Some(Why::Interrupted) {
             count(row.tries as usize, AGAIN_AFTER.len()).or_else(|| next_ms.and_then(|_| broke()))
         } else {
@@ -174,8 +174,9 @@ impl Shared {
     /// on its way: what is over, and is looked at again now and then, is its owner's to ask for.
     ///
     /// A try that finds nobody right after a download broke off says only that whoever had it is
-    /// still away: `how` goes on saying that it broke off. Not where all its `ends` are files that
-    /// were refused, or may have been for the second time: then it could not be got.
+    /// still away: `how` goes on saying that it broke off. Not where its `ends` are files that were
+    /// refused, or may have been for the second time: then it could not be got. Of an album one
+    /// such song is enough, unless Aurral has said of another that it broke off.
     fn again_at(&self, row: &Kept, how: &mut Doing, ends: &[End], now: u64) -> Option<u64> {
         if how.state.open() { return None; }
         let mut seen = self.seen.lock().unwrap();
@@ -185,8 +186,9 @@ impl Shared {
         let open = row.state.open();
         let (named, guessed) = (ends.contains(&End::BrokeOff), ends.contains(&End::Guessed));
         if matches!(how.why, Some(Why::NotFound | Why::Interrupted)) {
-            let known = if open { tries.named } else { row.why == Some(Why::Interrupted) };
-            let over = !ends.is_empty() && ends.iter().all(|end| *end == End::Refused || *end == End::Guessed && tries.guessed);
+            let known = if open { tries.times > 0 } else { row.why == Some(Why::Interrupted) };
+            let spent = |end: &End| *end == End::Refused || *end == End::Guessed && tries.guessed;
+            let over = if open && !tries.named { ends.iter().any(spent) } else { !ends.is_empty() && ends.iter().all(spent) };
             let broke = named || open && guessed && !tries.guessed || known && !over;
             how.why = Some(if broke { Why::Interrupted } else { Why::NotFound });
         }
