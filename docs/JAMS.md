@@ -839,8 +839,11 @@ Jam ends or the link is replaced.
   the other keeps there, the admin's session (session storage) or a guest's way back (local
   storage, in any tab). Today neither can be made to: each names its one script by its digest, loads
   nothing else, and writes what people typed as text alone. Nothing else is ever to be served from
-  the public origin, by the server or by the proxy, without reading this first; and an admin opens
-  a Jam's link best in another tab than the admin page's.
+  the public origin, by the server or by the proxy, but the music's `/rest/` and `/api/image-proxy/`,
+  and those only as `server/README.md` says ("Setting it up beside the proxy"): with the proxy's
+  `Content-Security-Policy: sandbox; default-src 'none'` on every answer, so that nothing there can run
+  as a page of this origin and read that storage. An admin opens a Jam's link best in another tab than
+  the admin page's.
 
 The app says so in one line before Start, and again wherever it shows the link or its code. It
 cannot know what stands there, so it says "whatever".

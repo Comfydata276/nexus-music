@@ -33,7 +33,8 @@ folders' names:
 it can't set the server up or sign anybody in, and says so. (The page can have an address of its own
 instead: [The admin page at an address of its own](#the-admin-page-at-an-address-of-its-own).)
 
-**Aurral needs its own HTTPS name too, and two of its paths open to everybody**: `/rest/`, where the
+**Aurral needs its own HTTPS name too, and two of its paths open to everybody** (those two can be at the Nexus
+server's name instead, [under conditions](#setting-it-up-beside-the-proxy)): `/rest/`, where the
 apps play music with each person's own Aurral sign-in, and `/api/image-proxy/`, the pictures, which
 Aurral gives to anybody. If a sign-in page such as Authentik stands in front of Aurral, everything else
 stays behind it. The steps are under [Aurral's host in the proxy](#aurrals-host-in-the-proxy). Aurral
@@ -77,7 +78,7 @@ about 20 seconds, and touches only what it makes itself.
 | `NEXUS_LISTEN` | `0.0.0.0:8080` unless given. Not port 0. The health check asks on this machine's loopback, so listen on every address or on loopback. |
 | `NEXUS_JAMS` | `on` or `off`; **off unless given**. Jams (`docs/JAMS.md`): friends at home add songs from a page the backend serves at `/jam/`, with no login. On needs linking on and `NEXUS_PUBLIC_ORIGIN`, or the backend does not start. Off, the backend says and answers nothing of them. On, each Jam leaves a history in the data unless its host has switched that off (`docs/JAMS.md`, "The history"). |
 | `NEXUS_JAMS_APP` | `on` or `off`; **off unless given**. On, the guests' page offers an Android phone to open the link in the Nexus Music app ("Open in Nexus Music", `docs/JAMS.md`). To be switched on only once an app is out that can join a Jam. It needs nothing else, and does nothing while Jams are off. |
-| `NEXUS_PUBLIC_ORIGIN` | The backend's own HTTPS name, which nothing else shares (below), as a browser has it: `https://` and the name, and `:port` only if it is not 443, nothing after it, for example `https://nexus.example.org`. The admin's page's sign-in and set-up are taken only from it, unless `NEXUS_ADMIN_ORIGIN` is given. Unset, they are refused, and the log says so once at the start. |
+| `NEXUS_PUBLIC_ORIGIN` | The backend's own HTTPS name, which nothing else shares but the music's two paths (below), as a browser has it: `https://` and the name, and `:port` only if it is not 443, nothing after it, for example `https://nexus.example.org`. The admin's page's sign-in and set-up are taken only from it, unless `NEXUS_ADMIN_ORIGIN` is given. Unset, they are refused, and the log says so once at the start. |
 | `NEXUS_ADMIN_ORIGIN` | Optional: an address of the admin page's own, in the same form, for example `https://admin.example.org` ([below](#the-admin-page-at-an-address-of-its-own)). Given, a browser can sign in and administer there and no longer at `NEXUS_PUBLIC_ORIGIN`, which stays the apps' address, that of Jams' links, and the one a new server is set up at. Needs `NEXUS_PUBLIC_ORIGIN`, and must differ from it, or the backend does not start. Nothing is stored: taken out again, everything is as before. |
 
 A setting that is wrong or missing is said by name as it starts, and it stops.
@@ -382,13 +383,30 @@ server does it for them.
 ## Setting it up beside the proxy
 
 **The backend has an HTTPS name of its own**, for example `nexus.example.org`, and nothing
-else is served at that name: not the music server, not its web page, not any other service.
-That name is what a person types into the app (design 7.1), and it is `NEXUS_PUBLIC_ORIGIN`
-(`https://nexus.example.org`). **Never put the backend under the music server's name** (a
-path such as `/nexus/` on the music server's host): a browser treats one name as one site, so
-a page served there by anything else (the music server's own web app, say) could act in the
-admin's page as the admin. The backend checks that the admin page's calls come from
-`NEXUS_PUBLIC_ORIGIN` (or `NEXUS_ADMIN_ORIGIN`); that check protects nothing if another service shares it.
+else is served at that name, but for the two paths of the music below: not the music server's web
+page, not any other service. That name is what a person types into the app (design 7.1), and it is
+`NEXUS_PUBLIC_ORIGIN` (`https://nexus.example.org`). **Never put the music server's own web app at
+that name**, nor the backend at the web app's: a browser treats one name and port as one site, so a
+page served there by anything else could act in the admin's page as the admin. The backend checks
+that the admin page's calls come from `NEXUS_PUBLIC_ORIGIN` (or `NEXUS_ADMIN_ORIGIN`); that check
+protects nothing if a page of another service shares it.
+
+**The one exception: the music's two paths may share the name**, so that the apps need one name for
+everything. All of this must then hold:
+
+- **Only `/rest/` and `/api/image-proxy/` lead to the music server.** Anything else under `/api/` is
+  refused, at home too. Aurral's own web page keeps a name of its own.
+- **Nothing they answer can run as a page.** The proxy adds
+  `add_header Content-Security-Policy "sandbox; default-src 'none'" always;` in both, and repeats the
+  HSTS line there. Aurral's content types and its `X-Content-Type-Options: nosniff` are passed on as
+  they came.
+- **The music server gets no cookie and sets none at this name:** `proxy_set_header Cookie "";` and
+  `proxy_hide_header Set-Cookie;` in both. It gets no `Authorization` either: the apps send it none.
+- Otherwise the two keep the lines of [Aurral's host](#aurrals-host-in-the-proxy), not the backend's.
+
+On the admin page the address the apps use is then this same name, with nothing after it. **With the
+music at this name on another port** (`https://nexus.example.org:8443`) a browser keeps the two sites
+apart by itself, but not their cookies: the line about cookies is needed there all the same.
 
 These are what the backend relies on; none of them can it check for itself.
 
