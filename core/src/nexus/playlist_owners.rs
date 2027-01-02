@@ -1,6 +1,6 @@
 //! The names of the people whose playlists somebody sees (`POST /nexus/api/playlist-owners`).
 //! Aurral gives a playlist's owner by the name they sign in with. The Nexus server knows who that
-//! is, and gives the name the admin typed for them.
+//! is, and gives the name their account has.
 //!
 //! The server reads the list of playlists as the person who asks, so nobody is told of an owner
 //! whose playlist they do not see already. An app never sends a login to look up. Nothing is kept
@@ -138,8 +138,10 @@ fn others_by<'a>(owners: impl IntoIterator<Item = &'a str>, mine: impl Fn(&str) 
 }
 
 /// The same, for an app: `owners` are those of every playlist in the reading, `mine` is the login
-/// the app itself has at the music server.
+/// the app itself has at the music server. Nobody while the app does not know it: any of them may
+/// be the person's own, and then nothing is asked ([`should_ask`]).
 pub fn others<'a>(owners: impl IntoIterator<Item = &'a str>, mine: &str) -> Vec<&'a str> {
+    if mine.is_empty() { return Vec::new(); }
     others_by(owners, |owner| same(owner, mine))
 }
 
@@ -167,7 +169,10 @@ pub fn named<'a>(owners: impl IntoIterator<Item = &'a str>, mine: impl Fn(&str) 
 }
 
 /// What came of an app's last question. Each time is of one clock that never goes back.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// **A question that never left the app is none**: core had no room for it, or the server was not
+/// there to ask just then. What was before it stays, so that the next reading asks.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Last<'a> {
     /// There was none since the app started or the person signed in.
     Never,
@@ -175,8 +180,14 @@ pub enum Last<'a> {
     Asking,
     /// It got [`Answer::Owners`]. `others`: those of the reading it was asked for.
     Answered { others: &'a [&'a str], at_ms: u64 },
-    /// It got no names: "later", a refusal, nothing, or what cannot be read.
+    /// It was sent and got no names: "later", a refusal, nothing in time, or what cannot be read.
     Failed { at_ms: u64 },
+}
+
+impl fmt::Debug for Last<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self { Self::Never => "Never", Self::Asking => "Asking", Self::Answered { .. } => "Answered(..)", Self::Failed { .. } => "Failed(..)" })
+    }
 }
 
 /// Whether an app asks for the names now, with a reading of the list of playlists that the music
@@ -203,7 +214,8 @@ pub enum Beside<'a> {
     /// Nobody is given for it, or it is the person's own.
     Nothing,
     Name(&'a str),
-    /// The owner as Aurral gives them: no name is known.
+    /// The owner as Aurral gives them: no name is known, or the app does not know whether it is the
+    /// person's own.
     Login(&'a str),
 }
 
@@ -219,6 +231,7 @@ impl fmt::Debug for Beside<'_> {
 /// here.)
 pub fn beside<'a>(owner: &'a str, mine: &str, names: &'a [Owner]) -> Beside<'a> {
     if owner.is_empty() || same(owner, mine) { return Beside::Nothing; }
+    if mine.is_empty() { return Beside::Login(owner); }
     names.iter().find(|one| same(&one.login, owner)).map_or(Beside::Login(owner), |one| Beside::Name(&one.name))
 }
 
