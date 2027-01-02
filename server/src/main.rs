@@ -268,7 +268,7 @@ fn run(settings: Settings) -> ExitCode {
         let mut capabilities: Vec<_> = hello.has().iter().map(String::as_str).collect();
         if lyrics.configured() { capabilities.push(nexus_core::nexus::lyrics::CAPABILITY); }
         if quality.configured() { capabilities.push(nexus_core::nexus::quality::CAPABILITY); }
-        if recommended.configured() { capabilities.push(nexus_core::nexus::recommended::CAPABILITY); }
+        if recommended.configured() { capabilities.extend([nexus_core::nexus::recommended::CAPABILITY, nexus_core::nexus::playlist_owners::CAPABILITY]); }
         let live = settings.linking.then(|| {
             capabilities.push(HAS_LIVE);
             match settings.public_origin.as_deref().filter(|_| settings.jams) {

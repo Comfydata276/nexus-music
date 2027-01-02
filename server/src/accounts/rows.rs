@@ -74,6 +74,17 @@ pub fn shown(data: &Connection, account: u64) -> rusqlite::Result<Option<String>
     data.query_row("SELECT shown FROM accounts WHERE number = ?1", [signed(account)?], |row| row.get(0)).optional()
 }
 
+/// Every music login that is in use: its name, the address it was checked at, and the name its
+/// person is shown by.
+pub fn music_names(data: &Connection) -> rusqlite::Result<Vec<(String, String, String)>> {
+    let mut statement = data.prepare(
+        "SELECT music_logins.name, music_logins.internal, accounts.shown
+         FROM music_logins JOIN accounts ON accounts.number = music_logins.account AND accounts.music_login = music_logins.count",
+    )?;
+    let found = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+    found.collect()
+}
+
 /// The accounts that are an admin's and switched on.
 pub fn admins(data: &Connection) -> rusqlite::Result<u64> {
     data.query_row("SELECT count(*) FROM accounts WHERE admin = 1 AND status = 'on'", [], |row| unsigned(row.get(0)?))

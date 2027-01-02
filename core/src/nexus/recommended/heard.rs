@@ -1,5 +1,5 @@
-//! What the music server answers the server's questions with: the playlist, the songs like one,
-//! the songs of a genre, whether a song is there. Aurral 3.5.2's `/rest`, as JSON.
+//! What the music server answers the server's questions with: the playlist, whose each one is, the
+//! songs like one, the songs of a genre, whether a song is there. Aurral 3.5.2's `/rest`, as JSON.
 
 use serde::Deserialize;
 
@@ -67,6 +67,7 @@ struct Playlists {
 #[derive(Deserialize)]
 struct Named {
     id: String,
+    owner: Option<String>,
 }
 
 /// "No such thing", and "you may not".
@@ -102,7 +103,7 @@ pub fn playlists(reply: Reply<'_>) -> Heard<Vec<String>> {
 
 /// `getPlaylists`: the name that the owner of each signs in with, where there is one.
 pub fn owners(reply: Reply<'_>) -> Heard<Vec<String>> {
-    read(reply, |_| Some(Vec::new()))
+    read(reply, |response| Some(response.playlists?.playlist.into_iter().filter_map(|one| one.owner).collect()))
 }
 
 /// `getSong`.

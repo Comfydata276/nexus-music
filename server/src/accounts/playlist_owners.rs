@@ -5,11 +5,11 @@ use std::{sync::Arc, time::Duration};
 
 use axum::{Router, body::{Body, Bytes}, extract::State, http::{HeaderMap, Response}, routing::post};
 use nexus_core::nexus::{
-    account::{NotSignedIn, Refusal}, kept::Fingerprint, playlist_owners::{self, Answer as Names, Request, Why}, wire,
+    account::{NotSignedIn, Refusal}, kept::Fingerprint, playlist_owners::{self, Answer as Names, Known, Request, Why, named}, wire,
 };
 
 use crate::{events, head::Route, recommended::{Person, Recommended}};
-use super::{lyrics::authorize, recommended::sign_in, routes::bearer, session::{Accounts, Answer}};
+use super::{lyrics::authorize, recommended::sign_in, routes::bearer, rows, session::{Accounts, Answer}};
 
 pub(crate) const ROUTE: Route = Route::new(playlist_owners::PATH, "POST", playlist_owners::REQUEST_BYTES);
 const WITHIN: Duration = Duration::from_secs(5);
@@ -36,6 +36,9 @@ async fn owners(State((accounts, service)): State<Calls>, headers: HeaderMap, bo
 }
 
 async fn names(accounts: &Accounts, service: &Recommended, person: &Person) -> Result<Names, Refusal> {
-    let _ = (accounts, service, person);
-    Ok(Names::None(Why::Later))
+    let Some(rest) = &person.rest else { return Ok(Names::None(Why::Later)) };
+    let Some(owners) = service.owners(accounts, person).await else { return Ok(Names::None(Why::Later)) };
+    let known = accounts.desk.ask(|keeper| rows::music_names(keeper.data().connection())).await?.map_err(events::unavailable)?;
+    let known: Vec<Known<'_>> = known.iter().map(|(login, internal, name)| Known { login, internal, name }).collect();
+    Ok(Names::Owners(named(owners.iter().map(String::as_str), |login| rest.is(login), &accounts.music.internal, &known)))
 }

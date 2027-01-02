@@ -145,6 +145,25 @@ impl Recommended {
     }
 }
 
+impl Recommended {
+    /// The login of the owner of each playlist that this person sees at Aurral, asked as them (for
+    /// the owners' names: `accounts::playlist_owners`). A login that Aurral refused is let be here
+    /// too. None: it did not say. Nothing is kept of it.
+    pub(crate) async fn owners(&self, accounts: &Accounts, person: &Person) -> Option<Vec<String>> {
+        let shared = self.0.as_ref()?;
+        let now_ms = (accounts.clock)();
+        let rest = person.rest.as_ref().filter(|_| !shared.turned_away(person, now_ms))?;
+        match (Aurral { accounts, rest }).owners().await {
+            Heard::There(owners) => Some(owners),
+            Heard::Refused => {
+                shared.turn_away(person, now_ms);
+                None
+            }
+            Heard::Gone | Heard::Later => None,
+        }
+    }
+}
+
 impl Shared {
     /// Something done with the file. A damaged one is deleted, and a new one begun: nothing in
     /// it is worth more than asking again.
@@ -317,8 +336,17 @@ impl Aurral<'_> {
         heard::playlist(reply(&self.ask(&Question { path: "/rest/getPlaylist", with: &[("id", id)], bytes: PLAYLIST_BYTES, within: PLAYLIST_WITHIN }).await))
     }
 
+    /// The list of every playlist this person sees.
+    async fn list(&self) -> Detailed {
+        self.ask(&Question { path: "/rest/getPlaylists", with: &[], bytes: PLAYLISTS_BYTES, within: ASK_WITHIN }).await
+    }
+
     async fn playlists(&self) -> Heard<Vec<String>> {
-        heard::playlists(reply(&self.ask(&Question { path: "/rest/getPlaylists", with: &[], bytes: PLAYLISTS_BYTES, within: ASK_WITHIN }).await))
+        heard::playlists(reply(&self.list().await))
+    }
+
+    async fn owners(&self) -> Heard<Vec<String>> {
+        heard::owners(reply(&self.list().await))
     }
 
     /// Picks for a playlist besides the rows that stay, and whether every question for them was
