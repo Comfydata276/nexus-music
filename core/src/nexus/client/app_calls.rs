@@ -384,7 +384,10 @@ impl Client {
     /// The current online session has a confirmed origin that says whose other people's playlists
     /// are ([`playlist_owners`]). Where it does not, an app shows their logins.
     pub fn playlist_owners_supported(&self) -> bool {
-        false
+        let Some(session) = self.app_session().filter(|s| s.verified && !s.offline) else { return false };
+        self.active_confirmed() && self.live.as_ref().and_then(|live| live.saved.as_ref()).is_some_and(|saved|
+            self.playlist_owners_hello.iter().any(|(at, id)| *at == saved.nexus && *id == session.scope.backend)
+        )
     }
 
     /// Whether an answer without a receipt is still for the session that asked: for the calls
