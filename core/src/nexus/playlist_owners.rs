@@ -122,7 +122,15 @@ impl wire::Message for Answer {
     const MAX_BYTES: usize = ANSWER_BYTES;
 }
 
-/// Whether two logins are one person's. (Aurral keeps them in small letters.)
+/// Whether a playlist is the person's own, for an app: as `playlists::is_own` has it, which decides
+/// what may be done with one. (That is not on this branch's base. Where the two meet, this is to
+/// call it.)
+fn own(owner: &str, mine: &str) -> bool {
+    !owner.is_empty() && owner.to_lowercase() == mine.to_lowercase()
+}
+
+/// Whether two logins that Aurral or the server gave are one person's. (Aurral keeps them in small
+/// letters.)
 fn same(one: &str, other: &str) -> bool {
     one.eq_ignore_ascii_case(other)
 }
@@ -142,7 +150,7 @@ fn others_by<'a>(owners: impl IntoIterator<Item = &'a str>, mine: impl Fn(&str) 
 /// be the person's own, and then nothing is asked ([`should_ask`]).
 pub fn others<'a>(owners: impl IntoIterator<Item = &'a str>, mine: &str) -> Vec<&'a str> {
     if mine.is_empty() { return Vec::new(); }
-    others_by(owners, |owner| same(owner, mine))
+    others_by(owners, |owner| own(owner, mine))
 }
 
 /// A music login the server has, and the name of the person whose it is.
@@ -230,7 +238,7 @@ impl fmt::Debug for Beside<'_> {
 /// (The page of a playlist of one's own has a line with the login, and keeps it: it is not decided
 /// here.)
 pub fn beside<'a>(owner: &'a str, mine: &str, names: &'a [Owner]) -> Beside<'a> {
-    if owner.is_empty() || same(owner, mine) { return Beside::Nothing; }
+    if owner.is_empty() || own(owner, mine) { return Beside::Nothing; }
     if mine.is_empty() { return Beside::Login(owner); }
     names.iter().find(|one| same(&one.login, owner)).map_or(Beside::Login(owner), |one| Beside::Name(&one.name))
 }
