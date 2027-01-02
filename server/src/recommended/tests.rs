@@ -21,6 +21,8 @@ use crate::accounts::music::MusicSide;
 use crate::music::MusicClient;
 use crate::store::aurral::{Work, WorkKind, install};
 
+mod owners;
+
 const PASSWORD: &str = "a made-up password of the test's";
 const NAMES: [&str; 3] = ["operator", "ana", "ben"];
 const ANA: usize = 1;

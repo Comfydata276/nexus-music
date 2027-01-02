@@ -18,6 +18,7 @@ pub mod desk;
 pub mod music;
 pub(crate) mod listening;
 pub(crate) mod lyrics;
+pub(crate) mod playlist_owners;
 pub(crate) mod quality;
 pub(crate) mod recommended;
 pub mod routes;

@@ -23,7 +23,7 @@ pub(crate) fn router(base: Router, accounts: Arc<Accounts>, service: Recommended
 }
 
 /// The person's own sign-in at Aurral, for this one question. None: it cannot be used now.
-async fn sign_in(accounts: &Accounts, account: u64) -> Result<Option<OwnRest>, Refusal> {
+pub(super) async fn sign_in(accounts: &Accounts, account: u64) -> Result<Option<OwnRest>, Refusal> {
     let salt = MusicSalt::from_random(*random().ok_or_else(events::busy)?);
     let internal = accounts.music.internal.clone();
     Ok(accounts.desk.ask(move |keeper| {

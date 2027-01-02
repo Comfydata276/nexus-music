@@ -372,6 +372,17 @@ fn what_the_music_server_says_is_told_apart() {
 }
 
 #[test]
+fn whose_each_playlist_is_is_read_from_the_list_of_them() {
+    let all = r#"{"subsonic-response":{"status":"ok","playlists":{"playlist":[{"id":"shared:0a","owner":"ana"},{"id":"flow:1","owner":"ben"},{"id":"shared:0b","owner":""},{"id":"shared:0c"},{"id":"shared:0d","owner":null}]}}}"#;
+    let all = Some((200, Some(all.as_bytes())));
+    assert_eq!(heard::owners(all), Heard::There(vec!["ana".into(), "ben".into(), String::new()]));
+    assert!(matches!(heard::playlists(all), Heard::There(ids) if ids.len() == 5), "one that says nothing of its owner is there all the same");
+    let none = r#"{"subsonic-response":{"status":"ok","playlists":{}}}"#;
+    assert_eq!(heard::owners(Some((200, Some(none.as_bytes())))), Heard::There(Vec::new()));
+    assert_eq!((heard::owners(Some((401, None))), heard::owners(Some((502, None))), heard::owners(None)), (Heard::Refused, Heard::Later, Heard::Later));
+}
+
+#[test]
 fn a_set_that_was_filled_up_has_no_more_spare_ones_than_a_new_one() {
     let listed = songs("p", 20);
     let set = Set { songs: ids("a", 0..10), spare: Vec::new(), basis: basis(&listed), made_ms: NOW };

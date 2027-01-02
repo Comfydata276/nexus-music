@@ -100,6 +100,11 @@ pub fn playlists(reply: Reply<'_>) -> Heard<Vec<String>> {
     read(reply, |response| Some(response.playlists?.playlist.into_iter().map(|one| one.id).collect()))
 }
 
+/// `getPlaylists`: the name that the owner of each signs in with, where there is one.
+pub fn owners(reply: Reply<'_>) -> Heard<Vec<String>> {
+    read(reply, |_| Some(Vec::new()))
+}
+
 /// `getSong`.
 pub fn song(reply: Reply<'_>) -> Heard<Song> {
     read(reply, |response| response.song)
