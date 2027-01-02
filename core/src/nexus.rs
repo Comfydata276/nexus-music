@@ -22,6 +22,7 @@ pub mod kept;
 pub mod line;
 pub mod lyrics;
 pub mod music;
+pub mod playlist_owners;
 pub mod proto;
 pub mod quality;
 pub mod queue;

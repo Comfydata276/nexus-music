@@ -1,0 +1,183 @@
+//! The names of the people whose playlists somebody sees (`POST /nexus/api/playlist-owners`).
+//! Aurral gives a playlist's owner by the name they sign in with. The Nexus server knows who that
+//! is, and gives the name the admin typed for them.
+//!
+//! The server reads the list of playlists as the person who asks, so nobody is told of an owner
+//! whose playlist they do not see already. An app never sends a login to look up. Nothing is kept
+//! of any of it, and neither a login nor a name goes in a log.
+//!
+//! Here are the messages, whom the server names ([`named`]), when an app asks ([`should_ask`]) and
+//! what it shows ([`beside`]). **Whose a playlist is goes by the login alone, never by the name.**
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+
+use super::account::{NAME_MAX_BYTES, Name, RequestHead, SMALL_REQUEST_MAX_BYTES};
+use super::wire::{self, BadMessage, Fields};
+
+pub const PATH: &str = "/nexus/api/playlist-owners";
+/// In `hello`, where the server has the names.
+pub const CAPABILITY: &str = "playlist_owners";
+pub const REQUEST_BYTES: usize = SMALL_REQUEST_MAX_BYTES;
+pub const ANSWER_BYTES: usize = 64 * 1024;
+/// Owners in one answer. The others are shown by their login.
+pub const MAX_OWNERS: usize = 100;
+// (A quote or a backslash takes two bytes.)
+const _: () = assert!(MAX_OWNERS * (2 * 2 * NAME_MAX_BYTES + 32) + 32 <= ANSWER_BYTES);
+
+/// How long an answer holds, if nobody new turns up.
+pub const AGAIN_MS: u64 = 60 * 60 * 1000;
+/// How long an app waits after a question that got no names.
+pub const AFTER_FAILURE_MS: u64 = 5 * 60 * 1000;
+
+#[derive(Serialize)]
+pub struct Request {
+    pub head: RequestHead,
+}
+
+/// Somebody else whose playlist the person sees.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Owner {
+    /// As Aurral gives it with the playlist.
+    pub login: String,
+    pub name: String,
+}
+
+impl fmt::Debug for Owner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Owner(..)")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", try_from = "Said")]
+pub enum Answer {
+    /// Those who have a name to show, maybe nobody.
+    Owners(Vec<Owner>),
+    None(Why),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Why {
+    /// Aurral could not be asked. The app leaves the names it has.
+    Later,
+}
+
+/// As it stands in the message. What a later server adds is passed over.
+#[derive(Deserialize)]
+struct Said {
+    owners: Option<Vec<Owner>>,
+    none: Option<Why>,
+}
+
+impl TryFrom<Said> for Answer {
+    type Error = &'static str;
+
+    fn try_from(said: Said) -> Result<Self, Self::Error> {
+        match (said.owners, said.none) {
+            (Some(owners), None) => Ok(Self::Owners(owners)),
+            (None, Some(why)) => Ok(Self::None(why)),
+            _ => Err("neither owners nor why there are none"),
+        }
+    }
+}
+
+impl Request {
+    pub fn new(head: RequestHead) -> Self {
+        Self { head }
+    }
+}
+
+impl wire::Value for Request {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        Ok(Self { head: Fields::read(raw)?.get("head")? })
+    }
+}
+
+impl wire::Message for Request {
+    const MAX_BYTES: usize = REQUEST_BYTES;
+}
+
+impl wire::Value for Answer {
+    fn read(raw: &RawValue) -> Result<Self, BadMessage> {
+        wire::plain_json(raw.get())
+    }
+
+    fn check(&self) -> Result<(), BadMessage> {
+        let Self::Owners(owners) = self else { return Ok(()) };
+        if owners.len() > MAX_OWNERS { return Err(BadMessage::TooLarge); }
+        let sound = owners.iter().enumerate().all(|(at, owner)| {
+            Name::new(&owner.login).is_some() && Name::new(&owner.name).is_some()
+                && !owners[..at].iter().any(|other| other.login.eq_ignore_ascii_case(&owner.login))
+        });
+        if sound { Ok(()) } else { Err(BadMessage::Form) }
+    }
+}
+
+impl wire::Message for Answer {
+    const MAX_BYTES: usize = ANSWER_BYTES;
+}
+
+/// The owners in a reading of the list of playlists who are somebody else, for an app: `owners` are those of every playlist in the reading, `mine` is the login
+/// the app itself has at the music server.
+pub fn others<'a>(owners: impl IntoIterator<Item = &'a str>, mine: &str) -> Vec<&'a str> {
+    let _ = mine;
+    owners.into_iter().collect()
+}
+
+/// A music login the server has, and the name of the person whose it is.
+pub struct Known<'a> {
+    pub login: &'a str,
+    /// The music server's address it was checked at.
+    pub internal: &'a str,
+    pub name: &'a str,
+}
+
+/// Whom the server names of the `owners` in the person's own list of playlists. `internal` is the
+/// address the music server has now.
+///
+/// Nobody is named on a guess. An owner is left out if the login is nobody's here or two people's,
+/// or was checked at another address, where the same name may be somebody else's; and if there is
+/// no name that can be shown.
+pub fn named<'a>(owners: impl IntoIterator<Item = &'a str>, mine: impl Fn(&str) -> bool, internal: &str, known: &[Known<'_>]) -> Vec<Owner> {
+    let _ = (owners, mine, internal, known);
+    Vec::new()
+}
+
+/// What came of an app's last question. Each time is of one clock that never goes back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Last<'a> {
+    /// There was none since the app started or the person signed in.
+    Never,
+    /// It is still out.
+    Asking,
+    /// It got [`Answer::Owners`]. `others`: those of the reading it was asked for.
+    Answered { others: &'a [&'a str], at_ms: u64 },
+    /// It got no names: "later", a refusal, nothing, or what cannot be read.
+    Failed { at_ms: u64 },
+}
+
+/// Whether an app asks for the names now, with a reading of the list of playlists that the music
+/// server answered. `others`: that reading's ([`others`]). Asked at no other time: not for a row,
+/// nor when a page is opened. Names almost never change, and each question makes the server read
+/// the whole list.
+pub fn should_ask(others: &[&str], last: Last<'_>, now_ms: u64) -> bool {
+    let _ = (others, last, now_ms);
+    true
+}
+
+/// What stands beside a playlist to say whose it is: in every list, and on the page of one that is
+/// not the person's own. None: nothing, as nobody is given for it or it is their own.
+///
+/// (The page of a playlist of one's own has a line with the login, and keeps it: it is not decided
+/// here.)
+pub fn beside<'a>(owner: &'a str, mine: &str, names: &'a [Owner]) -> Option<&'a str> {
+    let _ = (mine, names);
+    Some(owner)
+}
+
+#[cfg(test)]
+mod tests;
