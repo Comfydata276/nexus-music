@@ -99,16 +99,31 @@ fn after_a_question_that_got_no_names_it_waits_five_minutes() {
 }
 
 #[test]
-fn the_name_stands_beside_a_playlist_that_is_not_ones_own() {
+fn beside_a_playlist_that_is_not_ones_own_is_a_name_or_else_the_login() {
     let names = [owner("ana", "Ana Example"), owner("ben", "cleo")];
-    assert_eq!(beside("ana", "cleo", &names), Some("Ana Example"));
-    assert_eq!(beside("ANA", "cleo", &names), Some("Ana Example"));
-    assert_eq!(beside("dora", "cleo", &names), Some("dora"), "no name is known: the login, as ever");
-    assert_eq!(beside("ana", "cleo", &[]), Some("ana"), "a server that has no names");
-    assert_eq!(beside("", "cleo", &names), None, "nobody is given for it");
+    assert!(beside("ana", "cleo", &names) == Beside::Name("Ana Example"));
+    assert!(beside("ANA", "cleo", &names) == Beside::Name("Ana Example"));
+    // Told apart from a name: a row in a list does not show it.
+    assert!(beside("dora", "cleo", &names) == Beside::Login("dora"), "no name is known");
+    assert!(beside("Ana", "cleo", &[]) == Beside::Login("Ana"), "a server that has no names");
+    assert!(beside("", "cleo", &names) == Beside::Nothing, "nobody is given for it");
     // Whose it is goes by the login. Ben is called what the person signs in as.
-    assert_eq!(beside("ben", "cleo", &names), Some("cleo"));
-    for own in ["cleo", "Cleo"] { assert_eq!(beside(own, "cleo", &[owner("cleo", "Cleo")]), None); }
+    assert!(beside("ben", "cleo", &names) == Beside::Name("cleo"));
+    for own in ["cleo", "Cleo"] { assert!(beside(own, "cleo", &[owner("cleo", "Cleo")]) == Beside::Nothing); }
+}
+
+#[test]
+fn an_app_that_does_not_know_its_own_login_asks_nothing_and_names_nobody() {
+    // Any of them may be the person's own.
+    let others = others(["ana", "", "cleo"], "");
+    assert!(others.is_empty());
+    for last in [Last::Never, Last::Failed { at_ms: 0 }, Last::Answered { others: &[], at_ms: 0 }] {
+        assert!(!should_ask(&others, last, 100 * AGAIN_MS), "{last:?}");
+    }
+    // Names it may still have are not used: a row says nothing, and a page what Aurral gives.
+    let names = [owner("ana", "Ana Example"), owner("cleo", "Cleo")];
+    for login in ["ana", "cleo", "dora"] { assert!(beside(login, "", &names) == Beside::Login(login), "{login}"); }
+    assert!(beside("", "", &names) == Beside::Nothing);
 }
 
 #[test]
@@ -144,6 +159,12 @@ fn the_messages_are_these_and_no_others() {
 
 #[test]
 fn neither_a_login_nor_a_name_is_printed() {
-    let said = format!("{:?}", Answer::Owners(vec![owner("ana", "Ana Example")]));
-    assert!(!said.to_lowercase().contains("ana"), "{said}");
+    let names = [owner("ana", "Ana Example")];
+    for said in [
+        format!("{:?}", Answer::Owners(names.to_vec())),
+        format!("{:?}", Last::Answered { others: &["ana"], at_ms: START }),
+        format!("{:?} {:?}", beside("ana", "cleo", &names), beside("ana", "cleo", &[])),
+    ] {
+        assert!(!said.to_lowercase().contains("ana"), "{said}");
+    }
 }

@@ -195,14 +195,31 @@ pub fn should_ask(others: &[&str], last: Last<'_>, now_ms: u64) -> bool {
     }
 }
 
-/// What stands beside a playlist to say whose it is: in every list, and on the page of one that is
-/// not the person's own. None: nothing, as nobody is given for it or it is their own.
+/// What can be said of whose a playlist is. **A row in a list draws a name and nothing else**: with
+/// a login it is as if nobody were given. The page of a playlist that is not the person's own draws
+/// either.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Beside<'a> {
+    /// Nobody is given for it, or it is the person's own.
+    Nothing,
+    Name(&'a str),
+    /// The owner as Aurral gives them: no name is known.
+    Login(&'a str),
+}
+
+impl fmt::Debug for Beside<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self { Self::Nothing => "Nothing", Self::Name(_) => "Name(..)", Self::Login(_) => "Login(..)" })
+    }
+}
+
+/// Whose a playlist is, by its `owner`, for the person whose login is `mine`.
 ///
 /// (The page of a playlist of one's own has a line with the login, and keeps it: it is not decided
 /// here.)
-pub fn beside<'a>(owner: &'a str, mine: &str, names: &'a [Owner]) -> Option<&'a str> {
-    if owner.is_empty() || same(owner, mine) { return None; }
-    Some(names.iter().find(|one| same(&one.login, owner)).map_or(owner, |one| one.name.as_str()))
+pub fn beside<'a>(owner: &'a str, mine: &str, names: &'a [Owner]) -> Beside<'a> {
+    if owner.is_empty() || same(owner, mine) { return Beside::Nothing; }
+    names.iter().find(|one| same(&one.login, owner)).map_or(Beside::Login(owner), |one| Beside::Name(&one.name))
 }
 
 #[cfg(test)]

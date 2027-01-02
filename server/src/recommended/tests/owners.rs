@@ -150,3 +150,52 @@ fn a_login_that_aurral_refused_is_let_be_for_a_while() {
     rig.bench.advance(TURNED_AWAY_MS);
     assert_eq!(ask(&rig, BEN), ANAS);
 }
+
+#[test]
+fn a_login_refused_here_is_let_be_by_recommended_as_well_and_the_other_way_round() {
+    for here_first in [true, false] {
+        let rig = named(if here_first { "refused-here" } else { "refused-there" });
+        let here = || ask(&rig, BEN);
+        let there = || rig.ask(BEN, "51", true);
+        let none = Answer::None(Why::Later);
+        rig.world().refuse = Some("ben");
+        if here_first { assert_eq!(here(), LATER); } else { assert_eq!(there(), none); }
+        rig.world().refuse = None;
+        let calls = rig.world().calls.len();
+        assert_eq!((here(), there()), (LATER.to_owned(), none), "here first: {here_first}");
+        assert_eq!((calls, rig.world().calls.len()), (1, 1), "Aurral is asked once, here first: {here_first}");
+        rig.bench.advance(TURNED_AWAY_MS);
+        assert_eq!(here(), ANAS);
+        assert!(matches!(there(), Answer::Songs(songs) if songs.len() == SHOWN));
+    }
+}
+
+#[test]
+fn a_person_who_was_switched_off_is_told_nothing() {
+    let rig = named("off");
+    assert_eq!(ask(&rig, BEN), ANAS);
+    let calls = rig.world().calls.len();
+    switch_off(&rig, BEN);
+    let (status, body) = rig.bench.runtime.block_on(asking(&rig, BEN));
+    assert_eq!((status, body.as_str()), (401, r#"{"refused":{"not_signed_in":"session_ended"}}"#));
+    assert_eq!(rig.world().calls.len(), calls, "Aurral is not asked");
+}
+
+/// As the admin does it on their page.
+fn switch_off(rig: &Rig, who: usize) {
+    use nexus_core::nexus::{account::{self, AccountId, RequestId}, admin};
+    // (There is no admin's login at Aurral here, with which the person's password would be changed.)
+    change(rig, format!("UPDATE music_logins SET owner = NULL WHERE account = {}", rig.people[who].0));
+    let page = bench::signed_in(&rig.bench.sign_in_at_the_page(bench::with_password("operator@example.test", PASSWORD), 9));
+    let session = || account::Session::from_bytes(*page.session.expose_bytes());
+    let off = || admin::AccountEnabled { account: AccountId::new(rig.people[who].0).unwrap(), enabled: false };
+    let request_id = RequestId::new(900).unwrap();
+    let request = admin::RequestGrant {
+        head: bench::head(page.restore), change: admin::NamedChange { request_id, action: admin::Action::SetAccountEnabled(off()) },
+        password: account::Password::presented(PASSWORD).unwrap(),
+    };
+    let granted = rig.bench.runtime.block_on(rig.bench.accounts.admin_grant(session(), request));
+    let admin::Reply::Done(account::GrantIssued { grant }) = admin::read_reply(granted.status, granted.body.bytes()).unwrap() else { panic!("no grant") };
+    let request = admin::SetAccountEnabled { head: bench::head(page.restore), request_id, grant, change: off() };
+    assert_eq!(rig.bench.runtime.block_on(rig.bench.accounts.set_enabled_with_aurral(session(), request)).status, 200);
+}

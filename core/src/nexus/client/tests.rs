@@ -4671,6 +4671,28 @@ fn whose_a_playlist_is_is_asked_for_where_the_server_says_it_knows() {
     assert_eq!(app_result(&send(&mut rig, 7), 7), Some(AppResult::NotAvailable));
 }
 
+#[test]
+fn a_question_for_the_owners_that_finds_no_room_never_leaves() {
+    use crate::nexus::playlist_owners::{self, Last, Request, should_ask};
+    let mut rig = Rig::new(DeviceKind::Pc);
+    let opening = rig.start(kept_signed_in(1));
+    let scope = rig.client.app_session().unwrap().scope;
+    let body = account::encode(&Request::new(scope.head())).unwrap();
+    let send = |rig: &mut Rig, number| feature_post(rig, number, scope, playlist_owners::PATH, &body);
+    rig.reply(ask_to(&opening, proto::HELLO).id, hello_from(backend(), &[proto::HAS_ACCOUNTS, playlist_owners::CAPABILITY]));
+    let places = APP_FLIGHT_MAX as u64;
+    let out: Vec<u64> = (1..=places).map(|number| only_ask(&send(&mut rig, number)).id).collect();
+    let full = send(&mut rig, places + 1);
+    // Told apart from a question that got no answer, so that an app can leave its `last` as it was.
+    assert_eq!(app_result(&full, places + 1), Some(AppResult::NoRoom));
+    assert!(!full.iter().any(|thing| matches!(thing, Do::Ask(_))), "nothing is sent, now or later");
+    assert!(should_ask(&["ana"], Last::Never, 0) && !should_ask(&["ana"], Last::Failed { at_ms: 0 }, 30_000));
+    // With the next reading there is room.
+    rig.reply(out[0], (200, br#"{"owners":[]}"#.to_vec()));
+    let next = send(&mut rig, places + 2);
+    assert!(only_ask(&next).url.ends_with("/nexus/api/playlist-owners"));
+}
+
 /// The requests page of both apps asks through here.
 #[test]
 fn a_requests_call_is_sent_and_its_answer_read() {
