@@ -181,12 +181,15 @@ refused. Leave the file out of backups. Nobody has to do anything about it:
   things in it begins it anew.
 
 **Whose a playlist is.** Where somebody else's playlist is shared with a person, Aurral gives the
-apps the name its owner signs in to Aurral with, which is often half of an email. With
-`POST /nexus/api/playlist-owners`, where `hello` has `playlist_owners`, an app gets the name typed
-for that person on the admin page instead. Nexus asks Aurral for the list of playlists with the
-login of the person who asks, and names nobody else than the owners in it. It gives no email and no
-list of everybody, keeps nothing of it and logs nothing of it. An owner has no name there if their
-Aurral login is not one that is in use here, or is two people's; the app then shows the login.
+apps the name its owner signs in to Aurral with. With `POST /nexus/api/playlist-owners`, where
+`hello` has `playlist_owners`, an app gets the name that the owner's account has here instead: the
+one given on the admin page, or, for an admin made by `set-up` with no name or by `recover`, the
+first half of their email. Nexus asks Aurral for the list of playlists with the login of the person
+who asks, and names nobody else than the owners in it. It gives no account number and no list of
+everybody, keeps nothing of it and logs nothing of it. An owner has no name there if their Aurral
+login is not one that is in use here, or is two people's. A proxy in front of the server that lets
+only certain paths through needs this one before a server that has the word: if it refuses it, the
+apps take the server to be out of reach for a while.
 
 Exclude `lyric-search.db` and its SQLite companions from backups. They live beside
 `nexus.db` and contain song IDs, lyric text, search postings and refresh state. The files
