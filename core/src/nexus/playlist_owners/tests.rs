@@ -127,6 +127,20 @@ fn an_app_that_does_not_know_its_own_login_asks_nothing_and_names_nobody() {
 }
 
 #[test]
+fn ones_own_login_is_known_in_capitals_of_any_alphabet() {
+    // Typed so at the sign-in; the music server has it in small letters.
+    for (owner, mine) in [("élodie", "Élodie"), ("ÉLODIE", "élodie"), ("жанна", "Жанна")] {
+        assert!(others([owner], mine).is_empty(), "{mine}");
+        assert_eq!(others([owner, "ana"], mine), ["ana"], "{mine}");
+        let names = [self::owner(owner, "Somebody Example")];
+        assert!(beside(owner, mine, &[]) == Beside::Nothing && beside(owner, mine, &names) == Beside::Nothing, "{mine}");
+    }
+    // Another letter is another person.
+    assert_eq!(others(["elodie"], "Élodie"), ["elodie"]);
+    assert!(beside("elodie", "Élodie", &[]) == Beside::Login("elodie"));
+}
+
+#[test]
 fn the_messages_are_these_and_no_others() {
     let request = Request::new(RequestHead { speaks: SPEAKS, restore: 1 });
     let body = wire::encode(&request).unwrap();
