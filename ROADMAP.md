@@ -96,7 +96,7 @@ and 25 December 2026; what has changed since is not tried again by itself.
       ahead.
 - [ ] Sound: gapless, crossfade, evening out volume, the equaliser, mono, exclusive mode and the
       choice of output device.
-- [ ] What plays next: autoplay, "Start radio from this song", mixes and their rules, ratings.
+- [ ] What plays next: autoplay, "Start radio from this song", mixes and their rules.
 - [x] Of lyrics and searching in them: a song found by its words plays when pressed, All shows four
       of them, one word alone finds none that way, and a song that has just come is found within
       minutes. With the Nexus server away there are the ordinary results and no error; one that has

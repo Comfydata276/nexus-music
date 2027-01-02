@@ -57,7 +57,8 @@ time: each installer replaces the program.
 - share between devices through a playlist on the music server. The Nexus server does it;
 - show lyrics from `.txt` files beside the music.
 
-Other people's playlists aren't shown either: Aurral gives each person only their own.
+Another person's playlist is shown only if Aurral gives it to you: one shared with you there, or, if
+your music login is an Aurral admin's, everybody's.
 
 ## What it does
 
