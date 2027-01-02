@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::nexus::lyrics;
-use crate::nexus::{account::ReplyResult, asks, jam::history::past, line::{Kind, SharingPost}, quality, queue, recommended, record, write};
+use crate::nexus::{account::ReplyResult, asks, jam::history::past, line::{Kind, SharingPost}, playlist_owners, quality, queue, recommended, record, write};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct AppScope {
@@ -92,6 +92,7 @@ pub(super) enum Endpoint {
     Lyrics,
     SongQuality,
     Recommended,
+    PlaylistOwners,
     Grant,
     Delete,
     Asks,
@@ -110,6 +111,7 @@ impl Endpoint {
             lyrics::PATH => Self::Lyrics,
             quality::PATH => Self::SongQuality,
             recommended::PATH => Self::Recommended,
+            playlist_owners::PATH => Self::PlaylistOwners,
             account::GRANT => Self::Grant,
             account::DELETE_LISTENING_DATA => Self::Delete,
             asks::PATH => Self::Asks,
@@ -132,6 +134,7 @@ impl Endpoint {
             Self::Lyrics => lyrics::PATH,
             Self::SongQuality => quality::PATH,
             Self::Recommended => recommended::PATH,
+            Self::PlaylistOwners => playlist_owners::PATH,
             Self::Grant => account::GRANT,
             Self::Delete => account::DELETE_LISTENING_DATA,
             Self::Asks => asks::PATH,
@@ -150,6 +153,7 @@ impl Endpoint {
             Self::Lyrics => (lyrics::WITHIN_MS, lyrics::ANSWER_BYTES),
             Self::SongQuality => (CALL_WITHIN_MS, quality::ANSWER_BYTES),
             Self::Recommended => (CALL_WITHIN_MS, recommended::ANSWER_BYTES),
+            Self::PlaylistOwners => (CALL_WITHIN_MS, playlist_owners::ANSWER_BYTES),
             Self::Grant | Self::Delete | Self::DeletePastJam => (CALL_WITHIN_MS, account::SMALL_REPLY_MAX_BYTES),
             Self::PastJams => (CALL_WITHIN_MS, past::Pasts::MAX_DONE_BYTES),
             Self::PastJam => (CALL_WITHIN_MS, past::Told::MAX_DONE_BYTES),
@@ -168,6 +172,7 @@ impl Endpoint {
             Self::Lyrics => account::read::<lyrics::Request>(bytes)?.head,
             Self::SongQuality => account::read::<quality::Request>(bytes)?.head,
             Self::Recommended => account::read::<recommended::Request>(bytes)?.head,
+            Self::PlaylistOwners => account::read::<playlist_owners::Request>(bytes)?.head,
             Self::Grant => {
                 let ask = account::read::<account::GrantRequest>(bytes)?;
                 let account::GrantChange::DeleteListeningData { account, .. } = ask.change;
@@ -214,7 +219,7 @@ impl Endpoint {
             Self::Grant => app_answer(account::read_reply::<account::GrantIssued>(status, body), scope, |_| None),
             // Successes without a receipt ([`Endpoint::unstamped`]) are checked in
             // answer_for_app. Refusals use the same account envelope as other calls.
-            Self::Lyrics | Self::SongQuality | Self::Recommended | Self::Delete => app_answer(account::read_reply::<SignedOut>(status, body), scope, |_| None),
+            Self::Lyrics | Self::SongQuality | Self::Recommended | Self::PlaylistOwners | Self::Delete => app_answer(account::read_reply::<SignedOut>(status, body), scope, |_| None),
             Self::PastJams => app_answer(account::read_reply::<past::Pasts>(status, body), scope, |_| None),
             Self::PastJam => app_answer(account::read_reply::<past::Told>(status, body), scope, |_| None),
             Self::DeletePastJam => app_answer(account::read_reply::<past::Deleted>(status, body), scope, |_| None),
@@ -243,7 +248,7 @@ impl Endpoint {
     /// Whether its answer has no receipt to tell whose it is: it is taken only while the
     /// session that asked is the one there is.
     pub(super) fn unstamped(self) -> bool {
-        matches!(self, Self::Lyrics | Self::SongQuality | Self::Recommended)
+        matches!(self, Self::Lyrics | Self::SongQuality | Self::Recommended | Self::PlaylistOwners)
     }
 
     pub(super) fn life_bound(self) -> bool {
@@ -376,12 +381,19 @@ impl Client {
         )
     }
 
+    /// The current online session has a confirmed origin that says whose other people's playlists
+    /// are ([`playlist_owners`]). Where it does not, an app shows their logins.
+    pub fn playlist_owners_supported(&self) -> bool {
+        false
+    }
+
     /// Whether an answer without a receipt is still for the session that asked: for the calls
     /// whose answers have none.
     pub(super) fn unstamped_current(&self, endpoint: Endpoint, scope: AppScope) -> bool {
         match endpoint {
             Endpoint::SongQuality => self.song_quality_supported() && self.app_session().is_some_and(|s| s.scope.same_session(scope)),
             Endpoint::Recommended => self.recommended_supported() && self.app_session().is_some_and(|s| s.scope.same_session(scope)),
+            Endpoint::PlaylistOwners => self.playlist_owners_supported() && self.app_session().is_some_and(|s| s.scope.same_session(scope)),
             _ => self.lyrics_current(scope),
         }
     }
@@ -402,6 +414,10 @@ impl Client {
         self.recommended_hello.retain(|(at, _)| at != origin);
         if hello.does(recommended::CAPABILITY) {
             self.recommended_hello.push((origin.to_owned(), hello.id));
+        }
+        self.playlist_owners_hello.retain(|(at, _)| at != origin);
+        if hello.does(playlist_owners::CAPABILITY) {
+            self.playlist_owners_hello.push((origin.to_owned(), hello.id));
         }
         self.overview_hello.retain(|(at, _)| at != origin);
         if hello.does(events::stats::CAPABILITY) {
@@ -435,6 +451,9 @@ impl Client {
             return AppResult::NotAvailable;
         }
         if matches!(endpoint, Endpoint::Recommended) && !self.recommended_supported() {
+            return AppResult::NotAvailable;
+        }
+        if matches!(endpoint, Endpoint::PlaylistOwners) && !self.playlist_owners_supported() {
             return AppResult::NotAvailable;
         }
         if matches!(endpoint, Endpoint::Asks) && now.verified && !self.asks_supported() {
@@ -477,6 +496,7 @@ impl Client {
             let read = match endpoint {
                 Endpoint::SongQuality => account::read::<quality::Answer>(body).is_ok(),
                 Endpoint::Recommended => account::read::<recommended::Answer>(body).is_ok(),
+                Endpoint::PlaylistOwners => account::read::<playlist_owners::Answer>(body).is_ok(),
                 _ => account::read::<lyrics::Answer>(body).is_ok(),
             };
             return if read { AppResult::Checked } else { AppResult::Invalid };

@@ -4638,6 +4638,39 @@ fn recommended_is_asked_for_where_the_server_keeps_it() {
     assert_eq!(app_result(&send(&mut rig, 6), 6), Some(AppResult::NotAvailable));
 }
 
+#[test]
+fn whose_a_playlist_is_is_asked_for_where_the_server_says_it_knows() {
+    use crate::nexus::{playlist_owners::{self, Request}, recommended};
+    let mut rig = Rig::new(DeviceKind::Pc);
+    let opening = rig.start(kept_signed_in(1));
+    let scope = rig.client.app_session().unwrap().scope;
+    let body = account::encode(&Request::new(scope.head())).unwrap();
+    let send = |rig: &mut Rig, number| feature_post(rig, number, scope, playlist_owners::PATH, &body);
+    assert_eq!(app_result(&send(&mut rig, 1), 1), Some(AppResult::NotAvailable), "the server has said nothing yet");
+    rig.reply(ask_to(&opening, proto::HELLO).id, hello_from(backend(), &[proto::HAS_ACCOUNTS, recommended::CAPABILITY, playlist_owners::CAPABILITY]));
+    assert!(rig.client.playlist_owners_supported());
+    let out = send(&mut rig, 2);
+    let ask = only_ask(&out);
+    assert!(ask.url.ends_with("/nexus/api/playlist-owners"));
+    assert_eq!((ask.within_ms, ask.max_body), (CALL_WITHIN_MS, playlist_owners::ANSWER_BYTES));
+    let first = ask.id;
+    for (number, body, result) in [
+        (2, r#"{"owners":[{"login":"ana","name":"Ana Example"}]}"#, AppResult::Checked),
+        (3, r#"{"owners":[]}"#, AppResult::Checked),
+        (4, r#"{"none":"later"}"#, AppResult::Checked),
+        (5, r#"{"songs":["song:recording:a"]}"#, AppResult::Invalid),
+    ] {
+        let id = if number == 2 { first } else { only_ask(&send(&mut rig, number)).id };
+        assert_eq!(app_result(&rig.reply(id, (200, body.as_bytes().to_vec())), number), Some(result), "{body}");
+    }
+    // A server from before it, as at the move: nothing is sent.
+    let id = only_ask(&send(&mut rig, 6)).id;
+    let without = Hello::new(Version { major: 0, minor: 2, patch: 0 }, backend(), SPEAKS, &[proto::HAS_ACCOUNTS, recommended::CAPABILITY]).unwrap();
+    rig.client.heard_search_and_overview_hello(NEXUS, &without);
+    assert!(!rig.client.waits_for(id) && !rig.client.playlist_owners_supported() && rig.client.recommended_supported());
+    assert_eq!(app_result(&send(&mut rig, 7), 7), Some(AppResult::NotAvailable));
+}
+
 /// The requests page of both apps asks through here.
 #[test]
 fn a_requests_call_is_sent_and_its_answer_read() {
