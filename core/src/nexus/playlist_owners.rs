@@ -9,6 +9,7 @@
 //! Here are the messages, whom the server names ([`named`]), when an app asks ([`should_ask`]) and
 //! what it shows ([`beside`]). **Whose a playlist is goes by the login alone, never by the name.**
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -111,7 +112,7 @@ impl wire::Value for Answer {
         if owners.len() > MAX_OWNERS { return Err(BadMessage::TooLarge); }
         let sound = owners.iter().enumerate().all(|(at, owner)| {
             Name::new(&owner.login).is_some() && Name::new(&owner.name).is_some()
-                && !owners[..at].iter().any(|other| other.login.eq_ignore_ascii_case(&owner.login))
+                && !owners[..at].iter().any(|other| same(&other.login, &owner.login))
         });
         if sound { Ok(()) } else { Err(BadMessage::Form) }
     }
@@ -121,11 +122,25 @@ impl wire::Message for Answer {
     const MAX_BYTES: usize = ANSWER_BYTES;
 }
 
-/// The owners in a reading of the list of playlists who are somebody else, for an app: `owners` are those of every playlist in the reading, `mine` is the login
+/// Whether two logins are one person's. (Aurral keeps them in small letters.)
+fn same(one: &str, other: &str) -> bool {
+    one.eq_ignore_ascii_case(other)
+}
+
+/// The owners in a reading of the list of playlists who are somebody else: each once, in the order
+/// of their logins. `mine`: whether a login is that of the person whose list it is.
+fn others_by<'a>(owners: impl IntoIterator<Item = &'a str>, mine: impl Fn(&str) -> bool) -> Vec<&'a str> {
+    let mut found = BTreeMap::new();
+    for owner in owners {
+        if !owner.is_empty() && !mine(owner) { found.entry(owner.to_ascii_lowercase()).or_insert(owner); }
+    }
+    found.into_values().collect()
+}
+
+/// The same, for an app: `owners` are those of every playlist in the reading, `mine` is the login
 /// the app itself has at the music server.
 pub fn others<'a>(owners: impl IntoIterator<Item = &'a str>, mine: &str) -> Vec<&'a str> {
-    let _ = mine;
-    owners.into_iter().collect()
+    others_by(owners, |owner| same(owner, mine))
 }
 
 /// A music login the server has, and the name of the person whose it is.
@@ -143,8 +158,12 @@ pub struct Known<'a> {
 /// or was checked at another address, where the same name may be somebody else's; and if there is
 /// no name that can be shown.
 pub fn named<'a>(owners: impl IntoIterator<Item = &'a str>, mine: impl Fn(&str) -> bool, internal: &str, known: &[Known<'_>]) -> Vec<Owner> {
-    let _ = (owners, mine, internal, known);
-    Vec::new()
+    others_by(owners, mine).into_iter().filter_map(|login| {
+        let mut whose = known.iter().filter(|one| one.internal == internal && same(one.login, login));
+        let (Some(one), None) = (whose.next(), whose.next()) else { return None };
+        (Name::new(login).is_some() && Name::new(one.name).is_some())
+            .then(|| Owner { login: login.to_owned(), name: one.name.to_owned() })
+    }).take(MAX_OWNERS).collect()
 }
 
 /// What came of an app's last question. Each time is of one clock that never goes back.
@@ -165,8 +184,15 @@ pub enum Last<'a> {
 /// nor when a page is opened. Names almost never change, and each question makes the server read
 /// the whole list.
 pub fn should_ask(others: &[&str], last: Last<'_>, now_ms: u64) -> bool {
-    let _ = (others, last, now_ms);
-    true
+    if others.is_empty() { return false; }
+    match last {
+        Last::Never => true,
+        Last::Asking => false,
+        Last::Answered { others: before, at_ms } => {
+            now_ms.saturating_sub(at_ms) >= AGAIN_MS || others.iter().any(|new| !before.iter().any(|old| same(old, new)))
+        }
+        Last::Failed { at_ms } => now_ms.saturating_sub(at_ms) >= AFTER_FAILURE_MS,
+    }
 }
 
 /// What stands beside a playlist to say whose it is: in every list, and on the page of one that is
@@ -175,8 +201,8 @@ pub fn should_ask(others: &[&str], last: Last<'_>, now_ms: u64) -> bool {
 /// (The page of a playlist of one's own has a line with the login, and keeps it: it is not decided
 /// here.)
 pub fn beside<'a>(owner: &'a str, mine: &str, names: &'a [Owner]) -> Option<&'a str> {
-    let _ = (mine, names);
-    Some(owner)
+    if owner.is_empty() || same(owner, mine) { return None; }
+    Some(names.iter().find(|one| same(&one.login, owner)).map_or(owner, |one| one.name.as_str()))
 }
 
 #[cfg(test)]
